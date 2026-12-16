@@ -1,41 +1,21 @@
 # backend/services/ai_support_service.py
 """
 AI Support Chat service with Google Gemini (primary) + OpenAI fallback.
+
+Both providers are services/ai_generator.py's clients, the app's one AI entry point
+(BUG-358): this module builds none and sends no request itself.
 """
 
-import asyncio
 import logging
-
-from core.config import settings
 
 logger = logging.getLogger(__name__)
 
-# Try to import Google GenAI (primary)
-GEMINI_AVAILABLE = False
-GEMINI_NEW_API = False
 
-try:
-    from google import genai
+def _ai():
+    """services.ai_generator's singleton, looked up on each use (tests swap it)."""
+    from services.ai_generator import ai_generator
 
-    GEMINI_AVAILABLE = True
-    GEMINI_NEW_API = True
-except ImportError:
-    try:
-        import google.generativeai as genai_legacy
-
-        GEMINI_AVAILABLE = True
-        logger.info("Using legacy google.generativeai package")
-    except ImportError:
-        logger.warning("Google GenAI not installed. Gemini unavailable.")
-
-# Try to import OpenAI (fallback)
-OPENAI_AVAILABLE = False
-try:
-    from openai import AsyncOpenAI
-
-    OPENAI_AVAILABLE = True
-except ImportError:
-    logger.warning("OpenAI not installed. OpenAI fallback unavailable.")
+    return ai_generator
 
 
 SYSTEM_PROMPT = """You are the AI Support Assistant for ActualPrice, an AI-powered pricing optimization platform for e-commerce merchants.
@@ -103,61 +83,20 @@ SUGGESTED_QUESTIONS = [
 
 
 class AISupportService:
-    """AI-powered support chat service with Gemini (primary) + OpenAI (fallback)."""
-
-    def __init__(self):
-        # Gemini (primary)
-        self.gemini_client = None
-        self.gemini_model_name = "gemini-2.0-flash-exp"
-        self._using_new_api = False
-
-        if GEMINI_AVAILABLE and getattr(settings, "GEMINI_API_KEY", None):
-            if GEMINI_NEW_API:
-                from google import genai
-
-                self.gemini_client = genai.Client(api_key=settings.GEMINI_API_KEY)
-                self._using_new_api = True
-                logger.info("Gemini client initialized (primary) - new API")
-            else:
-                import google.generativeai as genai_legacy
-
-                genai_legacy.configure(api_key=settings.GEMINI_API_KEY)
-                self.gemini_client = genai_legacy.GenerativeModel("gemini-pro")
-                self.gemini_model_name = "gemini-pro"
-                logger.info("Gemini client initialized (primary) - legacy API")
-
-        # OpenAI (fallback)
-        self.openai_client = None
-        self.openai_model = "gpt-4o-mini"
-        if OPENAI_AVAILABLE and settings.OPENAI_API_KEY and settings.OPENAI_API_KEY != "sk-xxxx":
-            self.openai_client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
-            logger.info("OpenAI client initialized (fallback)")
-
-        logger.info(f"AI Support - Gemini: {self.gemini_client is not None}, OpenAI: {self.openai_client is not None}")
+    """AI-powered support chat service with Gemini (primary) + OpenAI (fallback), both through
+    services/ai_generator.py."""
 
     def is_available(self) -> bool:
         """Check if any AI service is configured."""
-        return self.gemini_client is not None or self.openai_client is not None
+        return _ai().is_available()
 
     def get_available_providers(self) -> list[str]:
         """Return list of available providers."""
-        providers = []
-        if self.gemini_client:
-            providers.append("gemini")
-        if self.openai_client:
-            providers.append("openai")
-        return providers
+        return _ai().get_available_providers()
 
-    def _get_primary_provider(self) -> str:
-        """Return which provider will be tried first."""
-        if self.gemini_client:
-            return "gemini"
-        elif self.openai_client:
-            return "openai"
-        return "none"
-
-    def _call_gemini_sync(self, messages: list[dict]) -> str:
-        """Call Gemini API (sync) - convert chat format to single prompt."""
+    @staticmethod
+    def _gemini_prompt(messages: list[dict]) -> str:
+        """The conversation as one prompt for Gemini: an Instructions/User/Assistant line per message."""
         prompt_parts = []
         for msg in messages:
             role = msg.get("role", "user")
@@ -169,26 +108,7 @@ class AISupportService:
             else:
                 prompt_parts.append(f"User: {content}")
 
-        full_prompt = "\n\n".join(prompt_parts) + "\n\nAssistant:"
-
-        if self._using_new_api:
-            response = self.gemini_client.models.generate_content(model=self.gemini_model_name, contents=full_prompt)
-            return response.text
-        else:
-            response = self.gemini_client.generate_content(full_prompt)
-            return response.text
-
-    async def _call_gemini(self, messages: list[dict]) -> str:
-        """Call Gemini API with async wrapper."""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._call_gemini_sync, messages)
-
-    async def _call_openai(self, messages: list[dict]) -> str:
-        """Call OpenAI API."""
-        response = await self.openai_client.chat.completions.create(
-            model=self.openai_model, messages=messages, max_tokens=500, temperature=0.7
-        )
-        return response.choices[0].message.content
+        return "\n\n".join(prompt_parts) + "\n\nAssistant:"
 
     async def chat(
         self, message: str, conversation_history: list[dict[str, str]] | None = None, topic: str | None = None
@@ -196,8 +116,13 @@ class AISupportService:
         """
         Send a message and get AI response.
         Tries Gemini first (primary), falls back to OpenAI if needed.
+
+        Gemini gets the conversation as one prompt (no request config: the model's default
+        thinking level, no output cap); OpenAI gets it as chat messages (max_tokens 500,
+        temperature 0.7). The Gemini request needs the google-genai SDK.
         """
-        if not self.is_available():
+        ai = _ai()
+        if not ai.is_available():
             return self._fallback_response(
                 "I'm having trouble connecting. Please try again or contact support@getactualprice.com"
             )
@@ -220,19 +145,23 @@ class AISupportService:
         provider = "none"
         assistant_message = None
 
-        if self.gemini_client:
+        if ai.supports_gemini_config():
             try:
-                assistant_message = await self._call_gemini(messages)
+                response = await ai.generate_content_with_config(self._gemini_prompt(messages), purpose="support.chat")
+                assistant_message = response.text
                 provider = "gemini"
             except Exception as e:
-                logger.warning(f"Gemini failed, trying OpenAI: {e}")
+                # ai_generator has logged the error by type; its text can quote the conversation.
+                logger.warning("Gemini failed, trying OpenAI: %s", type(e).__name__)
 
-        if assistant_message is None and self.openai_client:
+        if assistant_message is None and "openai" in ai.get_available_providers():
             try:
-                assistant_message = await self._call_openai(messages)
+                assistant_message = await ai.generate_openai_chat(
+                    messages, temperature=0.7, max_tokens=500, purpose="support.chat"
+                )
                 provider = "openai"
             except Exception as e:
-                logger.error(f"OpenAI also failed: {e}")
+                logger.error("OpenAI also failed: %s", type(e).__name__)
                 return self._fallback_response("I apologize, but I'm having trouble right now. Please try again.")
 
         if assistant_message is None:
@@ -280,16 +209,10 @@ class AISupportService:
         }
 
     def get_health(self) -> dict:
-        """Check service health status."""
+        """Check service health status: the providers and models are services/ai_generator.py's."""
         return {
-            "status": "healthy" if self.is_available() else "degraded",
+            **_ai().get_health(),
             "service": "ai_support",
-            "gemini_configured": self.gemini_client is not None,
-            "openai_configured": self.openai_client is not None,
-            "primary_provider": self._get_primary_provider(),
-            "available_providers": self.get_available_providers(),
-            "gemini_model": self.gemini_model_name if self.gemini_client else None,
-            "openai_model": self.openai_model if self.openai_client else None,
             "features": [
                 "contextual_responses",
                 "conversation_history",

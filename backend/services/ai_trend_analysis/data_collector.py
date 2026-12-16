@@ -284,12 +284,14 @@ class DataCollector:
             curr_avg = sum(recent[pid]) / len(recent[pid])
             drop = prev_avg - curr_avg
             if drop > 0.2:
-                drops.append({
-                    "product_id": pid,
-                    "current_avg": round(curr_avg, 4),
-                    "previous_avg": round(prev_avg, 4),
-                    "drop_amount": round(drop, 4),
-                })
+                drops.append(
+                    {
+                        "product_id": pid,
+                        "current_avg": round(curr_avg, 4),
+                        "previous_avg": round(prev_avg, 4),
+                        "drop_amount": round(drop, 4),
+                    }
+                )
 
         return drops
 

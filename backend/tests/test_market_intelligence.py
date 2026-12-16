@@ -9,23 +9,40 @@ Coverage:
 - TTLCache: set/get, expiry, key isolation
 - AgentEvent: SSE formatting
 - MarketIntelligencePipeline: full pipeline streaming
-- Intelligence Router: health, validation, serialization
+- Analyst / Strategist Gemini requests (BUG-465): model is services.ai_generator.GEMINI_MODEL,
+  none of the options Google's gemini-3.6-flash migration guide says to remove, thinking level
+  "low" with room for the thought tokens under max_output_tokens, an empty answer falls back cleanly
+- BUG-358: both agents send their requests through services/ai_generator.py (stream_content_with_config,
+  generate_content_with_config) and build no client; the texts users see on an error are unchanged
+- Intelligence Router: health, validation, serialization, auth on /analyze
+
+Every test here runs with services.ai_generator.ai_generator replaced by the real AIGeneratorService
+without a provider, unless the test hands it a stand-in google-genai client: nothing reaches Gemini.
 
 Run: pytest tests/test_market_intelligence.py -v
 """
 
+import importlib.util
 import json
+import os
+import sys
 import time
+import types
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from services.ai_generator import GEMINI_MODEL
 from services.market_intelligence import (
     AgentEvent,
     AgentRole,
+    AnalystAgent,
     IntelligenceRequest,
     MarketIntelligencePipeline,
     PriceRecommendation,
+    StrategistAgent,
     ThoughtType,
 )
 from services.youcom_client import (
@@ -72,6 +89,26 @@ SAMPLE_SEARCH_RESPONSE = {
     },
     "metadata": {"request_uuid": "test-uuid-123"},
 }
+
+
+@pytest.fixture(autouse=True)
+def ai(monkeypatch):
+    """services.ai_generator.ai_generator for every test here: the real AIGeneratorService with no
+    provider, unless a test calls ai(gemini_client) to hand it a stand-in google-genai client."""
+    module = importlib.import_module("services.ai_generator")
+
+    def build(gemini=None):
+        svc = module.AIGeneratorService.__new__(module.AIGeneratorService)
+        svc.gemini_client = gemini
+        svc._using_new_api = gemini is not None
+        svc.gemini_model_name = GEMINI_MODEL
+        svc.openai_client = None
+        svc.openai_model = "gpt-4o-mini"
+        monkeypatch.setattr(module, "ai_generator", svc)
+        return svc
+
+    build()
+    return build
 
 
 def make_mock_response(data: dict, status_code: int = 200):
@@ -456,7 +493,7 @@ class TestMarketIntelligencePipeline:
         """Test that the pipeline produces events from all three agents."""
         with patch("services.market_intelligence.settings") as mock_settings:
             mock_settings.YOUCOM_API_KEY = "test-key"
-            mock_settings.GEMINI_API_KEY = None  # Use fallback
+            # No Gemini: the autouse `ai` fixture gives ai_generator no provider (heuristic fallback).
 
             pipeline = MarketIntelligencePipeline(youcom_api_key="test-key")
 
@@ -516,7 +553,6 @@ class TestMarketIntelligencePipeline:
         """Pipeline should complete gracefully when searches return nothing."""
         with patch("services.market_intelligence.settings") as mock_settings:
             mock_settings.YOUCOM_API_KEY = "test-key"
-            mock_settings.GEMINI_API_KEY = None
 
             pipeline = MarketIntelligencePipeline(youcom_api_key="test-key")
 
@@ -556,16 +592,245 @@ class TestMarketIntelligencePipeline:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# TEST: Analyst / Strategist Gemini requests (BUG-465)
+# ═══════════════════════════════════════════════════════════════════════════
+
+# Request options to remove for gemini-3.6-flash, per Google's migration guide: the sampling
+# parameters are deprecated and ignored, candidate_count is unsupported in Gemini 3 and later.
+GEMINI3_UNSUPPORTED_OPTIONS = {"temperature", "top_p", "top_k", "candidate_count"}
+
+# gemini-3.6-flash thinks at "medium" unless the request sets a level, and max_output_tokens counts the
+# thought tokens as well as the answer: "If the model hits this limit while reasoning, it stops generating
+# ... and returns truncated or empty output" (Google's thinking docs, "Token limits and max_output_tokens").
+# The old caps (Strategist 512, Analyst 1024) were sized for the answer of the non-thinking gemini-2.0-flash.
+# Both agents set a documented 3.6 Flash level and leave room for the thought tokens under the cap.
+GEMINI_THINKING_LEVEL = "low"
+MIN_MAX_OUTPUT_TOKENS = 8192
+
+
+@pytest.fixture
+def genai(monkeypatch):
+    """Stand-in for the google-genai SDK as `from google import genai` / `from google.genai import types`
+    find it: the agents build their request config from it."""
+    genai = MagicMock(name="google.genai")
+    google = MagicMock(name="google")
+    google.genai = genai
+    monkeypatch.setitem(sys.modules, "google", google)
+    monkeypatch.setitem(sys.modules, "google.genai", genai)
+    return genai
+
+
+def _gemini_streaming(*texts, error=None):
+    """A google-genai client stand-in whose aio.models.generate_content_stream yields `texts`, then `error`."""
+
+    async def chunks():
+        for text in texts:
+            yield types.SimpleNamespace(text=text)
+        if error is not None:
+            raise error
+
+    client = MagicMock(name="genai.Client")
+    client.aio.models.generate_content_stream = AsyncMock(side_effect=lambda **kwargs: chunks())
+    return client
+
+
+def _gemini_answering(text=None, error=None):
+    """A google-genai client stand-in whose aio.models.generate_content answers `text` (or raises `error`)."""
+    client = MagicMock(name="genai.Client")
+    client.aio.models.generate_content = AsyncMock(return_value=types.SimpleNamespace(text=text), side_effect=error)
+    return client
+
+
+STRATEGIST_JSON = json.dumps(
+    {
+        "recommended_price": 104.5,
+        "confidence": 0.8,
+        "price_range_low": 99.0,
+        "price_range_high": 110.0,
+        "risk_level": "low",
+        "strategy": "Premium hold",
+        "reasoning": "Competitors sit above the current price.",
+        "key_factors": ["competitor average $108"],
+        "price_change_percent": 4.5,
+    }
+)
+
+
+def _assert_gemini3_config(genai, system_prompt: str) -> None:
+    """The one GenerateContentConfig built for the request carries none of those options, sets the
+    thinking level, and leaves room under max_output_tokens for the thought tokens."""
+    genai.types.GenerateContentConfig.assert_called_once()
+    options = genai.types.GenerateContentConfig.call_args.kwargs
+    assert options["system_instruction"] == system_prompt
+    assert not GEMINI3_UNSUPPORTED_OPTIONS & set(options)
+    # The same guide replaces thinking_budget with thinking_level: only the level is sent.
+    genai.types.ThinkingConfig.assert_called_once_with(thinking_level=GEMINI_THINKING_LEVEL)
+    assert options["thinking_config"] is genai.types.ThinkingConfig.return_value
+    assert options["max_output_tokens"] >= MIN_MAX_OUTPUT_TOKENS
+
+
+class TestGeminiRequests:
+    """The Analyst and Strategist ask for services.ai_generator.GEMINI_MODEL, not the shut-down gemini-2.0-flash,
+    through services/ai_generator.py (BUG-358): no client of their own."""
+
+    @pytest.mark.asyncio
+    async def test_analyst_streams_from_gemini_model(self, genai, ai):
+        gemini = _gemini_streaming("Competitors sell it for $90-$110.")
+        ai(gemini)
+        request = IntelligenceRequest(product_name="Widget")
+
+        events = [event async for event in AnalystAgent().analyze("live web data", request)]
+
+        gemini.aio.models.generate_content_stream.assert_awaited_once_with(
+            model=GEMINI_MODEL,
+            contents=AnalystAgent()._build_prompt("live web data", request),
+            config=genai.types.GenerateContentConfig.return_value,
+        )
+        _assert_gemini3_config(genai, AnalystAgent.SYSTEM_PROMPT)
+        assert events[-1].metadata == {"analyst_summary": "Competitors sell it for $90-$110."}
+        genai.Client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_analyst_streams_each_chunk_as_it_arrives(self, genai, ai):
+        ai(_gemini_streaming("Competitors: ", "$90-$110."))
+
+        events = [
+            event async for event in AnalystAgent().analyze("live web data", IntelligenceRequest(product_name="Widget"))
+        ]
+
+        assert [event.content for event in events] == [
+            "Synthesizing market data from Scout findings...",
+            "Competitors: ",
+            "$90-$110.",
+            "✓ Market analysis complete",
+        ]
+        assert events[-1].metadata == {"analyst_summary": "Competitors: $90-$110."}
+
+    @pytest.mark.asyncio
+    async def test_analyst_error_text_is_unchanged(self, genai, ai):
+        ai(_gemini_streaming("partial ", error=RuntimeError("404 NOT_FOUND. model gone")))
+
+        events = [
+            event async for event in AnalystAgent().analyze("live web data", IntelligenceRequest(product_name="Widget"))
+        ]
+
+        assert events[-2].content == "Analysis could not be completed via AI: 404 NOT_FOUND. model gone"
+        assert events[-1].metadata == {
+            "analyst_summary": "Analysis could not be completed via AI: 404 NOT_FOUND. model gone"
+        }
+
+    @pytest.mark.asyncio
+    async def test_strategist_asks_gemini_model(self, genai, ai):
+        gemini = _gemini_answering(text=STRATEGIST_JSON)
+        ai(gemini)
+        request = IntelligenceRequest(product_name="Widget", current_price=100.0)
+
+        events = [event async for event in StrategistAgent().recommend("live web data", "analyst summary", request)]
+
+        gemini.aio.models.generate_content.assert_awaited_once_with(
+            model=GEMINI_MODEL,
+            contents=StrategistAgent()._build_prompt("live web data", "analyst summary", request),
+            config=genai.types.GenerateContentConfig.return_value,
+        )
+        _assert_gemini3_config(genai, StrategistAgent.SYSTEM_PROMPT)
+        # The model's answer, not the heuristic fallback (95.0 for a $100 product).
+        assert events[-1].metadata["recommendation"]["recommended_price"] == 104.5
+        genai.Client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_strategist_answer_cut_off_while_thinking(self, genai, ai):
+        """google-genai gives .text None when the response stopped (MAX_TOKENS) before any answer text.
+        The Strategist reports an answer it could not parse and uses the heuristic, instead of
+        showing "'NoneType' object has no attribute 'strip'"."""
+        ai(_gemini_answering(text=None))
+        request = IntelligenceRequest(product_name="Widget", current_price=100.0)
+
+        events = [event async for event in StrategistAgent().recommend("live web data", "analyst summary", request)]
+
+        messages = [event.content for event in events]
+        assert "⚠ Could not parse structured recommendation — using fallback." in messages
+        assert not any("NoneType" in message for message in messages)
+        assert events[-1].metadata["recommendation"]["recommended_price"] == 95.0
+
+    @pytest.mark.asyncio
+    async def test_strategist_error_text_is_unchanged(self, genai, ai):
+        ai(_gemini_answering(error=RuntimeError("503 UNAVAILABLE. try later")))
+        request = IntelligenceRequest(product_name="Widget", current_price=100.0)
+
+        events = [event async for event in StrategistAgent().recommend("live web data", "analyst summary", request)]
+
+        assert "⚠ AI recommendation unavailable: 503 UNAVAILABLE. try later" in [event.content for event in events]
+        assert events[-1].metadata["recommendation"]["recommended_price"] == 95.0
+
+    @pytest.mark.asyncio
+    async def test_without_gemini_on_google_genai_neither_agent_asks(self, genai, ai):
+        legacy = MagicMock(name="GenerativeModel")
+        svc = ai(legacy)
+        svc._using_new_api = False  # only the deprecated google.generativeai client
+        request = IntelligenceRequest(product_name="Widget", current_price=100.0)
+
+        analyst = [event async for event in AnalystAgent().analyze("live web data", request)]
+        strategist = [event async for event in StrategistAgent().recommend("live web data", "summary", request)]
+
+        assert analyst[-1].metadata == {
+            "analyst_summary": (
+                "Gemini not configured. Based on the Scout data, a manual review of competitor prices is recommended."
+            )
+        }
+        assert "Gemini not configured — generating heuristic recommendation." in [e.content for e in strategist]
+        assert strategist[-1].metadata["recommendation"]["recommended_price"] == 95.0
+        genai.types.GenerateContentConfig.assert_not_called()
+        assert legacy.mock_calls == []
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # TEST: Intelligence Router
 # ═══════════════════════════════════════════════════════════════════════════
+
+
+async def _fake_get_session():
+    """Stand-in for db.session.get_session. No test here reaches the database: any use of the session fails."""
+    yield MagicMock(spec=[])
+
+
+def _load_market_intelligence_router():
+    """
+    Load api/v1/routes/market_intelligence.py directly via importlib to avoid
+    triggering api/v1/routes/__init__.py, which imports every other router.
+    """
+    module_path = os.path.join(os.path.dirname(__file__), "..", "api", "v1", "routes", "market_intelligence.py")
+    module_path = os.path.normpath(module_path)
+    spec = importlib.util.spec_from_file_location("market_intelligence_router_isolated", module_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture
+def router_module(monkeypatch):
+    """
+    The Market Intelligence route module, loaded in isolation.
+
+    The /analyze endpoints depend on core.deps.get_current_user, and core.deps
+    imports db.session, which creates its engines at import time from
+    settings.DATABASE_URL. Under the autouse core.config mock that URL is a
+    MagicMock, and create_async_engine() fails with "not enough values to
+    unpack". Only fill the gap: a db.session that is already imported (or
+    stubbed by another test module) is left alone.
+    """
+    if "db.session" not in sys.modules:
+        stub = types.ModuleType("db.session")
+        stub.get_session = _fake_get_session
+        monkeypatch.setitem(sys.modules, "db.session", stub)
+    return _load_market_intelligence_router()
 
 
 class TestIntelligenceRouter:
     """Tests for the Market Intelligence API router."""
 
-    def test_health_response_schema(self):
+    def test_health_response_schema(self, router_module):
         """IntelligenceHealthResponse should serialize correctly."""
-        from api.v1.routes.market_intelligence import IntelligenceHealthResponse
+        IntelligenceHealthResponse = router_module.IntelligenceHealthResponse
 
         resp = IntelligenceHealthResponse(
             status="healthy",
@@ -579,9 +844,9 @@ class TestIntelligenceRouter:
         assert data["youcom_configured"] is True
         assert data["demo_ready"] is True
 
-    def test_query_request_validation(self):
+    def test_query_request_validation(self, router_module):
         """IntelligenceQueryRequest should validate inputs."""
-        from api.v1.routes.market_intelligence import IntelligenceQueryRequest
+        IntelligenceQueryRequest = router_module.IntelligenceQueryRequest
 
         # Valid
         req = IntelligenceQueryRequest(
@@ -599,16 +864,63 @@ class TestIntelligenceRouter:
         assert req2.category is None
         assert req2.features is None
 
-    def test_query_request_rejects_empty_name(self):
+    def test_query_request_rejects_empty_name(self, router_module):
         """Product name must be non-empty."""
-        from api.v1.routes.market_intelligence import IntelligenceQueryRequest
+        IntelligenceQueryRequest = router_module.IntelligenceQueryRequest
 
         with pytest.raises(Exception):  # ValidationError
             IntelligenceQueryRequest(product_name="")
 
-    def test_query_request_rejects_negative_price(self):
+    def test_query_request_rejects_negative_price(self, router_module):
         """Price must be positive if provided."""
-        from api.v1.routes.market_intelligence import IntelligenceQueryRequest
+        IntelligenceQueryRequest = router_module.IntelligenceQueryRequest
 
         with pytest.raises(Exception):  # ValidationError
             IntelligenceQueryRequest(product_name="Test", current_price=-10)
+
+
+class TestIntelligenceRouterAuth:
+    """/analyze spends paid You.com quota, so it requires a signed-in user; /health stays public."""
+
+    @pytest.fixture
+    def pipeline_cls(self, router_module, monkeypatch):
+        """MarketIntelligencePipeline as the router sees it. It must stay untouched without credentials."""
+        pipeline_cls = MagicMock()
+        monkeypatch.setattr(router_module, "MarketIntelligencePipeline", pipeline_cls)
+        return pipeline_cls
+
+    @pytest.fixture
+    def anonymous_client(self, router_module, pipeline_cls):
+        """TestClient that sends no credentials: the real get_current_user dependency runs."""
+        from core.deps import get_session
+
+        app = FastAPI(title="Test - Market Intelligence (anonymous)")
+        app.include_router(router_module.router, prefix="/api/v1")
+        # get_current_user is handed a DB session before it looks at the credentials
+        app.dependency_overrides[get_session] = _fake_get_session
+        return TestClient(app)
+
+    @pytest.mark.parametrize(
+        ("method", "kwargs"),
+        [
+            pytest.param("POST", {"json": {"product_name": "Nike Air Max 90", "current_price": 129.99}}, id="post"),
+            pytest.param("GET", {"params": {"product_name": "Nike Air Max 90", "current_price": 129.99}}, id="get"),
+        ],
+    )
+    def test_analyze_rejects_request_without_credentials(self, anonymous_client, pipeline_cls, method, kwargs):
+        response = anonymous_client.request(method, "/api/v1/market-intelligence/analyze", **kwargs)
+
+        assert response.status_code == 401
+        pipeline_cls.assert_not_called()
+
+    def test_health_is_public(self, anonymous_client, mock_core_config):
+        mock_core_config.settings.YOUCOM_API_KEY = "test-youcom-key"
+        mock_core_config.settings.GEMINI_API_KEY = None
+
+        response = anonymous_client.get("/api/v1/market-intelligence/health")
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "healthy"
+        assert data["youcom_configured"] is True
+        assert data["gemini_configured"] is False

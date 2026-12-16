@@ -39,7 +39,8 @@ class TestProductCreate:
         assert p.cost is None
         assert p.min_price is None
         assert p.max_price is None
-        assert p.sentiment_multiplier == Decimal("0.1")
+        # BUG-085: default matches the Product model's 0.2 (was 0.1, half the intended weight)
+        assert p.sentiment_multiplier == Decimal("0.2")
         assert p.auto_pricing_enabled is False
         assert p.keywords == []
 

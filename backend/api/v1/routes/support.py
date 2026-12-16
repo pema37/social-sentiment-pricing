@@ -1,15 +1,19 @@
 # backend/api/v1/routes/support.py
 """
 AI Support Chat API routes.
+
+FIX (2026-12-11, auth-rv-2): a failed chat answered 500 with the exception's text (the AI
+provider's or SDK's message), which the frontend shows. It is logged, and the answer is a
+fixed text.
 """
 
+import logging
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from core.deps import get_current_user
 from models.user import User
-
 from schemas.ai_support import (
     SupportChatRequest,
     SupportChatResponse,
@@ -18,11 +22,15 @@ from schemas.ai_support import (
 )
 from services.ai_support_service import ai_support_service
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/support", tags=["AI Support"])
 
 
 @router.post("/chat", response_model=SupportChatResponse)
-async def chat_with_support(request: SupportChatRequest, current_user: User = Depends(get_current_user)) -> SupportChatResponse:
+async def chat_with_support(
+    request: SupportChatRequest, current_user: User = Depends(get_current_user)
+) -> SupportChatResponse:
     """Send a message to the AI support assistant."""
     try:
         history = (
@@ -42,7 +50,8 @@ async def chat_with_support(request: SupportChatRequest, current_user: User = De
             timestamp=datetime.now(UTC).isoformat(),
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Support chat failed for user %s", current_user.id)
+        raise HTTPException(status_code=500, detail="Failed to get an answer from the support assistant.") from e
 
 
 @router.get("/topics", response_model=SupportTopicsResponse)

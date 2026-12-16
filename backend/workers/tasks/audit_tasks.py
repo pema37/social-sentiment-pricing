@@ -12,7 +12,6 @@ IMPORTANT: Each task creates its own database session to avoid event loop
 conflicts when running in Celery's forked worker processes.
 """
 
-import asyncio
 import re
 
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -26,6 +25,7 @@ from models.competitor_product import CompetitorProduct
 from schemas.retrospective_audit import AuditRequest
 from services.retrospective_audit_service import RetrospectiveAuditService
 from workers.celery_app import celery_app
+from workers.event_loop import run_async
 
 logger = get_logger(__name__)
 
@@ -60,25 +60,6 @@ def get_task_session_maker():
         class_=AsyncSession,
         expire_on_commit=False,
     )
-
-
-def run_async(coro):
-    """Run async code in sync Celery task."""
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        try:
-            pending = asyncio.all_tasks(loop)
-            for task in pending:
-                task.cancel()
-            if pending:
-                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-        except Exception:
-            pass
-        finally:
-            loop.close()
 
 
 # ==============================================================================

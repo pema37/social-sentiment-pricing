@@ -11,6 +11,10 @@ Endpoints:
     POST /api/v1/competitors/match/product    - Find competitors for a specific product
     POST /api/v1/competitors/match/bulk       - Bulk search for multiple products
     GET  /api/v1/competitors/match/providers  - List available search providers
+
+FIX (2026-12-11, auth-rv-2): the 500s of search and product match, and a failed product of
+a bulk match, carried the exception's text (a provider's or the database's message), which
+the frontend shows. They log the exception and answer a fixed text now.
 """
 
 import logging
@@ -50,7 +54,9 @@ class CompetitorSearchRequest(BaseModel):
     keywords: list[str] | None = Field(default=None, description="Additional keywords")
     our_price: Decimal | None = Field(default=None, ge=0, description="Our product price for comparison")
     max_results: int = Field(default=10, ge=1, le=50, description="Maximum results to return")
-    exclude_domains: list[str] | None = Field(default=None, description="Domains to exclude")
+    exclude_domains: list[str] | None = Field(
+        default=None, description="Whole domains to exclude (their subdomains included)"
+    )
     preferred_merchants: list[str] | None = Field(default=None, description="Preferred merchants")
     min_confidence: float | None = Field(default=0.3, ge=0, le=1, description="Minimum confidence score")
     use_cache: bool = Field(default=True, description="Use cached results if available")
@@ -73,7 +79,9 @@ class ProductMatchRequest(BaseModel):
 
     product_id: UUID = Field(..., description="Product ID to find competitors for")
     max_results: int = Field(default=10, ge=1, le=50)
-    exclude_domains: list[str] | None = Field(default=None)
+    exclude_domains: list[str] | None = Field(
+        default=None, description="Whole domains to exclude (their subdomains included)"
+    )
     preferred_merchants: list[str] | None = Field(default=None)
     auto_link: bool = Field(default=False, description="Automatically link high-confidence matches")
     auto_link_threshold: float = Field(default=0.8, ge=0.5, le=1, description="Confidence threshold for auto-linking")
@@ -228,11 +236,12 @@ async def search_competitors(
         return CompetitorSearchResponse.from_service_response(response)
 
     except Exception as e:
-        logger.exception(f"Competitor search failed: {e}")
+        # The exception's text stays in the log (auth-rv-2): the frontend shows the detail.
+        logger.exception("Competitor search failed for user %s", current_user.id)
         raise HTTPException(
             status_code=500,
-            detail=f"Search failed: {e!s}",
-        )
+            detail="Failed to search for competitor products.",
+        ) from e
 
 
 @router.post(
@@ -298,11 +307,11 @@ async def match_product(
         return CompetitorSearchResponse.from_service_response(response)
 
     except Exception as e:
-        logger.exception(f"Product match failed: {e}")
+        logger.exception("Product match failed for product %s", product.id)
         raise HTTPException(
             status_code=500,
-            detail=f"Match failed: {e!s}",
-        )
+            detail="Failed to find competitors for the product.",
+        ) from e
 
 
 @router.post(
@@ -378,12 +387,12 @@ async def bulk_match_products(
                     threshold=request.auto_link_threshold,
                 )
 
-        except Exception as e:
-            logger.error(f"Failed to match product {product.id}: {e}")
+        except Exception:
+            logger.exception("Failed to match product %s", product.id)
             results[str(product.id)] = {
                 "product_name": product.name,
                 "success": False,
-                "error": str(e),
+                "error": "Failed to find competitors for the product.",
             }
 
     return {
@@ -459,7 +468,7 @@ async def _auto_link_competitors(
     from db.session import async_session
 
     links_created = []
-    domain_cache: dict[str, "Competitor"] = {}
+    domain_cache: dict[str, Competitor] = {}
     seen_urls: set[str] = set()
 
     async with async_session() as db:

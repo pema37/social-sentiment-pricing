@@ -3,9 +3,12 @@
 Celery tasks for async notification dispatch.
 
 Handles sending alerts via email, Slack, webhook without blocking API requests.
+
+CHANGED (2026-12-10): the dispatch runs on the worker process's persistent event loop
+(workers/event_loop.run_async, shared by every task module) instead of a new loop for
+each task, which was closed without cancelling what was left on it.
 """
 
-import asyncio
 import contextlib
 import logging
 import re
@@ -19,6 +22,7 @@ from sqlmodel import select
 
 from core.config import settings
 from workers.celery_app import celery_app
+from workers.event_loop import run_async
 
 logger = logging.getLogger(__name__)
 
@@ -48,15 +52,6 @@ def _get_task_session_maker():
         class_=AsyncSession,
         expire_on_commit=False,
     )
-
-
-def _run_async(coro):
-    """Run async code in sync Celery task with a fresh event loop."""
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
 
 
 @contextlib.asynccontextmanager
@@ -94,7 +89,7 @@ def dispatch_alert_task(
     Returns:
         Dict with channels_sent, channels_failed, errors
     """
-    return _run_async(_dispatch_alert_async(alert_id))
+    return run_async(_dispatch_alert_async(alert_id))
 
 
 async def _dispatch_alert_async(alert_id: str) -> dict[str, Any]:

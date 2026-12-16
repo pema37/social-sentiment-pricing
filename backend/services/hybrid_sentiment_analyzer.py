@@ -18,16 +18,48 @@ FIX (2026-02-19): Migrated from deprecated google.generativeai to google-genai S
 - Uses google.genai.Client with native async (client.aio.models.generate_content)
 - Removed run_in_executor hack for sync-to-async bridging
 - Model updated from gemini-2.0-flash-exp to gemini-2.0-flash
+
+FIX (2026-12-11, BUG-465): gemini-2.0-flash was shut down on 2026-06-01. The model is now
+services.ai_generator.GEMINI_MODEL, asked for minimal thinking (GEMINI_THINKING_LEVEL).
+
+FIX (2026-12-11, BUG-358): both requests go through services/ai_generator.py, the app's one AI
+entry point (generate_content_with_config for Gemini, generate_openai_chat for the OpenAI
+fallback); the analyzer builds no client of its own.
+
+FIX (2026-12-11, BUG-474): a rate limit is the provider's own signal only: google-genai's APIError
+with HTTP 429 / RESOURCE_EXHAUSTED, or openai.RateLimitError. The text test it replaces ("429",
+"rate", "quota" or "resource" anywhere in the message) took Google's model-not-found answer, which
+names generateContent, for a rate limit: no OpenAI fallback, and the rest of an ingestion batch
+scored by VADER alone.
+
+FIX (2026-12-14, BUG-475 follow-up): analyze() logs a failed Gemini or OpenAI request by error
+type and short status only (services.ai_generator.error_summary). The provider's error text can
+quote the request, which holds the post being scored.
 """
 
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from core.config import settings
+from services.ai_generator import error_summary
 
 logger = logging.getLogger(__name__)
+
+
+def _ai():
+    """services.ai_generator's singleton, looked up on each use (tests swap it)."""
+    from services.ai_generator import ai_generator
+
+    return ai_generator
+
+
+# gemini-3.6-flash thinks at "medium" unless a request sets a level, and thought tokens are
+# billed as output. Per-mention sentiment is classification, run for every mention the
+# ingestion task scores; Google's thinking docs advise minimal thinking for classification
+# (BUG-465).
+GEMINI_THINKING_LEVEL = "minimal"
 
 
 # =============================================================================
@@ -48,6 +80,39 @@ class RateLimitError(Exception):
         self.api_name = api_name
         self.retry_after = retry_after
         super().__init__(message or f"{api_name} rate limited, retry after {retry_after}s")
+
+
+def _is_gemini_rate_limit(exc: BaseException) -> bool:
+    """google-genai's error for an HTTP 429 answer (status RESOURCE_EXHAUSTED): the Gemini API's
+    rate and quota limits. Nothing else, whatever its text says."""
+    try:
+        from google.genai import errors
+    except ImportError:
+        return False
+    api_error = getattr(errors, "APIError", None)
+    if not isinstance(api_error, type) or not isinstance(exc, api_error):
+        return False
+    return getattr(exc, "code", None) == 429 or getattr(exc, "status", None) == "RESOURCE_EXHAUSTED"
+
+
+def _is_openai_rate_limit(exc: BaseException) -> bool:
+    """openai.RateLimitError: what the SDK raises for an HTTP 429 answer."""
+    try:
+        from openai import RateLimitError as OpenAIRateLimitError
+    except ImportError:
+        return False
+    return isinstance(OpenAIRateLimitError, type) and isinstance(exc, OpenAIRateLimitError)
+
+
+def _retry_after_seconds(exc: BaseException, default: int = 60) -> int:
+    """The Retry-After header of the 429 answer in seconds (rounded up), or `default` when it is
+    missing or not a number of seconds (an HTTP date)."""
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    try:
+        seconds = float(headers.get("retry-after"))
+    except (AttributeError, TypeError, ValueError):
+        return default
+    return math.ceil(seconds) if math.isfinite(seconds) and seconds > 0 else default
 
 
 @dataclass
@@ -121,30 +186,7 @@ class HybridSentimentAnalyzer:
         except ImportError:
             logger.warning("VADER not installed - pip install vaderSentiment")
 
-        # Gemini - primary AI (using google-genai SDK)
-        self.gemini_client = None
-        self.gemini_model = "gemini-2.0-flash"
-        if getattr(settings, "GEMINI_API_KEY", None):
-            try:
-                from google import genai
-
-                self.gemini_client = genai.Client(api_key=settings.GEMINI_API_KEY)
-                logger.info("Gemini sentiment analyzer initialized (primary AI - google-genai SDK)")
-            except ImportError:
-                logger.warning("Google GenAI not installed - pip install google-genai")
-            except Exception as e:
-                logger.warning(f"Gemini initialization failed: {e}")
-
-        # OpenAI - fallback
-        self.openai_client = None
-        if settings.OPENAI_API_KEY:
-            try:
-                from openai import AsyncOpenAI
-
-                self.openai_client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
-                logger.info("OpenAI sentiment analyzer initialized (fallback)")
-            except ImportError:
-                logger.warning("OpenAI not installed - pip install openai")
+        # Gemini (primary AI) and OpenAI (fallback) are services/ai_generator.py's clients (BUG-358).
 
         # NEW: Trust Scoring Service
         self.trust_service = None
@@ -158,14 +200,22 @@ class HybridSentimentAnalyzer:
         except Exception as e:
             logger.warning(f"Trust scoring initialization failed: {e}")
 
+    @staticmethod
+    def _ai_providers() -> tuple[bool, bool]:
+        """(Gemini, OpenAI) usable through services/ai_generator.py. The Gemini request sets a
+        thinking level, so it needs the google-genai SDK."""
+        ai = _ai()
+        return ai.supports_gemini_config(), "openai" in ai.get_available_providers()
+
     def get_available_sources(self) -> list[str]:
         """Return list of available analyzers."""
+        gemini_ready, openai_ready = self._ai_providers()
         sources = []
         if self.vader:
             sources.append("vader")
-        if self.gemini_client:
+        if gemini_ready:
             sources.append("gemini")
-        if self.openai_client:
+        if openai_ready:
             sources.append("openai")
         if self.trust_service:
             sources.append("trust_scoring")
@@ -226,7 +276,8 @@ class HybridSentimentAnalyzer:
                 logger.error(f"VADER analysis failed: {e}")
 
         # 2. Gemini (primary AI - if available and use_ai=True)
-        if use_ai and self.gemini_client:
+        gemini_ready, openai_ready = self._ai_providers() if use_ai else (False, False)
+        if use_ai and gemini_ready:
             try:
                 gemini_result = await self._analyze_gemini(text)
                 results["gemini"] = float(gemini_result["compound"])
@@ -238,10 +289,11 @@ class HybridSentimentAnalyzer:
             except RateLimitError:
                 raise
             except Exception as e:
-                logger.warning(f"Gemini analysis failed, trying OpenAI: {e}")
+                # Type and status only: the provider's text can quote the post (BUG-475).
+                logger.warning("Gemini analysis failed, trying OpenAI: %s", error_summary(e))
 
                 # 3. OpenAI fallback
-                if self.openai_client:
+                if openai_ready:
                     try:
                         openai_result = await self._analyze_openai(text)
                         results["openai"] = float(openai_result["compound"])
@@ -253,9 +305,9 @@ class HybridSentimentAnalyzer:
                     except RateLimitError:
                         raise
                     except Exception as e2:
-                        logger.error(f"OpenAI also failed: {e2}")
+                        logger.error("OpenAI also failed: %s", error_summary(e2))
 
-        elif use_ai and self.openai_client and not self.gemini_client:
+        elif use_ai and openai_ready and not gemini_ready:
             try:
                 openai_result = await self._analyze_openai(text)
                 results["openai"] = float(openai_result["compound"])
@@ -267,7 +319,7 @@ class HybridSentimentAnalyzer:
             except RateLimitError:
                 raise
             except Exception as e:
-                logger.error(f"OpenAI analysis failed: {e}")
+                logger.error("OpenAI analysis failed: %s", error_summary(e))
 
         # NEW: 4. Apply Trust Scoring
         if apply_trust_scoring and self.trust_service and author_id:
@@ -500,11 +552,12 @@ class HybridSentimentAnalyzer:
 
     async def _analyze_gemini(self, text: str) -> dict:
         """
-        Run Gemini analysis (primary AI) using google-genai SDK.
-        Uses native async via client.aio.models.generate_content().
+        Run Gemini analysis (primary AI) through services/ai_generator.py's
+        generate_content_with_config (google-genai SDK, native async).
 
         Raises:
-            RateLimitError: When Gemini returns 429 or quota exceeded.
+            RateLimitError: When Gemini answers HTTP 429 / RESOURCE_EXHAUSTED (rate or quota limit).
+            Any other error unchanged, for analyze() to try OpenAI.
         """
         prompt = f"""Analyze the sentiment of this social media post about a product.
 
@@ -524,9 +577,14 @@ Return ONLY valid JSON with no markdown formatting:
 }}"""
 
         try:
-            response = await self.gemini_client.aio.models.generate_content(
-                model=self.gemini_model,
-                contents=prompt,
+            from google.genai import types
+
+            response = await _ai().generate_content_with_config(
+                prompt,
+                config=types.GenerateContentConfig(
+                    thinking_config=types.ThinkingConfig(thinking_level=GEMINI_THINKING_LEVEL)
+                ),
+                purpose="sentiment.mention",
             )
 
             result_text = response.text.strip()
@@ -553,18 +611,20 @@ Return ONLY valid JSON with no markdown formatting:
                 "is_sarcastic": result.get("is_sarcastic", False),
             }
         except Exception as e:
-            error_str = str(e).lower()
-            if "429" in str(e) or "rate" in error_str or "quota" in error_str or "resource" in error_str:
-                logger.warning(f"Gemini rate limit detected: {e}")
-                raise RateLimitError("gemini", 60, str(e))
+            if _is_gemini_rate_limit(e):
+                # By status only: the provider's text can quote the request.
+                logger.warning("Gemini rate limit detected: HTTP %s %s", e.code, e.status)
+                raise RateLimitError("gemini", 60) from e
             raise
 
     async def _analyze_openai(self, text: str) -> dict:
         """
-        Run OpenAI GPT-4o-mini analysis (fallback).
+        Run OpenAI GPT-4o-mini analysis (fallback) through services/ai_generator.py's
+        generate_openai_chat (OpenAI only: Gemini has already been tried).
 
         Raises:
-            RateLimitError: When OpenAI returns 429.
+            RateLimitError: When OpenAI answers HTTP 429 (openai.RateLimitError).
+            Any other error unchanged.
         """
         system_prompt = """You are a sentiment analysis system for e-commerce products.
 Analyze social media posts about products and brands.
@@ -585,18 +645,18 @@ Return ONLY valid JSON with these exact fields:
 Consider context like sarcasm, irony, and cultural nuances."""
 
         try:
-            response = await self.openai_client.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[
+            content = await _ai().generate_openai_chat(
+                [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": f'Analyze this: "{text}"'},
                 ],
                 temperature=0.1,
                 max_tokens=300,
                 timeout=25.0,
+                purpose="sentiment.mention",
             )
 
-            result_text = response.choices[0].message.content.strip()
+            result_text = content.strip()
 
             if result_text.startswith("```"):
                 result_text = result_text.split("```")[1]
@@ -619,13 +679,11 @@ Consider context like sarcasm, irony, and cultural nuances."""
                 "is_sarcastic": result.get("is_sarcastic", False),
             }
         except Exception as e:
-            error_str = str(e).lower()
-            if "429" in str(e) or "rate" in error_str or "too many" in error_str:
-                retry_after = 60
-                if hasattr(e, "response") and hasattr(e.response, "headers"):
-                    retry_after = int(e.response.headers.get("retry-after", 60))
-                logger.warning(f"OpenAI rate limit detected: {e}")
-                raise RateLimitError("openai", retry_after, str(e))
+            if _is_openai_rate_limit(e):
+                retry_after = _retry_after_seconds(e)
+                # By status only: the provider's text can quote the request.
+                logger.warning("OpenAI rate limit detected: HTTP 429, retry after %ss", retry_after)
+                raise RateLimitError("openai", retry_after) from e
             raise
 
     def _combine_scores(self, results: dict[str, float]) -> float:

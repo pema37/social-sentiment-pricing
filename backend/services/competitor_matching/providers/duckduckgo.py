@@ -9,7 +9,7 @@ Uses DuckDuckGo's HTML interface to scrape results.
 Pros:
 - Completely free
 - No API key required
-- No rate limits (within reason)
+- No published rate limit (but see "Throttling" below)
 - Privacy-focused
 
 Cons:
@@ -19,14 +19,44 @@ Cons:
 - May break if DDG changes HTML structure
 
 Use this as a fallback when paid providers are unavailable.
+
+SECURITY (2026-12-10): the search followed redirects (follow_redirects=True) on a plain
+httpx client, so whatever Location an answer named was fetched, an internal address
+included. That client now sends on core.safe_fetch.PinnedTransport, to DuckDuckGo's own
+two hosts only (HOSTS): the host is looked up once, refused unless every address is
+public, and the request goes to one of those addresses. Redirects are not followed: the
+search is a POST to a fixed URL whose results come in that URL's own 200 answer, so a
+redirect is no results page; it counts as a failed search ("HTTP 302: redirect not
+followed"), like any other answer that is not 2xx.
+
+Throttling (FIXED 2026-12-10): DuckDuckGo refuses a server that searches too often (a 403
+or 429, or its "are you a human" challenge page, sent as a 202 or a 200), and then every
+search from that address fails, the merchants' and the public Price Check's alike: the
+registry holds one instance of this provider for the whole process. So:
+  * requests are at least `delay` seconds apart, requests made at the same moment
+    included: one asyncio.Lock (one per event loop) is held across the wait and the time
+    stamp (time.monotonic()). Before, concurrent callers all read the same last-request
+    time, slept the same wait and then sent together;
+  * a refusal is a failed search (rate_limited=True), never an empty list of results (the
+    challenge page has no result markup, and an empty answer was cached as a success),
+    and nothing at all is sent for BLOCK_COOLDOWN_SECONDS afterwards: is_available() is
+    False meanwhile, so the matching service does not pick this provider;
+  * the target of a result link (the `uddg` parameter, which parse_qs has decoded) is no
+    longer decoded a second time (every %25XX of a real URL became a raw space, quote,
+    "<" or control character), and a link is kept only without a control character, a
+    space, a backslash or a user part (_is_web_url).
 """
 
 import asyncio
 import logging
+import re
+import time
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
+
+from core import safe_fetch
 
 from ..schemas import (
     MatchedProduct,
@@ -37,6 +67,19 @@ from ..utils import extract_price_from_text
 from .base import BaseSearchProvider
 
 logger = logging.getLogger(__name__)
+
+# An absolute http(s) URL with a host, and nothing a browser or another parser could read
+# another way: no control character, space or backslash anywhere, and no user part (no "@"
+# before the path). The rule of services/audit/store_scanner.py's _BROWSER_URL, and stricter
+# about backslashes, which a browser reads as "/".
+_WEB_URL = re.compile(r"https?://[^\x00-\x20\x7f-\x9f\\/?#@]+(?:[/?#][^\x00-\x20\x7f-\x9f\\]*)?", re.IGNORECASE)
+
+# The markup of DuckDuckGo's "are you a human" page, which it answers a client it throttles
+# with: an element of class "anomaly-modal…" or the challenge form. Matched in a tag's own
+# class or id attribute, never in a result's text (which the page escapes).
+_CHALLENGE_MARKUP = re.compile(
+    r"""\b(?:class|id)\s*=\s*["'][^"'<>]*\b(?:anomaly-modal|challenge-form)""", re.IGNORECASE
+)
 
 
 class DuckDuckGoProvider(BaseSearchProvider):
@@ -52,6 +95,15 @@ class DuckDuckGoProvider(BaseSearchProvider):
 
     # Alternative: DDG lite
     LITE_ENDPOINT = "https://lite.duckduckgo.com/lite/"
+
+    # The hosts of the two endpoints, and the only ones a search request may go to.
+    HOSTS = ("html.duckduckgo.com", "lite.duckduckgo.com")
+
+    # After DuckDuckGo refuses a search (403, 429, a challenge page): how long nothing is
+    # sent. Five minutes, a judgement: long enough for the address to go quiet (one that
+    # keeps searching through a throttle stays throttled longer), short enough for the
+    # merchants' searches to resume soon after DuckDuckGo lets go.
+    BLOCK_COOLDOWN_SECONDS = 300.0
 
     # User agent to avoid blocking
     USER_AGENT = (
@@ -78,7 +130,13 @@ class DuckDuckGoProvider(BaseSearchProvider):
         self.use_lite = use_lite
         self.delay = delay_between_requests
 
-        self._last_request_time: float = 0
+        # time.monotonic() when the last request was let through (_respect_rate_limit)
+        self._last_request_time: float = float("-inf")
+        # time.monotonic() before which nothing is sent: DuckDuckGo refused a search (_block)
+        self._blocked_until: float = float("-inf")
+        # Held across the wait and the time stamp of _respect_rate_limit; one per event loop
+        self._turn_lock: asyncio.Lock | None = None
+        self._turn_lock_loop: asyncio.AbstractEventLoop | None = None
 
     # ─────────────────────────────────────────────────────────────────────────
     # Abstract Property Implementations
@@ -105,8 +163,15 @@ class DuckDuckGoProvider(BaseSearchProvider):
     # ─────────────────────────────────────────────────────────────────────────
 
     def is_available(self) -> bool:
-        """DuckDuckGo is always available (no API key needed)."""
-        return True
+        """
+        No API key is needed: available unless DuckDuckGo refused a search less than
+        BLOCK_COOLDOWN_SECONDS ago (is_blocked).
+        """
+        return not self.is_blocked()
+
+    def is_blocked(self) -> bool:
+        """True while nothing may be sent: DuckDuckGo refused a search less than BLOCK_COOLDOWN_SECONDS ago."""
+        return time.monotonic() < self._blocked_until
 
     async def _search(
         self,
@@ -122,10 +187,17 @@ class DuckDuckGoProvider(BaseSearchProvider):
             max_results: Maximum results to return
 
         Returns:
-            ProviderResult with products
+            ProviderResult with products; a failed one, rate_limited, when DuckDuckGo
+            refused the search or is still refusing them (nothing is sent then)
         """
-        # Rate limiting - be respectful
-        await self._respect_rate_limit()
+        # Rate limiting - be respectful; and nothing at all while DuckDuckGo refuses searches
+        if not await self._respect_rate_limit():
+            return ProviderResult(
+                provider=self.provider_name,
+                success=False,
+                rate_limited=True,
+                error="DuckDuckGo is refusing searches: none is sent until its cooldown ends",
+            )
 
         # Add shopping keywords to improve results
         shopping_query = f"{query} buy price shop"
@@ -148,15 +220,33 @@ class DuckDuckGoProvider(BaseSearchProvider):
         }
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            # See the module docstring: pinned to a checked public address of DuckDuckGo's
+            # own hosts, no redirect followed (a 3xx is raised as an HTTPStatusError below),
+            # and no cookie DuckDuckGo sets is kept.
+            async with httpx.AsyncClient(
+                timeout=self.timeout,
+                transport=safe_fetch.PinnedTransport(allowed_hosts=self.HOSTS),
+                cookies=safe_fetch.IgnoredCookies(),
+                follow_redirects=False,
+            ) as client:
                 response = await client.post(
                     endpoint,
                     data=data,
                     headers=headers,
-                    follow_redirects=True,
                 )
                 response.raise_for_status()
                 html = response.text
+
+            # A throttled client is answered with a challenge page, as a 202 (or a 200): no
+            # results page, and no empty one either.
+            if response.status_code == 202 or _CHALLENGE_MARKUP.search(html):
+                return self._block("Blocked by DuckDuckGo (challenge page)")
+            if response.status_code != 200:
+                return ProviderResult(
+                    provider=self.provider_name,
+                    success=False,
+                    error=f"HTTP {response.status_code}: no results page",
+                )
 
             # Parse results
             products = self._parse_html_results(html, max_results * 2)
@@ -171,9 +261,13 @@ class DuckDuckGoProvider(BaseSearchProvider):
             error_msg = f"HTTP {e.response.status_code}"
 
             if e.response.status_code == 403:
-                error_msg = "Blocked by DuckDuckGo (try again later)"
+                return self._block("Blocked by DuckDuckGo (try again later)")
+            elif e.response.status_code == 429:
+                return self._block("Rate limited by DuckDuckGo (try again later)")
             elif e.response.status_code == 503:
                 error_msg = "DuckDuckGo temporarily unavailable"
+            elif e.response.is_redirect:
+                error_msg = f"HTTP {e.response.status_code}: redirect not followed"
 
             return ProviderResult(
                 provider=self.provider_name,
@@ -186,6 +280,17 @@ class DuckDuckGoProvider(BaseSearchProvider):
                 provider=self.provider_name,
                 success=False,
                 error="Request timeout",
+            )
+
+        except safe_fetch.SafeFetchError as e:
+            # The transport refused: an address that is not public, none at all, a host
+            # that is not DuckDuckGo's (nothing was sent), or a redirect whose Location
+            # httpx should not read. The message is a fixed text of core.safe_fetch.
+            logger.warning("DuckDuckGo request refused: %s", e)
+            return ProviderResult(
+                provider=self.provider_name,
+                success=False,
+                error=f"Request refused: {e}",
             )
 
         except Exception as e:
@@ -314,14 +419,16 @@ class DuckDuckGoProvider(BaseSearchProvider):
             href: Raw href from DDG
 
         Returns:
-            Real URL or None
+            Real URL or None: only an absolute http(s) URL with a host (_is_web_url).
+            The uddg parameter can carry any text, a javascript: or data: URL included,
+            and these URLs become the links of matched products (2026-12-10).
         """
         if not href:
             return None
 
         # If it's already a clean URL
         if href.startswith("http://") or href.startswith("https://"):
-            return href
+            return href if self._is_web_url(href) else None
 
         # Handle DDG redirect format
         if "uddg=" in href:
@@ -332,12 +439,14 @@ class DuckDuckGoProvider(BaseSearchProvider):
                 elif href.startswith("/"):
                     href = "https://duckduckgo.com" + href
 
-                parsed = urlparse(href)
-                params = parse_qs(parsed.query)
+                params = parse_qs(urlsplit(href).query)
 
                 if "uddg" in params:
-                    real_url = unquote(params["uddg"][0])
-                    return real_url
+                    # As parse_qs decoded it, once: the target is percent-encoded once in the
+                    # link, and decoding it again turned each %25XX of the real URL into a
+                    # raw character ("%2520" a space, "%2522" a quote).
+                    real_url = params["uddg"][0]
+                    return real_url if self._is_web_url(real_url) else None
             except Exception as e:
                 self._log_debug(f"Failed to parse DDG URL: {e}")
                 return None
@@ -348,23 +457,67 @@ class DuckDuckGoProvider(BaseSearchProvider):
 
         return None
 
-    async def _respect_rate_limit(self) -> None:
+    @staticmethod
+    def _is_web_url(url: str) -> bool:
         """
-        Ensure we don't hit DDG too fast.
-
-        Adds delay between requests to be respectful.
+        An absolute http(s) URL with a host, as it may be handed on: never a javascript:,
+        data: or other scheme, and nothing a browser or another parser could read another
+        way (a control character, a space or a backslash anywhere, a user part such as
+        "http://amazon.com@evil.example/", a port that is not a number). See _WEB_URL.
         """
-        import time
+        if not isinstance(url, str) or not _WEB_URL.fullmatch(url):
+            return False
+        try:
+            parsed = urlsplit(url)
+            host, _port = parsed.hostname, parsed.port  # .port raises ValueError for a port that is not a number
+        except ValueError:
+            return False
+        return bool(host)
 
-        now = time.time()
-        elapsed = now - self._last_request_time
+    def _turn(self) -> asyncio.Lock:
+        """The lock of _respect_rate_limit for the running event loop."""
+        # An asyncio.Lock belongs to the loop it first had to wait in, so one made once would
+        # fail in the next loop (every test, every TestClient request); as
+        # core.safe_fetch.FetchSlots does, one is made per loop (the API has one).
+        loop = asyncio.get_running_loop()
+        if self._turn_lock is None or self._turn_lock_loop is not loop:
+            self._turn_lock_loop, self._turn_lock = loop, asyncio.Lock()
+        return self._turn_lock
 
-        if elapsed < self.delay:
-            wait_time = self.delay - elapsed
-            self._log_debug(f"Rate limiting: waiting {wait_time:.2f}s")
-            await asyncio.sleep(wait_time)
+    async def _respect_rate_limit(self) -> bool:
+        """
+        Wait for this request's turn: at least `delay` seconds after the request before it,
+        requests made at the same moment included (they queue on one lock held across the
+        wait and the time stamp, in time.monotonic()).
 
-        self._last_request_time = time.time()
+        Returns False, and nothing may be sent, while DuckDuckGo is refusing searches
+        (is_blocked), checked again after the wait: a request that was waiting when a
+        refusal came in is not sent either.
+        """
+        async with self._turn():
+            if self.is_blocked():
+                return False
+            wait_time = self._last_request_time + self.delay - time.monotonic()
+            if wait_time > 0:
+                self._log_debug(f"Rate limiting: waiting {wait_time:.2f}s")
+                await asyncio.sleep(wait_time)
+                if self.is_blocked():
+                    return False
+            self._last_request_time = time.monotonic()
+            return True
+
+    def _block(self, error: str) -> ProviderResult:
+        """DuckDuckGo refused a search: a failed one, and nothing is sent for BLOCK_COOLDOWN_SECONDS."""
+        self._blocked_until = time.monotonic() + self.BLOCK_COOLDOWN_SECONDS
+        logger.warning(
+            "DuckDuckGo refused a search (%s): no search is sent for %.0f s", error, self.BLOCK_COOLDOWN_SECONDS
+        )
+        return ProviderResult(
+            provider=self.provider_name,
+            success=False,
+            rate_limited=True,
+            error=error,
+        )
 
     # ─────────────────────────────────────────────────────────────────────────
     # Public Utility Methods

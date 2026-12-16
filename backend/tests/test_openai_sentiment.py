@@ -1,21 +1,26 @@
 """
 Tests for services/openai_sentiment.py — OpenAISentimentAnalyzer
 
+Since BUG-247 the analyzer holds no OpenAI client of its own: every call goes
+through the central services.ai_generator singleton (Gemini first, OpenAI fallback),
+since 2026-12-14 through its public generate_text (before, the private _generate).
+
 Covers:
-- __init__: client setup, no API key
-- is_available: True/False
+- construction: no client of its own, resolves the central ai_generator
+- is_available: delegates to ai_generator
 - _fallback_response: structure, neutral defaults
-- analyze: success, JSON parse failure → fallback, API error → fallback,
-  markdown fenced response, no client raises, context included
+- analyze: success, JSON parse failure → fallback, AI error → fallback,
+  markdown fenced response, no provider raises, context included
 - analyze_batch: empty list, multiple texts, exception → fallback replacement
 """
 
+import importlib
 import json
 import os
 import sys
 from decimal import Decimal
 from types import ModuleType
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import pytest
 
@@ -26,7 +31,6 @@ import pytest
 _MOCKED = [
     "db.session",
     "core.config",
-    "openai",
 ]
 
 _originals = {m: sys.modules.get(m) for m in _MOCKED}
@@ -50,15 +54,8 @@ if "core" not in sys.modules:
 
 _config_stub = ModuleType("core.config")
 _fake_settings = MagicMock()
-_fake_settings.OPENAI_API_KEY = "sk-test-key"
 _config_stub.settings = _fake_settings
 sys.modules["core.config"] = _config_stub
-
-# Stub openai
-_openai_stub = ModuleType("openai")
-_FakeAsyncOpenAI = MagicMock()
-_openai_stub.AsyncOpenAI = _FakeAsyncOpenAI
-sys.modules["openai"] = _openai_stub
 
 # ---------------------------------------------------------------------------
 # 2. Import module under test
@@ -81,21 +78,29 @@ del _m
 # ===========================================================================
 
 
-def _make_analyzer(client=None):
-    """Create analyzer with injected client."""
-    svc = OpenAISentimentAnalyzer.__new__(OpenAISentimentAnalyzer)
-    svc.client = client
-    svc.model = "gpt-4o-mini"
-    return svc
+@pytest.fixture
+def ai_generator(monkeypatch, mock_core_config):
+    """Stand-in for the central ``services.ai_generator.ai_generator`` singleton.
+
+    The analyzer looks the singleton up on every call, so swapping the module attribute
+    is enough. The stand-in is autospecced from the real service class: a call that does
+    not fit ``AIGeneratorService.generate_text`` fails instead of passing silently.
+    """
+    # Only matters when this is the first import of the module in the test process:
+    # without keys its own singleton builds no SDK client.
+    mock_core_config.settings.GEMINI_API_KEY = None
+    mock_core_config.settings.OPENAI_API_KEY = None
+    module = importlib.import_module("services.ai_generator")
+
+    generator = create_autospec(module.AIGeneratorService, instance=True)
+    generator.is_available.return_value = True
+    monkeypatch.setattr(module, "ai_generator", generator)
+    return generator
 
 
-def _mock_openai_response(content: str):
-    """Create a mock OpenAI completion response."""
-    mock_choice = MagicMock()
-    mock_choice.message.content = content
-    mock_response = MagicMock()
-    mock_response.choices = [mock_choice]
-    return mock_response
+def _ai_reply(content: str, provider: str = "gemini") -> tuple[str, str]:
+    """What ``ai_generator.generate_text`` resolves to: (response text, provider used)."""
+    return content, provider
 
 
 def _valid_ai_json(**overrides):
@@ -121,30 +126,29 @@ def _valid_ai_json(**overrides):
 
 
 class TestInit:
-    def test_with_api_key(self):
-        # Uses the stub so client will be whatever AsyncOpenAI returns
+    def test_holds_no_client_of_its_own(self):
+        """BUG-247: the analyzer no longer builds an AsyncOpenAI client or pins a model."""
         svc = OpenAISentimentAnalyzer()
-        assert svc.client is not None
-        assert svc.model == "gpt-4o-mini"
+        assert not hasattr(svc, "client")
+        assert not hasattr(svc, "model")
 
-    def test_without_api_key(self):
-        svc = OpenAISentimentAnalyzer.__new__(OpenAISentimentAnalyzer)
-        svc.client = None
-        svc.model = "gpt-4o-mini"
-        assert svc.client is None
+    def test_resolves_central_ai_generator(self, ai_generator):
+        assert OpenAISentimentAnalyzer()._get_generator() is ai_generator
 
 
 class TestIsAvailable:
-    def test_available(self):
-        assert _make_analyzer(client=MagicMock()).is_available() is True
+    def test_available(self, ai_generator):
+        ai_generator.is_available.return_value = True
+        assert OpenAISentimentAnalyzer().is_available() is True
 
-    def test_not_available(self):
-        assert _make_analyzer(client=None).is_available() is False
+    def test_not_available(self, ai_generator):
+        ai_generator.is_available.return_value = False
+        assert OpenAISentimentAnalyzer().is_available() is False
 
 
 class TestFallbackResponse:
     def test_structure(self):
-        svc = _make_analyzer()
+        svc = OpenAISentimentAnalyzer()
         result = svc._fallback_response()
 
         assert result["compound"] == Decimal("0")
@@ -160,10 +164,9 @@ class TestFallbackResponse:
 
 class TestAnalyze:
     @pytest.mark.asyncio
-    async def test_success(self):
-        mock_client = AsyncMock()
-        mock_client.chat.completions.create = AsyncMock(return_value=_mock_openai_response(_valid_ai_json()))
-        svc = _make_analyzer(client=mock_client)
+    async def test_success(self, ai_generator):
+        ai_generator.generate_text.return_value = _ai_reply(_valid_ai_json())
+        svc = OpenAISentimentAnalyzer()
 
         result = await svc.analyze("This product is amazing!")
 
@@ -174,71 +177,75 @@ class TestAnalyze:
         assert result["topics"] == ["quality", "shipping"]
         assert result["is_sarcastic"] is False
 
+        # One request through the central AI service's public entry point, with the
+        # low-variance sentiment settings; the private _generate is not called directly.
+        ai_generator.generate_text.assert_awaited_once()
+        (system_prompt, user_message), options = ai_generator.generate_text.await_args
+        assert system_prompt.startswith("You are a sentiment analysis system for e-commerce products.")
+        assert user_message == 'Analyze this social media post:\n"This product is amazing!"'
+        assert options == {"temperature": 0.1, "max_tokens": 300}
+        ai_generator._generate.assert_not_called()
+
     @pytest.mark.asyncio
-    async def test_with_context(self):
-        mock_client = AsyncMock()
-        mock_client.chat.completions.create = AsyncMock(return_value=_mock_openai_response(_valid_ai_json()))
-        svc = _make_analyzer(client=mock_client)
+    async def test_with_context(self, ai_generator):
+        ai_generator.generate_text.return_value = _ai_reply(_valid_ai_json())
+        svc = OpenAISentimentAnalyzer()
 
         await svc.analyze("Great product!", context="Electronics review")
 
-        call_args = mock_client.chat.completions.create.call_args
-        user_msg = call_args.kwargs["messages"][1]["content"]
-        assert "Electronics review" in user_msg
+        user_msg = ai_generator.generate_text.await_args.args[1]
+        assert user_msg == 'Analyze this social media post:\n"Great product!"\n\nContext: Electronics review'
 
     @pytest.mark.asyncio
-    async def test_markdown_fenced_json(self):
-        mock_client = AsyncMock()
+    async def test_markdown_fenced_json(self, ai_generator):
         fenced = f"```json\n{_valid_ai_json()}\n```"
-        mock_client.chat.completions.create = AsyncMock(return_value=_mock_openai_response(fenced))
-        svc = _make_analyzer(client=mock_client)
+        ai_generator.generate_text.return_value = _ai_reply(fenced)
+        svc = OpenAISentimentAnalyzer()
 
         result = await svc.analyze("Test text")
         assert result["compound"] == Decimal("0.75")
 
     @pytest.mark.asyncio
-    async def test_json_parse_failure_returns_fallback(self):
-        mock_client = AsyncMock()
-        mock_client.chat.completions.create = AsyncMock(return_value=_mock_openai_response("not valid json at all"))
-        svc = _make_analyzer(client=mock_client)
+    async def test_json_parse_failure_returns_fallback(self, ai_generator):
+        ai_generator.generate_text.return_value = _ai_reply("not valid json at all")
+        svc = OpenAISentimentAnalyzer()
 
         result = await svc.analyze("Test text")
         assert result["compound"] == Decimal("0")
         assert result["label"] == "neutral"
 
     @pytest.mark.asyncio
-    async def test_api_error_returns_fallback(self):
-        mock_client = AsyncMock()
-        mock_client.chat.completions.create = AsyncMock(side_effect=Exception("API rate limit"))
-        svc = _make_analyzer(client=mock_client)
+    async def test_api_error_returns_fallback(self, ai_generator):
+        ai_generator.generate_text.side_effect = ValueError("All AI services failed: API rate limit")
+        svc = OpenAISentimentAnalyzer()
 
         result = await svc.analyze("Test text")
         assert result["compound"] == Decimal("0")
         assert result["label"] == "neutral"
 
     @pytest.mark.asyncio
-    async def test_no_client_raises(self):
-        svc = _make_analyzer(client=None)
+    async def test_no_provider_raises(self, ai_generator):
+        ai_generator.is_available.return_value = False
+        svc = OpenAISentimentAnalyzer()
 
-        with pytest.raises(ValueError, match="not configured"):
+        with pytest.raises(ValueError, match="No AI API key configured"):
             await svc.analyze("Test text")
 
+        ai_generator.generate_text.assert_not_awaited()
+
     @pytest.mark.asyncio
-    async def test_negative_sentiment(self):
-        mock_client = AsyncMock()
-        mock_client.chat.completions.create = AsyncMock(
-            return_value=_mock_openai_response(
-                _valid_ai_json(
-                    sentiment_score=-0.8,
-                    sentiment_label="very_negative",
-                    positive_score=0.05,
-                    negative_score=0.85,
-                    neutral_score=0.1,
-                    is_sarcastic=True,
-                )
+    async def test_negative_sentiment(self, ai_generator):
+        ai_generator.generate_text.return_value = _ai_reply(
+            _valid_ai_json(
+                sentiment_score=-0.8,
+                sentiment_label="very_negative",
+                positive_score=0.05,
+                negative_score=0.85,
+                neutral_score=0.1,
+                is_sarcastic=True,
             )
         )
-        svc = _make_analyzer(client=mock_client)
+        svc = OpenAISentimentAnalyzer()
 
         result = await svc.analyze("Terrible product, total waste")
         assert result["compound"] == Decimal("-0.8")
@@ -246,11 +253,10 @@ class TestAnalyze:
         assert result["is_sarcastic"] is True
 
     @pytest.mark.asyncio
-    async def test_missing_fields_use_defaults(self):
-        mock_client = AsyncMock()
+    async def test_missing_fields_use_defaults(self, ai_generator):
         # Minimal JSON with only some fields
-        mock_client.chat.completions.create = AsyncMock(return_value=_mock_openai_response('{"sentiment_score": 0.5}'))
-        svc = _make_analyzer(client=mock_client)
+        ai_generator.generate_text.return_value = _ai_reply('{"sentiment_score": 0.5}')
+        svc = OpenAISentimentAnalyzer()
 
         result = await svc.analyze("Okay product")
         assert result["compound"] == Decimal("0.5")
@@ -262,13 +268,13 @@ class TestAnalyze:
 class TestAnalyzeBatch:
     @pytest.mark.asyncio
     async def test_empty_list(self):
-        svc = _make_analyzer(client=MagicMock())
+        svc = OpenAISentimentAnalyzer()
         result = await svc.analyze_batch([])
         assert result == []
 
     @pytest.mark.asyncio
     async def test_multiple_texts(self):
-        svc = _make_analyzer(client=MagicMock())
+        svc = OpenAISentimentAnalyzer()
         svc.analyze = AsyncMock(
             side_effect=[
                 {"compound": Decimal("0.5"), "label": "positive"},
@@ -283,7 +289,7 @@ class TestAnalyzeBatch:
 
     @pytest.mark.asyncio
     async def test_exception_replaced_with_fallback(self):
-        svc = _make_analyzer(client=MagicMock())
+        svc = OpenAISentimentAnalyzer()
         svc.analyze = AsyncMock(
             side_effect=[
                 {"compound": Decimal("0.5"), "label": "positive"},
@@ -300,7 +306,7 @@ class TestAnalyzeBatch:
 
     @pytest.mark.asyncio
     async def test_respects_concurrency_limit(self):
-        svc = _make_analyzer(client=MagicMock())
+        svc = OpenAISentimentAnalyzer()
         call_count = 0
 
         async def mock_analyze(text):

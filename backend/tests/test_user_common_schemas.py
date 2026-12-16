@@ -7,6 +7,9 @@ Place this file at: backend/tests/test_user_common_schemas.py
 Run with: pytest backend/tests/test_user_common_schemas.py -v
 """
 
+import uuid
+from types import SimpleNamespace
+
 import pytest
 from pydantic import ValidationError
 
@@ -74,37 +77,79 @@ class TestUserCreate:
 
 
 class TestUserRead:
+    """UserRead.id is a UUID, matching the User model's primary key (BUG-052)."""
+
     def test_valid(self):
+        user_id = uuid.uuid4()
         u = UserRead(
-            id=1,
+            id=user_id,
             email="test@example.com",
             username="shaw",
             role="user",
             is_active=True,
         )
-        assert u.id == 1
+        assert u.id == user_id
         assert u.role == "user"
 
     def test_valid_without_username(self):
         u = UserRead(
-            id=2,
+            id=uuid.uuid4(),
             email="admin@example.com",
             role="admin",
             is_active=True,
         )
         assert u.username is None
 
+    def test_uuid_string_coerced(self):
+        u = UserRead(
+            id="12345678-1234-5678-1234-567812345678",
+            email="test@example.com",
+            role="user",
+            is_active=True,
+        )
+        assert u.id == uuid.UUID("12345678-1234-5678-1234-567812345678")
+
+    def test_int_id_rejected(self):
+        """The pre-BUG-052 integer id no longer validates."""
+        with pytest.raises(ValidationError) as exc:
+            UserRead(id=1, email="test@example.com", role="user", is_active=True)
+        assert [e["loc"] for e in exc.value.errors()] == [("id",)]
+
+    def test_from_user_attributes_serializes_uuid(self):
+        """A User-shaped ORM object with a UUID primary key validates and dumps to JSON."""
+        user_id = uuid.uuid4()
+        orm_user = SimpleNamespace(
+            id=user_id,
+            email="test@example.com",
+            username=None,
+            role="USER",
+            is_active=True,
+            hashed_password="not-exposed",
+        )
+        u = UserRead.model_validate(orm_user)
+        assert u.id == user_id
+        assert u.model_dump(mode="json") == {
+            "id": str(user_id),
+            "email": "test@example.com",
+            "username": None,
+            "role": "USER",
+            "is_active": True,
+        }
+
     def test_missing_id_raises(self):
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as exc:
             UserRead(email="test@example.com", role="user", is_active=True)
+        assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [(("id",), "missing")]
 
     def test_missing_email_raises(self):
-        with pytest.raises(ValidationError):
-            UserRead(id=1, role="user", is_active=True)
+        with pytest.raises(ValidationError) as exc:
+            UserRead(id=uuid.uuid4(), role="user", is_active=True)
+        assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [(("email",), "missing")]
 
     def test_missing_role_raises(self):
-        with pytest.raises(ValidationError):
-            UserRead(id=1, email="test@example.com", is_active=True)
+        with pytest.raises(ValidationError) as exc:
+            UserRead(id=uuid.uuid4(), email="test@example.com", is_active=True)
+        assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [(("role",), "missing")]
 
 
 # =====================================================================

@@ -118,9 +118,7 @@ class RetrospectiveAuditService:
         Optionally filter to specific product IDs.
         """
         # Subquery: product IDs that have at least one competitor product
-        competitor_product_ids = (
-            select(CompetitorProduct.product_id).where(CompetitorProduct.is_active).distinct()
-        )
+        competitor_product_ids = select(CompetitorProduct.product_id).where(CompetitorProduct.is_active).distinct()
 
         query = (
             select(Product)

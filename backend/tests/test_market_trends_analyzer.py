@@ -228,7 +228,7 @@ class TestTrendForecast:
 class TestInit:
     def test_defaults(self):
         analyzer = MarketTrendsAnalyzer()
-        assert analyzer.model == "gemini-2.0-flash"
+        assert analyzer.model == "gemini-3.6-flash"
         assert analyzer.significant_sentiment_change == 0.2
         assert analyzer.high_volume_multiplier == 1.5
         assert analyzer.min_confidence == 0.4

@@ -255,17 +255,35 @@ class TestForgotPasswordRequest:
 
 class TestResetPasswordRequest:
     def test_valid(self):
-        req = ResetPasswordRequest(token="abc123", new_password="newpass")
+        req = ResetPasswordRequest(token="abc123", new_password="newpassword")
         assert req.token == "abc123"
-        assert req.new_password == "newpass"
+        assert req.new_password == "newpassword"
+
+    def test_password_at_min_length_accepted(self):
+        """Exactly 8 characters is the shortest accepted password."""
+        req = ResetPasswordRequest(token="abc123", new_password="newpass1")
+        assert req.new_password == "newpass1"
+
+    def test_password_below_min_length_raises(self):
+        """BUG-157: the 8-character minimum is enforced by the schema, not the route."""
+        with pytest.raises(ValidationError) as exc:
+            ResetPasswordRequest(token="abc123", new_password="newpass")
+        assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [(("new_password",), "string_too_short")]
+
+    def test_empty_password_raises(self):
+        with pytest.raises(ValidationError) as exc:
+            ResetPasswordRequest(token="abc123", new_password="")
+        assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [(("new_password",), "string_too_short")]
 
     def test_missing_token_raises(self):
-        with pytest.raises(ValidationError):
-            ResetPasswordRequest(new_password="newpass")
+        with pytest.raises(ValidationError) as exc:
+            ResetPasswordRequest(new_password="newpassword")
+        assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [(("token",), "missing")]
 
     def test_missing_password_raises(self):
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as exc:
             ResetPasswordRequest(token="abc123")
+        assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [(("new_password",), "missing")]
 
     def test_both_missing_raises(self):
         with pytest.raises(ValidationError):

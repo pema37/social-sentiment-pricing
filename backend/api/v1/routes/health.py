@@ -12,9 +12,9 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.config import settings
+from core.deps import require_admin
 from core.logging import get_logger
 from db.session import get_session
-from core.deps import require_admin
 
 logger = get_logger(__name__)
 

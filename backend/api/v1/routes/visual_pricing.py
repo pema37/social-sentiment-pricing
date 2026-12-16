@@ -21,14 +21,13 @@ from fastapi import (
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
-    status,
 )
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from api.v1.routes.websockets import authenticate_websocket
 from core.deps import get_current_user
 from core.logging import get_logger
-from core.security import decode_access_token
 from models.user import User
 from services.ai_trend_analysis import (
     AgentMessage,
@@ -130,33 +129,11 @@ async def generate_sse_stream(
 
 
 # =============================================================================
-# WS AUTH HELPER
+# WS AUTH
 # =============================================================================
-# Mirrors _authenticate_websocket in api/v1/routes/websockets.py. Worth deduping
-# into a shared core/ws_auth.py module once a third WS endpoint needs it — for
-# now, keeping it inline avoids touching the recently-shipped websockets.py file.
-
-
-async def _authenticate_websocket(websocket: WebSocket, token: str | None) -> str | None:
-    """Validate JWT on the WebSocket handshake. Returns user_id if authenticated, None otherwise.
-
-    Auth resolution order:
-      1. ``?token=<jwt>`` query param (App Bridge / non-browser clients)
-      2. ``ssp_access_token`` cookie (regular browser flow)
-    """
-    if not token:
-        token = websocket.cookies.get("ssp_access_token")
-
-    if not token:
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Missing authentication token")
-        return None
-
-    payload = decode_access_token(token)
-    if payload is None or payload.get("sub") is None:
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Invalid or expired token")
-        return None
-
-    return str(payload["sub"])
+# The handshake is api/v1/routes/websockets.py's authenticate_websocket(): the token from
+# ?token= or the session cookie, and with the cookie only from a frontend origin. This
+# module had its own copy, which accepted the cookie from any site's page (2026-12-01).
 
 
 # =============================================================================
@@ -171,9 +148,10 @@ async def demo_health_check():
 
     Verifies that Gemini 3 is available and the demo is ready. Public — no auth.
     """
-    from services.ai_trend_analysis import ai_clients
+    from services.ai_generator import ai_generator
 
-    gemini_available = ai_clients.gemini3_client is not None
+    # The demo's analyses need Gemini on the google-genai SDK (thinking levels, image input).
+    gemini_available = ai_generator.supports_gemini_config()
 
     return DemoHealthResponse(
         status="healthy" if gemini_available else "degraded",
@@ -318,7 +296,8 @@ async def analyze_websocket(
     WebSocket endpoint for real-time analysis.
 
     Requires JWT authentication via either the `token` query parameter or the
-    `ssp_access_token` httpOnly cookie (mirrors the pattern in routes/websockets.py).
+    `ssp_access_token` httpOnly cookie, the cookie only from a frontend origin
+    (authenticate_websocket in routes/websockets.py).
 
     Protocol:
     1. Client connects with auth (cookie or ?token=<jwt>)
@@ -326,7 +305,7 @@ async def analyze_websocket(
     3. Server streams AgentMessage objects
     4. Server sends {"done": true} when complete
     """
-    user_id = await _authenticate_websocket(websocket, token)
+    user_id = await authenticate_websocket(websocket, token)
     if not user_id:
         return
 
@@ -386,6 +365,3 @@ async def analyze_websocket(
     finally:
         with contextlib.suppress(BaseException):
             await websocket.close()
-
-
-            

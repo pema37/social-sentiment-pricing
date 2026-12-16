@@ -177,7 +177,7 @@ class CampaignDetector:
         cluster_posts = 0
         cluster_authors: set[str] = set()
 
-        for bucket, bucket_mentions in minute_buckets.items():
+        for bucket_mentions in minute_buckets.values():
             if len(bucket_mentions) >= 3:  # 3+ posts in one minute
                 cluster_posts += len(bucket_mentions)
                 for m in bucket_mentions:

@@ -38,6 +38,7 @@ class AlertType(StrEnum):
     PRICE_APPLIED = "price_applied"
     COMPETITOR_PRICE_CHANGE = "competitor_price_change"
     VOLUME_SURGE = "volume_surge"
+    TREND_DETECTED = "trend_detected"
 
 
 class AlertSeverity(StrEnum):
@@ -83,6 +84,9 @@ _disp_mod.DispatchResult = _FakeDispatchResult
 _disp_mod.NotificationDispatcher = MagicMock
 sys.modules["services.notification.notification_dispatcher"] = _disp_mod
 
+# Force fresh import - a copy cached by another test module (test_notification_dispatcher
+# pulls it in through services/notification/__init__.py) is bound to that module's stubs
+sys.modules.pop("services.notification.alert_generator", None)
 from services.notification.alert_generator import AlertGenerator
 
 # Restore
@@ -136,9 +140,16 @@ class _FakeAlert:
 # ── Helpers ───────────────────────────────────────────────────────
 
 
+def _make_session():
+    """Stand-in for the AsyncSession AlertGenerator takes (BUG-217): add() is sync, DB round-trips are awaited."""
+    session = AsyncMock()
+    session.add = MagicMock()
+    return session
+
+
 def _make_generator(use_celery=False):
     """Create AlertGenerator with mocked session and dispatcher."""
-    session = MagicMock()
+    session = _make_session()
     gen = AlertGenerator(session=session, use_celery=use_celery)
     gen.dispatcher = MagicMock()
     gen.dispatcher.dispatch = AsyncMock(
@@ -156,6 +167,13 @@ def _stub_create_and_dispatch(gen, return_alert=None):
     fake_alert = return_alert or MagicMock(id=uuid4())
     gen._create_and_dispatch = AsyncMock(return_value=fake_alert)
     return fake_alert
+
+
+def _stub_today_count(gen, count):
+    """Make the daily-limit query (await session.execute(...) -> .scalar_one()) return count."""
+    result = MagicMock()
+    result.scalar_one.return_value = count
+    gen.session.execute.return_value = result
 
 
 # ──────────────────────────────────────────────
@@ -844,6 +862,24 @@ class TestTrendAlert:
         call_kw = gen._create_and_dispatch.call_args[1]
         assert "Viral Content" in call_kw["title"]
 
+    @pytest.mark.asyncio
+    async def test_alert_type(self):
+        gen = _make_generator()
+        _stub_create_and_dispatch(gen)
+
+        await gen.generate_trend_alert(
+            user_id=uuid4(),
+            product_id=uuid4(),
+            product_name="W",
+            trend_type="viral_content",
+            description="desc",
+            impact_score=0.8,
+        )
+
+        # BUG-062: trend alerts carry their own type, not COMPETITOR_PRICE_CHANGE
+        call_kw = gen._create_and_dispatch.call_args[1]
+        assert call_kw["alert_type"] == AlertType.TREND_DETECTED
+
 
 # ──────────────────────────────────────────────
 # _create_and_dispatch
@@ -867,8 +903,9 @@ class TestCreateAndDispatch:
                 alert_data={},
             )
 
-        gen.session.add.assert_called()
-        gen.session.commit.assert_called()
+        gen.session.add.assert_called_once_with(mock_alert)
+        gen.session.commit.assert_awaited_once()
+        gen.session.refresh.assert_awaited_once_with(mock_alert)
 
     @pytest.mark.asyncio
     async def test_returns_alert(self):
@@ -999,7 +1036,7 @@ class TestCheckLimits:
         config.max_per_day = 100
         config.id = uuid4()
 
-        gen.session.exec.return_value.one.return_value = 0
+        _stub_today_count(gen, 0)
 
         result = await gen._check_limits(config)
         assert result is True
@@ -1025,7 +1062,7 @@ class TestCheckLimits:
         config.max_per_day = 100
         config.id = uuid4()
 
-        gen.session.exec.return_value.one.return_value = 0
+        _stub_today_count(gen, 0)
 
         result = await gen._check_limits(config)
         assert result is True
@@ -1039,7 +1076,7 @@ class TestCheckLimits:
         config.max_per_day = 5
         config.id = uuid4()
 
-        gen.session.exec.return_value.one.return_value = 5
+        _stub_today_count(gen, 5)
 
         result = await gen._check_limits(config)
         assert result is False
@@ -1053,7 +1090,7 @@ class TestCheckLimits:
         config.max_per_day = 10
         config.id = uuid4()
 
-        gen.session.exec.return_value.one.return_value = 3
+        _stub_today_count(gen, 3)
 
         result = await gen._check_limits(config)
         assert result is True
@@ -1080,6 +1117,12 @@ class TestDispatchAlert:
                 await gen._dispatch_alert(alert, config)
 
                 mock_task.delay.assert_called_once_with(str(alert.id))
+
+        # Queued path stamps the cooldown, persists it and returns - no sync fallback
+        assert isinstance(config.last_triggered_at, datetime)
+        gen.session.add.assert_called_once_with(config)
+        gen.session.commit.assert_awaited_once()
+        gen.dispatcher.dispatch.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_celery_failure_falls_back_to_sync(self):

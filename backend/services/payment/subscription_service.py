@@ -10,10 +10,11 @@ import logging
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from core.config import settings
 from models.payment import Payment
 from models.subscription import TIER_LIMITS_STR, Subscription
 from models.user import User
@@ -25,8 +26,14 @@ from schemas.payment import (
     SubscriptionInfo,
     TransactionVerification,
 )
-from core.config import settings
 from services.payment.base import PaymentServiceFactory
+from services.payment.bsv_service import BSV_PAYMENTS_UNAVAILABLE
+from services.payment.eth_service import (
+    ETH_REFUSALS,
+    ETH_TX_HASH_INVALID,
+    ETH_TX_NOT_FOUND_YET,
+    normalize_transaction_hash,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +105,54 @@ PLANS = [
 ]
 
 VALID_TIERS = ["free", "starter", "professional", "enterprise"]
+
+# The networks a payment request may name. BSV is refused (BUG-337): nothing here can show
+# that a BSV transaction paid the plan's MNEE amount (services/payment/bsv_service.py).
+ACCEPTED_NETWORKS = ["ethereum"]
+
+# How long a payment waits for its transaction (auth-rv-3), from the first confirmation that could
+# not check it ("awaiting_since" in its metadata): past it, Etherscan's answer that it does not
+# know the transaction marks the payment failed. (Before 2026-12-14 it counted from the payment
+# request, and any answer that did not verify the transaction failed the payment.)
+PAYMENT_VERIFICATION_WINDOW = timedelta(hours=24)
+
+# The confirmation's answers (fixed texts: nothing an explorer or an exception says is passed on).
+PAYMENT_NOT_CONFIRMED_YET = "Payment not confirmed yet. Try again in a few minutes."
+PAYMENT_NOT_VERIFIED_IN_TIME = (
+    "The transaction was not found on Ethereum within 24 hours, so this payment is marked failed. "
+    "If you sent MNEE for it, contact support with the transaction hash."
+)
+PAYMENT_ALREADY_CONFIRMED_WITH_IT = "This payment is already confirmed with this transaction."
+PAYMENT_TRANSACTION_ALREADY_USED = "This transaction has already been used to confirm another payment."
+PAYMENT_TRANSACTION_IN_USE = "This transaction is already being used to confirm another payment."
+PAYMENT_WAITS_FOR_ANOTHER_TRANSACTION = (
+    "This payment is being verified with another transaction. Confirm it with that transaction's hash."
+)
+PAYMENT_NETWORK_NOT_ACCEPTED = "Payments are accepted on Ethereum only."
+PAYMENT_TRANSACTION_REFUSED = "The transaction does not pay this payment."
+
+
+def _network_name(network: object) -> str | None:
+    """A network as named in a request or a payment's metadata, lower-cased; None when not named."""
+    if not isinstance(network, str):
+        return None
+    return network.strip().lower() or None
+
+
+def _is_bsv(network: object) -> bool:
+    return _network_name(network) == "bsv"
+
+
+def _utc_moment(value: object) -> datetime | None:
+    """`value` (a datetime, or one in ISO 8601 text) as an aware UTC datetime; None if it is neither."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 class SubscriptionService:
@@ -249,19 +304,14 @@ class SubscriptionService:
     # PAYMENT CREATION
     # =========================================================================
 
-    async def _find_pending_payment(
-        self, user_id: UUID, tier: str, billing_cycle: str, network: str
-    ) -> Payment | None:
+    async def _find_pending_payment(self, user_id: UUID, tier: str, billing_cycle: str, network: str) -> Payment | None:
         """Return an existing pending payment for the same params created in the last hour."""
         cutoff = datetime.now(UTC) - timedelta(hours=1)
-        stmt = (
-            select(Payment)
-            .where(
-                Payment.user_id == user_id,
-                Payment.status == "pending",
-                Payment.payment_type == "subscription",
-                Payment.created_at >= cutoff,
-            )
+        stmt = select(Payment).where(
+            Payment.user_id == user_id,
+            Payment.status == "pending",
+            Payment.payment_type == "subscription",
+            Payment.created_at >= cutoff,
         )
         result = await self.session.execute(stmt)
         for payment in result.scalars().all():
@@ -301,7 +351,7 @@ class SubscriptionService:
         user: User,
         tier: str,
         billing_cycle: str = "monthly",
-        network: str = "bsv",  # NEW: Accept network parameter
+        network: str = "ethereum",
     ) -> tuple[PaymentRequest, Payment]:
         """
         Create a payment request for a subscription.
@@ -310,7 +360,7 @@ class SubscriptionService:
             user: The user subscribing
             tier: Subscription tier
             billing_cycle: 'monthly' or 'yearly'
-            network: Payment network - 'ethereum' or 'bsv'
+            network: Payment network - 'ethereum' (the default; 'bsv' is refused, BUG-337)
 
         Returns the payment request details and the Payment record.
         """
@@ -324,6 +374,11 @@ class SubscriptionService:
         # Validate network
         if network not in ["ethereum", "bsv"]:
             raise ValueError(f"Invalid network: {network}. Must be 'ethereum' or 'bsv'")
+
+        # BUG-337: a BSV payment could never be verified; no request is made for one (and a
+        # pending BSV request from before is not handed out again by the lookup below).
+        if _is_bsv(network):
+            raise ValueError(BSV_PAYMENTS_UNAVAILABLE)
 
         # Get correct recipient address for the network
         recipient_address = self._get_recipient_for_network(network)
@@ -356,7 +411,7 @@ class SubscriptionService:
                 memo=f"SSP-{payment_id_str[:8]}",
                 expires_at=datetime.now(UTC) + timedelta(hours=1),
                 network=network,
-                network_options=["bsv", "ethereum"],
+                network_options=list(ACCEPTED_NETWORKS),
             ), existing
 
         # Create payment record
@@ -391,7 +446,7 @@ class SubscriptionService:
             memo=f"SSP-{payment_id_str[:8]}",
             expires_at=datetime.now(UTC) + timedelta(hours=1),
             network=network,  # NEW: Tell frontend which network
-            network_options=["bsv", "ethereum"],
+            network_options=list(ACCEPTED_NETWORKS),
         )
 
         logger.info(
@@ -410,18 +465,34 @@ class SubscriptionService:
         payment_id: UUID,
         user: User,
         transaction_hash: str,
-        network: str = "bsv",
+        network: str | None = None,
     ) -> ConfirmPaymentResponse:
         """
-        Confirm a payment and activate the subscription.
+        Confirm a payment with the transaction that paid it, and activate its plan.
 
-        1. Find the payment record
-        2. Verify transaction on blockchain
-        3. Update payment status
-        4. Create/update subscription
+        A confirmation can be repeated (auth-rv-3). The payment row is locked (SELECT ... FOR
+        UPDATE) until the answer, so confirmations of one payment run one after the other and its
+        plan is activated once. The answers (payment_status is the payment's status afterwards):
+          * success, "confirmed": the transaction pays the plan; the plan is active. Also the
+            answer (PAYMENT_ALREADY_CONFIRMED_WITH_IT) to a payment confirmed earlier by the same
+            transaction: an answer that was lost can be asked for again.
+          * "processing", PAYMENT_NOT_CONFIRMED_YET: the transaction cannot be checked yet (not
+            shown by Etherscan yet, Etherscan unreachable or refusing, no verifier configured).
+            It is recorded in the payment's metadata ("transaction_hash", and "awaiting_since":
+            when the payment began to wait for it); confirm again later with the same hash.
+          * "failed", PAYMENT_NOT_VERIFIED_IN_TIME: Etherscan still does not know the transaction
+            24 hours (PAYMENT_VERIFICATION_WINDOW) after the payment began to wait for it. Only
+            that answer ends the wait: an outage or a fault of ours says nothing about it.
+          * "failed", the refusal: the transaction a "processing" payment waited for cannot pay it.
+          * the status unchanged, a fixed refusal: a transaction that cannot pay a "pending"
+            payment, a hash that is malformed, confirmed or awaited by another payment or not the
+            one a "processing" payment waits for, a network other than Ethereum (BSV: BUG-337).
+        `network` omitted: the network the payment was requested on. The txid column holds a
+        transaction only once it has confirmed the payment (the unique index then refuses it for
+        any other payment); while a payment waits for one, no other payment can take it.
         """
-        # Find payment
-        payment = await self._get_user_payment(payment_id, user.id)
+        # Find payment (locked until this transaction ends)
+        payment = await self._get_user_payment(payment_id, user.id, for_update=True)
         if not payment:
             return ConfirmPaymentResponse(
                 success=False,
@@ -430,6 +501,8 @@ class SubscriptionService:
 
         # Check payment status
         if payment.status == "confirmed":
+            if self._confirmed_with(payment, transaction_hash, network):
+                return await self._already_confirmed(payment)
             return ConfirmPaymentResponse(
                 success=False,
                 message="Payment already confirmed",
@@ -445,62 +518,308 @@ class SubscriptionService:
                 payment_status=payment.status,
             )
 
+        metadata = self._get_payment_metadata(payment)
+
+        # BUG-337: a BSV transaction cannot be shown to pay the plan's MNEE amount. The payment
+        # stays as it is (no "processing", no transaction recorded); so does one on any other
+        # network than Ethereum.
+        network_refusal = self._network_refusal(network, metadata.get("network"))
+        if network_refusal:
+            return self._unchanged(payment, network_refusal)
+
+        tx_hash = normalize_transaction_hash(transaction_hash)
+        if tx_hash is None:
+            return self._unchanged(payment, ETH_TX_HASH_INVALID)
+
+        awaited = self._awaited_transaction(payment, metadata)
+        if payment.status == "processing" and awaited is not None and tx_hash != awaited:
+            return self._unchanged(payment, PAYMENT_WAITS_FOR_ANOTHER_TRANSACTION)
+
+        # One transaction pays one payment. A payment that waits for it keeps it from the others
+        # (a transaction hash is public); two that began to wait for it at once both go on, and
+        # the first one it is verified for gets it.
+        holder = await self._transaction_used_elsewhere(tx_hash, payment.id)
+        if holder and not (holder.txid is None and awaited == tx_hash):
+            return await self._held_elsewhere(payment, user, metadata, tx_hash, holder)
+
         # Verify on blockchain
         verification = await self._verify_blockchain_payment(
-            transaction_hash=transaction_hash,
-            network=network,
+            transaction_hash=tx_hash,
+            network="ethereum",
             expected_amount=payment.amount_raw,
             expected_memo=f"SSP-{str(payment.id)[:8]}",
         )
 
-        # Get metadata
-        metadata = self._get_payment_metadata(payment)
+        if verification.verified:
+            return await self._confirm(payment, user, metadata, tx_hash, verification)
+
+        if getattr(verification, "retryable", False) is True:
+            return await self._not_checked_yet(payment, metadata, tx_hash, verification)
+
+        reason = verification.error if verification.error in ETH_REFUSALS else PAYMENT_TRANSACTION_REFUSED
+        return await self._refuse(payment, metadata, tx_hash, reason)
+
+    # -------------------------------------------------------------------------
+    # The outcomes of a confirmation
+    # -------------------------------------------------------------------------
+
+    async def _confirm(
+        self,
+        payment: Payment,
+        user: User,
+        metadata: dict,
+        tx_hash: str,
+        verification: TransactionVerification,
+    ) -> ConfirmPaymentResponse:
+        """The transaction pays the payment: confirm it and activate its plan."""
         tier = metadata.get("tier", "starter")
         billing_cycle = metadata.get("billing_cycle", "monthly")
 
-        # Update payment record
-        payment.status = "confirmed" if verification.verified else "processing"
-        payment.txid = transaction_hash
-        payment.updated_at = datetime.now(UTC)
+        now = datetime.now(UTC)
+        payment.status = "confirmed"
+        payment.txid = tx_hash
+        payment.confirmed_at = now
+        payment.updated_at = now
+        payment.from_address = verification.from_address
+        payment.error_message = None
 
-        if verification.verified:
-            payment.confirmed_at = datetime.now(UTC)
-            payment.from_address = verification.from_address
+        subscription = await self._activate_subscription(
+            user=user,
+            tier=tier,
+            billing_cycle=billing_cycle,
+            payment=payment,
+        )
+        await self.session.commit()
 
-        # Activate subscription only when blockchain verification succeeds
-        should_activate = verification.verified
+        return ConfirmPaymentResponse(
+            success=True,
+            message=f"Payment confirmed! Your {tier.title()} subscription is now active.",
+            payment_id=str(payment.id),
+            payment_status="confirmed",
+            subscription_tier=subscription.tier,
+            subscription_status=subscription.status,
+            verified_on_chain=True,
+        )
 
-        if should_activate:
-            payment.status = "confirmed"
-            payment.confirmed_at = datetime.now(UTC)
-            subscription = await self._activate_subscription(
-                user=user,
-                tier=tier,
-                billing_cycle=billing_cycle,
-                payment=payment,
+    async def _already_confirmed(self, payment: Payment) -> ConfirmPaymentResponse:
+        """The payment was confirmed by this transaction before: the same answer, nothing changes."""
+        subscription = None
+        if payment.subscription_id is not None:
+            subscription = await self.session.get(Subscription, payment.subscription_id)
+        return ConfirmPaymentResponse(
+            success=True,
+            message=PAYMENT_ALREADY_CONFIRMED_WITH_IT,
+            payment_id=str(payment.id),
+            payment_status="confirmed",
+            subscription_tier=subscription.tier if subscription else None,
+            subscription_status=subscription.status if subscription else None,
+            verified_on_chain=True,
+        )
+
+    async def _not_checked_yet(
+        self,
+        payment: Payment,
+        metadata: dict,
+        tx_hash: str,
+        verification: TransactionVerification,
+    ) -> ConfirmPaymentResponse:
+        """
+        The transaction could not be checked: the payment waits for it ("processing"). The wait
+        ends 24 hours after it began only on Etherscan's answer that it does not know the
+        transaction. An outage, a rate limit or a fault of ours (no Etherscan key, no verifier)
+        says nothing about the transaction: the payment goes on waiting, and past 24 hours that
+        is logged as an error.
+        """
+        since = self._awaiting_since(payment, metadata)
+        overdue = since is not None and datetime.now(UTC) >= since + PAYMENT_VERIFICATION_WINDOW
+        if overdue and verification.error == ETH_TX_NOT_FOUND_YET:
+            return await self._fail(payment, metadata, tx_hash, PAYMENT_NOT_VERIFIED_IN_TIME)
+        if overdue:
+            logger.error(
+                "Payment %s has waited more than 24 hours for transaction %s, which still cannot be checked: %s",
+                payment.id,
+                tx_hash,
+                verification.error,
             )
+        else:
+            logger.info("Payment %s: transaction %s not checked yet (%s)", payment.id, tx_hash, verification.error)
+        return await self._await_verification(payment, metadata, tx_hash, since)
 
-            await self.session.commit()
-
-            return ConfirmPaymentResponse(
-                success=True,
-                message=f"Payment confirmed! Your {tier.title()} subscription is now active.",
-                payment_id=str(payment.id),
-                payment_status="confirmed",
-                subscription_tier=subscription.tier,
-                subscription_status=subscription.status,
-                verified_on_chain=verification.verified,
-            )
-
+    async def _await_verification(
+        self, payment: Payment, metadata: dict, tx_hash: str, since: datetime | None
+    ) -> ConfirmPaymentResponse:
+        """The payment waits for the transaction ("processing"), since `since` (None: from now on)."""
+        now = datetime.now(UTC)
+        metadata["awaiting_since"] = (since or now).isoformat()
+        self._record_transaction(payment, metadata, tx_hash)
+        payment.status = "processing"
+        payment.updated_at = now
+        self.session.add(payment)
         await self.session.commit()
 
         return ConfirmPaymentResponse(
             success=False,
-            message=f"Payment verification pending: {verification.error or 'Awaiting confirmation'}",
+            message=PAYMENT_NOT_CONFIRMED_YET,
+            payment_id=str(payment.id),
+            payment_status="processing",
+            verified_on_chain=False,
+        )
+
+    async def _held_elsewhere(
+        self, payment: Payment, user: User, metadata: dict, tx_hash: str, holder
+    ) -> ConfirmPaymentResponse:
+        """
+        Another payment holds the transaction (`holder`: the one it confirmed, or one waiting for
+        it), so it cannot pay this one. A transaction hash is public: when the other payment is
+        another merchant's, the error log names both payments for support.
+        """
+        if str(holder.user_id) != str(user.id):
+            logger.error(
+                "Transaction %s was sent to confirm payment %s, but payment %s of another merchant holds it (%s)",
+                tx_hash,
+                payment.id,
+                holder.id,
+                holder.status,
+            )
+        else:
+            logger.info(
+                "Transaction %s was sent to confirm payment %s, but payment %s holds it (%s)",
+                tx_hash,
+                payment.id,
+                holder.id,
+                holder.status,
+            )
+        reason = PAYMENT_TRANSACTION_ALREADY_USED if holder.status == "confirmed" else PAYMENT_TRANSACTION_IN_USE
+        return await self._refuse(payment, metadata, tx_hash, reason)
+
+    async def _refuse(self, payment: Payment, metadata: dict, tx_hash: str, reason: str) -> ConfirmPaymentResponse:
+        """
+        The transaction cannot pay the payment. A "processing" payment waited for it and fails;
+        a "pending" one is left as it is (another transaction may still pay it).
+        """
+        if payment.status == "processing":
+            return await self._fail(payment, metadata, tx_hash, reason)
+        logger.info("Payment %s: transaction %s refused: %s", payment.id, tx_hash, reason)
+        return self._unchanged(payment, reason)
+
+    async def _fail(self, payment: Payment, metadata: dict, tx_hash: str, reason: str) -> ConfirmPaymentResponse:
+        """Mark the payment failed, `reason` in error_message; the transaction stays in its metadata."""
+        self._record_transaction(payment, metadata, tx_hash)
+        payment.status = "failed"
+        payment.error_message = reason
+        payment.updated_at = datetime.now(UTC)
+        self.session.add(payment)
+        await self.session.commit()
+        logger.warning("Payment %s marked failed: %s", payment.id, reason)
+
+        return ConfirmPaymentResponse(
+            success=False,
+            message=reason,
+            payment_id=str(payment.id),
+            payment_status="failed",
+            verified_on_chain=False,
+        )
+
+    @staticmethod
+    def _unchanged(payment: Payment, message: str) -> ConfirmPaymentResponse:
+        return ConfirmPaymentResponse(
+            success=False,
+            message=message,
             payment_id=str(payment.id),
             payment_status=payment.status,
             verified_on_chain=False,
         )
+
+    @staticmethod
+    def _record_transaction(payment: Payment, metadata: dict, tx_hash: str) -> None:
+        """
+        Keep the transaction a payment waits for (or failed with) in its metadata. The txid
+        column is left empty: it holds only the transaction that confirmed a payment (before
+        2026-12-11 a "processing" payment held its transaction there). While the payment waits,
+        _transaction_used_elsewhere keeps the transaction from other payments; once it failed,
+        another payment may still be confirmed by it.
+        """
+        metadata["transaction_hash"] = tx_hash
+        payment.metadata_json = json.dumps(metadata)
+        payment.txid = None
+
+    # -------------------------------------------------------------------------
+    # Checks of a confirmation
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _network_refusal(network: str | None, payment_network: object) -> str | None:
+        """
+        Why a confirmation naming `network` cannot verify a payment requested on
+        `payment_network` (None: it can). Both must be Ethereum where they are named.
+        """
+        named = {name for name in (_network_name(network), _network_name(payment_network)) if name}
+        if "bsv" in named:
+            return BSV_PAYMENTS_UNAVAILABLE
+        if not named <= set(ACCEPTED_NETWORKS):
+            return PAYMENT_NETWORK_NOT_ACCEPTED
+        return None
+
+    @staticmethod
+    def _awaited_transaction(payment: Payment, metadata: dict) -> str | None:
+        """The transaction a "processing" payment waits for (in its txid column before 2026-12-11)."""
+        return normalize_transaction_hash(metadata.get("transaction_hash")) or normalize_transaction_hash(payment.txid)
+
+    def _confirmed_with(self, payment: Payment, transaction_hash: str, network: str | None) -> bool:
+        """Whether the confirmed `payment` was confirmed by `transaction_hash` (on an accepted network)."""
+        tx_hash = normalize_transaction_hash(transaction_hash)
+        return (
+            tx_hash is not None
+            and tx_hash == normalize_transaction_hash(payment.txid)
+            and self._network_refusal(network, self._get_payment_metadata(payment).get("network")) is None
+        )
+
+    @staticmethod
+    def _awaiting_since(payment: Payment, metadata: dict) -> datetime | None:
+        """
+        When a "processing" payment began to wait for its transaction; None for one that does not
+        wait yet. One left "processing" before 2026-12-14 has no "awaiting_since" in its metadata:
+        it began to wait when it was last updated.
+        """
+        if payment.status != "processing":
+            return None
+        for value in (metadata.get("awaiting_since"), payment.updated_at, payment.created_at):
+            moment = _utc_moment(value)
+            if moment is not None:
+                return moment
+        return None
+
+    async def _transaction_used_elsewhere(self, tx_hash: str, payment_id: UUID):
+        """
+        The other payment that holds `tx_hash` (a row: id, user_id, status, txid), or None. First
+        one whose txid it is, whatever its case: the payment it confirmed (before 2026-12-11 also a
+        "processing" one waiting for it); else a "processing" payment that waits for it (the
+        transaction_hash of its metadata).
+        """
+        holder_columns = (Payment.id, Payment.user_id, Payment.status, Payment.txid)
+        result = await self.session.execute(
+            select(*holder_columns).where(func.lower(Payment.txid) == tx_hash, Payment.id != payment_id).limit(1)
+        )
+        holder = result.first()
+        if holder is not None:
+            return holder
+
+        # The hash is 0x and 64 hex digits: no LIKE wildcard; the metadata is read to be sure.
+        result = await self.session.execute(
+            select(*holder_columns, Payment.metadata_json).where(
+                Payment.status == "processing",
+                Payment.id != payment_id,
+                Payment.metadata_json.contains(tx_hash),
+            )
+        )
+        for candidate in result.all():
+            try:
+                awaited = json.loads(candidate.metadata_json).get("transaction_hash")
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if normalize_transaction_hash(awaited) == tx_hash:
+                return candidate
+        return None
 
     async def _verify_blockchain_payment(
         self,
@@ -513,12 +832,14 @@ class SubscriptionService:
         service = PaymentServiceFactory.get_service(network)
 
         if not service:
-            logger.warning(f"No payment service for network: {network}")
+            # A server fault, not the transaction's: it is not checked, and may be later.
+            logger.error("No payment service for network: %s", network)
             return TransactionVerification(
                 verified=False,
                 transaction_hash=transaction_hash,
                 network=network,
-                error=f"Network not supported: {network}",
+                error="No payment verification service for this network",
+                retryable=True,
             )
 
         # Get recipient based on network
@@ -586,12 +907,29 @@ class SubscriptionService:
         self,
         payment_id: UUID,
         user_id: UUID,
+        for_update: bool = False,
     ) -> Payment | None:
-        """Get a payment by ID for a specific user."""
-        result = await self.session.execute(
-            select(Payment).where(Payment.id == payment_id).where(Payment.user_id == user_id)
-        )
+        """
+        Get a payment by ID for a specific user. for_update: lock its row until the session's
+        transaction ends (SELECT ... FOR UPDATE), and read it afresh.
+        """
+        statement = select(Payment).where(Payment.id == payment_id).where(Payment.user_id == user_id)
+        if for_update:
+            statement = statement.with_for_update().execution_options(populate_existing=True)
+        result = await self.session.execute(statement)
         return result.scalar_one_or_none()
+
+    def _shown_transaction(self, payment: Payment) -> str | None:
+        """The transaction shown for a payment: the one that confirmed it, else the one it waits for or failed with."""
+        shown = payment.txid or self._get_payment_metadata(payment).get("transaction_hash")
+        return shown if isinstance(shown, str) else None
+
+    def _shown_network(self, payment: Payment) -> str | None:
+        """
+        The network a payment was requested on ("ethereum", "bsv"), which the payments page links
+        its transaction to an explorer of (until 2026-12-14 it was never filled in).
+        """
+        return _network_name(self._get_payment_metadata(payment).get("network"))
 
     async def get_payment(
         self,
@@ -609,7 +947,8 @@ class SubscriptionService:
             status=payment.status,
             payment_type=payment.payment_type,
             created_at=payment.created_at,
-            transaction_hash=payment.txid,
+            transaction_hash=self._shown_transaction(payment),
+            network=self._shown_network(payment),
         )
 
     async def get_payment_history(
@@ -641,7 +980,8 @@ class SubscriptionService:
                 status=p.status,
                 payment_type=p.payment_type,
                 created_at=p.created_at,
-                transaction_hash=p.txid,
+                transaction_hash=self._shown_transaction(p),
+                network=self._shown_network(p),
             )
             for p in payments
         ], total
@@ -651,16 +991,18 @@ class SubscriptionService:
     # =========================================================================
 
     def _get_payment_metadata(self, payment: Payment) -> dict:
-        """Extract metadata from payment record."""
+        """Extract metadata from payment record (always a dict: {} when there is none)."""
         if hasattr(payment, "get_metadata") and callable(payment.get_metadata):
             metadata = payment.get_metadata()
-            if metadata:
+            if metadata and isinstance(metadata, dict):
                 return metadata
 
         if payment.metadata_json:
             try:
-                return json.loads(payment.metadata_json)
+                metadata = json.loads(payment.metadata_json)
             except (json.JSONDecodeError, TypeError):
-                pass
+                metadata = None
+            if isinstance(metadata, dict):
+                return metadata
 
         return {}

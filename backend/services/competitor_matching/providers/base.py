@@ -79,6 +79,15 @@ class BaseSearchProvider(ABC):
         """
         pass
 
+    def is_blocked(self) -> bool:
+        """
+        True while the provider sends no search because the service it searches refused one a
+        moment ago (DuckDuckGoProvider's cooldown); is_available() is False meanwhile. The
+        matching service names such a provider in providers_failed when no provider could take
+        a search. False unless a provider says otherwise.
+        """
+        return False
+
     @abstractmethod
     async def _search(
         self,

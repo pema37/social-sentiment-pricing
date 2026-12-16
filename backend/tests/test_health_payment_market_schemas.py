@@ -120,7 +120,8 @@ class TestSubscription:
     def test_subscribe_request_defaults(self):
         r = SubscribeRequest(tier="starter")
         assert r.billing_cycle == "monthly"
-        assert r.network == "bsv"
+        # auth-rv-6 (2026-12-11): Ethereum, the only network accepted (was "bsv", always refused)
+        assert r.network == "ethereum"
 
     def test_subscribe_request_ethereum(self):
         r = SubscribeRequest(tier="enterprise", billing_cycle="yearly", network="ethereum")
@@ -147,8 +148,9 @@ class TestPaymentSchemas:
             expires_at=NOW,
         )
         assert p.currency == "MNEE"
-        assert p.network == "bsv"
-        assert "bsv" in p.network_options
+        # auth-rv-6 (2026-12-11): BSV is not offered (BUG-337); the default was "bsv", ["bsv", "ethereum"]
+        assert p.network == "ethereum"
+        assert p.network_options == ["ethereum"]
 
     def test_payment_info_minimal(self):
         p = PaymentInfo(
@@ -191,7 +193,8 @@ class TestPaymentSchemas:
 class TestPaymentConfirmation:
     def test_confirm_request_minimal(self):
         r = ConfirmPaymentRequest(transaction_hash="0xabc123")
-        assert r.network == "bsv"
+        # auth-rv-6 (2026-12-11): not named -> the network the payment was requested on (was "bsv")
+        assert r.network is None
         assert r.from_address is None
 
     def test_confirm_request_full(self):

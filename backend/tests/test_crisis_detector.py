@@ -250,7 +250,7 @@ class TestPrepareDataSummary:
         data = [_make_data_point(hours_ago=i) for i in range(100)]
         result = detector._prepare_data_summary(data, baseline=0.0)
         # Count score lines (not sample lines)
-        score_lines = [l for l in result.split("\n") if "Score:" in l]
+        score_lines = [line for line in result.split("\n") if "Score:" in line]
         assert len(score_lines) == 50
 
     def test_sorted_by_timestamp(self):
@@ -260,7 +260,7 @@ class TestPrepareDataSummary:
             _make_data_point(score=0.9, hours_ago=1),
         ]
         result = detector._prepare_data_summary(data, baseline=0.0)
-        lines = [l for l in result.split("\n") if "Score:" in l]
+        lines = [line for line in result.split("\n") if "Score:" in line]
         # Earlier timestamp should come first after sorting
         assert "0.10" in lines[0]
         assert "0.90" in lines[1]

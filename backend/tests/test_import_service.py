@@ -8,15 +8,19 @@ Covers:
 - import_products: batch insert, skip_duplicates, update_existing,
   max batch size, row errors, commit/rollback, MAX_ERRORS cap
 - _get_existing_skus: query building, empty results
+- _get_existing_products_by_sku: keyed by stripped SKU, empty results
+- _update_product_from_row: field overwrite, stripping, None handling (the PriceHistory row
+  of a changed price: tests/test_price_audit_rows.py)
 - _create_product_from_row: field mapping, stripping, None handling
 - parse_csv_row: Shopify fields, WooCommerce fields, missing fields
 """
 
 import os
 import sys
+from contextlib import contextmanager
 from decimal import Decimal
-from types import ModuleType
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import ModuleType, SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch, sentinel
 from uuid import uuid4
 
 import pytest
@@ -110,6 +114,23 @@ def _make_row(**overrides) -> ImportProductRow:
     defaults = {"name": "Test Product", "base_price": Decimal("19.99")}
     defaults.update(overrides)
     return ImportProductRow(**defaults)
+
+
+def _make_existing_product(**overrides) -> _FakeProduct:
+    """A product already stored for the user, as returned by _get_existing_products_by_sku."""
+    fields = {
+        "id": uuid4(),
+        "user_id": uuid4(),
+        "name": "Old Name",
+        "sku": "SKU-001",
+        "base_price": Decimal("5.00"),
+        "current_price": Decimal("4.50"),
+        "description": "Old description",
+        "category": "Old category",
+        "image_url": "https://img.com/old.jpg",
+    }
+    fields.update(overrides)
+    return _FakeProduct(**fields)
 
 
 def _make_service(session=None) -> ProductImportService:
@@ -275,13 +296,87 @@ class TestImportProducts:
 
     @pytest.mark.asyncio
     async def test_update_existing_increments(self):
+        """update_existing rewrites the stored product from the row and persists it (BUG-082)."""
         svc = _make_service()
+        user_id = uuid4()
+        existing = _make_existing_product()
         svc._get_existing_skus = AsyncMock(return_value={"SKU-001"})
-        rows = [_make_row(name="Existing", sku="SKU-001")]
+        svc._get_existing_products_by_sku = AsyncMock(return_value={"SKU-001": existing})
+        rows = [_make_row(name="Existing", sku="SKU-001", base_price=Decimal("24.99"))]
+
+        result = await svc.import_products(user_id=user_id, products=rows, update_existing=True)
+        assert result.updated == 1
+        assert result.created == 0
+        assert result.skipped == 0
+        svc._get_existing_products_by_sku.assert_awaited_once_with(user_id)
+        assert existing.name == "Existing"
+        assert existing.base_price == Decimal("24.99")
+        assert existing.current_price == Decimal("24.99")
+        # The product and, since 2026-12-11 (BUG-327), the PriceHistory row of its new price
+        # (more in tests/test_price_audit_rows.py).
+        row, product_added = (call.args[0] for call in svc.session.add.call_args_list)
+        assert product_added is existing
+        assert (row.user_id, row.product_id, row.old_price, row.new_price, row.change_reason) == (
+            existing.user_id,
+            existing.id,
+            Decimal("4.50"),
+            Decimal("24.99"),
+            "import",
+        )
+        # An update-only import must still commit, or the changes are lost with the session.
+        svc.session.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_update_existing_alongside_new_products(self):
+        """Updates and inserts from the same import are persisted by a single commit."""
+        svc = _make_service()
+        existing = _make_existing_product()
+        svc._get_existing_skus = AsyncMock(return_value={"SKU-001"})
+        svc._get_existing_products_by_sku = AsyncMock(return_value={"SKU-001": existing})
+        rows = [
+            _make_row(name="Renamed", sku="SKU-001"),
+            _make_row(name="Brand New", sku="SKU-002"),
+        ]
 
         result = await svc.import_products(user_id=uuid4(), products=rows, update_existing=True)
         assert result.updated == 1
+        assert result.created == 1
+        assert existing.name == "Renamed"
+        added = [call.args[0] for call in svc.session.add.call_args_list]
+        # Since 2026-12-11 (BUG-327) the new price of the stored product adds its PriceHistory row.
+        history = [p for p in added if type(p).__name__ == "PriceHistory"]
+        assert [(row.product_id, row.change_reason) for row in history] == [(existing.id, "import")]
+        assert sum(p is existing for p in added) == 1
+        assert [p.name for p in added if p is not existing and type(p).__name__ != "PriceHistory"] == ["Brand New"]
+        svc.session.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_update_existing_commit_failure_rollback(self):
+        svc = _make_service()
+        svc._get_existing_skus = AsyncMock(return_value={"SKU-001"})
+        svc._get_existing_products_by_sku = AsyncMock(return_value={"SKU-001": _make_existing_product()})
+        svc.session.commit = AsyncMock(side_effect=Exception("db error"))
+        rows = [_make_row(name="Existing", sku="SKU-001")]
+
+        with pytest.raises(Exception, match="db error"):
+            await svc.import_products(user_id=uuid4(), products=rows, update_existing=True)
+        svc.session.rollback.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_all_skipped_leaves_existing_products_untouched(self):
+        """Without update_existing, known SKUs are never loaded, modified or committed."""
+        svc = _make_service()
+        svc._get_existing_skus = AsyncMock(return_value={"SKU-001"})
+        svc._get_existing_products_by_sku = AsyncMock()
+        rows = [_make_row(name="Existing", sku="SKU-001")]
+
+        result = await svc.import_products(user_id=uuid4(), products=rows, skip_duplicates=True)
+        assert result.skipped == 1
+        assert result.updated == 0
         assert result.created == 0
+        svc._get_existing_products_by_sku.assert_not_awaited()
+        svc.session.add.assert_not_called()
+        svc.session.commit.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_within_import_duplicate_detection(self):
@@ -360,6 +455,39 @@ class TestImportProducts:
         assert result.skipped == 0
 
 
+@contextmanager
+def _recorded_lookup():
+    """
+    Stand-ins for the query builder and for the two columns the SKU lookups filter
+    on, so that a test can tell exactly which statement a lookup built.
+    """
+    fake_sqlmodel = MagicMock()
+    owner_column, sku_column = MagicMock(), MagicMock()
+    owner_column.__eq__.return_value = sentinel.owned_by_the_importing_merchant
+    sku_column.isnot.return_value = sentinel.has_a_sku
+    with (
+        patch.dict("sys.modules", {"sqlmodel": fake_sqlmodel}),
+        patch.object(_FakeProduct, "user_id", owner_column),
+        patch.object(_FakeProduct, "sku", sku_column),
+    ):
+        yield SimpleNamespace(select=fake_sqlmodel.select, owner_column=owner_column, sku_column=sku_column)
+
+
+def _assert_only_this_merchants_products_were_queried(svc, lookup, user_id):
+    """
+    The SKU lookups must run `select(...).where(user_id == <merchant>, sku IS NOT NULL)`.
+
+    They decide which stored products an import skips or overwrites, so a lookup that
+    is not limited to the importing merchant would let one merchant's file touch
+    another merchant's product that happens to share a SKU.
+    """
+    lookup.owner_column.__eq__.assert_called_once_with(user_id)
+    lookup.sku_column.isnot.assert_called_once_with(None)
+    where = lookup.select.return_value.where
+    where.assert_called_once_with(sentinel.owned_by_the_importing_merchant, sentinel.has_a_sku)
+    svc.session.execute.assert_awaited_once_with(where.return_value)
+
+
 class TestGetExistingSkus:
     """Test _get_existing_skus."""
 
@@ -369,10 +497,14 @@ class TestGetExistingSkus:
         mock_result = MagicMock()
         mock_result.all.return_value = [("SKU-001",), ("SKU-002",), (None,)]
         svc.session.execute = AsyncMock(return_value=mock_result)
+        user_id = uuid4()
 
-        with patch.dict("sys.modules", {"sqlmodel": MagicMock()}):
-            skus = await svc._get_existing_skus(uuid4())
+        with _recorded_lookup() as lookup:
+            skus = await svc._get_existing_skus(user_id)
+
         assert skus == {"SKU-001", "SKU-002"}
+        lookup.select.assert_called_once_with(lookup.sku_column)
+        _assert_only_this_merchants_products_were_queried(svc, lookup, user_id)
 
     @pytest.mark.asyncio
     async def test_empty_results(self):
@@ -384,6 +516,77 @@ class TestGetExistingSkus:
         with patch.dict("sys.modules", {"sqlmodel": MagicMock()}):
             skus = await svc._get_existing_skus(uuid4())
         assert skus == set()
+
+
+class TestGetExistingProductsBySku:
+    """Test _get_existing_products_by_sku (lookup behind update_existing)."""
+
+    @pytest.mark.asyncio
+    async def test_returns_products_keyed_by_stripped_sku(self):
+        svc = _make_service()
+        padded = _make_existing_product(sku="  SKU-001  ")
+        plain = _make_existing_product(sku="SKU-002")
+        no_sku = _make_existing_product(sku=None)
+        empty_sku = _make_existing_product(sku="")
+        mock_result = MagicMock()
+        mock_result.scalars.return_value.all.return_value = [padded, plain, no_sku, empty_sku]
+        svc.session.execute = AsyncMock(return_value=mock_result)
+        user_id = uuid4()
+
+        with _recorded_lookup() as lookup:
+            by_sku = await svc._get_existing_products_by_sku(user_id)
+
+        assert by_sku == {"SKU-001": padded, "SKU-002": plain}
+        lookup.select.assert_called_once_with(_FakeProduct)
+        _assert_only_this_merchants_products_were_queried(svc, lookup, user_id)
+
+    @pytest.mark.asyncio
+    async def test_empty_results(self):
+        svc = _make_service()
+        mock_result = MagicMock()
+        mock_result.scalars.return_value.all.return_value = []
+        svc.session.execute = AsyncMock(return_value=mock_result)
+
+        with patch.dict("sys.modules", {"sqlmodel": MagicMock()}):
+            by_sku = await svc._get_existing_products_by_sku(uuid4())
+        assert by_sku == {}
+
+
+class TestUpdateProductFromRow:
+    """Test _update_product_from_row (applied to stored products by update_existing)."""
+
+    def test_overwrites_and_strips_provided_fields(self):
+        svc = _make_service()
+        product = _make_existing_product()
+        row = _make_row(
+            name="  New Name  ",
+            sku="SKU-001",
+            base_price=Decimal("24.99"),
+            description="  New description  ",
+            category="  New category  ",
+            image_url="  https://img.com/new.jpg  ",
+        )
+
+        svc._update_product_from_row(product, row)
+        assert product.name == "New Name"
+        assert product.base_price == Decimal("24.99")
+        assert product.current_price == Decimal("24.99")
+        assert product.description == "New description"
+        assert product.category == "New category"
+        assert product.image_url == "https://img.com/new.jpg"
+        assert product.sku == "SKU-001"
+
+    def test_missing_optional_fields_keep_stored_values(self):
+        """Columns absent from the import row must not blank out stored data."""
+        svc = _make_service()
+        product = _make_existing_product()
+        row = _make_row(name="New Name", sku="SKU-001", description=None, category=None, image_url=None)
+
+        svc._update_product_from_row(product, row)
+        assert product.name == "New Name"
+        assert product.description == "Old description"
+        assert product.category == "Old category"
+        assert product.image_url == "https://img.com/old.jpg"
 
 
 class TestCreateProductFromRow:

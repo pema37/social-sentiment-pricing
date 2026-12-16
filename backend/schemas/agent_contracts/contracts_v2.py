@@ -19,19 +19,17 @@ Location: backend/schemas/agent_contracts/contracts_v2.py
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from .shared import compute_provenance_hash
-
 # Re-export authoritative Output classes from per-agent modules.
 # These replace the duplicate definitions that previously lived here
 # (which had incompatible field names/types vs what agents actually produce).
-from .analyst import AnalystOutput  # noqa: F401
-from .scout import ScoutOutput  # noqa: F401
+from .analyst import AnalystOutput
+from .scout import ScoutOutput
 from .strategist import StrategistOutput  # noqa: F401
 
 # ---------------------------------------------------------------------------
@@ -52,7 +50,7 @@ class DataQualityLevel(StrEnum):
     INSUFFICIENT = "insufficient"  # completeness < 0.2
 
 
-class ContractViolation(Exception):
+class ContractViolation(Exception):  # noqa: N818 - established public name (ACTUALPRICE_CONTRACTS.md, callers, tests)
     """
     Raised when an agent's output fails contract validation.
 

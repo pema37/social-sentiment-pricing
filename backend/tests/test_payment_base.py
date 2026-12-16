@@ -5,15 +5,13 @@ PaymentVerificationService — ABC for blockchain payment verification.
 PaymentServiceFactory — registry/factory for network services.
 """
 
-import sys
 from abc import ABCMeta
-from unittest.mock import MagicMock
+from unittest.mock import patch
 
 import pytest
 
-# ── Import isolation ──────────────────────────────────────────────
-_MOCKED = ["schemas.payment"]
-_originals = {m: sys.modules.get(m) for m in _MOCKED}
+import services.payment.base as _base_module
+from services.payment.base import PaymentServiceFactory, PaymentVerificationService
 
 
 class _FakeTransactionVerification:
@@ -24,19 +22,20 @@ class _FakeTransactionVerification:
             setattr(self, k, v)
 
 
-_schema_mod = MagicMock()
-_schema_mod.TransactionVerification = _FakeTransactionVerification
-sys.modules["schemas.payment"] = _schema_mod
+@pytest.fixture(autouse=True)
+def _fake_transaction_verification():
+    """
+    Swap the schema class for a plain stand-in while this file's tests run.
 
-from services.payment.base import PaymentServiceFactory, PaymentVerificationService
-
-# Restore
-for _m in _MOCKED:
-    if _originals[_m] is None:
-        sys.modules.pop(_m, None)
-    else:
-        sys.modules[_m] = _originals[_m]
-del _m
+    The module under test is imported normally and patched per test. This file used
+    to put a fake ``schemas.payment`` into sys.modules before importing
+    ``services.payment.base``. That only worked while no earlier test file had
+    imported the payment package (running tests/test_mnee_service.py first made two
+    tests here fail), and it left a base module bound to the fake class in
+    sys.modules for every later file.
+    """
+    with patch.object(_base_module, "TransactionVerification", _FakeTransactionVerification):
+        yield
 
 
 # ── Concrete stub for testing ────────────────────────────────────

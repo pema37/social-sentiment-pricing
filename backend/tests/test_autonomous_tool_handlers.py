@@ -9,8 +9,8 @@ These handlers bridge AI reasoning and real-world execution:
 - analyze_sentiment → VADER + Gemini hybrid
 - calculate_elasticity → demand modeling
 - assess_risk → multi-factor risk scoring
-- calculate_optimal_price → pricing optimization
-- write_price_to_chain → BNB Chain smart contract
+- calculate_optimal_price → pricing optimization (a fixed formula: simulated)
+- write_price_to_chain → BNB Chain smart contract (simulated: nothing is sent to a chain)
 
 Run: pytest backend/tests/test_autonomous_tool_handlers.py -v
 """
@@ -29,6 +29,12 @@ _genai_types.Tool = MagicMock()
 _genai_types.GoogleSearch = MagicMock()
 _genai_types.GenerateContentConfig = MagicMock()
 _genai_types.ThinkingConfig = MagicMock()
+# Also used by the orchestrator: per-request timeouts, and the turns of a tool round. In a run
+# where this file imports the orchestrator first, the module stays bound to this stand-in.
+_genai_types.HttpOptions = MagicMock()
+_genai_types.Content = MagicMock()
+_genai_types.Part = MagicMock()
+_genai_types.FunctionResponse = MagicMock()
 _google.genai = _genai
 sys.modules["google"] = _google
 sys.modules["google.genai"] = _genai
@@ -83,6 +89,60 @@ class TestToolCallDispatcher:
         for name, args in tools:
             result = await handle_tool_call(name, args)
             assert "error" not in result, f"Tool '{name}' returned error: {result}"
+
+
+class TestFixedDemoDataIsMarkedSimulated:
+    """
+    Four of the functions the Scout and the Analyst can call return fixed demo data, the values
+    the removed BUG-326 fallback used to make up (sentiment -0.42, elasticity -1.8, medium risk,
+    CompetitorX at 89.99). The tool loop gives their results to the model, so each one says it
+    is simulated, and none names a source it did not use.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("name", "args"),
+        [
+            ("fetch_competitor_price", {"product_category": "electronics"}),
+            ("analyze_sentiment", {"product_category": "electronics"}),
+            ("calculate_elasticity", {"product_id": "p1"}),
+            ("assess_risk", {"signal": {}, "sentiment_score": -0.5}),
+        ],
+    )
+    async def test_the_result_says_it_is_simulated(self, name, args):
+        result = await handle_tool_call(name, args)
+
+        assert result["simulated"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("name", "args"),
+        [
+            # A fixed formula (12% down, 5% up, kept within the allowed range): not an optimization.
+            ("calculate_optimal_price", {"current_price": 100.0, "assessment": {"recommended_direction": "decrease"}}),
+            # A made-up transaction hash: nothing reaches a chain, the database or a store.
+            ("write_price_to_chain", {"product_id": "p1", "new_price": 87.99, "confidence": 0.9}),
+        ],
+    )
+    async def test_the_strategists_results_say_they_are_simulated(self, name, args):
+        result = await handle_tool_call(name, args)
+
+        assert result["simulated"] is True
+
+    @pytest.mark.asyncio
+    async def test_detect_price_change_computes_from_its_arguments_and_is_not_marked(self):
+        result = await handle_tool_call(
+            "detect_price_change", {"current_price": 85.0, "last_known_price": 100.0, "product_id": "p1"}
+        )
+
+        assert "simulated" not in result
+
+    @pytest.mark.asyncio
+    async def test_the_competitor_price_names_no_source_it_did_not_use(self):
+        """It said "google_search_grounding": no search runs behind it."""
+        result = await handle_tool_call("fetch_competitor_price", {"product_category": "electronics"})
+
+        assert result["source"] == "simulated"
 
 
 # ---------------------------------------------------------------------------
@@ -292,50 +352,45 @@ class TestAssessRisk:
 # ---------------------------------------------------------------------------
 
 
+def _optimal_price_args(direction: str, max_safe_change_pct: float = 15.0) -> dict:
+    """calculate_optimal_price's arguments for a $100.00 product costing $45.00 with a 20% margin floor."""
+    return {
+        "current_price": 100.0,
+        "cost_basis": 45.0,
+        "margin_floor_pct": 20.0,
+        "assessment": {"recommended_direction": direction, "max_safe_change_pct": max_safe_change_pct},
+        "signal": {},
+    }
+
+
 class TestCalculateOptimalPrice:
     @pytest.mark.asyncio
     async def test_decrease_direction_lowers_price(self):
-        result = await _handle_calculate_optimal_price(
-            {
-                "current_price": 100.0,
-                "assessment": {"recommended_direction": "decrease"},
-                "signal": {},
-            }
-        )
+        result = await _handle_calculate_optimal_price(_optimal_price_args("decrease"))
         assert result["optimal_price"] < 100.0
 
     @pytest.mark.asyncio
     async def test_increase_direction_raises_price(self):
-        result = await _handle_calculate_optimal_price(
-            {
-                "current_price": 100.0,
-                "assessment": {"recommended_direction": "increase"},
-                "signal": {},
-            }
-        )
+        result = await _handle_calculate_optimal_price(_optimal_price_args("increase"))
         assert result["optimal_price"] > 100.0
 
     @pytest.mark.asyncio
-    async def test_hold_direction_keeps_price(self):
-        result = await _handle_calculate_optimal_price(
-            {
-                "current_price": 100.0,
-                "assessment": {"recommended_direction": "hold"},
-                "signal": {},
-            }
-        )
-        assert result["optimal_price"] == 100.0
+    async def test_hold_direction_gives_no_price(self):
+        """A hold allows no price change: there is no price to suggest (it suggested the current one)."""
+        result = await _handle_calculate_optimal_price(_optimal_price_args("hold"))
+        assert result["optimal_price"] is None
 
     @pytest.mark.asyncio
-    async def test_returns_confidence_score(self):
-        result = await _handle_calculate_optimal_price(
-            {
-                "current_price": 100.0,
-                "assessment": {"recommended_direction": "decrease"},
-                "signal": {},
-            }
-        )
-        assert 0.0 <= result["confidence"] <= 1.0
+    @pytest.mark.parametrize("direction", ["decrease", "increase"])
+    async def test_stays_within_the_max_safe_change_and_the_minimum_price(self, direction):
+        result = await _handle_calculate_optimal_price(_optimal_price_args(direction, max_safe_change_pct=3.0))
+        assert result["optimal_price"] == (97.0 if direction == "decrease" else 103.0)
+
+    @pytest.mark.asyncio
+    async def test_gives_no_confidence(self):
+        """It answered a fixed 0.87, a confidence the Strategist could pass on as its own."""
+        result = await _handle_calculate_optimal_price(_optimal_price_args("decrease"))
+        assert "confidence" not in result
 
     @pytest.mark.asyncio
     async def test_returns_weighted_factors(self):
@@ -351,13 +406,7 @@ class TestCalculateOptimalPrice:
 
     @pytest.mark.asyncio
     async def test_change_pct_consistent_with_prices(self):
-        result = await _handle_calculate_optimal_price(
-            {
-                "current_price": 100.0,
-                "assessment": {"recommended_direction": "decrease"},
-                "signal": {},
-            }
-        )
+        result = await _handle_calculate_optimal_price(_optimal_price_args("decrease"))
         expected_pct = (result["optimal_price"] - 100.0) / 100.0 * 100
         assert result["change_pct"] == pytest.approx(expected_pct, abs=0.1)
 
@@ -405,10 +454,11 @@ class TestWritePriceToChain:
         assert "chain" in result
         assert "block_number" in result
         assert "gas_used" in result
-        assert "explorer_url" in result
+        assert result["simulated"] is True
 
     @pytest.mark.asyncio
-    async def test_explorer_url_contains_tx_hash(self):
+    async def test_links_to_no_block_explorer(self):
+        """The hash is made up: its bscscan link pointed at a transaction that does not exist."""
         result = await _handle_write_price_to_chain(
             {
                 "product_id": "test-001",
@@ -416,7 +466,8 @@ class TestWritePriceToChain:
                 "confidence": 0.87,
             }
         )
-        assert result["tx_hash"] in result["explorer_url"]
+        assert "explorer_url" not in result
+        assert "bscscan" not in str(result)
 
     @pytest.mark.asyncio
     async def test_returns_execution_timestamp(self):

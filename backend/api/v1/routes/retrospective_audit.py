@@ -7,16 +7,26 @@ Endpoints:
   GET  /api/v1/audit/retrospective/{audit_id}  — Retrieve a specific past audit
   GET  /api/v1/audit/retrospective/history      — List past audits
   POST /api/v1/audit/retrospective/pdf         — Generate & download as PDF
+
+FIXED (2026-12-11, BUG-366): POST /retrospective and POST /retrospective/pdf had no rate limit,
+and each runs the full audit queries (the PDF route renders a PDF too): now the analysis tier
+(20 a minute) and the export tier (5 a minute). slowapi finds the request by the name `request`,
+so their body is `payload`; the JSON they accept is the same. GET /retrospective/latest is on
+the analysis tier too: with force_refresh=true, and on every cache miss (the cache is per
+lookback, 7 to 365 days), it runs the same queries and saves a new audit, so it was a way around
+the limit on POST /retrospective. Its query is the same.
 """
 
 import uuid
 from datetime import UTC
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.deps import get_current_user
+from core.rate_limit import ANALYSIS_RATE_LIMIT, EXPORT_RATE_LIMIT, limiter
 from db.session import get_session
 from models.user import User
 from schemas.retrospective_audit import (
@@ -32,8 +42,10 @@ router = APIRouter(prefix="/audit", tags=["Retrospective Audit"])
 
 
 @router.post("/retrospective", response_model=RetrospectiveAuditResponse)
+@limiter.limit(ANALYSIS_RATE_LIMIT)
 async def generate_retrospective_audit(
-    request: AuditRequest,
+    request: Request,
+    payload: AuditRequest,
     session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
@@ -41,7 +53,7 @@ async def generate_retrospective_audit(
     Generate a new retrospective loss audit and persist it.
     """
     service = RetrospectiveAuditService(session, str(current_user.id))
-    audit = await service.generate_audit(request)
+    audit = await service.generate_audit(payload)
 
     # Persist for future retrieval
     if audit.summary.total_products_analyzed > 0:
@@ -53,7 +65,9 @@ async def generate_retrospective_audit(
 
 
 @router.get("/retrospective/latest", response_model=RetrospectiveAuditResponse)
+@limiter.limit(ANALYSIS_RATE_LIMIT)
 async def get_latest_audit(
+    request: Request,
     lookback_days: int = Query(default=90, ge=7, le=365),
     force_refresh: bool = Query(default=False, description="Skip cache and regenerate"),
     session: AsyncSession = Depends(get_session),
@@ -64,6 +78,9 @@ async def get_latest_audit(
 
     Returns cached version if available (< 24h old).
     Pass force_refresh=true to regenerate.
+
+    Rate limited like POST /retrospective: with force_refresh, and on every cache miss (the
+    cache is per lookback), it runs the full audit queries and saves a new audit.
     """
     persistence = AuditPersistenceService(session, str(current_user.id))
 
@@ -78,9 +95,9 @@ async def get_latest_audit(
                 return cached
 
     # Generate fresh
-    request = AuditRequest(lookback_days=lookback_days)
+    audit_request = AuditRequest(lookback_days=lookback_days)
     service = RetrospectiveAuditService(session, str(current_user.id))
-    audit = await service.generate_audit(request)
+    audit = await service.generate_audit(audit_request)
 
     # Persist
     if audit.summary.total_products_analyzed > 0:
@@ -120,8 +137,10 @@ async def get_audit_by_id(
 
 
 @router.post("/retrospective/pdf")
+@limiter.limit(EXPORT_RATE_LIMIT)
 async def generate_retrospective_pdf(
-    request: AuditRequest,
+    request: Request,
+    payload: AuditRequest,
     session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
@@ -129,9 +148,10 @@ async def generate_retrospective_pdf(
     Generate a retrospective loss audit and return it as a downloadable PDF.
     """
     service = RetrospectiveAuditService(session, str(current_user.id))
-    audit = await service.generate_audit(request)
+    audit = await service.generate_audit(payload)
 
-    pdf_bytes = generate_audit_pdf(audit)
+    # CPU-bound: on a worker thread, not on the event loop
+    pdf_bytes = await run_in_threadpool(generate_audit_pdf, audit)
 
     filename = f"pricing-audit-{audit.summary.lookback_days}d-{audit.created_at.strftime('%Y%m%d')}.pdf"
 

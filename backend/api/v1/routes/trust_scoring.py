@@ -8,6 +8,9 @@ Provides endpoints for:
 - Content spam/quality analysis
 - Campaign detection
 - Weighted sentiment calculation
+
+FIX (2026-12-11, auth-rv-2): a failure answered 500 with the exception's text, which the
+frontend shows. It is logged with its traceback, and the answer is a fixed text.
 """
 
 from datetime import UTC, datetime
@@ -123,7 +126,8 @@ async def score_author(
             calculated_at=score.calculated_at,
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error scoring author: {e!s}")
+        logger.exception("Author scoring failed")
+        raise HTTPException(status_code=500, detail="Failed to score the author.") from e
 
 
 @router.post(
@@ -231,7 +235,8 @@ async def analyze_content(
             is_spam=spam_score >= 0.5,
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error analyzing content: {e!s}")
+        logger.exception("Content analysis failed")
+        raise HTTPException(status_code=500, detail="Failed to analyze the content.") from e
 
 
 @router.post(
@@ -358,7 +363,8 @@ async def detect_campaign(
             analyzed_at=result.analyzed_at,
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error detecting campaign: {e!s}")
+        logger.exception("Campaign detection failed")
+        raise HTTPException(status_code=500, detail="Failed to check for a coordinated campaign.") from e
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -433,7 +439,8 @@ async def calculate_weighted_sentiment(
             campaign_detected=result.filtered_count > result.raw_mention_count * 0.3,
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Error calculating sentiment: {e!s}")
+        logger.exception("Weighted sentiment calculation failed")
+        raise HTTPException(status_code=500, detail="Failed to calculate the weighted sentiment.") from e
 
 
 # ─────────────────────────────────────────────────────────────────────────────

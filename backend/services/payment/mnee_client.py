@@ -144,10 +144,10 @@ class MneeClient:
 
         except httpx.TimeoutException as e:
             logger.error(f"MNEE request timeout: {endpoint}")
-            raise MneeNetworkError("Request to MNEE timed out", original_error=e)
+            raise MneeNetworkError("Request to MNEE timed out", original_error=e) from e
         except httpx.RequestError as e:
             logger.error(f"MNEE network error: {e}")
-            raise MneeNetworkError(f"Network error: {e}", original_error=e)
+            raise MneeNetworkError(f"Network error: {e}", original_error=e) from e
 
     def _parse_error(self, response: httpx.Response) -> dict[str, Any]:
         """Parse error response from MNEE."""

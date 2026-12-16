@@ -11,6 +11,10 @@ Best Practices Applied:
 - Batch Processing: Commits in batches for performance
 - Error Isolation: Individual row errors don't fail entire import
 - Validation: Input validation before database operations
+
+FIX (2026-12-11, BUG-327): with update_existing, a changed price is committed with its
+PriceHistory row (reason IMPORT), and a row whose SKU is that of a product an earlier row
+of the same import added is counted as skipped, not as updated.
 """
 
 import logging
@@ -55,8 +59,8 @@ class ImportProductRow(BaseModel):
             try:
                 cleaned = v.replace(",", "").replace("$", "").replace("€", "").replace("£", "").strip()
                 return Decimal(cleaned)
-            except InvalidOperation:
-                raise ValueError("Invalid price format")
+            except InvalidOperation as exc:
+                raise ValueError("Invalid price format") from exc
         return v
 
 
@@ -129,6 +133,7 @@ class ProductImportService:
                 existing_products_by_sku = await self._get_existing_products_by_sku(user_id)
 
         products_to_add = []
+        has_updates = False
 
         for idx, row in enumerate(products):
             try:
@@ -136,9 +141,14 @@ class ProductImportService:
                 if row.sku and row.sku.strip() in existing_skus:
                     if update_existing:
                         existing = existing_products_by_sku.get(row.sku.strip())
-                        if existing:
-                            self._update_product_from_row(existing, row)
-                            self.session.add(existing)
+                        if existing is None:
+                            # The SKU of a product an earlier row of this import added: a
+                            # duplicate row, skipped (BUG-327: it was counted as updated).
+                            result.skipped += 1
+                            continue
+                        self._update_product_from_row(existing, row)
+                        self.session.add(existing)
+                        has_updates = True
                         result.updated += 1
                         continue
                     elif skip_duplicates:
@@ -158,8 +168,10 @@ class ProductImportService:
                 if len(result.errors) < self.MAX_ERRORS:
                     result.errors.append(f"Row {idx + 1} ({row.name}): {e!s}")
 
-        # Batch insert all valid products
-        if products_to_add:
+        # Batch insert all valid products and persist updates to existing ones.
+        # An update-only import has nothing to add but still needs the commit,
+        # otherwise the changes are dropped when the request session closes.
+        if products_to_add or has_updates:
             try:
                 for product in products_to_add:
                     self.session.add(product)
@@ -169,7 +181,7 @@ class ProductImportService:
 
                 logger.info(
                     f"Imported {result.created} products for user {user_id} "
-                    f"(skipped: {result.skipped}, failed: {result.failed})"
+                    f"(updated: {result.updated}, skipped: {result.skipped}, failed: {result.failed})"
                 )
 
             except Exception as e:
@@ -202,10 +214,26 @@ class ProductImportService:
         return {p.sku.strip(): p for p in result.scalars().all() if p.sku}
 
     def _update_product_from_row(self, product: Product, row: ImportProductRow) -> None:
-        """Update an existing product's fields from an import row."""
+        """
+        Update an existing product's fields from an import row. A changed current_price adds
+        its PriceHistory row (reason IMPORT, BUG-327), which the import's commit writes with it.
+        """
+        # Deferred imports: importing this module stays free of services.pricing.
+        from models.price_history import ChangeReason
+        from services.pricing.price_audit import record_price_change
+
+        old_price = product.current_price
         product.name = row.name.strip()
         product.base_price = row.base_price
         product.current_price = row.base_price
+        record_price_change(
+            self.session,
+            product_id=product.id,
+            user_id=product.user_id,
+            old_price=old_price,
+            new_price=product.current_price,
+            reason=ChangeReason.IMPORT,
+        )
         if row.description is not None:
             product.description = row.description.strip()
         if row.category is not None:

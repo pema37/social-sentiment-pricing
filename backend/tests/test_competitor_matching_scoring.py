@@ -86,7 +86,7 @@ class TestScoringWeights:
         assert 0.99 <= total <= 1.01
 
     def test_invalid_weights_raises(self):
-        with pytest.raises(ValueError, match="Weights must sum to 1.0"):
+        with pytest.raises(ValueError, match=r"Weights must sum to 1\.0"):
             ScoringWeights(
                 title_similarity=0.5,
                 keyword_match=0.5,

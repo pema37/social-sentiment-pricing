@@ -6,13 +6,14 @@ Covers:
 - create: builds Product, commits, refreshes, returns
 - get_by_id: found, not found, ownership check
 - list: pagination, filters (is_active, category), total count
-- update: partial update, not found, sets updated_at
+- update: partial update, not found, sets updated_at; a changed price sends price_update after the commit
 - delete: cascade delete, rollback on error, not found
 - _fetch_competitor_prices: joins, skips invalid/high prices, maps to CompetitorPriceData
 - get_price_suggestion: sentiment aggregation, competitor fetch, pricing engine call,
   data_source flags (both, competitor_only, sentiment_only, none)
 """
 
+import importlib
 import os
 import sys
 from datetime import UTC, datetime
@@ -481,6 +482,60 @@ class TestUpdate:
         data = _FakeProductUpdate(name="X")
         result = await svc.update(prod.id, uuid4(), data)
         assert result is None
+
+
+class TestUpdatePriceEvent:
+    """A changed current_price sends one price_update once committed (2026-12-10)."""
+
+    async def _update(self, data, current_price=Decimal("19.99"), found=True):
+        """update() with core.websocket's price helper replaced; -> (log of commits and events, owner, product)."""
+        log = []
+        session = _make_session()
+        session.commit = AsyncMock(side_effect=lambda: log.append("commit"))
+        # The product has no store link (audit-v-1: update() looks one up before a price change).
+        session.execute = AsyncMock(return_value=MagicMock(first=MagicMock(return_value=None)))
+        uid = uuid4()
+        prod = _make_product(user_id=uid, current_price=current_price)
+        session.get = AsyncMock(return_value=prod if found else None)
+
+        async def broadcast_price_update(product_id, payload, user_id):
+            log.append((product_id, payload, user_id))
+
+        websocket = importlib.import_module("core.websocket")
+        with patch.object(websocket, "broadcast_price_update", broadcast_price_update):
+            await ProductService(session).update(prod.id, uid, data)
+        return log, uid, prod
+
+    @pytest.mark.asyncio
+    async def test_a_new_price_sends_one_price_update_after_the_commit(self):
+        log, uid, prod = await self._update(_FakeProductUpdate(current_price=Decimal("17.99")))
+
+        assert log == [
+            "commit",
+            (
+                str(prod.id),
+                {"current_price": 17.99, "previous_price": 19.99, "change_percent": -10.01, "recommendation_id": None},
+                str(uid),
+            ),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_the_same_price_sends_nothing(self):
+        log, _uid, _prod = await self._update(_FakeProductUpdate(current_price=Decimal("19.990")))
+
+        assert log == ["commit"]
+
+    @pytest.mark.asyncio
+    async def test_an_update_without_a_price_sends_nothing(self):
+        log, _uid, _prod = await self._update(_FakeProductUpdate(name="New Name"))
+
+        assert log == ["commit"]
+
+    @pytest.mark.asyncio
+    async def test_a_product_not_found_sends_nothing(self):
+        log, _uid, _prod = await self._update(_FakeProductUpdate(current_price=Decimal("17.99")), found=False)
+
+        assert log == []
 
 
 class TestDelete:

@@ -3,18 +3,35 @@ from datetime import datetime
 from decimal import Decimal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # ============== Request Schemas ==============
+
+# The analyzer names the analyze routes store as a row's source themselves. Reads report a
+# row whose source is "gemini" or "openai" as AI-powered (api/v1/routes/sentiment/retrieval.py).
+_ANALYZER_SOURCES = frozenset({"gemini", "openai", "vader"})
 
 
 class SentimentAnalyzeRequest(BaseModel):
     """Analyze a single piece of text"""
 
     text: str = Field(..., min_length=1)
+    # Where the text came from: "manual", "reddit", "twitter", ... (the frontend's SentimentSource).
     source: str = Field(default="manual", max_length=50)
     author: str | None = None
     url: str | None = None
+
+    @field_validator("source")
+    @classmethod
+    def source_is_not_an_analyzer(cls, value: str) -> str:
+        """
+        FIX (2026-12-10): POST /sentiment/analyze/{product_id} stores this source when no AI
+        model analyzed the text, so {"source": "gemini"} made a VADER analysis read back as
+        ai_powered=true. Only the server names the analyzer.
+        """
+        if value.strip().lower() in _ANALYZER_SOURCES:
+            raise ValueError("source names where the text came from, not an analyzer ('gemini', 'openai', 'vader')")
+        return value
 
 
 class SentimentBulkItem(BaseModel):

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from core.logging import get_logger
+from services.ai_generator import GEMINI_MODEL  # the app's one Gemini model name
 from services.ai_trend_analysis.ai_clients import ThoughtType, ai_clients
 
 logger = get_logger(__name__)
@@ -103,7 +104,7 @@ class MarketTrendsAnalyzer:
     """
 
     def __init__(self):
-        self.model = "gemini-2.0-flash"
+        self.model = GEMINI_MODEL
 
         # Analysis thresholds
         self.significant_sentiment_change = 0.2  # 20% change is significant

@@ -7,9 +7,23 @@ Handles incoming webhooks from Shopify and WooCommerce
 for real-time product updates.
 
 Updated to use modular integration services with circuit breaker support.
+
+FIXED (2026-12-01): POST /webhooks/shopify/{integration_id} handles product topics only.
+Registration used to send every topic here, app/uninstalled and app_subscriptions/update
+included, and this route decided by "create"/"delete" in the topic name: app/uninstalled
+became a product "update" for the shop's id, and the billing handlers never ran. Those topics
+are now registered at the billing routes (services/integration/shopify_webhooks.py); a
+delivery of any topic other than products/create, products/update or products/delete that
+still arrives here (a subscription registered before the change) is verified, answered 200
+and logged, and changes nothing.
+
+FIXED (2026-12-11, auth-rv-2): a webhook that failed to process answered 500 with the
+exception's text (SQL from the database, the store API's message). It is logged with its
+traceback, and the answer is a fixed text.
 """
 
 import logging
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,6 +43,7 @@ from services.integration import (
     SyncTemporarilyUnavailable,
     WooCommerceService,
 )
+from services.integration.token_manager import get_access_token
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +51,13 @@ router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
 
 
 # ==================== Shopify Webhooks ====================
+
+# The topics this route handles, and what each one does to the product.
+_SHOPIFY_PRODUCT_TOPICS = {
+    "products/create": "create",
+    "products/update": "update",
+    "products/delete": "delete",
+}
 
 
 @router.post("/shopify/{integration_id}")
@@ -49,29 +71,32 @@ async def shopify_webhook(
     x_shopify_shop_domain: str | None = Header(None),
 ):
     """
-    Handle incoming Shopify webhooks.
+    Handle incoming Shopify product webhooks.
 
     Headers:
-    - X-Shopify-Topic: e.g., "products/create", "products/update"
+    - X-Shopify-Topic: "products/create", "products/update" or "products/delete"; any other
+      topic is answered 200 and changes nothing (after the signature is checked)
     - X-Shopify-Hmac-Sha256: HMAC signature for verification
     - X-Shopify-Shop-Domain: The shop domain
     """
     body = await request.body()
 
-    stmt = select(Integration).where(
-        Integration.id == integration_id,
-        Integration.platform == EcommercePlatform.SHOPIFY,
-    )
-    result = await db.execute(stmt)
-    integration = result.scalars().first()
+    try:
+        integration_uuid = UUID(integration_id)
+    except ValueError:
+        integration_uuid = None
+    integration = None
+    if integration_uuid is not None:
+        stmt = select(Integration).where(
+            Integration.id == integration_uuid,
+            Integration.platform == EcommercePlatform.SHOPIFY,
+        )
+        result = await db.execute(stmt)
+        integration = result.scalars().first()
 
     if not integration:
         logger.warning(f"Shopify webhook for unknown integration: {integration_id}")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Integration not found")
-
-    if integration.status != IntegrationStatus.ACTIVE:
-        logger.warning(f"Shopify webhook for inactive integration: {integration_id}")
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Integration is not active")
 
     if not x_shopify_hmac_sha256:
         logger.warning(f"Missing HMAC header on Shopify webhook for integration: {integration_id}")
@@ -87,22 +112,31 @@ async def shopify_webhook(
         logger.warning(f"Invalid Shopify webhook signature for integration: {integration_id}")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature")
 
+    # Verified; now the topic, before the integration's status: a topic that is not about a
+    # product (app/uninstalled, app_subscriptions/update from a registration made before
+    # these topics went to the billing routes) is acknowledged, or Shopify sends it again.
+    action = _SHOPIFY_PRODUCT_TOPICS.get(x_shopify_topic or "")
+    if action is None:
+        logger.info(
+            "Shopify webhook for integration %s: topic %r is not a product topic; acknowledged, nothing done",
+            integration_id,
+            (x_shopify_topic or "")[:64],
+        )
+        return {"status": "ignored", "reason": "Not a product topic"}
+
+    if integration.status != IntegrationStatus.ACTIVE:
+        logger.warning(f"Shopify webhook for inactive integration: {integration_id}")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Integration is not active")
+
     try:
         payload = await request.json()
     except Exception as e:
         logger.error(f"Failed to parse Shopify webhook payload: {e}")
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload") from e
 
     product_id = str(payload.get("id", ""))
     if not product_id:
         return {"status": "ignored", "reason": "No product ID"}
-
-    action = "update"
-    if x_shopify_topic:
-        if "create" in x_shopify_topic:
-            action = "create"
-        elif "delete" in x_shopify_topic:
-            action = "delete"
 
     try:
         sync_service = SyncService(db)
@@ -121,16 +155,16 @@ async def shopify_webhook(
             "link_id": str(link.id) if link else None,
         }
 
-    except (CircuitOpenError, SyncTemporarilyUnavailable):
+    except (CircuitOpenError, SyncTemporarilyUnavailable) as exc:
         logger.warning(f"Shopify webhook deferred (circuit open): {product_id}")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service temporarily unavailable, please retry"
-        )
+        ) from exc
     except Exception as e:
-        logger.exception(f"Failed to process Shopify webhook: {e}")
+        logger.exception("Failed to process Shopify webhook %s for product %s", x_shopify_topic, product_id)
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to process webhook: {e!s}"
-        )
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to process the webhook."
+        ) from e
 
 
 def _get_shopify_webhook_secret(integration: Integration) -> str | None:
@@ -196,7 +230,7 @@ async def woocommerce_webhook(
         payload = await request.json()
     except Exception as e:
         logger.error(f"Failed to parse WooCommerce webhook payload: {e}")
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload") from e
 
     product_id = str(payload.get("id", ""))
     if not product_id:
@@ -226,16 +260,16 @@ async def woocommerce_webhook(
             "link_id": str(link.id) if link else None,
         }
 
-    except (CircuitOpenError, SyncTemporarilyUnavailable):
+    except (CircuitOpenError, SyncTemporarilyUnavailable) as exc:
         logger.warning(f"WooCommerce webhook deferred (circuit open): {product_id}")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service temporarily unavailable, please retry"
-        )
+        ) from exc
     except Exception as e:
-        logger.exception(f"Failed to process WooCommerce webhook: {e}")
+        logger.exception("Failed to process WooCommerce webhook %s for product %s", x_wc_webhook_topic, product_id)
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"Failed to process webhook: {e!s}"
-        )
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to process the webhook."
+        ) from e
 
 
 def _get_woocommerce_webhook_secret(integration: Integration) -> str | None:
@@ -288,7 +322,7 @@ async def register_webhooks(
     else:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported platform")
 
-    access_token = decrypt_token(integration.access_token_encrypted)
+    access_token = await get_access_token(db, integration, decrypt=decrypt_token)
 
     try:
         results = await service.register_webhooks(
@@ -296,8 +330,10 @@ async def register_webhooks(
             access_token=access_token,
             callback_url=callback_url,
         )
-    except CircuitOpenError:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Platform temporarily unavailable")
+    except CircuitOpenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Platform temporarily unavailable"
+        ) from exc
 
     webhook_ids = [r.webhook_id for r in results if r.success and r.webhook_id]
     if webhook_ids and hasattr(integration, "webhook_ids"):
@@ -355,7 +391,7 @@ async def unregister_webhooks(
         return {"status": "error", "message": "Unsupported platform"}
 
     try:
-        access_token = decrypt_token(integration.access_token_encrypted)
+        access_token = await get_access_token(db, integration, decrypt=decrypt_token)
         success = await service.unregister_webhooks(
             store_url=integration.store_url,
             access_token=access_token,

@@ -2,21 +2,23 @@
 Tests for services/ai_trend_analysis/ai_clients.py
 
 Covers:
-- Constants: GEMINI3_FLASH, GEMINI3_PRO, DEFAULT_MODEL
+- Constants: GEMINI3_FLASH, GEMINI3_PRO, DEFAULT_MODEL (all services.ai_generator.GEMINI_MODEL, BUG-465)
 - Enums: ThoughtType
 - Dataclasses: StreamChunk, ImageAnalysisResult
 - AIClients:
-  - __init__, lazy client properties
-  - _build_thinking_config
+  - no client of its own (BUG-358), and none handed out: gemini3_client, which returned
+    services.ai_generator's google-genai client, was removed on 2026-12-14; the Gemini 3 calls
+    ask ai_generator.supports_gemini_config() whether they can run
+  - _build_thinking_config (default level "low", no thinking_budget)
   - _extract_thought_from_chunk
   - _detect_thought_type
   - _get_fallback_response
-  - call_openai (success + failure)
-  - call_gemini (success + JSON extraction + failure)
-  - call (routing)
-  - stream_gemini3 (success, no client, error)
-  - analyze_image_stream (success, no client, error)
-  - analyze_image (success, JSON parse error, no client, error)
+  - call (routing through services.ai_generator.generate_text, JSON extraction, fallback)
+  - stream_gemini3 (success, no client, error) through ai_generator.stream_content_with_config
+  - analyze_image_stream (success, no client, error) through ai_generator.stream_content_with_config
+  - analyze_image (success, JSON parse error, no client, error) through ai_generator.generate_content_with_config
+  - default model of the Gemini 3 calls: GEMINI_MODEL
+  - BUG-475 follow-up (2026-12-14): a failed Gemini request is logged by type and short status only
 """
 
 """
@@ -24,9 +26,11 @@ Tests for services/ai_trend_analysis/ai_clients.py
 ...
 """
 
+import base64
+import importlib
 import json
 import sys
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 
@@ -39,6 +43,7 @@ for mod in _MOCKED_MODULES:
     if _originals[mod] is None:
         sys.modules[mod] = MagicMock()
 
+from services.ai_generator import GEMINI_MODEL
 from services.ai_trend_analysis.ai_clients import (
     DEFAULT_MODEL,
     GEMINI3_FLASH,
@@ -64,11 +69,13 @@ del _mod  # clean up loop variable
 
 
 class TestConstants:
+    # BUG-063, BUG-465: every constant is the app's one Gemini model, services.ai_generator.GEMINI_MODEL
+    # (gemini-2.0-flash was shut down on 2026-06-01).
     def test_gemini3_flash(self):
-        assert GEMINI3_FLASH == "gemini-3-flash-preview"
+        assert GEMINI3_FLASH == GEMINI_MODEL
 
     def test_gemini3_pro(self):
-        assert GEMINI3_PRO == "gemini-3-pro-preview"
+        assert GEMINI3_PRO == GEMINI_MODEL
 
     def test_default_model_is_flash(self):
         assert DEFAULT_MODEL == GEMINI3_FLASH
@@ -179,16 +186,222 @@ class TestImageAnalysisResult:
 
 
 # ==================================================================
-# AIClients.__init__
+# Stand-in SDK clients behind the real AIGeneratorService
 # ==================================================================
 
 
-class TestAIClientsInit:
-    def test_initial_state(self):
+async def _chunks(*items, error=None):
+    for item in items:
+        yield item
+    if error is not None:
+        raise error
+
+
+def _chunk(text):
+    chunk = MagicMock()
+    chunk.text = text
+    chunk.candidates = []
+    return chunk
+
+
+@pytest.fixture
+def real_ai(monkeypatch, mock_core_config):
+    """Installs the real AIGeneratorService as services.ai_generator.ai_generator, with the given stand-in
+    google-genai client (or none). AIClients looks the singleton up on each use."""
+    mock_core_config.settings.GEMINI_API_KEY = None
+    mock_core_config.settings.OPENAI_API_KEY = None
+    module = importlib.import_module("services.ai_generator")
+
+    def build(gemini=None, new_api=True):
+        svc = module.AIGeneratorService.__new__(module.AIGeneratorService)
+        svc.gemini_client = gemini
+        svc._using_new_api = new_api and gemini is not None
+        svc.gemini_model_name = GEMINI_MODEL
+        svc.openai_client = None
+        svc.openai_model = "gpt-4o-mini"
+        monkeypatch.setattr(module, "ai_generator", svc)
+        return svc
+
+    build()  # no Gemini unless a test hands one in
+    return build
+
+
+def _streaming(*items, error=None):
+    """A google-genai client whose aio.models.generate_content_stream yields `items`, then raises `error`."""
+    client = MagicMock(name="genai.Client")
+    client.aio.models.generate_content_stream = AsyncMock(side_effect=lambda **kwargs: _chunks(*items, error=error))
+    return client
+
+
+def _answering(text=None, error=None):
+    client = MagicMock(name="genai.Client")
+    response = MagicMock()
+    response.text = text
+    client.aio.models.generate_content = AsyncMock(return_value=response, side_effect=error)
+    return client
+
+
+# ==================================================================
+# BUG-358: no client of its own
+# ==================================================================
+
+
+class TestNoClientOfItsOwn:
+    def test_builds_no_client(self, monkeypatch):
+        genai = MagicMock(name="google.genai")
+        legacy = MagicMock(name="google.generativeai")
+        openai = MagicMock(name="openai")
+        monkeypatch.setitem(sys.modules, "google", MagicMock(genai=genai, generativeai=legacy))
+        monkeypatch.setitem(sys.modules, "google.genai", genai)
+        monkeypatch.setitem(sys.modules, "google.generativeai", legacy)
+        monkeypatch.setitem(sys.modules, "openai", openai)
+
         client = AIClients()
-        assert client._openai_client is None
-        assert client._gemini_client is None
-        assert client._gemini3_client is None
+
+        assert vars(client) == {}
+        genai.Client.assert_not_called()
+        legacy.GenerativeModel.assert_not_called()
+        openai.OpenAI.assert_not_called()
+
+    def test_the_direct_provider_methods_are_gone(self):
+        """call_openai / call_gemini had no caller left (call() goes through ai_generator since BUG-220)."""
+        assert not hasattr(AIClients, "call_openai")
+        assert not hasattr(AIClients, "call_gemini")
+        assert not hasattr(AIClients, "openai_client")
+        assert not hasattr(AIClients, "gemini_client")
+
+    def test_hands_out_no_sdk_client(self):
+        """gemini3_client returned ai_generator's google-genai client, an open door past its methods.
+        Its readers asked only whether Gemini is there: they ask ai_generator.supports_gemini_config()."""
+        assert not hasattr(AIClients, "gemini3_client")
+
+
+# The three Gemini 3 calls, each run to the end: (method name, arguments).
+GEMINI3_CALLS = [
+    pytest.param("stream_gemini3", ("prompt",), id="stream_gemini3"),
+    pytest.param("analyze_image_stream", (b"fake_image",), id="analyze_image_stream"),
+    pytest.param("analyze_image", (b"fake_image",), id="analyze_image"),
+]
+
+
+async def _run(method: str, args: tuple):
+    """The Gemini 3 call's output: the chunks of a stream, or the analyze_image result."""
+    call = getattr(AIClients(), method)(*args)
+    if method == "analyze_image":
+        return await call
+    return [chunk async for chunk in call]
+
+
+def _unavailable(output) -> bool:
+    if isinstance(output, ImageAnalysisResult):
+        return output.raw_text == "Gemini 3 client not available"
+    return [(c.text, c.is_final) for c in output] == [("Gemini 3 client not available", True)]
+
+
+class TestGeminiAvailability:
+    """Each Gemini 3 call asks ai_generator.supports_gemini_config(): Gemini on the google-genai SDK
+    (the thinking-level config these calls send needs it). Without it, no request goes out."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,args", GEMINI3_CALLS)
+    @pytest.mark.parametrize("has_client,new_api", [(False, True), (True, False)], ids=["no-gemini", "legacy-sdk"])
+    async def test_without_gemini_on_google_genai_no_request_goes_out(self, real_ai, method, args, has_client, new_api):
+        gemini = MagicMock(name="google.generativeai model") if has_client else None
+        real_ai(gemini, new_api=new_api)
+
+        output = await _run(method, args)
+
+        assert _unavailable(output)
+        if gemini is not None:
+            assert gemini.mock_calls == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,args", GEMINI3_CALLS)
+    async def test_the_answer_is_ai_generators(self, real_ai, method, args):
+        svc = real_ai(_streaming(_chunk("ok")))
+        svc.supports_gemini_config = MagicMock(return_value=False)
+
+        output = await _run(method, args)
+
+        assert _unavailable(output)
+        svc.supports_gemini_config.assert_called()
+        svc.gemini_client.aio.models.generate_content_stream.assert_not_awaited()
+        svc.gemini_client.aio.models.generate_content.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,args", GEMINI3_CALLS)
+    async def test_with_gemini_on_google_genai_the_request_goes_out(self, real_ai, method, args):
+        gemini = _streaming(_chunk("ok"))
+        gemini.aio.models.generate_content = AsyncMock(return_value=MagicMock(text='{"product_name": "Widget"}'))
+        real_ai(gemini)
+
+        output = await _run(method, args)
+
+        assert not _unavailable(output)
+        requests = (
+            gemini.aio.models.generate_content.await_count + gemini.aio.models.generate_content_stream.await_count
+        )
+        assert requests == 1
+
+
+# ==================================================================
+# BUG-475 follow-up: a failed Gemini request is logged by type and status only
+# ==================================================================
+
+SECRET = "SECRET-PROMPT-TEXT"
+
+# What each Gemini 3 call logs before its error chunk or result.
+LOGGED_AS = {
+    "stream_gemini3": "Gemini 3 streaming failed: ",
+    "analyze_image_stream": "Image analysis failed: ",
+    "analyze_image": "Image analysis failed: ",
+}
+
+
+@pytest.fixture
+def log(monkeypatch):
+    """ai_clients' logger, replaced by a recorder (structlog's or a stand-in, depending on test order).
+    Patched where the methods look it up: the globals of the module that defined AIClients."""
+    recorder = MagicMock(name="ai_clients.logger")
+    monkeypatch.setitem(AIClients.call.__globals__, "logger", recorder)
+    return recorder
+
+
+def _failing(error):
+    """A google-genai client whose requests, streamed or not, raise `error`."""
+    client = MagicMock(name="genai.Client")
+    client.aio.models.generate_content_stream = AsyncMock(side_effect=error)
+    client.aio.models.generate_content = AsyncMock(side_effect=error)
+    return client
+
+
+class TestProviderErrorsAreLoggedWithoutTheirText:
+    """The Gemini 3 calls log a failed request with services.ai_generator.error_summary: the error's type
+    and short status. google-genai's str() is the answer's whole JSON body, which can quote the prompt.
+    (The error chunk and ImageAnalysisResult.raw_text keep their text: every caller drops final chunks,
+    and nothing reads raw_text.)"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,args", GEMINI3_CALLS)
+    async def test_sdk_error_is_logged_by_type_and_status(self, real_ai, log, method, args):
+        errors = pytest.importorskip("google.genai.errors")
+        body = {"error": {"code": 400, "message": f"Invalid input: {SECRET}", "status": "INVALID_ARGUMENT"}}
+        real_ai(_failing(errors.ClientError(400, body)))
+
+        await _run(method, args)
+
+        log.error.assert_called_once_with(LOGGED_AS[method] + "ClientError(code=400, status=INVALID_ARGUMENT)")
+        assert SECRET not in str(log.mock_calls)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,args", GEMINI3_CALLS)
+    async def test_other_errors_are_logged_by_type(self, real_ai, log, method, args):
+        real_ai(_failing(ConnectionError(f"connection reset while sending {SECRET}")))
+
+        await _run(method, args)
+
+        log.error.assert_called_once_with(LOGGED_AS[method] + "ConnectionError")
+        assert SECRET not in str(log.mock_calls)
 
 
 # ==================================================================
@@ -208,6 +421,20 @@ class TestBuildThinkingConfig:
     def test_accepts_high(self):
         result = AIClients._build_thinking_config("high")
         assert result is not None
+
+    def test_default_level_is_low_and_no_budget_is_sent(self, monkeypatch):
+        """Google's thinking docs list minimal, low, medium and high for gemini-3.6-flash."""
+        sdk_types = MagicMock(name="google.genai.types")
+        genai = MagicMock(name="google.genai")
+        genai.types = sdk_types
+        monkeypatch.setitem(sys.modules, "google.genai", genai)
+        monkeypatch.setitem(sys.modules, "google.genai.types", sdk_types)
+
+        config = AIClients._build_thinking_config()
+
+        sdk_types.ThinkingConfig.assert_called_once_with(thinking_level="low")
+        sdk_types.GenerateContentConfig.assert_called_once_with(thinking_config=sdk_types.ThinkingConfig.return_value)
+        assert config is sdk_types.GenerateContentConfig.return_value
 
     def test_import_error_returns_empty_dict(self):
         """When google.genai.types not importable, returns {}."""
@@ -346,135 +573,100 @@ class TestGetFallbackResponse:
 
 
 # ==================================================================
-# call_openai
-# ==================================================================
-
-
-class TestCallOpenAI:
-    @pytest.mark.asyncio
-    async def test_success(self):
-        client = AIClients()
-        mock_openai = MagicMock()
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = '{"market_sentiment": "bullish"}'
-        mock_openai.chat.completions.create.return_value = mock_response
-        client._openai_client = mock_openai
-
-        result = await client.call_openai("system", "user")
-        assert result["market_sentiment"] == "bullish"
-
-    @pytest.mark.asyncio
-    async def test_failure_returns_fallback(self):
-        client = AIClients()
-        mock_openai = MagicMock()
-        mock_openai.chat.completions.create.side_effect = Exception("API error")
-        client._openai_client = mock_openai
-
-        result = await client.call_openai("system", "user")
-        assert result["market_sentiment"] == "stable"
-
-    @pytest.mark.asyncio
-    async def test_json_parse_error_returns_fallback(self):
-        client = AIClients()
-        mock_openai = MagicMock()
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "not json"
-        mock_openai.chat.completions.create.return_value = mock_response
-        client._openai_client = mock_openai
-
-        result = await client.call_openai("system", "user")
-        assert result["market_sentiment"] == "stable"
-
-
-# ==================================================================
-# call_gemini
-# ==================================================================
-
-
-class TestCallGemini:
-    @pytest.mark.asyncio
-    async def test_success_plain_json(self):
-        client = AIClients()
-        mock_gemini = MagicMock()
-        mock_response = MagicMock()
-        mock_response.text = '{"market_sentiment": "bearish"}'
-        mock_gemini.generate_content.return_value = mock_response
-        client._gemini_client = mock_gemini
-
-        result = await client.call_gemini("system", "user")
-        assert result["market_sentiment"] == "bearish"
-
-    @pytest.mark.asyncio
-    async def test_success_json_code_block(self):
-        client = AIClients()
-        mock_gemini = MagicMock()
-        mock_response = MagicMock()
-        mock_response.text = 'Here is the analysis:\n```json\n{"market_sentiment": "bullish"}\n```'
-        mock_gemini.generate_content.return_value = mock_response
-        client._gemini_client = mock_gemini
-
-        result = await client.call_gemini("system", "user")
-        assert result["market_sentiment"] == "bullish"
-
-    @pytest.mark.asyncio
-    async def test_success_generic_code_block(self):
-        client = AIClients()
-        mock_gemini = MagicMock()
-        mock_response = MagicMock()
-        mock_response.text = 'Result:\n```\n{"market_sentiment": "stable"}\n```'
-        mock_gemini.generate_content.return_value = mock_response
-        client._gemini_client = mock_gemini
-
-        result = await client.call_gemini("system", "user")
-        assert result["market_sentiment"] == "stable"
-
-    @pytest.mark.asyncio
-    async def test_failure_returns_fallback(self):
-        client = AIClients()
-        mock_gemini = MagicMock()
-        mock_gemini.generate_content.side_effect = Exception("Gemini error")
-        client._gemini_client = mock_gemini
-
-        result = await client.call_gemini("system", "user")
-        assert result["market_sentiment"] == "stable"
-
-
-# ==================================================================
 # call (router)
 # ==================================================================
 
 
+@pytest.fixture
+def ai_generator(monkeypatch, mock_core_config):
+    """Stand-in for the central ``services.ai_generator.ai_generator`` singleton.
+
+    ``AIClients`` looks the singleton up on every use, so swapping the module attribute
+    is enough. The stand-in is autospecced from the real service class: a call that does
+    not fit ``AIGeneratorService.generate_text`` fails instead of passing silently.
+    """
+    # Only matters when this is the first import of the module in the test process:
+    # without keys its own singleton builds no SDK client.
+    mock_core_config.settings.GEMINI_API_KEY = None
+    mock_core_config.settings.OPENAI_API_KEY = None
+    module = importlib.import_module("services.ai_generator")
+
+    generator = create_autospec(module.AIGeneratorService, instance=True)
+    monkeypatch.setattr(module, "ai_generator", generator)
+    return generator
+
+
 class TestCall:
-    @pytest.mark.asyncio
-    async def test_routes_to_openai_by_default(self):
-        client = AIClients()
-        client.call_openai = AsyncMock(return_value={"result": "openai"})
-        client._gemini_client = None
-
-        _result, model = await client.call("system", "user")
-        assert model == "openai"
-        client.call_openai.assert_awaited_once()
+    """BUG-220: call() goes through services/ai_generator.py, not straight to a provider;
+    BUG-076/BUG-358: through its public generate_text, with _generate's former defaults."""
 
     @pytest.mark.asyncio
-    async def test_routes_to_gemini(self):
-        client = AIClients()
-        client.call_gemini = AsyncMock(return_value={"result": "gemini"})
-        client._gemini_client = MagicMock()
+    async def test_routes_through_ai_generator_by_default(self, ai_generator):
+        ai_generator.generate_text.return_value = ('{"result": "ok"}', "gemini")
 
-        _result, model = await client.call("system", "user", use_model="gemini")
+        result, model = await AIClients().call("system", "user")
+
+        assert result == {"result": "ok"}
         assert model == "gemini"
-        client.call_gemini.assert_awaited_once()
+        ai_generator.generate_text.assert_awaited_once_with("system", "user", temperature=0.7, max_tokens=800)
+        ai_generator._generate.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_falls_back_to_openai_when_gemini_unavailable(self):
-        client = AIClients()
-        client.call_openai = AsyncMock(return_value={"result": "openai"})
+    @pytest.mark.parametrize("use_model", ["gemini", "openai"])
+    async def test_requested_model_still_goes_through_ai_generator(self, ai_generator, use_model):
+        ai_generator.generate_text.return_value = ('{"result": "ok"}', "gemini")
 
-        with patch.object(type(client), "gemini_client", new_callable=PropertyMock, return_value=None):
-            _result, model = await client.call("system", "user", use_model="gemini")
-            assert model == "openai"
+        _result, model = await AIClients().call("system", "user", use_model=use_model)
+
+        # The provider is ai_generator's choice (Gemini first), whatever the caller asked for.
+        assert model == "gemini"
+        ai_generator.generate_text.assert_awaited_once_with("system", "user", temperature=0.7, max_tokens=800)
+
+    @pytest.mark.asyncio
+    async def test_reports_openai_when_ai_generator_falls_back(self, ai_generator):
+        # ai_generator answers through its OpenAI fallback when Gemini is unavailable.
+        ai_generator.generate_text.return_value = ('{"result": "ok"}', "openai")
+
+        result, model = await AIClients().call("system", "user", use_model="gemini")
+
+        assert result == {"result": "ok"}
+        assert model == "openai"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "response_text",
+        [
+            pytest.param('Here is the analysis:\n```json\n{"market_sentiment": "bullish"}\n```', id="json-fence"),
+            pytest.param('Result:\n```\n{"market_sentiment": "bullish"}\n```', id="plain-fence"),
+        ],
+    )
+    async def test_extracts_json_from_code_block(self, ai_generator, response_text):
+        ai_generator.generate_text.return_value = (response_text, "gemini")
+
+        result, model = await AIClients().call("system", "user")
+
+        assert result == {"market_sentiment": "bullish"}
+        assert model == "gemini"
+
+    @pytest.mark.asyncio
+    async def test_ai_generator_failure_returns_fallback(self, ai_generator):
+        ai_generator.generate_text.side_effect = ValueError("All AI services failed: quota exceeded")
+        client = AIClients()
+
+        result, model = await client.call("system", "user")
+
+        assert result == client._get_fallback_response()
+        assert model == "fallback"
+
+    @pytest.mark.asyncio
+    async def test_unparseable_response_returns_fallback(self, ai_generator):
+        ai_generator.generate_text.return_value = ("not json", "gemini")
+        client = AIClients()
+
+        result, model = await client.call("system", "user")
+
+        assert result == client._get_fallback_response()
+        assert model == "fallback"
 
 
 # ==================================================================
@@ -484,35 +676,18 @@ class TestCall:
 
 class TestStreamGemini3:
     @pytest.mark.asyncio
-    async def test_no_client_yields_unavailable(self):
-        client = AIClients()
-        with patch.object(type(client), "gemini3_client", new_callable=PropertyMock, return_value=None):
-            chunks = []
-            async for chunk in client.stream_gemini3("test prompt"):
-                chunks.append(chunk)
-            assert len(chunks) == 1
-            assert "not available" in chunks[0].text
-            assert chunks[0].is_final is True
+    async def test_no_client_yields_unavailable(self, real_ai):
+        chunks = [chunk async for chunk in AIClients().stream_gemini3("test prompt")]
+
+        assert len(chunks) == 1
+        assert "not available" in chunks[0].text
+        assert chunks[0].is_final is True
 
     @pytest.mark.asyncio
-    async def test_success_yields_chunks(self):
-        client = AIClients()
-        mock_gemini3 = MagicMock()
+    async def test_success_yields_chunks(self, real_ai):
+        real_ai(_streaming(_chunk("Observing market trends"), _chunk("Analyzing competitor data")))
 
-        chunk1 = MagicMock()
-        chunk1.text = "Observing market trends"
-        chunk1.candidates = []
-
-        chunk2 = MagicMock()
-        chunk2.text = "Analyzing competitor data"
-        chunk2.candidates = []
-
-        mock_gemini3.models.generate_content_stream.return_value = [chunk1, chunk2]
-        client._gemini3_client = mock_gemini3
-
-        chunks = []
-        async for chunk in client.stream_gemini3("test prompt"):
-            chunks.append(chunk)
+        chunks = [chunk async for chunk in AIClients().stream_gemini3("test prompt")]
 
         assert len(chunks) == 3
         assert chunks[0].text == "Observing market trends"
@@ -520,55 +695,68 @@ class TestStreamGemini3:
         assert chunks[2].is_final is True
 
     @pytest.mark.asyncio
-    async def test_thought_type_detected(self):
-        client = AIClients()
-        mock_gemini3 = MagicMock()
+    async def test_request_goes_through_ai_generator(self, real_ai, monkeypatch):
+        sdk_types = MagicMock(name="google.genai.types")
+        genai = MagicMock(name="google.genai")
+        genai.types = sdk_types
+        monkeypatch.setitem(sys.modules, "google.genai", genai)
+        monkeypatch.setitem(sys.modules, "google.genai.types", sdk_types)
+        gemini = _streaming()
+        real_ai(gemini)
 
-        chunk = MagicMock()
-        chunk.text = "I see a significant price drop"
-        chunk.candidates = []
+        [chunk async for chunk in AIClients().stream_gemini3("test prompt", thinking_level="high")]
 
-        mock_gemini3.models.generate_content_stream.return_value = [chunk]
-        client._gemini3_client = mock_gemini3
+        sdk_types.ThinkingConfig.assert_called_once_with(thinking_level="high")
+        gemini.aio.models.generate_content_stream.assert_awaited_once_with(
+            model=GEMINI_MODEL, contents="test prompt", config=sdk_types.GenerateContentConfig.return_value
+        )
 
-        chunks = []
-        async for c in client.stream_gemini3("test"):
-            chunks.append(c)
+    @pytest.mark.asyncio
+    async def test_thought_type_detected(self, real_ai):
+        real_ai(_streaming(_chunk("I see a significant price drop")))
+
+        chunks = [c async for c in AIClients().stream_gemini3("test")]
 
         assert chunks[0].thought_type == ThoughtType.OBSERVATION
 
     @pytest.mark.asyncio
-    async def test_error_yields_error_chunk(self):
-        client = AIClients()
-        mock_gemini3 = MagicMock()
-        mock_gemini3.models.generate_content_stream.side_effect = Exception("Stream error")
-        client._gemini3_client = mock_gemini3
+    async def test_native_thought_part_is_flagged(self, real_ai):
+        part = MagicMock()
+        part.thought = True
+        chunk = _chunk("weighing the evidence")
+        chunk.candidates = [MagicMock(content=MagicMock(parts=[part]))]
+        real_ai(_streaming(chunk))
 
-        chunks = []
-        async for c in client.stream_gemini3("test"):
-            chunks.append(c)
+        chunks = [c async for c in AIClients().stream_gemini3("test")]
+
+        assert chunks[0].is_thought is True
+
+    @pytest.mark.asyncio
+    async def test_error_yields_error_chunk(self, real_ai):
+        gemini = MagicMock(name="genai.Client")
+        gemini.aio.models.generate_content_stream = AsyncMock(side_effect=Exception("Stream error"))
+        real_ai(gemini)
+
+        chunks = [c async for c in AIClients().stream_gemini3("test")]
 
         assert len(chunks) == 1
-        assert "Error" in chunks[0].text
+        assert chunks[0].text == "Error: Stream error"
         assert chunks[0].is_final is True
 
     @pytest.mark.asyncio
-    async def test_empty_text_chunks_skipped(self):
-        client = AIClients()
-        mock_gemini3 = MagicMock()
+    async def test_error_mid_stream_follows_the_chunks_before_it(self, real_ai):
+        real_ai(_streaming(_chunk("Observing"), error=ConnectionError("dropped")))
 
-        chunk1 = MagicMock()
-        chunk1.text = ""
-        chunk2 = MagicMock()
-        chunk2.text = "Real content"
-        chunk2.candidates = []
+        chunks = [c async for c in AIClients().stream_gemini3("test")]
 
-        mock_gemini3.models.generate_content_stream.return_value = [chunk1, chunk2]
-        client._gemini3_client = mock_gemini3
+        assert [c.text for c in chunks] == ["Observing", "Error: dropped"]
+        assert chunks[-1].is_final is True
 
-        chunks = []
-        async for c in client.stream_gemini3("test"):
-            chunks.append(c)
+    @pytest.mark.asyncio
+    async def test_empty_text_chunks_skipped(self, real_ai):
+        real_ai(_streaming(_chunk(""), _chunk("Real content")))
+
+        chunks = [c async for c in AIClients().stream_gemini3("test")]
 
         assert len(chunks) == 2
         assert chunks[0].text == "Real content"
@@ -581,59 +769,47 @@ class TestStreamGemini3:
 
 class TestAnalyzeImageStream:
     @pytest.mark.asyncio
-    async def test_no_client_yields_unavailable(self):
-        client = AIClients()
-        with patch.object(type(client), "gemini3_client", new_callable=PropertyMock, return_value=None):
-            chunks = []
-            async for c in client.analyze_image_stream(b"fake_image"):
-                chunks.append(c)
-            assert len(chunks) == 1
-            assert "not available" in chunks[0].text
+    async def test_no_client_yields_unavailable(self, real_ai):
+        chunks = [c async for c in AIClients().analyze_image_stream(b"fake_image")]
+
+        assert len(chunks) == 1
+        assert "not available" in chunks[0].text
 
     @pytest.mark.asyncio
-    async def test_success_yields_chunks(self):
-        client = AIClients()
-        mock_gemini3 = MagicMock()
+    async def test_success_yields_chunks(self, real_ai):
+        real_ai(_streaming(_chunk("Product name: Widget Pro, Price: $29.99")))
 
-        chunk = MagicMock()
-        chunk.text = "Product name: Widget Pro, Price: $29.99"
-        chunk.candidates = []
-
-        mock_gemini3.models.generate_content_stream.return_value = [chunk]
-        client._gemini3_client = mock_gemini3
-
-        chunks = []
-        async for c in client.analyze_image_stream(b"fake_image", "png"):
-            chunks.append(c)
+        chunks = [c async for c in AIClients().analyze_image_stream(b"fake_image", "png")]
 
         assert len(chunks) == 2
         assert "Widget Pro" in chunks[0].text
 
     @pytest.mark.asyncio
-    async def test_custom_prompt_used(self):
-        client = AIClients()
-        mock_gemini3 = MagicMock()
-        mock_gemini3.models.generate_content_stream.return_value = []
-        client._gemini3_client = mock_gemini3
+    async def test_custom_prompt_and_image_are_sent(self, real_ai):
+        gemini = _streaming()
+        real_ai(gemini)
 
-        chunks = []
-        async for c in client.analyze_image_stream(b"fake", "png", analysis_prompt="Custom analysis"):
-            chunks.append(c)
+        [c async for c in AIClients().analyze_image_stream(b"fake", "jpeg", analysis_prompt="Custom analysis")]
 
-        mock_gemini3.models.generate_content_stream.assert_called_once()
+        contents = gemini.aio.models.generate_content_stream.await_args.kwargs["contents"]
+        assert contents == [
+            {
+                "parts": [
+                    {"text": "Custom analysis"},
+                    {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(b"fake").decode("utf-8")}},
+                ]
+            }
+        ]
 
     @pytest.mark.asyncio
-    async def test_error_yields_error_chunk(self):
-        client = AIClients()
-        mock_gemini3 = MagicMock()
-        mock_gemini3.models.generate_content_stream.side_effect = Exception("Image error")
-        client._gemini3_client = mock_gemini3
+    async def test_error_yields_error_chunk(self, real_ai):
+        gemini = MagicMock(name="genai.Client")
+        gemini.aio.models.generate_content_stream = AsyncMock(side_effect=Exception("Image error"))
+        real_ai(gemini)
 
-        chunks = []
-        async for c in client.analyze_image_stream(b"fake"):
-            chunks.append(c)
+        chunks = [c async for c in AIClients().analyze_image_stream(b"fake")]
 
-        assert "Error" in chunks[0].text
+        assert chunks[0].text == "Error analyzing image: Image error"
         assert chunks[0].is_final is True
 
 
@@ -644,33 +820,32 @@ class TestAnalyzeImageStream:
 
 class TestAnalyzeImage:
     @pytest.mark.asyncio
-    async def test_no_client_returns_empty_result(self):
-        client = AIClients()
-        with patch.object(type(client), "gemini3_client", new_callable=PropertyMock, return_value=None):
-            result = await client.analyze_image(b"fake_image")
-            assert isinstance(result, ImageAnalysisResult)
-            assert "not available" in result.raw_text
+    async def test_no_client_returns_empty_result(self, real_ai):
+        result = await AIClients().analyze_image(b"fake_image")
+
+        assert isinstance(result, ImageAnalysisResult)
+        assert "not available" in result.raw_text
 
     @pytest.mark.asyncio
-    async def test_success_parses_json(self):
-        client = AIClients()
-        mock_gemini3 = MagicMock()
-        mock_response = MagicMock()
-        mock_response.text = json.dumps(
-            {
-                "product_name": "Widget Pro",
-                "price": "$29.99",
-                "currency": "USD",
-                "features": ["Fast", "Light"],
-                "reviews_summary": "Very good",
-                "promo_signals": ["10% OFF"],
-                "confidence": 0.92,
-            }
+    async def test_success_parses_json(self, real_ai):
+        real_ai(
+            _answering(
+                json.dumps(
+                    {
+                        "product_name": "Widget Pro",
+                        "price": "$29.99",
+                        "currency": "USD",
+                        "features": ["Fast", "Light"],
+                        "reviews_summary": "Very good",
+                        "promo_signals": ["10% OFF"],
+                        "confidence": 0.92,
+                    }
+                )
+            )
         )
-        mock_gemini3.models.generate_content.return_value = mock_response
-        client._gemini3_client = mock_gemini3
 
-        result = await client.analyze_image(b"fake_image")
+        result = await AIClients().analyze_image(b"fake_image")
+
         assert result.product_name == "Widget Pro"
         assert result.price == "$29.99"
         assert result.currency == "USD"
@@ -678,55 +853,78 @@ class TestAnalyzeImage:
         assert result.confidence == 0.92
 
     @pytest.mark.asyncio
-    async def test_success_json_code_block(self):
-        client = AIClients()
-        mock_gemini3 = MagicMock()
+    async def test_success_json_code_block(self, real_ai):
         data = {"product_name": "Gadget", "confidence": 0.8}
-        mock_response = MagicMock()
-        mock_response.text = f"```json\n{json.dumps(data)}\n```"
-        mock_gemini3.models.generate_content.return_value = mock_response
-        client._gemini3_client = mock_gemini3
+        real_ai(_answering(f"```json\n{json.dumps(data)}\n```"))
 
-        result = await client.analyze_image(b"fake")
+        result = await AIClients().analyze_image(b"fake")
+
         assert result.product_name == "Gadget"
         assert result.confidence == 0.8
 
     @pytest.mark.asyncio
-    async def test_json_parse_error_returns_low_confidence(self):
-        client = AIClients()
-        mock_gemini3 = MagicMock()
-        mock_response = MagicMock()
-        mock_response.text = "Not valid JSON at all"
-        mock_gemini3.models.generate_content.return_value = mock_response
-        client._gemini3_client = mock_gemini3
+    async def test_json_parse_error_returns_low_confidence(self, real_ai):
+        real_ai(_answering("Not valid JSON at all"))
 
-        result = await client.analyze_image(b"fake")
+        result = await AIClients().analyze_image(b"fake")
+
         assert isinstance(result, ImageAnalysisResult)
         assert result.confidence == 0.0
+        assert result.raw_text == "Not valid JSON at all"
 
     @pytest.mark.asyncio
-    async def test_general_error_returns_low_confidence(self):
-        client = AIClients()
-        mock_gemini3 = MagicMock()
-        mock_gemini3.models.generate_content.side_effect = Exception("API crash")
-        client._gemini3_client = mock_gemini3
+    async def test_general_error_returns_low_confidence(self, real_ai):
+        real_ai(_answering(error=Exception("API crash")))
 
-        result = await client.analyze_image(b"fake")
+        result = await AIClients().analyze_image(b"fake")
+
         assert isinstance(result, ImageAnalysisResult)
         assert result.confidence == 0.0
         assert "API crash" in result.raw_text
 
     @pytest.mark.asyncio
-    async def test_missing_fields_use_defaults(self):
-        client = AIClients()
-        mock_gemini3 = MagicMock()
-        mock_response = MagicMock()
-        mock_response.text = '{"product_name": "Widget"}'
-        mock_gemini3.models.generate_content.return_value = mock_response
-        client._gemini3_client = mock_gemini3
+    async def test_missing_fields_use_defaults(self, real_ai):
+        real_ai(_answering('{"product_name": "Widget"}'))
 
-        result = await client.analyze_image(b"fake")
+        result = await AIClients().analyze_image(b"fake")
+
         assert result.product_name == "Widget"
         assert result.features == []
         assert result.promo_signals == []
         assert result.confidence == 0.5
+
+
+# ==================================================================
+# Gemini model (BUG-465)
+# ==================================================================
+
+
+class TestGeminiModel:
+    """gemini-2.0-flash was shut down on 2026-06-01; every request here asks for services.ai_generator.GEMINI_MODEL."""
+
+    @pytest.mark.asyncio
+    async def test_stream_gemini3_default_model(self, real_ai):
+        gemini = _streaming()
+        real_ai(gemini)
+
+        [chunk async for chunk in AIClients().stream_gemini3("prompt")]
+
+        assert gemini.aio.models.generate_content_stream.await_args.kwargs["model"] == GEMINI_MODEL
+
+    @pytest.mark.asyncio
+    async def test_analyze_image_stream_default_model(self, real_ai):
+        gemini = _streaming()
+        real_ai(gemini)
+
+        [chunk async for chunk in AIClients().analyze_image_stream(b"fake_image")]
+
+        assert gemini.aio.models.generate_content_stream.await_args.kwargs["model"] == GEMINI_MODEL
+
+    @pytest.mark.asyncio
+    async def test_analyze_image_default_model(self, real_ai):
+        gemini = _answering('{"product_name": "Widget"}')
+        real_ai(gemini)
+
+        await AIClients().analyze_image(b"fake_image")
+
+        assert gemini.aio.models.generate_content.await_args.kwargs["model"] == GEMINI_MODEL

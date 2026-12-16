@@ -98,7 +98,9 @@ class TestOAuth:
         assert r.store_url == "https://mystore.myshopify.com"
 
     def test_init_request_url_normalization(self):
-        r = OAuthInitRequest(platform=EcommercePlatform.SHOPIFY, store_url="https://MyStore.COM/")
+        # platform was SHOPIFY: a Shopify store_url now has to be a myshopify.com shop,
+        # which mystore.com is not. The normalisation under test is the same for both.
+        r = OAuthInitRequest(platform=EcommercePlatform.WOOCOMMERCE, store_url="https://MyStore.COM/")
         assert r.store_url == "https://mystore.com"
 
     def test_init_request_short_url_raises(self):
@@ -390,7 +392,7 @@ class TestTrendRequests:
     def test_analysis_request_defaults(self):
         r = TrendAnalysisRequest()
         assert r.days == 30
-        assert r.use_model == "openai"
+        assert r.use_model == "gemini"  # BUG-282: Gemini is the default model
         assert r.product_ids is None
 
     def test_analysis_request_custom(self):

@@ -1,8 +1,8 @@
 """
 Audit Email Delivery Service
 
-Sends retrospective audit PDFs to prospects or team members via SendGrid.
-Uses the existing SendGrid configuration from EmailService.
+Sends retrospective audit PDFs to prospects or team members via SendGrid
+(services/notification/sendgrid_client.py: settings.SENDGRID_API_KEY and SENDGRID_FROM_EMAIL).
 
 Usage:
     service = AuditEmailService()
@@ -12,16 +12,27 @@ Usage:
         store_name="Cool Store",
         headline_impact="$12,400",
     )
+
+FIXED (2026-12-11, BUG-353): it imported the `sendgrid` package, which neither requirements
+file lists, so it never sent anything ("Failed to initialize SendGrid client"). It now sends
+through SendGrid's v3 HTTP API with httpx (sendgrid_client). A failure's error text is one of
+the client's fixed texts: it was the exception's own text.
+FIXED (2026-12-11, BUG-366): the display name of the From header was `sender_name`, free text
+from the sender's profile, in a mail sent under our brand to an address of the sender's
+choosing. It is always "ActualPrice" now; `sender_name` signs the message off (escaped in the
+HTML). The logs no longer carry the recipient's address.
 """
 
-import asyncio
-import base64
+import html
 import logging
 from dataclasses import dataclass
 
-from core.config import settings
+from services.notification import sendgrid_client
 
 logger = logging.getLogger(__name__)
+
+# The display name of the From header (the address is settings.SENDGRID_FROM_EMAIL), whoever sends.
+FROM_NAME = "ActualPrice"
 
 
 @dataclass
@@ -36,25 +47,9 @@ class AuditEmailResult:
 class AuditEmailService:
     """Sends audit PDF reports via SendGrid."""
 
-    def __init__(self):
-        self.api_key = settings.SENDGRID_API_KEY
-        self.from_email = settings.SENDGRID_FROM_EMAIL
-        self._client = None
-
     @property
     def is_configured(self) -> bool:
-        return bool(self.api_key and self.from_email)
-
-    def _get_client(self):
-        if not self._client and self.is_configured:
-            try:
-                from sendgrid import SendGridAPIClient
-
-                self._client = SendGridAPIClient(self.api_key)
-            except ImportError:
-                logger.error("sendgrid package not installed")
-                return None
-        return self._client
+        return sendgrid_client.is_configured()
 
     async def send_audit_pdf(
         self,
@@ -75,30 +70,16 @@ class AuditEmailService:
             store_name: Prospect's store name (for subject line)
             headline_impact: The big number, e.g. "$12,400"
             lookback_days: Audit period
-            sender_name: Your name for the sign-off
+            sender_name: Your name for the sign-off (the From header's display name is always FROM_NAME)
             personal_note: Optional personal message above the CTA
+
+        Never raises: on failure the result carries one of sendgrid_client's fixed texts.
         """
         if not self.is_configured:
             logger.warning("SendGrid not configured — skipping audit email")
-            return AuditEmailResult(success=False, error="SendGrid not configured (missing API key or from email)")
-
-        client = self._get_client()
-        if not client:
-            return AuditEmailResult(success=False, error="Failed to initialize SendGrid client")
+            return AuditEmailResult(success=False, error=sendgrid_client.NOT_CONFIGURED)
 
         try:
-            from sendgrid.helpers.mail import (
-                Attachment,
-                Content,
-                Disposition,
-                Email,
-                FileContent,
-                FileName,
-                FileType,
-                Mail,
-                To,
-            )
-
             store_label = store_name or "your store"
             subject = f"Your Free Pricing Audit — {headline_impact} left on the table"
 
@@ -118,42 +99,33 @@ class AuditEmailService:
                 personal_note=personal_note,
             )
 
-            message = Mail(
-                from_email=Email(self.from_email, sender_name or "ActualPrice"),
-                to_emails=To(to_email),
-                subject=subject,
-            )
-            message.content = [
-                Content("text/plain", plain_content),
-                Content("text/html", html_content),
-            ]
-
             # Attach the PDF
-            encoded_pdf = base64.b64encode(pdf_bytes).decode("utf-8")
-            filename = f"pricing-audit-{lookback_days}d.pdf"
-
-            attachment = Attachment()
-            attachment.file_content = FileContent(encoded_pdf)
-            attachment.file_name = FileName(filename)
-            attachment.file_type = FileType("application/pdf")
-            attachment.disposition = Disposition("attachment")
-            message.attachment = attachment
-
-            response = await asyncio.to_thread(client.send, message)
-
-            if response.status_code in (200, 201, 202):
-                message_id = response.headers.get("X-Message-Id", "unknown")
-                logger.info(f"Audit email sent to {to_email}, message_id={message_id}")
-                return AuditEmailResult(success=True, message_id=message_id)
-            else:
-                error_msg = f"SendGrid returned status {response.status_code}"
-                logger.error(f"Audit email failed: {error_msg}")
-                return AuditEmailResult(success=False, error=error_msg)
-
+            attachment = sendgrid_client.MailAttachment(
+                filename=f"pricing-audit-{lookback_days}d.pdf",
+                content=pdf_bytes,
+                mime_type="application/pdf",
+            )
         except Exception as e:
-            error_msg = f"Audit email error: {e!s}"
-            logger.exception(error_msg)
-            return AuditEmailResult(success=False, error=error_msg)
+            # The class name only: the message may quote what the sender typed.
+            logger.error("Audit email not built: %s", type(e).__name__)
+            return AuditEmailResult(success=False, error=sendgrid_client.NOT_SENT)
+
+        result = await sendgrid_client.send_mail(
+            to=to_email,
+            subject=subject,
+            text=plain_content,
+            html=html_content,
+            from_name=FROM_NAME,
+            attachments=(attachment,),
+            categories=("audit",),
+        )
+        if not result.success:
+            # sendgrid_client has logged why (a status or an exception's class name).
+            return AuditEmailResult(success=False, error=result.error)
+
+        message_id = result.message_id or "unknown"
+        logger.info("Audit email sent, message_id=%s", message_id)
+        return AuditEmailResult(success=True, message_id=message_id)
 
     def _build_html(
         self,
@@ -163,16 +135,24 @@ class AuditEmailService:
         sender_name: str | None,
         personal_note: str | None,
     ) -> str:
+        # The store name, the note and the sender's name are typed by a signed-in user
+        # and end up in markup that is mailed to a third party under our brand. All of
+        # it is escaped, so that none of it can add markup (a tag, an image, styling).
+        # A URL typed as plain text still arrives as text, and most mail clients make
+        # it clickable: escaping does not stop that.
+        store_name = html.escape(store_name)
+        headline_impact = html.escape(headline_impact)
+
         note_section = ""
         if personal_note:
             note_section = f"""
             <p style="color: #374151; line-height: 1.6; margin: 16px 0; padding: 12px 16px;
                       background: #f9fafb; border-left: 3px solid #1e40af; border-radius: 4px;">
-                {personal_note}
+                {html.escape(personal_note)}
             </p>
             """
 
-        sign_off = sender_name or "The ActualPrice Team"
+        sign_off = html.escape(sender_name or "The ActualPrice Team")
 
         return f"""
 <!DOCTYPE html>

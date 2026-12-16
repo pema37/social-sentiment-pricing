@@ -17,11 +17,17 @@ from pydantic import BaseModel, EmailStr, Field
 # ═══════════════════════════════════════════════════════════════
 
 
+# Upper bound on rows accepted from an anonymous caller. The Shopify path yields
+# at most 250 products; analysis and PDF rendering are linear in the row count,
+# so an unbounded list is a cheap way to tie up the API.
+MAX_PROSPECT_PRODUCTS = 1000
+
+
 class ProspectProductRow(BaseModel):
     """A single product from CSV paste."""
 
     name: str = Field(max_length=500)
-    price: Decimal = Field(ge=0)
+    price: Decimal = Field(ge=0, le=Decimal("100000000"))
     sku: str | None = Field(default=None, max_length=100)
 
 
@@ -36,7 +42,9 @@ class ProspectAuditRequest(BaseModel):
         default=None, max_length=500, description="Shopify store URL, e.g. https://mystore.myshopify.com"
     )
     # Option B: CSV-pasted products
-    products: list[ProspectProductRow] | None = Field(default=None, description="List of products with name + price")
+    products: list[ProspectProductRow] | None = Field(
+        default=None, max_length=MAX_PROSPECT_PRODUCTS, description="List of products with name + price"
+    )
 
 
 class ProspectPDFRequest(BaseModel):
@@ -45,8 +53,8 @@ class ProspectPDFRequest(BaseModel):
     email: EmailStr
     company_name: str | None = Field(default=None, max_length=255)
     # Include the original audit request so we can regenerate
-    store_url: str | None = None
-    products: list[ProspectProductRow] | None = None
+    store_url: str | None = Field(default=None, max_length=500)
+    products: list[ProspectProductRow] | None = Field(default=None, max_length=MAX_PROSPECT_PRODUCTS)
 
 
 # ═══════════════════════════════════════════════════════════════

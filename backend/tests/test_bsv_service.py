@@ -1,7 +1,10 @@
 """
 Tests for services/payment/bsv_service.py
 
-BSVPaymentService — WhatsOnChain-based BSV payment verification.
+BSVPaymentService — WhatsOnChain lookups of BSV transactions. It verifies no payment
+(BUG-337): WhatsOnChain's transaction data cannot show how much MNEE a BSV transaction
+transfers, and the check that summed its satoshi outputs passed a transaction that sent
+dust to SSP's address and the rest back to the sender.
 """
 
 import sys
@@ -52,7 +55,13 @@ _schema_mod = MagicMock()
 _schema_mod.TransactionVerification = _FakeVerification
 sys.modules["schemas.payment"] = _schema_mod
 
+# Force fresh import of the service under test. services/payment/__init__.py imports
+# every payment service, so whichever test module touches the package first leaves a
+# bsv_service built on *its* stand-ins (e.g. a MagicMock base class) in sys.modules.
+sys.modules.pop("services.payment.bsv_service", None)
 from services.payment.bsv_service import BSVPaymentService
+
+bsv_module = sys.modules["services.payment.bsv_service"]
 
 # Restore
 for _m in _MOCKED:
@@ -63,6 +72,12 @@ for _m in _MOCKED:
 del _m
 
 SVC_MOD = "services.payment.bsv_service"
+
+# The fixed answer to every BSV payment (BUG-337), as the API returns it.
+REFUSAL = (
+    "MNEE payments on the BSV network are not accepted: ActualPrice cannot yet check how much "
+    "MNEE a BSV transaction transfers. Please pay with MNEE on Ethereum."
+)
 
 
 def _make_service():
@@ -79,9 +94,10 @@ class TestInit:
         svc = BSVPaymentService()
         assert svc.network_name == "bsv"
 
-    def test_is_available(self):
+    def test_is_not_available(self):
+        """BUG-337: it cannot verify a payment, so PaymentServiceFactory does not offer BSV."""
         svc = BSVPaymentService()
-        assert svc.is_available is True
+        assert svc.is_available is False
 
     def test_client_initially_none(self):
         svc = BSVPaymentService()
@@ -102,22 +118,56 @@ class TestGetClient:
 
     @pytest.mark.asyncio
     async def test_caches_client(self):
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as MockClient:
+        """The client is reused for as long as the configured API key is unchanged."""
+        with patch(f"{SVC_MOD}.httpx.AsyncClient") as MockClient, patch(f"{SVC_MOD}.settings") as mock_settings:
+            mock_settings.WHATSONCHAIN_API_KEY = "my-key"
             MockClient.return_value = MagicMock()
             svc = _make_service()
-            await svc._get_client()
-            await svc._get_client()
+            first = await svc._get_client()
+            second = await svc._get_client()
+            assert second is first
             assert MockClient.call_count == 1
 
     @pytest.mark.asyncio
     async def test_includes_auth_header_when_key(self):
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as MockClient:
+        """The key is read from settings on every call (BUG-181), not from the cached attribute."""
+        with patch(f"{SVC_MOD}.httpx.AsyncClient") as MockClient, patch(f"{SVC_MOD}.settings") as mock_settings:
+            mock_settings.WHATSONCHAIN_API_KEY = "my-key"
             MockClient.return_value = MagicMock()
             svc = _make_service()
-            svc.api_key = "my-key"
             await svc._get_client()
             call_kw = MockClient.call_args[1]
             assert call_kw["headers"]["Authorization"] == "Bearer my-key"
+            assert svc.api_key == "my-key"
+
+    @pytest.mark.asyncio
+    async def test_no_auth_header_without_key(self):
+        """No API key configured (WhatsOnChain free tier) -> no Authorization header is sent."""
+        with patch(f"{SVC_MOD}.httpx.AsyncClient") as MockClient, patch(f"{SVC_MOD}.settings") as mock_settings:
+            mock_settings.WHATSONCHAIN_API_KEY = ""
+            MockClient.return_value = MagicMock()
+            svc = _make_service()
+            await svc._get_client()
+            assert MockClient.call_args[1]["headers"] == {}
+
+    @pytest.mark.asyncio
+    async def test_recreates_client_when_key_rotates(self):
+        """BUG-181: a rotated key takes effect without a restart — old client closed, new one built."""
+        old_client, new_client = AsyncMock(), AsyncMock()
+        with patch(f"{SVC_MOD}.httpx.AsyncClient") as MockClient, patch(f"{SVC_MOD}.settings") as mock_settings:
+            MockClient.side_effect = [old_client, new_client]
+            mock_settings.WHATSONCHAIN_API_KEY = "old-key"
+            svc = _make_service()
+            assert await svc._get_client() is old_client
+            assert MockClient.call_args[1]["headers"]["Authorization"] == "Bearer old-key"
+
+            mock_settings.WHATSONCHAIN_API_KEY = "new-key"
+            assert await svc._get_client() is new_client
+
+            old_client.aclose.assert_awaited_once()
+            assert MockClient.call_count == 2
+            assert MockClient.call_args[1]["headers"]["Authorization"] == "Bearer new-key"
+            assert svc.api_key == "new-key"
 
 
 # ──────────────────────────────────────────────
@@ -205,72 +255,78 @@ class TestExtractMemo:
 
 
 # ──────────────────────────────────────────────
-# verify_transaction
+# verify_transaction (BUG-337: no BSV payment is verified)
 # ──────────────────────────────────────────────
+SSP_ADDRESS = "1SspMneeWalletForTheTests7Kq"
+MEMO = "SSP-abc12345"
+STARTER_PRICE = 2_900_000  # 29 MNEE in base units (5 decimals): payment.amount_raw
+
+
+def _output(value_bsv, address):
+    return {"value": value_bsv, "scriptPubKey": {"asm": "OP_DUP OP_HASH160 ab OP_EQUALVERIFY", "addresses": [address]}}
+
+
+# What the check before 2026-12-11 passed: the memo, one output to SSP's address, and
+# outputs worth more than the plan's MNEE base units read as satoshis (5,000,546 sat >=
+# 2,900,000). SSP's output is dust (546 sat); the rest goes back to the sender. It says
+# nothing of the MNEE it moves: that is in the token's inscription, not in these values.
+DUST_PAYMENT = {
+    "confirmations": 6,
+    "blockheight": 870_000,
+    "time": 1_765_400_000,
+    "vout": [
+        _output(0.00000546, SSP_ADDRESS),
+        _output(0.05, "1TheSendersOwnChangeAddress9x"),
+        {"value": 0, "scriptPubKey": {"asm": "0 OP_RETURN " + MEMO.encode().hex()}},
+    ],
+}
+
+
+def _service_answering(tx_data):
+    """A service whose WhatsOnChain client answers every lookup with `tx_data`."""
+    svc = _make_service()
+    response = MagicMock(status_code=200)
+    response.raise_for_status = MagicMock()
+    response.json.return_value = tx_data
+    client = AsyncMock()
+    client.get.return_value = response
+    svc._get_client = AsyncMock(return_value=client)
+    return svc, client
+
+
 class TestVerifyTransaction:
-    @pytest.mark.asyncio
-    async def test_not_verified_passes_through(self):
-        svc = _make_service()
-        failed = MagicMock(verified=False)
-        svc.get_transaction_status = AsyncMock(return_value=failed)
-        result = await svc.verify_transaction("txhash", 100, "addr")
-        assert result is failed
+    def test_the_refusal_is_one_fixed_message(self):
+        assert getattr(bsv_module, "BSV_PAYMENTS_UNAVAILABLE", None) == REFUSAL
 
     @pytest.mark.asyncio
-    async def test_memo_mismatch(self):
-        svc = _make_service()
-        tx_result = MagicMock(
-            verified=True,
-            memo="SSP-wrong",
-            confirmations=5,
-            block_height=100,
-        )
-        svc.get_transaction_status = AsyncMock(return_value=tx_result)
-        svc._create_verification_result = MagicMock(return_value=MagicMock(verified=False))
+    async def test_the_dust_payment_is_refused(self):
+        """BUG-337: memo, recipient and the satoshi total all passed; the plan's MNEE was never shown to arrive."""
+        svc, client = _service_answering(DUST_PAYMENT)
 
-        result = await svc.verify_transaction("txhash", 100, "addr", expected_memo="SSP-correct")
-        assert result.verified is False
+        result = await svc.verify_transaction("txhash", STARTER_PRICE, SSP_ADDRESS, expected_memo=MEMO)
+
+        assert (result.verified, result.transaction_hash, result.error) == (False, "txhash", REFUSAL)
+        client.get.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_memo_match_case_insensitive(self):
-        svc = _make_service()
-        tx_result = MagicMock(
-            verified=True,
-            memo="SSP-ABC123",
-            confirmations=5,
-            block_height=100,
-            timestamp=None,
-        )
-        svc.get_transaction_status = AsyncMock(return_value=tx_result)
-        svc._create_verification_result = MagicMock(return_value=MagicMock(verified=True))
+    @pytest.mark.parametrize("expected_memo", [MEMO, None], ids=["with-memo", "without-memo"])
+    async def test_no_bsv_transaction_is_looked_up_or_verified(self, expected_memo):
+        """Whatever the transaction holds: nothing is asked of WhatsOnChain, nothing is verified."""
+        svc, client = _service_answering(DUST_PAYMENT)
+        svc.get_transaction_status = AsyncMock(side_effect=AssertionError("looked up"))
 
-        result = await svc.verify_transaction("txhash", 100, "addr", expected_memo="ssp-abc123")
-        assert result.verified is True
+        result = await svc.verify_transaction("txhash", STARTER_PRICE, SSP_ADDRESS, expected_memo=expected_memo)
+
+        assert (result.verified, result.error) == (False, REFUSAL)
+        svc._get_client.assert_not_awaited()
+        client.get.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_no_memo_check_when_none(self):
+    async def test_the_helpers_that_summed_satoshis_are_gone(self):
+        """A repair has to read the token amount from an MNEE indexer, not from the outputs' values."""
         svc = _make_service()
-        tx_result = MagicMock(
-            verified=True,
-            memo="anything",
-            confirmations=5,
-            block_height=100,
-            timestamp=None,
-        )
-        svc.get_transaction_status = AsyncMock(return_value=tx_result)
-        svc._create_verification_result = MagicMock(return_value=MagicMock(verified=True))
-
-        result = await svc.verify_transaction("txhash", 100, "addr", expected_memo=None)
-        assert result.verified is True
-
-    @pytest.mark.asyncio
-    async def test_exception_returns_unverified(self):
-        svc = _make_service()
-        svc.get_transaction_status = AsyncMock(side_effect=Exception("network"))
-        svc._create_verification_result = MagicMock(return_value=MagicMock(verified=False))
-
-        result = await svc.verify_transaction("txhash", 100, "addr")
-        assert result.verified is False
+        assert not hasattr(svc, "_get_transaction_amount")
+        assert not hasattr(svc, "_verify_recipient")
 
 
 # ──────────────────────────────────────────────

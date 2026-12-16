@@ -9,7 +9,13 @@ The admin metrics endpoint gives you conversion rates at a glance.
 
 Endpoints:
   POST /api/v1/prospect/analytics/event    — Track an event (public, no auth)
-  GET  /api/v1/prospect/analytics/metrics   — Get funnel metrics (auth required)
+  GET  /api/v1/prospect/analytics/metrics   — Get funnel metrics (admin only)
+
+FIXED (2026-12-01): ip_hash was the first 16 hex characters of a bare SHA-256 of
+request.client.host: a list of all 2^32 IPv4 addresses with their hashes reverses it,
+and behind the proxy it was the proxy's address anyway. It is now the keyed hash of the
+client's address as the rate limiter finds it (services/audit/client_address.py, the
+same helper as the price-check route).
 """
 
 from datetime import UTC, datetime, timedelta
@@ -19,12 +25,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.deps import get_current_user
+from core.deps import require_admin
 from core.logging import get_logger
-from core.rate_limit import limiter
+from core.rate_limit import get_client_ip, limiter
 from db.session import get_session
 from models.prospect_audit_event import ProspectAuditEvent
 from models.user import User
+from services.audit.client_address import address_hash
 
 logger = get_logger(__name__)
 
@@ -80,37 +87,36 @@ class FunnelMetrics(BaseModel):
 @router.post("/event", response_model=TrackEventResponse)
 @limiter.limit("30/minute")
 async def track_event(
-    request: TrackEventRequest,
-    req: Request,
+    payload: TrackEventRequest,
+    request: Request,
     session: AsyncSession = Depends(get_session),
 ):
     """
     Track a prospect audit funnel event. Public, no auth required.
     Rate limited to 30/minute per IP.
     """
-    if request.event_type not in VALID_EVENTS:
+    if payload.event_type not in VALID_EVENTS:
         return TrackEventResponse(ok=False)
 
     # Hash IP and email for privacy (don't store raw PII)
     import hashlib
 
-    client_ip = req.client.host if req.client else "unknown"
-    ip_hash = hashlib.sha256(client_ip.encode()).hexdigest()[:16]
+    ip_hash = address_hash(get_client_ip(request))  # keyed: see the module docstring
 
-    # Hash email the same way as IP — never store raw email PII
+    # Hash the email — never store raw email PII
     email_hash = None
-    if request.email:
-        email_hash = hashlib.sha256(request.email.lower().strip().encode()).hexdigest()[:16]
+    if payload.email:
+        email_hash = hashlib.sha256(payload.email.lower().strip().encode()).hexdigest()[:16]
 
-    user_agent = req.headers.get("user-agent", "")[:500]
+    user_agent = request.headers.get("user-agent", "")[:500]
 
     event = ProspectAuditEvent(
-        event_type=request.event_type,
-        store_url=request.store_url,
+        event_type=payload.event_type,
+        store_url=payload.store_url,
         email=email_hash,
-        input_mode=request.input_mode,
-        products_found=request.products_found,
-        estimated_impact=request.estimated_impact,
+        input_mode=payload.input_mode,
+        products_found=payload.products_found,
+        estimated_impact=payload.estimated_impact,
         ip_hash=ip_hash,
         user_agent=user_agent,
     )
@@ -118,10 +124,11 @@ async def track_event(
     session.add(event)
     await session.commit()
 
+    # event_type is one of VALID_EVENTS; the other two are whatever the caller sent: quoted.
     logger.info(
-        f"Prospect event tracked: {request.event_type}",
-        store_url=request.store_url,
-        input_mode=request.input_mode,
+        f"Prospect event tracked: {payload.event_type}",
+        store_url=None if payload.store_url is None else repr(payload.store_url[:200]),
+        input_mode=None if payload.input_mode is None else repr(payload.input_mode[:20]),
     )
 
     return TrackEventResponse(ok=True)
@@ -131,11 +138,14 @@ async def track_event(
 async def get_funnel_metrics(
     days: int = Query(default=30, ge=1, le=365),
     session: AsyncSession = Depends(get_session),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_admin),
 ):
     """
     Get prospect audit funnel metrics for the last N days.
-    Auth required — this is for your admin dashboard.
+
+    Admin only. The counts cover every prospect's audits, not the caller's own data, so
+    any signed-in merchant could read them while this asked for a login only (fixed
+    2026-12-10).
     """
     since = datetime.now(UTC) - timedelta(days=days)
 

@@ -12,6 +12,11 @@ PATCHED (2025-01-08): Fixed 3 critical bugs causing price suggestion failures:
   - Bug 2: Wrong key name (average_compound vs average_score)
   - Bug 3: Wrong data format passed to calculate_aggregate (dict vs SentimentResult)
   - FIX: Now calculates aggregate directly from Sentiment records
+FIX (2026-12-11, audit-v-1): update() refuses a change of current_price of a product whose
+price comes from a connected store (StoreManagedPriceError, answered 409). The change stayed
+local: the store kept its price, and the next store sync put it back. A store in ERROR or
+PAUSED counts as connected: its links stay, and the sync puts the store's price back once
+the store is active again.
 
 Best Practices Applied:
 - Thin Controllers: Route handlers just validate and delegate
@@ -23,7 +28,8 @@ Best Practices Applied:
 import builtins
 import logging
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,6 +45,35 @@ from services.pricing_engine import CompetitorPriceData, pricing_engine
 from .cascade_delete import cascade_delete_product
 
 logger = logging.getLogger(__name__)
+
+# What the merchant is told when update() refuses a price the store owns (audit-v-1).
+STORE_MANAGED_PRICE_MESSAGE = (
+    "This product's price comes from your store. Change the price in your store; "
+    "ActualPrice picks it up at the next sync."
+)
+
+
+class StoreManagedPriceError(Exception):
+    """
+    update() was asked to change current_price of a product whose price comes from a store:
+    it has a link with sync enabled to an integration of the product's owner that is not
+    disconnected (ACTIVE, ERROR or PAUSED). Nothing of the update was applied.
+    """
+
+    def __init__(self, product_id: UUID):
+        self.product_id = product_id
+        super().__init__(STORE_MANAGED_PRICE_MESSAGE)
+
+
+def _to_the_cent(value: Any) -> Decimal | None:
+    """A price as the NUMERIC(10, 2) column keeps it; None for no number."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = value if isinstance(value, Decimal) else Decimal(str(value))
+        return number.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if number.is_finite() else None
+    except (InvalidOperation, ValueError, TypeError):
+        return None
 
 
 class ProductService:
@@ -151,9 +186,7 @@ class ProductService:
             base_query = base_query.where(Product.category == category)
         if search:
             pattern = f"%{search}%"
-            base_query = base_query.where(
-                Product.name.ilike(pattern) | Product.sku.ilike(pattern)
-            )
+            base_query = base_query.where(Product.name.ilike(pattern) | Product.sku.ilike(pattern))
 
         # Get total count
         count_stmt = select(func.count()).select_from(base_query.subquery())
@@ -181,27 +214,98 @@ class ProductService:
         """
         Update a product (partial update).
 
+        A change of current_price sends a price_update event once committed (2026-12-10),
+        and is committed with its PriceHistory row, reason MANUAL (2026-12-11).
+
+        audit-v-1 (2026-12-11): a product whose price comes from a store (see
+        _price_comes_from_a_store) keeps it. Such a change stayed local, and the next sync put
+        the store's price back. A change of current_price (to the cent) of such a product
+        raises StoreManagedPriceError before anything is applied; the price it already has,
+        and updates without a price, go through.
+
         Returns:
             Updated product or None if not found / not authorized
+
+        Raises:
+            StoreManagedPriceError: current_price would change, and the store owns the price.
         """
         product = await self.get_by_id(product_id, user_id)
 
         if not product:
             return None
 
+        old_price = product.current_price
+
         # Only update provided fields
         update_data = data.model_dump(exclude_unset=True)
+        if (
+            "current_price" in update_data
+            and _to_the_cent(update_data["current_price"]) != _to_the_cent(old_price)
+            and await self._price_comes_from_a_store(product)
+        ):
+            raise StoreManagedPriceError(product.id)
+
         for key, value in update_data.items():
             setattr(product, key, value)
 
         product.updated_at = datetime.now(UTC)
 
         self.session.add(product)
+        if "current_price" in update_data:
+            # Deferred imports: importing this module stays free of services.pricing.
+            from models.price_history import ChangeReason
+            from services.pricing.price_audit import record_price_change
+
+            # Nothing is recorded when the price is the one it was.
+            record_price_change(
+                self.session,
+                product_id=product.id,
+                user_id=product.user_id,
+                old_price=old_price,
+                new_price=product.current_price,
+                reason=ChangeReason.MANUAL,
+            )
         await self.session.commit()
         await self.session.refresh(product)
 
         logger.info(f"Updated product {product_id}")
+
+        if "current_price" in update_data:
+            # Deferred import: importing this module stays free of services.pricing.
+            from services.pricing.price_events import emit_price_changed
+
+            # Nothing is sent when the price is the one it was.
+            await emit_price_changed(product_id, user_id, old_price, product.current_price)
         return product
+
+    async def _price_comes_from_a_store(self, product: Product) -> bool:
+        """
+        Whether the store sync owns the product's price: the product has a link with sync
+        enabled to an integration of its owner that is not disconnected.
+
+        With an ACTIVE integration these are the links PriceSyncService._get_active_link reads,
+        whose store price the sync writes back. An integration in ERROR (the store refused the
+        stored token) or PAUSED keeps its links, and becomes ACTIVE again (OAuth reconnects the
+        same integration, SyncService resets ERROR when a sync starts, the merchant unpauses
+        it): the sync then writes the store's price back over a price changed here meanwhile.
+        A DISCONNECTED integration (the merchant disconnected the store) does not count.
+        """
+        # Deferred import: tests import this module on stand-in models (test_product_service.py).
+        from models.integration import Integration, IntegrationStatus, ProductIntegrationLink
+
+        stmt = (
+            select(ProductIntegrationLink.id)
+            .join(Integration, ProductIntegrationLink.integration_id == Integration.id)
+            .where(ProductIntegrationLink.product_id == product.id)
+            .where(Integration.user_id == product.user_id)
+            .where(
+                Integration.status.in_((IntegrationStatus.ACTIVE, IntegrationStatus.ERROR, IntegrationStatus.PAUSED))
+            )
+            .where(ProductIntegrationLink.sync_enabled)
+            .limit(1)
+        )
+        result = await self.session.execute(stmt)
+        return result.first() is not None
 
     # ═══════════════════════════════════════════════════════════════════════
     # DELETE

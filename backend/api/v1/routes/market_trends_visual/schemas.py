@@ -141,7 +141,7 @@ class MarketDataInput(BaseModel):
         }
 
 
-class TrendAnalysisResponse(BaseModel):
+class VisualTrendAnalysisResponse(BaseModel):
     """Response model for non-streaming trend analysis."""
 
     status: str

@@ -210,6 +210,3 @@ async def analyze_market_streaming_get(
             "X-Accel-Buffering": "no",
         },
     )
-
-
-    

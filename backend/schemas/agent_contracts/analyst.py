@@ -14,6 +14,10 @@ from pydantic import BaseModel, Field
 
 from .shared import PriceDirection, UrgencyLevel, compute_provenance_hash
 
+# Default model_used of the agent contracts (StrategistOutput uses it too).
+# gemini-2.0-flash was shut down on 2026-06-01; gemini-3.6-flash replaced it.
+GEMINI_MODEL = "gemini-3.6-flash"
+
 
 class ElasticityEstimate(BaseModel):
     """Analyst's estimate of price elasticity of demand."""
@@ -144,7 +148,7 @@ class AnalystOutput(BaseModel):
     analyst_version: str = "1.0"
     processing_time_ms: int | None = None
     model_used: str = Field(
-        default="gemini-2.0-flash",
+        default=GEMINI_MODEL,
         description="Which LLM/model produced this analysis",
     )
 

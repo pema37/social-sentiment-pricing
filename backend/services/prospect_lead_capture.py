@@ -18,6 +18,20 @@ logger = get_logger(__name__)
 HUBSPOT_CONTACTS_URL = "https://api.hubapi.com/crm/v3/objects/contacts"
 
 
+def _printable(value: str | None) -> str | None:
+    """
+    `value` with every non-printable character written as its escape (ESC as \\x1b).
+
+    The store URL and the company name come from an anonymous caller. The console log
+    format prints a value as it is, so an escape sequence in either reached the terminal
+    of whoever reads the logs. Printable text, accents and all, is left alone, so the
+    JSON log keeps the same values as before.
+    """
+    if value is None or value.isprintable():
+        return value
+    return "".join(character if character.isprintable() else repr(character)[1:-1] for character in value)
+
+
 async def capture_lead(
     email: str,
     company_name: str | None = None,
@@ -36,8 +50,8 @@ async def capture_lead(
     logger.info(
         "Lead captured",
         email=email,
-        company=company_name,
-        store_url=store_url,
+        company=_printable(company_name),
+        store_url=_printable(store_url),
         source=source,
     )
 

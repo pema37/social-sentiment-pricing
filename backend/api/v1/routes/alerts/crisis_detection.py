@@ -82,8 +82,8 @@ def _generate_basic_crisis_summary(name: str, severity: str, drop: float, count:
 
 
 async def _generate_crisis_summary(ai_generator, name: str, severity: str, drop: float, texts: list) -> dict:
-    """Generate AI-powered crisis summary."""
-    import json
+    """Generate AI-powered crisis summary: services/ai_generator.py's generate_text, Gemini first
+    and OpenAI (gpt-4o-mini) when Gemini fails (BUG-076). Raises when no provider answers."""
 
     prompt = f"""Analyze this potential PR/sentiment crisis:
 
@@ -100,14 +100,14 @@ Provide:
 Return JSON: {{"summary": "...", "actions": ["...", "..."]}}"""
 
     system_prompt = "You are a PR crisis management expert. Be specific and actionable."
-    result_text, _provider = await ai_generator._generate(
-        system_prompt=system_prompt,
-        user_message=prompt,
+    result_text, _provider = await ai_generator.generate_text(
+        system_prompt,
+        prompt,
         temperature=0.5,
         max_tokens=400,
     )
 
-    return ai_generator._parse_json_response(result_text)
+    return ai_generator.parse_json_response(result_text)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -147,9 +147,7 @@ async def detect_sentiment_crises(
 
     # Batch fetch: all recent sentiments for user's products (1 query instead of N)
     recent_result = await session.execute(
-        select(Sentiment)
-        .where(Sentiment.product_id.in_(product_ids))
-        .where(Sentiment.analyzed_at >= cutoff)
+        select(Sentiment).where(Sentiment.product_id.in_(product_ids)).where(Sentiment.analyzed_at >= cutoff)
     )
     recent_by_product: dict[UUID, list] = defaultdict(list)
     for s in recent_result.scalars().all():

@@ -13,7 +13,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, model_validator
 
-from .analyst import ConfidenceDecomposition
+from .analyst import GEMINI_MODEL, ConfidenceDecomposition
 from .shared import PriceDirection, compute_provenance_hash
 
 
@@ -113,7 +113,7 @@ class StrategistOutput(BaseModel):
     processing_time_ms: int | None = None
     total_pipeline_time_ms: int | None = None
     model_used: str = Field(
-        default="gemini-2.0-flash",
+        default=GEMINI_MODEL,
         description="Which LLM/model produced this recommendation",
     )
 

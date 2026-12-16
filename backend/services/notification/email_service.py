@@ -2,18 +2,26 @@
 """
 Email notification service using SendGrid.
 
-SendGrid Free Tier: 100 emails/day
+SendGrid Free Tier: 100 emails/day (shared by every sender of the account).
+
+FIXED (2026-12-11, BUG-353): it imported the `sendgrid` package, which neither requirements
+file lists: every alert e-mail ended as "Failed to initialize SendGrid client". It now sends
+through SendGrid's v3 HTTP API with httpx (services/notification/sendgrid_client.py), and its
+logs no longer carry the recipient's address. A failure's error text is one of the client's
+fixed texts, never an exception's. The footer names the product, ActualPrice.
 """
 
-import asyncio
 import html as html_mod
 import logging
 from dataclasses import dataclass
 from typing import Any
 
-from core.config import settings
+from services.notification import sendgrid_client
 
 logger = logging.getLogger(__name__)
+
+# The display name of the From header (the address is settings.SENDGRID_FROM_EMAIL).
+FROM_NAME = "ActualPrice Alerts"
 
 
 @dataclass
@@ -40,27 +48,10 @@ class EmailService:
         )
     """
 
-    def __init__(self):
-        self.api_key = settings.SENDGRID_API_KEY
-        self.from_email = settings.SENDGRID_FROM_EMAIL
-        self._client = None
-
     @property
     def is_configured(self) -> bool:
-        """Check if SendGrid is properly configured."""
-        return bool(self.api_key and self.from_email)
-
-    def _get_client(self):
-        """Lazy-load SendGrid client."""
-        if not self._client and self.is_configured:
-            try:
-                from sendgrid import SendGridAPIClient
-
-                self._client = SendGridAPIClient(self.api_key)
-            except ImportError:
-                logger.error("sendgrid package not installed. Run: pip install sendgrid")
-                return None
-        return self._client
+        """Check if SendGrid is properly configured (an API key and a From address)."""
+        return sendgrid_client.is_configured()
 
     async def send_alert_email(
         self,
@@ -83,19 +74,13 @@ class EmailService:
             severity: Alert severity (low, medium, high, critical)
 
         Returns:
-            EmailResult with success status and any error message
+            EmailResult with success status and, on failure, a fixed error text. Never raises.
         """
         if not self.is_configured:
             logger.warning("SendGrid not configured - skipping email notification")
-            return EmailResult(success=False, error="SendGrid not configured (missing API key or from email)")
-
-        client = self._get_client()
-        if not client:
-            return EmailResult(success=False, error="Failed to initialize SendGrid client")
+            return EmailResult(success=False, error=sendgrid_client.NOT_CONFIGURED)
 
         try:
-            from sendgrid.helpers.mail import Content, Email, Mail, To
-
             # Build HTML content
             html_content = self._build_alert_html(
                 alert_title=alert_title,
@@ -110,32 +95,26 @@ class EmailService:
                 alert_message=alert_message,
                 alert_data=alert_data,
             )
-
-            message = Mail(
-                from_email=Email(self.from_email),
-                to_emails=To(to_email),
-                subject=subject,
-            )
-            message.content = [
-                Content("text/plain", plain_content),
-                Content("text/html", html_content),
-            ]
-
-            response = await asyncio.to_thread(client.send, message)
-
-            if response.status_code in (200, 201, 202):
-                message_id = response.headers.get("X-Message-Id", "unknown")
-                logger.info(f"Email sent successfully to {to_email}, message_id={message_id}")
-                return EmailResult(success=True, message_id=message_id)
-            else:
-                error_msg = f"SendGrid returned status {response.status_code}"
-                logger.error(f"Email send failed: {error_msg}")
-                return EmailResult(success=False, error=error_msg)
-
         except Exception as e:
-            error_msg = f"Email send error: {e!s}"
-            logger.exception(error_msg)
-            return EmailResult(success=False, error=error_msg)
+            # The class name only: the message may quote the alert's text.
+            logger.error("Alert email not built: %s", type(e).__name__)
+            return EmailResult(success=False, error=sendgrid_client.NOT_SENT)
+
+        result = await sendgrid_client.send_mail(
+            to=to_email,
+            subject=subject,
+            text=plain_content,
+            html=html_content,
+            from_name=FROM_NAME,
+            categories=("alert",),
+        )
+        if not result.success:
+            # sendgrid_client has logged why (a status or an exception's class name).
+            return EmailResult(success=False, error=result.error)
+
+        message_id = result.message_id or "unknown"
+        logger.info("Alert email sent, message_id=%s", message_id)
+        return EmailResult(success=True, message_id=message_id)
 
     def _build_alert_html(
         self,
@@ -205,7 +184,7 @@ class EmailService:
         <!-- Footer -->
         <div style="background-color: #f9fafb; padding: 16px 24px; border-top: 1px solid #e5e7eb;">
             <p style="color: #6b7280; font-size: 12px; margin: 0;">
-                This alert was generated by Social Sentiment Pricing.
+                This alert was generated by ActualPrice.
             </p>
         </div>
     </div>
@@ -236,7 +215,7 @@ class EmailService:
         lines.extend(
             [
                 "---",
-                "This alert was generated by Social Sentiment Pricing.",
+                "This alert was generated by ActualPrice.",
             ]
         )
 

@@ -1,7 +1,19 @@
 """
 BSV Payment Verification Service
 
-Verifies MNEE payments on BSV network using WhatsOnChain API.
+Looks BSV transactions up on WhatsOnChain. It verifies no MNEE payment (BUG-337).
+
+FIX (2026-12-11): MNEE on BSV is a 1Sat Ordinals token. The MNEE a transfer moves is written
+in the token's inscription, not in the satoshi value of the transaction's outputs, and
+WhatsOnChain's transaction data, all this service reads, cannot say how much MNEE reached
+SSP's address. verify_transaction summed the satoshis of every output (the sender's change
+included) against the plan's price in MNEE base units and asked only that some output pay
+SSP's address: a transaction with the payment's memo, 546 sat to SSP and 0.05 BSV back to
+the sender activated the Starter plan. Now every BSV payment is refused with
+BSV_PAYMENTS_UNAVAILABLE, and SubscriptionService makes no BSV payment request.
+
+Accepting BSV again needs the MNEE amount of the transfer, to SSP's address, read from an
+MNEE indexer (the token's own transfer records), not from the outputs' values.
 """
 
 import logging
@@ -19,13 +31,20 @@ logger = logging.getLogger(__name__)
 # WhatsOnChain API for BSV
 WHATSONCHAIN_API_URL = "https://api.whatsonchain.com/v1/bsv/main"
 
+# The answer to every MNEE payment on BSV: a payment request, a confirmation, a webhook report.
+BSV_PAYMENTS_UNAVAILABLE = (
+    "MNEE payments on the BSV network are not accepted: ActualPrice cannot yet check how much "
+    "MNEE a BSV transaction transfers. Please pay with MNEE on Ethereum."
+)
+
 
 class BSVPaymentService(PaymentVerificationService):
     """
-    BSV payment verification using WhatsOnChain API.
+    BSV transaction lookups using the WhatsOnChain API.
 
-    Verifies MNEE token transfers on BSV network.
-    Note: MNEE on BSV uses the 1Sat Ordinals/Tokens standard.
+    MNEE on BSV uses the 1Sat Ordinals/Tokens standard: the amount of a transfer is not in
+    the data WhatsOnChain returns for a transaction, so no payment is verified here (see the
+    module docstring).
     """
 
     def __init__(self):
@@ -38,8 +57,8 @@ class BSVPaymentService(PaymentVerificationService):
 
     @property
     def is_available(self) -> bool:
-        """WhatsOnChain has free tier, always available."""
-        return True
+        """Not available for payments: it cannot verify one (BUG-337)."""
+        return False
 
     async def _get_client(self) -> httpx.AsyncClient:
         """Get or create HTTP client. Recreates if API key has changed."""
@@ -62,71 +81,15 @@ class BSVPaymentService(PaymentVerificationService):
         expected_memo: str | None = None,
     ) -> TransactionVerification:
         """
-        Verify a BSV MNEE payment.
-
-        For BSV, we check:
-        1. Transaction exists and is confirmed
-        2. Has output to expected recipient
-        3. Memo matches (from OP_RETURN)
-
-        Note: Full MNEE token verification requires indexer integration.
-        For hackathon, we do basic transaction verification.
+        Refuse: no BSV transaction can be shown here to pay `expected_amount` of MNEE to
+        `expected_recipient` (BUG-337, see the module docstring). Nothing is looked up.
         """
-        try:
-            tx_info = await self.get_transaction_status(transaction_hash)
-
-            if not tx_info.verified:
-                return tx_info
-
-            # Check memo if provided
-            if expected_memo and tx_info.memo and expected_memo.lower() not in tx_info.memo.lower():
-                return self._create_verification_result(
-                    verified=False,
-                    transaction_hash=transaction_hash,
-                    error=f"Memo mismatch: expected '{expected_memo}' in '{tx_info.memo}'",
-                    memo=tx_info.memo,
-                    confirmations=tx_info.confirmations,
-                )
-
-            # Verify transaction amount meets expected minimum
-            actual_amount = await self._get_transaction_amount(transaction_hash)
-            if actual_amount is not None and actual_amount < expected_amount:
-                return self._create_verification_result(
-                    verified=False,
-                    transaction_hash=transaction_hash,
-                    error=f"Insufficient amount: expected {expected_amount}, got {actual_amount}",
-                    memo=tx_info.memo,
-                    confirmations=tx_info.confirmations,
-                )
-
-            # Verify recipient if possible
-            if expected_recipient:
-                recipient_found = await self._verify_recipient(transaction_hash, expected_recipient)
-                if not recipient_found:
-                    return self._create_verification_result(
-                        verified=False,
-                        transaction_hash=transaction_hash,
-                        error=f"Recipient address {expected_recipient} not found in transaction outputs",
-                        memo=tx_info.memo,
-                        confirmations=tx_info.confirmations,
-                    )
-
-            return self._create_verification_result(
-                verified=True,
-                transaction_hash=transaction_hash,
-                memo=tx_info.memo,
-                confirmations=tx_info.confirmations,
-                block_height=tx_info.block_height,
-                timestamp=tx_info.timestamp,
-            )
-
-        except Exception as e:
-            logger.error(f"Error verifying BSV transaction {transaction_hash}: {e}")
-            return self._create_verification_result(
-                verified=False,
-                transaction_hash=transaction_hash,
-                error=str(e),
-            )
+        logger.warning("Refused to verify a BSV payment: BSV-network MNEE payments are not accepted (BUG-337)")
+        return self._create_verification_result(
+            verified=False,
+            transaction_hash=transaction_hash,
+            error=BSV_PAYMENTS_UNAVAILABLE,
+        )
 
     async def get_transaction_status(
         self,
@@ -191,52 +154,6 @@ class BSVPaymentService(PaymentVerificationService):
                 transaction_hash=transaction_hash,
                 error=str(e),
             )
-
-    async def _get_transaction_amount(self, transaction_hash: str) -> int | None:
-        """
-        Get the total output amount of a BSV transaction in satoshis.
-        Returns None if the amount cannot be determined.
-        """
-        try:
-            client = await self._get_client()
-            url = f"{WHATSONCHAIN_API_URL}/tx/hash/{transaction_hash}"
-            response = await client.get(url)
-            response.raise_for_status()
-            tx_data = response.json()
-
-            # Sum all non-OP_RETURN outputs (in satoshis)
-            total = 0
-            for output in tx_data.get("vout", []):
-                script = output.get("scriptPubKey", {}).get("asm", "")
-                if not script.startswith("OP_RETURN") and not script.startswith("0 OP_RETURN"):
-                    total += output.get("value", 0)
-
-            # WhatsOnChain returns value in BSV, convert to satoshis
-            return int(total * 100_000_000) if total else 0
-        except Exception as e:
-            logger.error(f"Error getting transaction amount for {transaction_hash}: {e}")
-            return None
-
-    async def _verify_recipient(self, transaction_hash: str, expected_recipient: str) -> bool:
-        """
-        Check that at least one transaction output pays to the expected recipient address.
-        """
-        try:
-            client = await self._get_client()
-            url = f"{WHATSONCHAIN_API_URL}/tx/hash/{transaction_hash}"
-            response = await client.get(url)
-            response.raise_for_status()
-            tx_data = response.json()
-
-            for output in tx_data.get("vout", []):
-                addresses = output.get("scriptPubKey", {}).get("addresses", [])
-                if expected_recipient in addresses:
-                    return True
-            return False
-        except Exception as e:
-            logger.error(f"Error verifying recipient for {transaction_hash}: {e}")
-            # Fail closed — if we can't verify, reject
-            return False
 
     def _extract_memo(self, vout: list) -> str | None:
         """

@@ -9,6 +9,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
 
 # ── Import isolation ──────────────────────────────────────────────
 _MOCKED_MODULES = [
@@ -17,7 +18,6 @@ _MOCKED_MODULES = [
     "models.competitor",
     "models.sentiment",
     "models.price_recommendation",
-    "models.price_history",
     "models.alert",
     "schemas.analytics",
 ]
@@ -125,6 +125,12 @@ import pytest
 
 SVC_MOD = "services.analytics.analytics_service"
 
+# products.id, sentiments.product_id and price_recommendations.product_id are all
+# UUID columns, so the per-product batch queries in get_product_summaries return
+# rows keyed by UUID objects. The product fixtures use real UUIDs for that reason.
+PRODUCT_ID = UUID("0b9f7a52-6c1d-4e58-9a3b-5f2d8c7e4a10")
+OTHER_PRODUCT_ID = UUID("7d3c1e90-2a4b-4f6c-8e1d-9b0a5c3f2e71")
+
 
 # ── Plain-class column mock (NOT MagicMock subclass) ─────────────
 # Python 3.13 MagicMock blocks comparison dunders, so we use a
@@ -198,14 +204,6 @@ def _scalars_all_result(items):
     return r
 
 
-def _scalars_first_result(item):
-    r = MagicMock()
-    scalars = MagicMock()
-    scalars.first = MagicMock(return_value=item)
-    r.scalars = MagicMock(return_value=scalars)
-    return r
-
-
 def _rows_result(rows):
     r = MagicMock()
     r.all = MagicMock(return_value=rows)
@@ -218,7 +216,7 @@ def _make_session():
 
 def _make_product(**overrides):
     p = MagicMock()
-    p.id = overrides.get("id", "prod-1")
+    p.id = overrides.get("id", PRODUCT_ID)
     p.name = overrides.get("name", "Test Product")
     p.sku = overrides.get("sku", "SKU001")
     p.current_price = overrides.get("current_price", Decimal("29.99"))
@@ -254,7 +252,6 @@ def _patch_sql(fn):
     @patch(f"{SVC_MOD}.Competitor", _Model())
     @patch(f"{SVC_MOD}.Sentiment", _Model())
     @patch(f"{SVC_MOD}.PriceRecommendation", _Model())
-    @patch(f"{SVC_MOD}.PriceHistory", _Model())
     @patch(f"{SVC_MOD}.Alert", _Model())
     @patch(f"{SVC_MOD}.AlertStatus", _FakeAlertStatus)
     @patch(f"{SVC_MOD}.RecommendationStatus", _FakeRecStatus)
@@ -393,6 +390,11 @@ class TestGetDashboardOverview:
 # get_product_summaries
 # ──────────────────────────────────────────────
 class TestGetProductSummaries:
+    # session.execute is awaited once for the products and then once per batch
+    # query: latest sentiment score, mentions in the last 24h, pending
+    # recommendation count. Each batch returns (product_id, value) rows, and only
+    # for the products that have data.
+
     @pytest.mark.asyncio
     @_patch_sql
     async def test_returns_product_list(self):
@@ -400,21 +402,22 @@ class TestGetProductSummaries:
         svc = AnalyticsService(session=session, user_id="user-1")
 
         product = _make_product()
-        sentiment = MagicMock()
-        sentiment.compound_score = 0.85
 
         session.execute = AsyncMock(
             side_effect=[
                 _scalars_all_result([product]),
-                _scalars_first_result(sentiment),
-                _scalar_one_result(5),
-                _scalar_one_result(1),
+                _rows_result([(product.id, Decimal("0.850"))]),  # latest sentiment per product
+                _rows_result([(product.id, 5)]),  # mentions in the last 24h per product
+                _rows_result([(product.id, 1)]),  # pending recommendations per product
             ]
         )
 
         result = await svc.get_product_summaries(limit=10)
         assert len(result) == 1
+        assert result[0].id == str(product.id)
         assert result[0].name == "Test Product"
+        assert result[0].sentiment_score == 0.85
+        assert result[0].mention_count_24h == 5
         assert result[0].has_pending_recommendation is True
 
     @pytest.mark.asyncio
@@ -431,9 +434,9 @@ class TestGetProductSummaries:
         session.execute = AsyncMock(
             side_effect=[
                 _scalars_all_result([product]),
-                _scalars_first_result(None),
-                _scalar_one_result(0),
-                _scalar_one_result(0),
+                _rows_result([]),
+                _rows_result([]),
+                _rows_result([]),
             ]
         )
 
@@ -451,9 +454,9 @@ class TestGetProductSummaries:
         session.execute = AsyncMock(
             side_effect=[
                 _scalars_all_result([product]),
-                _scalars_first_result(None),
-                _scalar_one_result(0),
-                _scalar_one_result(0),
+                _rows_result([]),
+                _rows_result([]),
+                _rows_result([]),
             ]
         )
 
@@ -471,9 +474,9 @@ class TestGetProductSummaries:
         session.execute = AsyncMock(
             side_effect=[
                 _scalars_all_result([product]),
-                _scalars_first_result(None),
-                _scalar_one_result(0),
-                _scalar_one_result(0),
+                _rows_result([]),
+                _rows_result([]),
+                _rows_result([]),
             ]
         )
 
@@ -491,14 +494,35 @@ class TestGetProductSummaries:
         session.execute = AsyncMock(
             side_effect=[
                 _scalars_all_result([product]),
-                _scalars_first_result(None),
-                _scalar_one_result(0),
-                _scalar_one_result(0),
+                _rows_result([]),  # no sentiment row for the product
+                _rows_result([]),  # no mentions in the last 24h either
+                _rows_result([]),
             ]
         )
 
         result = await svc.get_product_summaries()
         assert result[0].sentiment_score is None
+        assert result[0].mention_count_24h == 0
+
+    @pytest.mark.asyncio
+    @_patch_sql
+    async def test_neutral_sentiment_is_not_reported_as_missing(self):
+        session = _make_session()
+        svc = AnalyticsService(session=session, user_id="user-1")
+
+        product = _make_product()
+
+        session.execute = AsyncMock(
+            side_effect=[
+                _scalars_all_result([product]),
+                _rows_result([(product.id, Decimal("0.000"))]),  # a real, exactly neutral score
+                _rows_result([(product.id, 1)]),
+                _rows_result([]),
+            ]
+        )
+
+        result = await svc.get_product_summaries()
+        assert result[0].sentiment_score == 0.0
 
     @pytest.mark.asyncio
     @_patch_sql
@@ -517,18 +541,15 @@ class TestGetProductSummaries:
         session = _make_session()
         svc = AnalyticsService(session=session, user_id="user-1")
 
-        p1 = _make_product(id="p1", name="Product A")
-        p2 = _make_product(id="p2", name="Product B")
+        p1 = _make_product(id=PRODUCT_ID, name="Product A")
+        p2 = _make_product(id=OTHER_PRODUCT_ID, name="Product B")
 
         session.execute = AsyncMock(
             side_effect=[
                 _scalars_all_result([p1, p2]),
-                _scalars_first_result(None),
-                _scalar_one_result(3),
-                _scalar_one_result(0),
-                _scalars_first_result(None),
-                _scalar_one_result(1),
-                _scalar_one_result(2),
+                _rows_result([(p2.id, Decimal("-0.400"))]),  # only Product B has sentiment
+                _rows_result([(p1.id, 3), (p2.id, 1)]),
+                _rows_result([(p2.id, 2)]),  # only Product B has pending recommendations
             ]
         )
 
@@ -536,6 +557,17 @@ class TestGetProductSummaries:
         assert len(result) == 2
         assert result[0].name == "Product A"
         assert result[1].name == "Product B"
+
+        # Each batch row is attributed to the product it belongs to
+        assert result[0].sentiment_score is None
+        assert result[0].mention_count_24h == 3
+        assert result[0].has_pending_recommendation is False
+        assert result[1].sentiment_score == -0.4
+        assert result[1].mention_count_24h == 1
+        assert result[1].has_pending_recommendation is True
+
+        # BUG-196: one product query plus three batch queries, however many products there are
+        assert session.execute.await_count == 4
 
     @pytest.mark.asyncio
     @_patch_sql
@@ -548,9 +580,9 @@ class TestGetProductSummaries:
         session.execute = AsyncMock(
             side_effect=[
                 _scalars_all_result([product]),
-                _scalars_first_result(None),
-                _scalar_one_result(0),
-                _scalar_one_result(0),
+                _rows_result([(product.id, Decimal("0.250"))]),
+                _rows_result([(product.id, 2)]),
+                _rows_result([]),  # no pending recommendation for the product
             ]
         )
 

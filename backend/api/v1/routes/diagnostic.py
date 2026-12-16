@@ -22,6 +22,7 @@ from models.integration import Integration, IntegrationStatus, ProductIntegratio
 from models.product import Product
 from models.user import User
 from services.integration.shopify_service import ShopifyService
+from services.integration.token_manager import get_access_token
 from services.integration.woocommerce_service import WooCommerceService
 
 logger = logging.getLogger(__name__)
@@ -96,7 +97,7 @@ async def check_integration_health(
     # Build product-to-platform mapping
     product_platform_map = {}
     for product in products:
-        product_links = [l for l in links if l.product_id == product.id]
+        product_links = [link for link in links if link.product_id == product.id]
 
         platforms_linked = []
         for link in product_links:
@@ -115,6 +116,7 @@ async def check_integration_health(
                     shopify_service=shopify_service,
                     woo_service=woo_service,
                     product_price_cache=product_price_cache,
+                    db=db,
                 )
 
                 platforms_linked.append(
@@ -314,7 +316,7 @@ async def check_product_push_status(
 
     # Get integrations for these links
     if all_links:
-        int_stmt = select(Integration).where(Integration.id.in_([l.integration_id for l in all_links]))
+        int_stmt = select(Integration).where(Integration.id.in_([link.integration_id for link in all_links]))
         int_result = await db.execute(int_stmt)
         integrations = {str(i.id): i for i in int_result.scalars().all()}
     else:
@@ -418,10 +420,11 @@ async def _get_live_external_price_for_link(
     shopify_service: ShopifyService,
     woo_service: WooCommerceService,
     product_price_cache: dict[tuple[str, str], Any],
+    db: AsyncSession,
 ) -> float | None:
     """Best-effort live price fetch for a link; returns None on any failure."""
     try:
-        access_token = decrypt_token(integration.access_token_encrypted)
+        access_token = await get_access_token(db, integration, decrypt=decrypt_token)
     except Exception:
         return None
 

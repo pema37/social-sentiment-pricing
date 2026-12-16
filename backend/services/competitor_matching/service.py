@@ -31,11 +31,15 @@ Usage:
 
 import asyncio
 import hashlib
+import ipaddress
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
+from urllib.parse import urlsplit
+
+from core.url_validation import ascii_host
 
 from .providers import (
     BaseSearchProvider,
@@ -53,6 +57,60 @@ from .schemas import (
 from .scoring import ConfidenceScorer, ScoringWeights
 
 logger = logging.getLogger(__name__)
+
+# In providers_failed, after a provider's name, for a provider refusing searches for now
+# (the DuckDuckGo provider's cooldown after DuckDuckGo refused one: five minutes).
+REFUSING_SEARCHES = "refusing searches for a few minutes (rate limited)"
+
+
+def _ip_address(text: str) -> str | None:
+    """`text` as the IP address it is, in its one spelling (ipaddress: lower case, IPv6 compressed), or None."""
+    try:
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return None
+
+
+def _bare_host(domain: str) -> str:
+    """
+    `domain` (a host, a netloc or a URL) as the one host it names, for comparing: without
+    scheme, user part, port, path, trailing dot or "www.", in lower case, an international
+    name in its ASCII ("xn--") spelling. "" when it names none.
+
+    An IP literal is its address, in one spelling (_ip_address): IPv4 with or without a
+    port, IPv6 in brackets with or without a port, or without brackets, as
+    urlsplit().hostname gives one (the orchestrator's own domain of a store at an IPv6
+    address). Read as a netloc, an unbracketed IPv6 address was a host and a port split at
+    its first ":", "2606:4700::1" host "2606" (FIXED 2026-12-11). Brackets around anything
+    else name no host.
+    """
+    text = domain.strip() if isinstance(domain, str) else ""
+    if not any(c in text for c in "/?#"):  # a host or a netloc, not a URL: perhaps a bare address
+        address = _ip_address(text.rpartition("@")[2].rstrip("."))
+        if address:
+            return address
+    if "://" not in text:
+        text = "//" + text.lstrip("/")
+    try:
+        parts = urlsplit(text)
+        host = (parts.hostname or "").rstrip(".")
+    except ValueError:  # e.g. "[" without its "]"
+        return ""
+    address = _ip_address(host)
+    if address:
+        return address
+    if "[" in parts.netloc:  # brackets hold an IPv6 address, and nothing else is a host
+        return ""
+    return (ascii_host(host) or host).removeprefix("www.")
+
+
+def _is_excluded(domain: str, excluded_hosts: set[str]) -> bool:
+    """
+    True when `domain` is one of `excluded_hosts` (bare hosts, see _bare_host) or a
+    subdomain of one: "shop.mart.com" is excluded by "mart.com", "walmart.com" is not.
+    """
+    host = _bare_host(domain)
+    return bool(host) and any(host == excluded or host.endswith("." + excluded) for excluded in excluded_hosts)
 
 
 @dataclass
@@ -140,7 +198,14 @@ class CompetitorMatchingService:
             our_price: Our product's price for relevance scoring
             our_sku: Our SKU (for logging/tracking)
             max_results: Maximum results to return
-            exclude_domains: Domains to exclude (e.g., your own store)
+            exclude_domains: Domains to exclude (e.g., your own store): a result is
+                dropped when its domain is one of these or a subdomain of one, compared
+                without user part, port, trailing dot or "www." ("mart.com" drops
+                mart.com and shop.mart.com, not walmart.com). Since 2026-12-10; before, a
+                result was dropped when an excluded text was anywhere in its domain, so
+                "mart.com" dropped walmart.com and a partial name such as "amazon"
+                dropped amazon.com: give whole domains. An IP address is compared as
+                the address, whatever its spelling (2026-12-11).
             preferred_merchants: Prioritize these merchants in results
             providers: Specific providers to use (None = all available)
             use_cache: Whether to use/update cache
@@ -181,10 +246,15 @@ class CompetitorMatchingService:
         providers_to_use = self._select_providers(providers)
 
         if not providers_to_use:
+            # providers_failed says why (2026-12-11): while DuckDuckGo cools down after a
+            # refusal, a deployment without a paid provider has none at all, and with
+            # providers_failed empty (the routes pass `error` on to no one) the merchants'
+            # page said "No results found", as if the product had no competitors.
             return MatchSearchResponse(
                 status=MatchStatus.FAILED,
                 error="No search providers available",
                 query_used=request.build_query(),
+                providers_failed=self._refusing_providers(providers),
                 search_time_ms=int((time.time() - start_time) * 1000),
             )
 
@@ -223,8 +293,11 @@ class CompetitorMatchingService:
         # Update timing
         response.search_time_ms = int((time.time() - start_time) * 1000)
 
-        # Cache successful results
-        if use_cache and response.success:
+        # Cache successful results that found something. An empty answer is not kept: it is
+        # as often a provider that answered without results (DuckDuckGo throttling, a page
+        # it changed) as a product without competitors, and kept, it answered every repeat
+        # of the search for cache_ttl_hours with nothing.
+        if use_cache and response.success and response.products:
             await self._add_to_cache(cache_key, response)
 
         logger.info(f"Found {response.total_found} competitors for '{product_name}' in {response.search_time_ms}ms")
@@ -315,6 +388,24 @@ class CompetitorMatchingService:
             # Use all available providers
             return provider_registry.get_available()
 
+    @staticmethod
+    def _refusing_providers(requested: list[SearchProvider] | None) -> list[str]:
+        """
+        For providers_failed, when no provider could take a search: each provider asked for
+        (each registered one when none was named) that is refusing searches for now, as the
+        DuckDuckGo provider does for a few minutes after DuckDuckGo refused one (is_blocked).
+        """
+        candidates = (
+            [provider_registry.get(name) for name in dict.fromkeys(requested)]
+            if requested
+            else provider_registry.get_all()
+        )
+        return [
+            f"{provider.provider_name.value}: {REFUSING_SEARCHES}"
+            for provider in candidates
+            if provider is not None and provider.is_blocked()
+        ]
+
     async def _search_all_providers(
         self,
         request: MatchSearchRequest,
@@ -394,13 +485,11 @@ class CompetitorMatchingService:
         else:
             status = MatchStatus.SUCCESS
 
-        # Filter out excluded domains
-        if request.exclude_domains:
-            all_products = [
-                p
-                for p in all_products
-                if not any(excluded in p.merchant_domain for excluded in request.exclude_domains)
-            ]
+        # Filter out excluded domains: each one and its subdomains (_is_excluded), never a
+        # domain that merely contains its text ("mart.com" is not walmart.com)
+        excluded_hosts = {host for host in map(_bare_host, request.exclude_domains) if host}
+        if excluded_hosts:
+            all_products = [p for p in all_products if not _is_excluded(p.merchant_domain, excluded_hosts)]
 
         return MatchSearchResponse(
             status=status,
@@ -494,13 +583,19 @@ class CompetitorMatchingService:
     # ─────────────────────────────────────────────────────────────────────────
 
     def _build_cache_key(self, request: MatchSearchRequest) -> str:
-        """Build cache key from request."""
+        """
+        Build cache key from request.
+
+        The providers asked for are part of it: a search limited to some providers (the
+        public Price Check uses DuckDuckGo alone) must not answer a later search with all.
+        """
         key_parts = [
             request.product_name.lower(),
             ",".join(sorted(request.keywords)),
             str(request.max_results),
             ",".join(sorted(request.exclude_domains)),
             str(request.our_price) if request.our_price is not None else "",
+            ",".join(sorted(str(p) for p in request.providers)) if request.providers else "*",
         ]
         key_string = "|".join(key_parts)
         return hashlib.md5(key_string.encode()).hexdigest()
@@ -521,10 +616,18 @@ class CompetitorMatchingService:
 
     async def _add_to_cache(self, key: str, response: MatchSearchResponse) -> None:
         """Add result to cache, evicting old entries if needed (lock-protected)."""
+        if self.max_cache_size < 1:
+            # A limit of zero switches the cache off. Without this the eviction below
+            # would still be followed by the insert, leaving one entry in the cache.
+            return
+
         async with self._cache_lock:
             # Evict old entries if cache is full
             if len(self._cache) >= self.max_cache_size:
-                self._evict_oldest_entries(count=self.max_cache_size // 10)
+                # Free a tenth of the cache, and always at least one slot: for a
+                # max_cache_size below 10 the tenth rounds down to zero, nothing was
+                # evicted and the cache grew past its limit.
+                self._evict_oldest_entries(count=max(1, self.max_cache_size // 10))
 
             self._cache[key] = CacheEntry(
                 response=response,

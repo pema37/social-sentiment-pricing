@@ -190,7 +190,7 @@ def generate_report(
     )
 
     logger.info(
-        "Generated report for %s: %d products, %d competitors, $%.0f/mo impact",
+        "Generated report for %r: %d products, %d competitors, $%.0f/mo impact",  # the name comes from the caller's URL
         store_name,
         len(products),
         len(competitor_names),

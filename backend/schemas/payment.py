@@ -53,7 +53,12 @@ class SubscribeRequest(BaseModel):
 
     tier: str = Field(..., description="Subscription tier: starter, professional, enterprise")
     billing_cycle: str = Field(default="monthly", description="Billing cycle: monthly or yearly")
-    network: Literal["ethereum", "bsv"] = Field(default="bsv", description="Payment network: ethereum or bsv")
+    # FIX (2026-12-11, auth-rv-6): the default was "bsv", which is always refused (BUG-337). "bsv"
+    # stays accepted here so that it gets that refusal's explanation, not a validation error.
+    network: Literal["ethereum", "bsv"] = Field(
+        default="ethereum",
+        description="Payment network: ethereum. 'bsv' is refused: MNEE payments on BSV are not accepted.",
+    )
 
 
 # =============================================================================
@@ -71,8 +76,9 @@ class PaymentRequest(BaseModel):
     recipient_address: str
     memo: str
     expires_at: datetime
-    network: str = "bsv"  # NEW: Which network this payment is for
-    network_options: list[str] = ["bsv", "ethereum"]
+    network: str = "ethereum"  # Which network this payment is for
+    # The networks a payment can be made on: BSV is not accepted (BUG-337).
+    network_options: list[str] = Field(default_factory=lambda: ["ethereum"])
 
 
 class PaymentInfo(BaseModel):
@@ -104,8 +110,13 @@ class PaymentHistoryResponse(BaseModel):
 class ConfirmPaymentRequest(BaseModel):
     """Request to confirm a payment with transaction details."""
 
-    transaction_hash: str = Field(..., description="Blockchain transaction hash/ID")
-    network: str = Field(default="bsv", description="Network: bsv or ethereum")
+    transaction_hash: str = Field(
+        ..., description="Ethereum transaction hash: 0x followed by 64 hexadecimal characters (any case)"
+    )
+    network: str | None = Field(
+        default=None,
+        description="Network: ethereum. Omitted: the network the payment was requested on. 'bsv' is refused.",
+    )
     from_address: str | None = Field(default=None, description="Sender wallet address")
 
 
@@ -141,6 +152,9 @@ class TransactionVerification(BaseModel):
     block_height: int | None = None
     timestamp: datetime | None = None
     error: str | None = None
+    # Not verified, but not refused either: the transaction could not be checked yet (not shown
+    # by the explorer yet, explorer unreachable). Checking it again later may verify it.
+    retryable: bool = False
 
 
 # =============================================================================

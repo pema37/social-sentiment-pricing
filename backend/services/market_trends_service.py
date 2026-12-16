@@ -1,43 +1,23 @@
 # backend/services/market_trends_service.py
 """
 Market Trends service using Gemini (primary) + OpenAI (fallback) to analyze trending products.
+
+Both providers are services/ai_generator.py's clients, the app's one AI entry point
+(BUG-358): the trends request goes through its generate_text.
 """
 
-import asyncio
 import json
 import logging
 from datetime import UTC, datetime
 
-from core.config import settings
-
 logger = logging.getLogger(__name__)
 
-# Try to import Google GenAI (primary)
-GEMINI_AVAILABLE = False
-GEMINI_NEW_API = False
 
-try:
-    from google import genai
+def _ai():
+    """services.ai_generator's singleton, looked up on each use (tests swap it)."""
+    from services.ai_generator import ai_generator
 
-    GEMINI_AVAILABLE = True
-    GEMINI_NEW_API = True
-except ImportError:
-    try:
-        import google.generativeai as genai_legacy
-
-        GEMINI_AVAILABLE = True
-        logger.info("Using legacy google.generativeai package")
-    except ImportError:
-        logger.warning("Google GenAI not installed. Gemini unavailable.")
-
-# Try to import OpenAI (fallback)
-OPENAI_AVAILABLE = False
-try:
-    from openai import AsyncOpenAI
-
-    OPENAI_AVAILABLE = True
-except ImportError:
-    logger.warning("OpenAI not installed. OpenAI fallback unavailable.")
+    return ai_generator
 
 
 CATEGORIES = [
@@ -85,86 +65,16 @@ Rules:
 
 
 class MarketTrendsService:
-    """AI-powered market trends analysis service with Gemini (primary) + OpenAI (fallback)."""
-
-    def __init__(self):
-        # Gemini (primary)
-        self.gemini_client = None
-        self.gemini_model_name = "gemini-2.0-flash-exp"
-        self._using_new_api = False
-
-        if GEMINI_AVAILABLE and getattr(settings, "GEMINI_API_KEY", None):
-            if GEMINI_NEW_API:
-                from google import genai
-
-                self.gemini_client = genai.Client(api_key=settings.GEMINI_API_KEY)
-                self._using_new_api = True
-                logger.info("Market Trends: Gemini client initialized (primary) - new API")
-            else:
-                import google.generativeai as genai_legacy
-
-                genai_legacy.configure(api_key=settings.GEMINI_API_KEY)
-                self.gemini_client = genai_legacy.GenerativeModel("gemini-pro")
-                self.gemini_model_name = "gemini-pro"
-                logger.info("Market Trends: Gemini client initialized (primary) - legacy API")
-
-        # OpenAI (fallback)
-        self.openai_client = None
-        self.openai_model = "gpt-4o-mini"
-        if OPENAI_AVAILABLE and settings.OPENAI_API_KEY and settings.OPENAI_API_KEY != "sk-xxxx":
-            self.openai_client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
-            logger.info("Market Trends: OpenAI client initialized (fallback)")
-
-        logger.info(
-            f"Market Trends - Gemini: {self.gemini_client is not None}, OpenAI: {self.openai_client is not None}"
-        )
+    """AI-powered market trends analysis service with Gemini (primary) + OpenAI (fallback), both through
+    services/ai_generator.py."""
 
     def is_available(self) -> bool:
         """Check if any AI service is configured."""
-        return self.gemini_client is not None or self.openai_client is not None
+        return _ai().is_available()
 
     def get_available_providers(self) -> list[str]:
         """Return list of available providers."""
-        providers = []
-        if self.gemini_client:
-            providers.append("gemini")
-        if self.openai_client:
-            providers.append("openai")
-        return providers
-
-    def _get_primary_provider(self) -> str:
-        """Return which provider will be tried first."""
-        if self.gemini_client:
-            return "gemini"
-        elif self.openai_client:
-            return "openai"
-        return "none"
-
-    def _call_gemini_sync(self, prompt: str) -> str:
-        """Call Gemini API (sync)."""
-        full_prompt = f"{SYSTEM_PROMPT}\n\n---\n\n{prompt}"
-
-        if self._using_new_api:
-            response = self.gemini_client.models.generate_content(model=self.gemini_model_name, contents=full_prompt)
-            return response.text.strip()
-        else:
-            response = self.gemini_client.generate_content(full_prompt)
-            return response.text.strip()
-
-    async def _call_gemini(self, prompt: str) -> str:
-        """Call Gemini API with async wrapper."""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._call_gemini_sync, prompt)
-
-    async def _call_openai(self, prompt: str) -> str:
-        """Call OpenAI API."""
-        response = await self.openai_client.chat.completions.create(
-            model=self.openai_model,
-            messages=[{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": prompt}],
-            max_tokens=1500,
-            temperature=0.7,
-        )
-        return response.choices[0].message.content
+        return _ai().get_available_providers()
 
     def _parse_json_response(self, content: str) -> dict:
         """Parse JSON from AI response, handling markdown code blocks."""
@@ -176,8 +86,13 @@ class MarketTrendsService:
         return json.loads(content.strip())
 
     async def get_trends(self, category: str | None = None, source: str | None = None, limit: int = 10) -> dict:
-        """Get trending products with AI analysis."""
-        if not self.is_available():
+        """Get trending products with AI analysis.
+
+        Gemini first, OpenAI (max_tokens 1500, temperature 0.7) when Gemini fails, through
+        services/ai_generator.py's generate_text; the sample trends when no provider answers.
+        """
+        ai = _ai()
+        if not ai.is_available():
             return self._fallback_trends(category, limit)
 
         # Build the prompt
@@ -189,27 +104,11 @@ class MarketTrendsService:
             prompt += f" trending on {source}"
         prompt += ". Focus on products that are actually trending right now in late 2024/2025."
 
-        # Try Gemini first (primary)
-        provider = "none"
-        content = None
-
-        if self.gemini_client:
-            try:
-                content = await self._call_gemini(prompt)
-                provider = "gemini"
-            except Exception as e:
-                logger.warning(f"Market Trends: Gemini failed, trying OpenAI: {e}")
-
-        # Fallback to OpenAI
-        if content is None and self.openai_client:
-            try:
-                content = await self._call_openai(prompt)
-                provider = "openai"
-            except Exception as e:
-                logger.error(f"Market Trends: OpenAI also failed: {e}")
-                return self._fallback_trends(category, limit)
-
-        if content is None:
+        try:
+            content, provider = await ai.generate_text(SYSTEM_PROMPT, prompt, temperature=0.7, max_tokens=1500)
+        except ValueError as e:
+            # Every configured provider failed. The message names error types and codes only.
+            logger.error("Market Trends: no AI provider answered: %s", e)
             return self._fallback_trends(category, limit)
 
         # Parse JSON response
@@ -359,16 +258,10 @@ class MarketTrendsService:
         return SOURCES
 
     def get_health(self) -> dict:
-        """Health check for the service."""
+        """Health check for the service: the providers and models are services/ai_generator.py's."""
         return {
-            "status": "healthy" if self.is_available() else "degraded",
+            **_ai().get_health(),
             "service": "market_trends",
-            "gemini_configured": self.gemini_client is not None,
-            "openai_configured": self.openai_client is not None,
-            "primary_provider": self._get_primary_provider(),
-            "available_providers": self.get_available_providers(),
-            "gemini_model": self.gemini_model_name if self.gemini_client else None,
-            "openai_model": self.openai_model if self.openai_client else None,
             "categories_count": len(CATEGORIES),
             "sources_count": len(SOURCES),
         }

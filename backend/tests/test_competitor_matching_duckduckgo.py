@@ -50,6 +50,12 @@ class TestDuckDuckGoProperties:
         p = DuckDuckGoProvider()
         assert p.is_available() is True
 
+    def test_not_available_while_duckduckgo_refuses_searches(self):
+        """For BLOCK_COOLDOWN_SECONDS after a refusal (tests/test_duckduckgo_provider_pinning.py, TestThrottling)."""
+        p = DuckDuckGoProvider()
+        p._block("Blocked by DuckDuckGo (try again later)")
+        assert (p.is_available(), p.is_blocked()) == (False, True)
+
     def test_custom_timeout(self):
         p = DuckDuckGoProvider(timeout=10.0)
         assert p.timeout == 10.0
@@ -100,6 +106,86 @@ class TestExtractRealUrl:
     def test_garbage_url(self):
         assert self.p._extract_real_url("javascript:void(0)") is None
 
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "javascript%3Aalert(document.cookie)",
+            "JaVaScRiPt%3Aalert(1)",
+            "data%3Atext%2Fhtml%3Bbase64%2CPHNjcmlwdD4%3D",
+            "vbscript%3Amsgbox(1)",
+            "%2F%2Fevil.example%2Fno-scheme",
+            "https%3A%2F%2F",  # no host
+        ],
+    )
+    def test_a_redirect_to_anything_but_a_web_url_is_dropped(self, target):
+        """The uddg parameter can carry any text; the links of matched products are http(s) only (2026-12-10)."""
+        assert self.p._extract_real_url(f"//duckduckgo.com/l/?uddg={target}") is None
+
+    def test_a_clean_url_without_a_host_is_dropped(self):
+        assert self.p._extract_real_url("https:///no-host") is None
+
+    # The target in the uddg parameter is percent-encoded once, and parse_qs decodes it: it
+    # was decoded a second time, so each %25XX of the real URL became a raw character.
+
+    def test_the_target_is_decoded_once(self):
+        href = "//duckduckgo.com/l/?uddg=https%3A%2F%2Frival.example%2Fblue%2520widget&rut=0123abcd"
+        assert self.p._extract_real_url(href) == "https://rival.example/blue%20widget"
+
+    @pytest.mark.parametrize(
+        ("encoded", "kept"),
+        [
+            # was '"><svg/onload=alert(1)>'
+            ("%2522%253E%253Csvg%2Fonload%3Dalert(1)%253E", "%22%3E%3Csvg/onload=alert(1)%3E"),
+            ("%250A", "%0A"),  # was a line break
+            ("%2500", "%00"),  # was a NUL
+        ],
+    )
+    def test_an_escape_in_the_real_url_stays_an_escape(self, encoded, kept):
+        href = f"//duckduckgo.com/l/?uddg=https%3A%2F%2Frival.example%2Fp{encoded}"
+        assert self.p._extract_real_url(href) == f"https://rival.example/p{kept}"
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "https%3A%2F%2Famazon.com%40evil.example%2F",  # a user part: amazon.com to a reader, evil.example to a browser
+            "https%3A%2F%2Fuser%3Apass%40rival.example%2F",
+            "https%3A%2F%2Frival.example%5C%40evil.example%2F",  # a backslash, which a browser reads as "/"
+            "https%3A%2F%2Frival.example%2Fa%20b",  # a space
+            "https%3A%2F%2Frival.example%2Fa%0Ab",  # a line break
+            "https%3A%2F%2Frival.example%2Fa%C2%85b",  # a C1 control (NEL)
+            "https%3A%2F%2Frival.example%3Ax%2F",  # a port that is not a number
+        ],
+    )
+    def test_a_target_a_browser_could_read_another_way_is_dropped(self, target):
+        assert self.p._extract_real_url(f"//duckduckgo.com/l/?uddg={target}") is None
+
+    @pytest.mark.parametrize(
+        "href",
+        [
+            "https://rival.example/a b",
+            "https://rival.example/a\\b",
+            "https://amazon.com@evil.example/",
+            "https://rival.example/a\x00b",
+            "https://rival.example/a\x7fb",
+            "https://rival.example:99999/",
+        ],
+    )
+    def test_a_clean_url_a_browser_could_read_another_way_is_dropped(self, href):
+        assert self.p._extract_real_url(href) is None
+
+    @pytest.mark.parametrize(
+        "href",
+        [
+            "https://rival.example/products/blue-widget?variant=1#reviews",
+            "http://rival.example:8080/p/1",
+            "https://xn--mnchen-3ya.example/p",
+            "https://münchen.example/p",
+            "https://[2001:db8::1]/p",
+        ],
+    )
+    def test_a_plain_web_url_is_kept(self, href):
+        assert self.p._extract_real_url(href) == href
+
 
 # ============================================================
 # 3. _search with mocked httpx
@@ -119,6 +205,7 @@ class TestDuckDuckGoSearch:
         </div>
         """
         mock_response = MagicMock()
+        mock_response.status_code = 200  # a 202 is DuckDuckGo's challenge page, a failed search
         mock_response.text = html
         mock_response.raise_for_status = MagicMock()
 

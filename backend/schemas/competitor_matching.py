@@ -68,7 +68,7 @@ class CompetitorSearchRequest(BaseModel):
     )
     exclude_domains: list[str] | None = Field(
         default=None,
-        description="Domains to exclude from results (e.g., your own store)",
+        description="Whole domains to exclude (their subdomains included)",
         json_schema_extra={"example": ["mystore.com"]},
     )
     preferred_merchants: list[str] | None = Field(
@@ -117,7 +117,7 @@ class ProductMatchRequest(BaseModel):
     )
     exclude_domains: list[str] | None = Field(
         default=None,
-        description="Domains to exclude",
+        description="Whole domains to exclude (their subdomains included)",
     )
     preferred_merchants: list[str] | None = Field(
         default=None,

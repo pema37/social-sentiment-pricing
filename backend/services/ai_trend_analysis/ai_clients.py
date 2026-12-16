@@ -1,13 +1,20 @@
 """
-AI Client wrappers for OpenAI and Gemini.
+AI helpers for the trend-analysis agents: text with JSON extraction (call), Gemini 3 streaming
+with thought types (stream_gemini3), and product-screenshot analysis (analyze_image_stream,
+analyze_image).
 
-Supports:
-- OpenAI GPT-4o-mini (existing)
-- Gemini 1.5 Flash (existing, deprecated SDK)
-- Gemini 3 Flash/Pro (NEW - multimodal, streaming, thought signatures, thinking levels)
+Every request goes through services/ai_generator.py, the app's one AI entry point (BUG-358):
+call() through generate_text (Gemini first, OpenAI fallback), the Gemini 3 calls through
+stream_content_with_config / generate_content_with_config (google-genai SDK, thinking level).
+This module builds no client of its own.
+
+Whether the Gemini 3 calls can run is ai_generator.supports_gemini_config(). The gemini3_client
+property, which handed out ai_generator's SDK client for that check, was removed on 2026-12-14:
+its last outside reader, api/v1/routes/visual_pricing.py's health check, asks ai_generator now.
+
+Every Gemini request here asks for services.ai_generator.GEMINI_MODEL (BUG-465).
 """
 
-import asyncio
 import base64
 import json
 from collections.abc import AsyncGenerator
@@ -15,16 +22,24 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Literal
 
-from core.config import settings
 from core.logging import get_logger
+from services.ai_generator import GEMINI_MODEL, error_summary
 
 logger = get_logger(__name__)
 
+
+def _ai():
+    """services.ai_generator's singleton, looked up on each use (tests swap it)."""
+    from services.ai_generator import ai_generator
+
+    return ai_generator
+
+
 # ---------------------------------------------------------------------------
-# Gemini 3 model constants
+# Gemini 3 model constants: all of them are the app's one Gemini model (BUG-465)
 # ---------------------------------------------------------------------------
-GEMINI3_FLASH = "gemini-2.0-flash"
-GEMINI3_PRO = "gemini-2.0-flash"
+GEMINI3_FLASH = GEMINI_MODEL
+GEMINI3_PRO = GEMINI_MODEL
 DEFAULT_MODEL = GEMINI3_FLASH  # Fast streaming for demos
 
 
@@ -69,56 +84,7 @@ class ImageAnalysisResult:
 
 
 class AIClients:
-    """Manages AI client connections for OpenAI and Gemini."""
-
-    def __init__(self):
-        self._openai_client = None
-        self._gemini_client = None  # Old SDK (deprecated)
-        self._gemini3_client = None  # New SDK
-
-    # ------------------------------------------------------------------
-    # Client properties (lazy-loaded)
-    # ------------------------------------------------------------------
-
-    @property
-    def openai_client(self):
-        """Lazy-load OpenAI client."""
-        if self._openai_client is None:
-            try:
-                from openai import OpenAI
-
-                self._openai_client = OpenAI(api_key=settings.OPENAI_API_KEY)
-                logger.info("OpenAI client initialized")
-            except Exception as e:
-                logger.error(f"Failed to initialize OpenAI client: {e}")
-        return self._openai_client
-
-    @property
-    def gemini_client(self):
-        """Lazy-load Gemini client (old SDK - for backward compatibility)."""
-        if self._gemini_client is None:
-            try:
-                import google.generativeai as genai
-
-                genai.configure(api_key=settings.GEMINI_API_KEY)
-                self._gemini_client = genai.GenerativeModel("gemini-2.0-flash")
-                logger.info("Gemini client initialized (legacy SDK)")
-            except Exception as e:
-                logger.error(f"Failed to initialize Gemini client: {e}")
-        return self._gemini_client
-
-    @property
-    def gemini3_client(self):
-        """Lazy-load Gemini 3 client (new SDK with streaming + multimodal)."""
-        if self._gemini3_client is None:
-            try:
-                from google import genai
-
-                self._gemini3_client = genai.Client(api_key=settings.GEMINI_API_KEY)
-                logger.info("Gemini 3 client initialized (new SDK)")
-            except Exception as e:
-                logger.error(f"Failed to initialize Gemini 3 client: {e}")
-        return self._gemini3_client
+    """The trend-analysis agents' AI calls, all through services/ai_generator.py (no client of its own)."""
 
     # ------------------------------------------------------------------
     # Thinking-level config builder (Gemini 3 feature)
@@ -131,10 +97,14 @@ class AIClients:
         """
         Build Gemini 3 GenerateContentConfig with thinking level.
 
-        Levels:
+        Levels gemini-3.6-flash supports (Google's thinking docs, checked 2026-12-11):
           - "minimal" : fastest, almost no internal reasoning
           - "low"     : light reasoning, ideal for streaming demos
-          - "high"    : deep reasoning (default for Pro), best quality
+          - "medium"  : the model's default when no level is sent
+          - "high"    : deep reasoning, best quality
+
+        Only thinking_level is sent: Google's gemini-3.6-flash migration guide replaces
+        thinking_budget with it.
         """
         try:
             from google.genai import types
@@ -149,48 +119,8 @@ class AIClients:
             return {}
 
     # ------------------------------------------------------------------
-    # EXISTING METHODS (unchanged for backward compatibility)
+    # Text with JSON extraction (services/ai_generator.py's generate_text)
     # ------------------------------------------------------------------
-
-    async def call_openai(self, system_prompt: str, user_prompt: str) -> dict:
-        """Call OpenAI API and return parsed JSON response."""
-        try:
-            response = await asyncio.to_thread(
-                self.openai_client.chat.completions.create,
-                model="gpt-4o-mini",
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                response_format={"type": "json_object"},
-                temperature=0.3,
-                max_tokens=4000,
-            )
-
-            content = response.choices[0].message.content
-            return json.loads(content)
-        except Exception as e:
-            logger.error(f"OpenAI API call failed: {e}")
-            return self._get_fallback_response()
-
-    async def call_gemini(self, system_prompt: str, user_prompt: str) -> dict:
-        """Call Gemini API and return parsed JSON response (legacy method)."""
-        try:
-            full_prompt = f"{system_prompt}\n\n{user_prompt}"
-            response = await asyncio.to_thread(
-                self.gemini_client.generate_content, full_prompt
-            )
-
-            text = response.text
-            if "```json" in text:
-                text = text.split("```json")[1].split("```")[0]
-            elif "```" in text:
-                text = text.split("```")[1].split("```")[0]
-
-            return json.loads(text.strip())
-        except Exception as e:
-            logger.error(f"Gemini API call failed: {e}")
-            return self._get_fallback_response()
 
     async def call(
         self,
@@ -201,15 +131,15 @@ class AIClients:
         """
         Call the specified AI model via centralized ai_generator service.
 
+        The provider is ai_generator's choice (Gemini first, OpenAI when Gemini fails), whatever
+        use_model says. The OpenAI fallback gets temperature 0.7 and max_tokens 800.
+
         Returns:
             Tuple of (response_dict, model_used)
         """
-        from services.ai_generator import ai_generator
-
         try:
-            result_text, provider = await ai_generator._generate(
-                system_prompt=system_prompt,
-                user_message=user_prompt,
+            result_text, provider = await _ai().generate_text(
+                system_prompt, user_prompt, temperature=0.7, max_tokens=800
             )
             text = result_text
             if "```json" in text:
@@ -295,26 +225,22 @@ class AIClients:
         Args:
             prompt: The prompt to send
             model: Gemini 3 model string
-            thinking_level: "minimal" | "low" | "high"
+            thinking_level: "minimal" | "low" | "medium" | "high"
 
         Yields:
             StreamChunk objects with text and optional thought type
         """
         try:
-            if not self.gemini3_client:
+            if not _ai().supports_gemini_config():
                 yield StreamChunk(text="Gemini 3 client not available", is_final=True)
                 return
 
             config = self._build_thinking_config(thinking_level)
 
-            response = self.gemini3_client.models.generate_content_stream(
-                model=model,
-                contents=prompt,
-                config=config,
-            )
-
             buffer = ""
-            for chunk in response:
+            async for chunk in _ai().stream_content_with_config(
+                prompt, config=config, model=model, purpose="ai_trend_analysis.stream"
+            ):
                 if chunk.text:
                     buffer += chunk.text
 
@@ -334,7 +260,8 @@ class AIClients:
             yield StreamChunk(text="", is_final=True)
 
         except Exception as e:
-            logger.error(f"Gemini 3 streaming failed: {e}")
+            # Type and status only: the provider's text can quote the prompt (BUG-475).
+            logger.error(f"Gemini 3 streaming failed: {error_summary(e)}")
             yield StreamChunk(text=f"Error: {e!s}", is_final=True)
 
     # ------------------------------------------------------------------
@@ -363,7 +290,7 @@ class AIClients:
             StreamChunk objects with analysis text and thought signatures
         """
         try:
-            if not self.gemini3_client:
+            if not _ai().supports_gemini_config():
                 yield StreamChunk(text="Gemini 3 client not available", is_final=True)
                 return
 
@@ -400,14 +327,10 @@ Be specific and structured in your analysis. Start each section with the thought
 
             config = self._build_thinking_config(thinking_level)
 
-            response = self.gemini3_client.models.generate_content_stream(
-                model=model,
-                contents=contents,
-                config=config,
-            )
-
             buffer = ""
-            for chunk in response:
+            async for chunk in _ai().stream_content_with_config(
+                contents, config=config, model=model, purpose="ai_trend_analysis.image_stream"
+            ):
                 if chunk.text:
                     buffer += chunk.text
                     is_thought = self._extract_thought_from_chunk(chunk)
@@ -423,7 +346,7 @@ Be specific and structured in your analysis. Start each section with the thought
             yield StreamChunk(text="", is_final=True)
 
         except Exception as e:
-            logger.error(f"Image analysis failed: {e}")
+            logger.error(f"Image analysis failed: {error_summary(e)}")
             yield StreamChunk(text=f"Error analyzing image: {e!s}", is_final=True)
 
     # ------------------------------------------------------------------
@@ -450,7 +373,7 @@ Be specific and structured in your analysis. Start each section with the thought
             ImageAnalysisResult with extracted product information
         """
         try:
-            if not self.gemini3_client:
+            if not _ai().supports_gemini_config():
                 return ImageAnalysisResult(raw_text="Gemini 3 client not available")
 
             image_base64 = base64.b64encode(image_data).decode("utf-8")
@@ -485,10 +408,8 @@ Respond with ONLY the JSON, no other text."""
 
             config = self._build_thinking_config(thinking_level)
 
-            response = self.gemini3_client.models.generate_content(
-                model=model,
-                contents=contents,
-                config=config,
+            response = await _ai().generate_content_with_config(
+                contents, config=config, model=model, purpose="ai_trend_analysis.image"
             )
 
             text = response.text
@@ -519,7 +440,7 @@ Respond with ONLY the JSON, no other text."""
                 confidence=0.0,
             )
         except Exception as e:
-            logger.error(f"Image analysis failed: {e}")
+            logger.error(f"Image analysis failed: {error_summary(e)}")
             return ImageAnalysisResult(raw_text=str(e), confidence=0.0)
 
 

@@ -17,11 +17,23 @@ Tests cover:
 - analyze (full orchestration, fallback chains)
 - analyze_with_trust (batch analysis + campaign detection)
 - analyze_batch
+- Gemini model (BUG-465): services.ai_generator.GEMINI_MODEL
+- Gemini thinking level (BUG-465): minimal, for per-mention classification
+- BUG-358: no client of its own; both requests go through services/ai_generator.py
+  (generate_content_with_config for Gemini, generate_openai_chat for the OpenAI fallback)
+- BUG-474: a rate limit is the SDK's own signal (google-genai 429 / RESOURCE_EXHAUSTED,
+  openai.RateLimitError), not a word in the error text ("generateContent" contains "rate")
+- BUG-475 follow-up (2026-12-14): analyze() logs a failed Gemini or OpenAI request by error type
+  and short status only (services.ai_generator.error_summary), never the provider's text
 
-Total: ~65 tests
+The provider tests run the real AIGeneratorService with stand-in SDK clients, installed as
+services.ai_generator.ai_generator (the analyzer looks the singleton up on each use).
 """
 
+import importlib
+import logging
 import sys
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # ── Import isolation ──────────────────────────────────────────────
@@ -40,14 +52,21 @@ for mod in _MOCKED_MODULES:
     if _originals[mod] is None:
         sys.modules[mod] = MagicMock()
 
-# Mock settings before import
+# Mock settings before import. When core.config is already loaded this is the REAL
+# module, so remember its settings object and put it back below; otherwise every
+# later test in the same run (e.g. test_api_health, which imports the full app)
+# sees a MagicMock where the application settings should be.
+_MISSING = object()
+_config_module = sys.modules["core.config"]
+_real_settings = getattr(_config_module, "settings", _MISSING) if _originals["core.config"] is not None else _MISSING
 mock_settings = MagicMock()
 mock_settings.GEMINI_API_KEY = None
 mock_settings.OPENAI_API_KEY = None
-sys.modules["core.config"].settings = mock_settings
+_config_module.settings = mock_settings
 
 import pytest
 
+from services.ai_generator import GEMINI_MODEL
 from services.hybrid_sentiment_analyzer import (
     HybridSentimentAnalyzer,
     HybridSentimentResult,
@@ -61,8 +80,91 @@ for _mod in _MOCKED_MODULES:
     else:
         sys.modules[_mod] = _originals[_mod]
 del _mod
+if _real_settings is not _MISSING:
+    _config_module.settings = _real_settings
 
 SERVICE_PATH = "services.hybrid_sentiment_analyzer"
+
+GEMINI_JSON = (
+    '{"sentiment_score": 0.7, "sentiment_label": "positive", "confidence": 0.9, "positive_score": 0.8, '
+    '"negative_score": 0.1, "neutral_score": 0.1, "emotions": {}, "topics": ["quality"], "is_sarcastic": false}'
+)
+OPENAI_JSON = (
+    '{"sentiment_score": -0.5, "sentiment_label": "negative", "confidence": 0.85, "positive_score": 0.1, '
+    '"negative_score": 0.7, "neutral_score": 0.2, "emotions": {"anger": 0.6}, "topics": ["shipping"], '
+    '"is_sarcastic": false}'
+)
+
+
+def _gemini(text=GEMINI_JSON, error=None):
+    """A google-genai client stand-in: aio.models.generate_content answers `text` (or raises `error`)."""
+    client = MagicMock(name="genai.Client")
+    client.aio.models.generate_content = AsyncMock(return_value=SimpleNamespace(text=text), side_effect=error)
+    return client
+
+
+def _openai(content=OPENAI_JSON, error=None):
+    client = MagicMock(name="AsyncOpenAI")
+    response = MagicMock()
+    response.choices = [MagicMock()]
+    response.choices[0].message.content = content
+    client.chat.completions.create = AsyncMock(return_value=response, side_effect=error)
+    return client
+
+
+@pytest.fixture
+def ai(monkeypatch):
+    """Installs the real AIGeneratorService, with the given stand-in SDK clients, as
+    services.ai_generator.ai_generator. Returns a builder: ai(gemini=..., openai=...)."""
+    module = importlib.import_module("services.ai_generator")
+
+    def build(gemini=None, openai=None, new_api=True):
+        svc = module.AIGeneratorService.__new__(module.AIGeneratorService)
+        svc.gemini_client = gemini
+        svc._using_new_api = new_api and gemini is not None
+        svc.gemini_model_name = GEMINI_MODEL
+        svc.openai_client = openai
+        svc.openai_model = "gpt-4o-mini"
+        monkeypatch.setattr(module, "ai_generator", svc)
+        return svc
+
+    build()  # no provider unless a test sets one
+    return build
+
+
+def _bare_analyzer(vader=None, trust=None):
+    svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
+    svc.vader = vader
+    svc.trust_service = trust
+    return svc
+
+
+def _gemini_error(code, status, message):
+    """The error google-genai raises for an HTTP error answer of the Gemini API."""
+    errors = pytest.importorskip("google.genai.errors")
+    body = {"error": {"code": code, "message": message, "status": status}}
+    return (errors.ClientError if code < 500 else errors.ServerError)(code, body)
+
+
+def _openai_status_error(status_code, message, headers=None, cls_name=None):
+    """The error openai raises for an HTTP error answer (RateLimitError for 429)."""
+    openai = pytest.importorskip("openai")
+    from openai import _exceptions
+
+    http = getattr(_exceptions, "httpx2", None) or _exceptions.httpx  # openai 3.x / 2.x
+    request = http.Request("POST", "https://api.openai.com/v1/chat/completions")
+    response = http.Response(status_code, headers=headers or {}, request=request)
+    cls = getattr(openai, cls_name or ("RateLimitError" if status_code == 429 else "BadRequestError"))
+    return cls(message, response=response, body=None)
+
+
+# Google's answer for a model that does not exist or does not serve generateContent: what every
+# Gemini request got after gemini-2.0-flash was shut down (BUG-465). The text contains "rate"
+# (generateContent) and "resource"-like words; it is not a rate limit.
+MODEL_NOT_FOUND = (
+    "models/gemini-2.0-flash is not found for API version v1beta, or is not supported for generateContent. "
+    "Call ListModels to see the list of available models and their supported methods."
+)
 
 
 # ============================================================
@@ -153,29 +255,26 @@ class TestHybridSentimentResult:
 
 
 class TestHybridSentimentAnalyzerInit:
-    @patch(f"{SERVICE_PATH}.settings")
-    def test_vader_not_available(self, mock_s):
-        mock_s.GEMINI_API_KEY = None
-        mock_s.OPENAI_API_KEY = None
-
-        with patch.dict(sys.modules, {"vaderSentiment.vaderSentiment": None}):
-            # Force ImportError
-            with patch(f"{SERVICE_PATH}.HybridSentimentAnalyzer.__init__", return_value=None):
-                svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-                svc.vader = None
-                svc.gemini_client = None
-                svc.openai_client = None
-                svc.trust_service = None
-                assert svc.vader is None
-
-    def test_default_init_has_no_api_clients(self):
-        """With no API keys, only VADER should initialize."""
-        with patch(f"{SERVICE_PATH}.settings") as mock_s:
-            mock_s.GEMINI_API_KEY = None
-            mock_s.OPENAI_API_KEY = None
+    def test_vader_not_available(self):
+        with patch.dict(sys.modules, {"vaderSentiment.vaderSentiment": None}):  # Force ImportError
             svc = HybridSentimentAnalyzer()
-            assert svc.gemini_client is None
-            assert svc.openai_client is None
+        assert svc.vader is None
+
+    def test_builds_no_ai_client_even_with_keys_and_sdks(self, monkeypatch):
+        """BUG-358: Gemini and OpenAI are services/ai_generator.py's clients; the analyzer builds none."""
+        genai = MagicMock(name="google.genai")
+        openai = MagicMock(name="openai")
+        monkeypatch.setitem(sys.modules, "google", MagicMock(genai=genai))
+        monkeypatch.setitem(sys.modules, "google.genai", genai)
+        monkeypatch.setitem(sys.modules, "openai", openai)
+        with patch(f"{SERVICE_PATH}.settings", create=True) as mock_s:
+            mock_s.GEMINI_API_KEY = "test-gemini-key"
+            mock_s.OPENAI_API_KEY = "sk-test"
+            svc = HybridSentimentAnalyzer()
+
+        genai.Client.assert_not_called()
+        openai.AsyncOpenAI.assert_not_called()
+        assert not {"gemini_client", "openai_client", "gemini_model"} & set(vars(svc))
 
 
 # ============================================================
@@ -184,29 +283,21 @@ class TestHybridSentimentAnalyzerInit:
 
 
 class TestGetAvailableSources:
-    def test_only_vader(self):
-        svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-        svc.vader = MagicMock()
-        svc.gemini_client = None
-        svc.openai_client = None
-        svc.trust_service = None
-        assert svc.get_available_sources() == ["vader"]
+    def test_only_vader(self, ai):
+        assert _bare_analyzer(vader=MagicMock()).get_available_sources() == ["vader"]
 
-    def test_all_sources(self):
-        svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-        svc.vader = MagicMock()
-        svc.gemini_client = MagicMock()
-        svc.openai_client = MagicMock()
-        svc.trust_service = MagicMock()
+    def test_all_sources(self, ai):
+        ai(gemini=_gemini(), openai=_openai())
+        svc = _bare_analyzer(vader=MagicMock(), trust=MagicMock())
         assert svc.get_available_sources() == ["vader", "gemini", "openai", "trust_scoring"]
 
-    def test_no_sources(self):
-        svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-        svc.vader = None
-        svc.gemini_client = None
-        svc.openai_client = None
-        svc.trust_service = None
-        assert svc.get_available_sources() == []
+    def test_no_sources(self, ai):
+        assert _bare_analyzer().get_available_sources() == []
+
+    def test_gemini_on_the_legacy_sdk_is_not_a_source(self, ai):
+        """The analyzer's Gemini request needs the google-genai SDK (as before: it only ever built that client)."""
+        ai(gemini=MagicMock(name="GenerativeModel"), openai=_openai(), new_api=False)
+        assert _bare_analyzer(vader=MagicMock()).get_available_sources() == ["vader", "openai"]
 
 
 # ============================================================
@@ -363,107 +454,55 @@ class TestAnalyzeVader:
 
 
 class TestAnalyzeGemini:
-    from unittest.mock import AsyncMock, MagicMock, patch
-
     @pytest.mark.asyncio
-    async def test_parses_json_response(self):
-        svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-        svc.gemini_model = "gemini-2.0-flash"
-        # svc.gemini_client = MagicMock()
+    async def test_parses_json_response(self, ai):
+        ai(gemini=_gemini(text=f"```json\n{GEMINI_JSON}\n```"))
 
-        mock_response = MagicMock()
-        mock_response.text = '{"sentiment_score": 0.7, "sentiment_label": "positive", "confidence": 0.9, "positive_score": 0.8, "negative_score": 0.1, "neutral_score": 0.1, "emotions": {}, "topics": ["quality"], "is_sarcastic": false}'
+        result = await _bare_analyzer()._analyze_gemini("great product")
 
-        svc.gemini_client = MagicMock()
-        svc.gemini_client.aio = MagicMock()
-        svc.gemini_client.aio.models = MagicMock()
-        svc.gemini_client.aio.models.generate_content = AsyncMock(return_value=mock_response)
-
-        result = await svc._analyze_gemini("great product")
         assert result["compound"] == 0.7
         assert result["topics"] == ["quality"]
 
-        # import asyncio
-        # loop = asyncio.get_event_loop()
-        # with patch.object(loop, 'run_in_executor', new_callable=AsyncMock, return_value=mock_response):
-        # result = await svc._analyze_gemini("great product")
-        # assert result["compound"] == 0.7
-        # assert result["topics"] == ["quality"]
+    @pytest.mark.asyncio
+    async def test_the_request_goes_through_ai_generator_with_the_prompt_unchanged(self, ai):
+        gemini = _gemini()
+        ai(gemini=gemini)
+
+        await _bare_analyzer()._analyze_gemini("great product")
+
+        kwargs = gemini.aio.models.generate_content.await_args.kwargs
+        assert kwargs["model"] == GEMINI_MODEL
+        assert kwargs["contents"].startswith(
+            'Analyze the sentiment of this social media post about a product.\n\nPost: "great product"\n\n'
+            "Return ONLY valid JSON with no markdown formatting:\n{"
+        )
 
     @pytest.mark.asyncio
-    async def test_raises_rate_limit_on_429(self):
-        svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-        svc.gemini_model = "gemini-2.0-flash"
-
-        svc.gemini_client = MagicMock()
-        svc.gemini_client.aio = MagicMock()
-        svc.gemini_client.aio.models = MagicMock()
-        svc.gemini_client.aio.models.generate_content = AsyncMock(side_effect=Exception("429 Resource exhausted"))
+    @pytest.mark.parametrize(
+        "code,status",
+        [pytest.param(429, "RESOURCE_EXHAUSTED", id="429"), pytest.param(400, "RESOURCE_EXHAUSTED", id="status-only")],
+    )
+    async def test_raises_rate_limit_on_resource_exhausted(self, ai, code, status):
+        ai(gemini=_gemini(error=_gemini_error(code, status, "Resource has been exhausted (e.g. check quota).")))
 
         with pytest.raises(RateLimitError) as exc_info:
-            await svc._analyze_gemini("test")
-        assert exc_info.value.api_name == "gemini"
+            await _bare_analyzer()._analyze_gemini("test")
 
-    # @pytest.mark.asyncio
-    # async def test_raises_rate_limit_on_429(self):
-    # svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-    # svc.gemini_client = MagicMock()
-
-    # import asyncio
-    # loop = asyncio.get_event_loop()
-    # with patch.object(loop, 'run_in_executor', new_callable=AsyncMock, side_effect=Exception("429 Resource exhausted")):
-    # with pytest.raises(RateLimitError) as exc_info:
-    # await svc._analyze_gemini("test")
-    # assert exc_info.value.api_name == "gemini"
+        assert (exc_info.value.api_name, exc_info.value.retry_after) == ("gemini", 60)
 
     @pytest.mark.asyncio
-    async def test_raises_rate_limit_on_quota(self):
-        svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-        svc.gemini_model = "gemini-2.0-flash"
-
-        svc.gemini_client = MagicMock()
-        svc.gemini_client.aio = MagicMock()
-        svc.gemini_client.aio.models = MagicMock()
-        svc.gemini_client.aio.models.generate_content = AsyncMock(side_effect=Exception("quota exceeded"))
-
-        with pytest.raises(RateLimitError):
-            await svc._analyze_gemini("test")
-
-    # @pytest.mark.asyncio
-    # async def test_raises_rate_limit_on_quota(self):
-    # svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-    # svc.gemini_client = MagicMock()
-
-    # import asyncio
-    # loop = asyncio.get_event_loop()
-    # with patch.object(loop, 'run_in_executor', new_callable=AsyncMock, side_effect=Exception("quota exceeded")):
-    # with pytest.raises(RateLimitError):
-    # await svc._analyze_gemini("test")
-
-    # @pytest.mark.asyncio
-    # async def test_reraises_non_rate_limit_errors(self):
-    # svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-    # svc.gemini_client = MagicMock()
-
-    # import asyncio
-    # loop = asyncio.get_event_loop()
-    # with patch.object(loop, 'run_in_executor', new_callable=AsyncMock, side_effect=ValueError("parse error")):
-    # with pytest.raises(ValueError):
-    # await svc._analyze_gemini("test")
-
-    @pytest.mark.asyncio
-    async def test_reraises_non_rate_limit_errors(self):
-        svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-        svc.gemini_model = "gemini-2.0-flash"
-
-        svc.gemini_client = MagicMock()
-        svc.gemini_client.aio = MagicMock()
-        svc.gemini_client.aio.models = MagicMock()
-
-        svc.gemini_client.aio.models.generate_content = AsyncMock(side_effect=ValueError("parse error"))
+    async def test_reraises_non_rate_limit_errors(self, ai):
+        ai(gemini=_gemini(error=ValueError("parse error")))
 
         with pytest.raises(ValueError):
-            await svc._analyze_gemini("test")
+            await _bare_analyzer()._analyze_gemini("test")
+
+    @pytest.mark.asyncio
+    async def test_unparseable_answer_is_not_a_rate_limit(self, ai):
+        ai(gemini=_gemini(text="I would rate this post as positive."))
+
+        with pytest.raises(ValueError):  # json.JSONDecodeError
+            await _bare_analyzer()._analyze_gemini("test")
 
 
 # ============================================================
@@ -473,41 +512,57 @@ class TestAnalyzeGemini:
 
 class TestAnalyzeOpenAI:
     @pytest.mark.asyncio
-    async def test_parses_response(self):
-        svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-        svc.openai_client = AsyncMock()
+    async def test_parses_response(self, ai):
+        ai(openai=_openai())
 
-        mock_message = MagicMock()
-        mock_message.content = '{"sentiment_score": -0.5, "sentiment_label": "negative", "confidence": 0.85, "positive_score": 0.1, "negative_score": 0.7, "neutral_score": 0.2, "emotions": {"anger": 0.6}, "topics": ["shipping"], "is_sarcastic": false}'
-        mock_choice = MagicMock()
-        mock_choice.message = mock_message
-        mock_response = MagicMock()
-        mock_response.choices = [mock_choice]
+        result = await _bare_analyzer()._analyze_openai("terrible shipping")
 
-        svc.openai_client.chat.completions.create = AsyncMock(return_value=mock_response)
-
-        result = await svc._analyze_openai("terrible shipping")
         assert result["compound"] == -0.5
         assert result["emotions"] == {"anger": 0.6}
 
     @pytest.mark.asyncio
-    async def test_raises_rate_limit_on_429(self):
-        svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-        svc.openai_client = AsyncMock()
-        svc.openai_client.chat.completions.create = AsyncMock(side_effect=Exception("429 Too Many Requests"))
+    async def test_the_request_goes_through_ai_generator_unchanged(self, ai):
+        openai = _openai()
+        gemini = _gemini()
+        ai(gemini=gemini, openai=openai)
 
-        with pytest.raises(RateLimitError) as exc_info:
-            await svc._analyze_openai("test")
-        assert exc_info.value.api_name == "openai"
+        await _bare_analyzer()._analyze_openai("terrible shipping")
+
+        kwargs = openai.chat.completions.create.await_args.kwargs
+        assert kwargs["model"] == "gpt-4o-mini"
+        assert kwargs["messages"][0]["role"] == "system"
+        assert kwargs["messages"][0]["content"].startswith(
+            "You are a sentiment analysis system for e-commerce products."
+        )
+        assert kwargs["messages"][1] == {"role": "user", "content": 'Analyze this: "terrible shipping"'}
+        assert (kwargs["temperature"], kwargs["max_tokens"], kwargs["timeout"]) == (0.1, 300, 25.0)
+        gemini.aio.models.generate_content.assert_not_awaited()  # the fallback asks OpenAI only
 
     @pytest.mark.asyncio
-    async def test_reraises_non_rate_limit_errors(self):
-        svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-        svc.openai_client = AsyncMock()
-        svc.openai_client.chat.completions.create = AsyncMock(side_effect=ValueError("bad response"))
+    @pytest.mark.parametrize(
+        "headers,retry_after",
+        [
+            pytest.param({"retry-after": "17"}, 17, id="retry-after"),
+            pytest.param({}, 60, id="no-header"),
+            pytest.param({"retry-after": "1.5"}, 2, id="fraction"),
+            pytest.param({"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}, 60, id="http-date"),
+        ],
+    )
+    async def test_raises_rate_limit_on_openai_rate_limit_error(self, ai, headers, retry_after):
+        error = _openai_status_error(429, "Rate limit reached for gpt-4o-mini", headers=headers)
+        ai(openai=_openai(error=error))
+
+        with pytest.raises(RateLimitError) as exc_info:
+            await _bare_analyzer()._analyze_openai("test")
+
+        assert (exc_info.value.api_name, exc_info.value.retry_after) == ("openai", retry_after)
+
+    @pytest.mark.asyncio
+    async def test_reraises_non_rate_limit_errors(self, ai):
+        ai(openai=_openai(error=ValueError("bad response")))
 
         with pytest.raises(ValueError):
-            await svc._analyze_openai("test")
+            await _bare_analyzer()._analyze_openai("test")
 
 
 # ============================================================
@@ -516,12 +571,15 @@ class TestAnalyzeOpenAI:
 
 
 class TestAnalyze:
+    @pytest.fixture(autouse=True)
+    def _providers(self, ai):
+        self._ai = ai
+
     def _make_svc(self, vader=True, gemini=False, openai=False, trust=False):
-        svc = HybridSentimentAnalyzer.__new__(HybridSentimentAnalyzer)
-        svc.vader = MagicMock() if vader else None
-        svc.gemini_client = MagicMock() if gemini else None
-        svc.openai_client = MagicMock() if openai else None
-        svc.trust_service = MagicMock() if trust else None
+        """The providers are services.ai_generator's: stand-in clients that no test here reaches
+        (the tests replace _analyze_gemini / _analyze_openai)."""
+        self._ai(gemini=MagicMock(name="genai.Client") if gemini else None, openai=MagicMock() if openai else None)
+        svc = _bare_analyzer(vader=MagicMock() if vader else None, trust=MagicMock() if trust else None)
 
         if vader:
             svc.vader.polarity_scores.return_value = {
@@ -578,10 +636,31 @@ class TestAnalyze:
 
     @pytest.mark.asyncio
     async def test_gemini_rate_limit_propagates(self):
-        svc = self._make_svc(vader=True, gemini=True)
+        svc = self._make_svc(vader=True, gemini=True, openai=True)
         svc._analyze_gemini = AsyncMock(side_effect=RateLimitError("gemini"))
+        svc._analyze_openai = AsyncMock()
         with pytest.raises(RateLimitError):
             await svc.analyze("test", use_ai=True)
+        svc._analyze_openai.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_openai_rate_limit_after_gemini_failure_propagates(self):
+        svc = self._make_svc(vader=True, gemini=True, openai=True)
+        svc._analyze_gemini = AsyncMock(side_effect=Exception("Gemini down"))
+        svc._analyze_openai = AsyncMock(side_effect=RateLimitError("openai", 30))
+        with pytest.raises(RateLimitError) as exc_info:
+            await svc.analyze("test", use_ai=True)
+        assert exc_info.value.api_name == "openai"
+
+    @pytest.mark.asyncio
+    async def test_no_ai_request_when_use_ai_is_false(self):
+        svc = self._make_svc(vader=True, gemini=True, openai=True)
+        svc._analyze_gemini = AsyncMock()
+        svc._analyze_openai = AsyncMock()
+        result = await svc.analyze("test", use_ai=False)
+        assert result.sources_used == ["vader"]
+        svc._analyze_gemini.assert_not_awaited()
+        svc._analyze_openai.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_openai_only_when_no_gemini(self):
@@ -779,3 +858,272 @@ class TestAnalyzeBatch:
         svc.analyze = AsyncMock()
         results = await svc.analyze_batch([])
         assert results == []
+
+
+# ============================================================
+# 14. Gemini model (BUG-465)
+# ============================================================
+
+
+class TestGeminiModel:
+    """gemini-2.0-flash was shut down on 2026-06-01; the analyzer's requests take services.ai_generator's
+    model, GEMINI_MODEL (BUG-358: it passes no model of its own)."""
+
+    @pytest.mark.asyncio
+    async def test_gemini_requests_ask_for_it(self, ai):
+        gemini = _gemini(text='{"sentiment_score": 0.6, "sentiment_label": "positive"}')
+        ai(gemini=gemini)
+
+        result = await HybridSentimentAnalyzer()._analyze_gemini("great product")
+
+        assert gemini.aio.models.generate_content.await_args.kwargs["model"] == GEMINI_MODEL
+        assert result["compound"] == 0.6
+
+
+class TestGeminiThinkingLevel:
+    """gemini-3.6-flash thinks at "medium" unless the request sets a level, and thought tokens are billed as
+    output. Per-mention sentiment is classification, run for up to 50 mentions every 5 minutes; Google's
+    thinking docs: "Simple tasks: Use minimal thinking for fact retrieval or classification"."""
+
+    @pytest.mark.asyncio
+    async def test_classification_asks_for_minimal_thinking(self, ai, monkeypatch):
+        genai = MagicMock(name="google.genai")
+        google = MagicMock(name="google")
+        google.genai = genai
+        monkeypatch.setitem(sys.modules, "google", google)
+        monkeypatch.setitem(sys.modules, "google.genai", genai)
+        gemini = _gemini(text='{"sentiment_score": -0.4, "sentiment_label": "negative"}')
+        ai(gemini=gemini)
+
+        result = await _bare_analyzer()._analyze_gemini("broke after a week")
+
+        # Only the thinking level: no thinking_budget, sampling parameters, candidate_count or output cap.
+        genai.types.ThinkingConfig.assert_called_once_with(thinking_level="minimal")
+        genai.types.GenerateContentConfig.assert_called_once_with(
+            thinking_config=genai.types.ThinkingConfig.return_value
+        )
+        kwargs = gemini.aio.models.generate_content.await_args.kwargs
+        assert kwargs["config"] is genai.types.GenerateContentConfig.return_value
+        assert kwargs["model"] == GEMINI_MODEL
+        assert result["compound"] == -0.4
+
+    @pytest.mark.asyncio
+    async def test_the_real_sdk_config_is_minimal_thinking_only(self, ai):
+        types = pytest.importorskip("google.genai.types")
+        gemini = _gemini()
+        ai(gemini=gemini)
+
+        await _bare_analyzer()._analyze_gemini("fine")
+
+        config = gemini.aio.models.generate_content.await_args.kwargs["config"]
+        assert isinstance(config, types.GenerateContentConfig)
+        assert config.thinking_config.thinking_level == types.ThinkingLevel.MINIMAL
+        assert config.thinking_config.thinking_budget is None
+        assert (config.temperature, config.max_output_tokens, config.candidate_count) == (None, None, None)
+
+
+# ============================================================
+# 15. BUG-474: what counts as a rate limit
+# ============================================================
+
+
+class TestRateLimitClassification:
+    """A RateLimitError stops the AI for the rest of an ingestion batch (VADER only) and skips the OpenAI
+    fallback, so only the providers' own rate-limit signal may raise it: google-genai's APIError with HTTP
+    429 / RESOURCE_EXHAUSTED, or openai.RateLimitError. Before, any error whose text contained "429",
+    "rate", "quota" or "resource" counted, and Google's model-not-found answer names generateContent."""
+
+    @pytest.mark.asyncio
+    async def test_gemini_model_not_found_falls_back_to_openai(self, ai):
+        ai(gemini=_gemini(error=_gemini_error(404, "NOT_FOUND", MODEL_NOT_FOUND)), openai=_openai())
+
+        result = await _bare_analyzer(vader=None).analyze("terrible shipping", use_ai=True)
+
+        assert result.sources_used == ["openai"]
+        assert result.individual_scores == {"openai": -0.5}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(lambda: _gemini_error(404, "NOT_FOUND", MODEL_NOT_FOUND), id="404-generateContent"),
+            pytest.param(
+                lambda: _gemini_error(400, "INVALID_ARGUMENT", "Thinking level is not supported; generate again."),
+                id="400-invalid-argument",
+            ),
+            pytest.param(
+                lambda: _gemini_error(403, "PERMISSION_DENIED", "Quota project not set."), id="403-quota-text"
+            ),
+            pytest.param(lambda: _gemini_error(500, "INTERNAL", "Internal error; resource unavailable."), id="500"),
+            pytest.param(lambda: Exception("429 Resource exhausted"), id="plain-exception-429-text"),
+            pytest.param(lambda: Exception("quota exceeded"), id="plain-exception-quota-text"),
+        ],
+    )
+    async def test_gemini_errors_that_are_not_rate_limits_are_reraised(self, ai, error):
+        raised = error()
+        ai(gemini=_gemini(error=raised))
+
+        with pytest.raises(type(raised)) as exc_info:
+            await _bare_analyzer()._analyze_gemini("test")
+
+        assert not isinstance(exc_info.value, RateLimitError)
+
+    @pytest.mark.asyncio
+    async def test_gemini_rate_limit_skips_openai(self, ai):
+        openai = _openai()
+        ai(
+            gemini=_gemini(error=_gemini_error(429, "RESOURCE_EXHAUSTED", "Resource has been exhausted.")),
+            openai=openai,
+        )
+
+        with pytest.raises(RateLimitError) as exc_info:
+            await _bare_analyzer().analyze("test", use_ai=True)
+
+        assert exc_info.value.api_name == "gemini"
+        openai.chat.completions.create.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            pytest.param(
+                lambda: _openai_status_error(400, "Invalid 'messages': generate a valid request."), id="400-rate-text"
+            ),
+            pytest.param(
+                lambda: _openai_status_error(
+                    500, "The server had an error; rate unknown.", cls_name="InternalServerError"
+                ),
+                id="500-rate-text",
+            ),
+            pytest.param(lambda: Exception("429 Too Many Requests"), id="plain-exception-429-text"),
+        ],
+    )
+    async def test_openai_errors_that_are_not_rate_limits_are_reraised(self, ai, error):
+        raised = error()
+        ai(openai=_openai(error=raised))
+
+        with pytest.raises(type(raised)) as exc_info:
+            await _bare_analyzer()._analyze_openai("test")
+
+        assert not isinstance(exc_info.value, RateLimitError)
+
+    @pytest.mark.asyncio
+    async def test_openai_error_after_gemini_error_leaves_vader(self, ai):
+        """Neither is a rate limit: the mention keeps its VADER score and the batch keeps its AI."""
+        ai(
+            gemini=_gemini(error=_gemini_error(404, "NOT_FOUND", MODEL_NOT_FOUND)),
+            openai=_openai(error=_openai_status_error(400, "Invalid request: generate")),
+        )
+        vader = MagicMock()
+        vader.polarity_scores.return_value = {"compound": -0.6, "pos": 0.0, "neg": 0.7, "neu": 0.3}
+
+        result = await _bare_analyzer(vader=vader).analyze("broke", use_ai=True)
+
+        assert result.sources_used == ["vader"]
+
+    @pytest.mark.asyncio
+    async def test_openai_rate_limit_error_propagates_from_analyze(self, ai):
+        ai(openai=_openai(error=_openai_status_error(429, "Rate limit reached", headers={"retry-after": "20"})))
+
+        with pytest.raises(RateLimitError) as exc_info:
+            await _bare_analyzer().analyze("test", use_ai=True)
+
+        assert (exc_info.value.api_name, exc_info.value.retry_after) == ("openai", 20)
+
+    @pytest.mark.asyncio
+    async def test_the_rate_limit_message_carries_no_provider_text(self, ai):
+        secret = "SECRET-POST-TEXT"
+        ai(gemini=_gemini(error=_gemini_error(429, "RESOURCE_EXHAUSTED", f"Quota exceeded for {secret}")))
+
+        with pytest.raises(RateLimitError) as exc_info:
+            await _bare_analyzer()._analyze_gemini(secret)
+
+        assert secret not in str(exc_info.value)
+
+
+# ============================================================
+# 16. BUG-475 follow-up: provider errors are logged by type and status only
+# ============================================================
+
+# The post being scored. Provider error text can quote the request, which holds it.
+POST = "SECRET-POST-TEXT: @jane_doe says the zipper broke on day one"
+SECRET = "SECRET-POST-TEXT"
+
+
+class TestProviderErrorsAreLoggedWithoutTheirText:
+    """analyze() logs a failed Gemini or OpenAI request with services.ai_generator.error_summary: the
+    error's type and short status, never its text. Before 2026-12-14 it logged f"... {e}", the
+    provider's whole message (google-genai's str() is the answer's JSON body)."""
+
+    @pytest.mark.asyncio
+    async def test_gemini_failure_then_openai_answer(self, ai, caplog):
+        ai(gemini=_gemini(error=_gemini_error(404, "NOT_FOUND", f"Bad request for: {POST}")), openai=_openai())
+
+        with caplog.at_level(logging.DEBUG):
+            result = await _bare_analyzer().analyze(POST, use_ai=True)
+
+        assert result.sources_used == ["openai"]
+        assert "Gemini analysis failed, trying OpenAI: ClientError(code=404, status=NOT_FOUND)" in caplog.text
+        assert SECRET not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_both_providers_fail(self, ai, caplog):
+        ai(
+            gemini=_gemini(error=_gemini_error(500, "INTERNAL", f"Internal error on: {POST}")),
+            openai=_openai(error=_openai_status_error(400, f"Invalid 'messages[1]': {POST}")),
+        )
+        vader = MagicMock()
+        vader.polarity_scores.return_value = {"compound": -0.6, "pos": 0.0, "neg": 0.7, "neu": 0.3}
+
+        with caplog.at_level(logging.DEBUG):
+            result = await _bare_analyzer(vader=vader).analyze(POST, use_ai=True)
+
+        assert result.sources_used == ["vader"]
+        assert "Gemini analysis failed, trying OpenAI: ServerError(code=500, status=INTERNAL)" in caplog.text
+        assert "OpenAI also failed: BadRequestError(status_code=400)" in caplog.text
+        assert SECRET not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_openai_only_failure(self, ai, caplog):
+        ai(openai=_openai(error=_openai_status_error(400, f"Could not parse: {POST}")))
+
+        with caplog.at_level(logging.DEBUG):
+            result = await _bare_analyzer().analyze(POST, use_ai=True)
+
+        assert result.sources_used == []
+        assert "OpenAI analysis failed: BadRequestError(status_code=400)" in caplog.text
+        assert SECRET not in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "gemini,expected",
+        [
+            pytest.param(
+                lambda: _gemini(error=ConnectionError(f"connection reset while sending {POST}")),
+                "ConnectionError",
+                id="transport-error",
+            ),
+            pytest.param(
+                # The model's answer quotes the post where a number belongs: float() echoes it.
+                lambda: _gemini(text='{"sentiment_score": "' + POST + '"}'),
+                "ValueError",
+                id="answer-quoting-the-post",
+            ),
+        ],
+    )
+    async def test_errors_that_are_not_sdk_errors_are_logged_by_type(self, ai, caplog, gemini, expected):
+        ai(gemini=gemini(), openai=_openai(error=RuntimeError(f"echo {POST}")))
+
+        with caplog.at_level(logging.DEBUG):
+            await _bare_analyzer().analyze(POST, use_ai=True)
+
+        assert f"Gemini analysis failed, trying OpenAI: {expected}\n" in caplog.text
+        assert "OpenAI also failed: RuntimeError\n" in caplog.text
+        assert SECRET not in caplog.text
+
+    def test_the_summary_is_ai_generators(self):
+        """One rule for every AI log line: the analyzer uses ai_generator's error_summary, not a copy.
+        (Compared by origin, not identity: other test files may load services.ai_generator again.)"""
+        summary = importlib.import_module(SERVICE_PATH).error_summary
+
+        assert (summary.__module__, summary.__name__) == ("services.ai_generator", "_error_summary")

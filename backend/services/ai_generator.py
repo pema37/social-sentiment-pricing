@@ -7,26 +7,34 @@ Uses Google Gemini (primary) with OpenAI GPT-4o-mini fallback.
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
 from collections.abc import AsyncGenerator
+from typing import Any
 
 from core.config import settings
 
 logger = logging.getLogger(__name__)
 
+# The one Gemini model the app uses. Other modules import this name; change the model here only.
+# gemini-2.0-flash was shut down on 2026-06-01; Google lists gemini-3.6-flash as its replacement.
+GEMINI_MODEL = "gemini-3.6-flash"
+
 # Try to import Google GenAI (primary)
 GEMINI_AVAILABLE = False
 GEMINI_NEW_API = False
 
+# These two imports only probe which Gemini SDK is installed; the client itself is
+# imported where it is constructed.
 try:
-    from google import genai
+    from google import genai  # noqa: F401
 
     GEMINI_AVAILABLE = True
     GEMINI_NEW_API = True
 except ImportError:
     try:
-        import google.generativeai as genai_legacy
+        import google.generativeai as genai_legacy  # noqa: F401
 
         GEMINI_AVAILABLE = True
         logger.info("Using legacy google.generativeai package")
@@ -43,13 +51,44 @@ except ImportError:
     logger.warning("OpenAI not installed. OpenAI fallback unavailable.")
 
 
+def _error_summary(exc: BaseException) -> str:
+    """The exception's type plus any short status or code the SDK exposes, never its message:
+    provider error text can echo the prompt or other request details, which must not reach logs."""
+    parts = []
+    for attr in ("status_code", "code", "status"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            continue
+        text = str(value)
+        if text and len(text) <= 40:
+            parts.append(f"{attr}={text}")
+    name = type(exc).__name__
+    return f"{name}({', '.join(parts)})" if parts else name
+
+
+# The public name of _error_summary, for modules that log an AI provider's error themselves
+# (for example services/hybrid_sentiment_analyzer.py). The same function: callers here keep
+# the private name.
+error_summary = _error_summary
+
+
+class GeminiUnavailableError(RuntimeError):
+    """A caller needs the Gemini SDK's own request options (tools, response schemas,
+    thinking), but no google-genai Gemini client is configured. Those calls have no
+    OpenAI fallback."""
+
+
+class OpenAIUnavailableError(RuntimeError):
+    """A caller asked for OpenAI itself (generate_openai_chat), but no OpenAI client is configured."""
+
+
 class AIGeneratorService:
     """AI-powered content generation with Gemini (primary) + OpenAI (fallback)."""
 
     def __init__(self):
         # Gemini (primary)
         self.gemini_client = None
-        self.gemini_model_name = "gemini-2.0-flash"
+        self.gemini_model_name = GEMINI_MODEL
         self._using_new_api = False
 
         if GEMINI_AVAILABLE and getattr(settings, "GEMINI_API_KEY", None):
@@ -63,8 +102,7 @@ class AIGeneratorService:
                 import google.generativeai as genai_legacy
 
                 genai_legacy.configure(api_key=settings.GEMINI_API_KEY)
-                self.gemini_client = genai_legacy.GenerativeModel("gemini-pro")
-                self.gemini_model_name = "gemini-pro"
+                self.gemini_client = genai_legacy.GenerativeModel(GEMINI_MODEL)
                 logger.info("Gemini client initialized (primary) - legacy API")
 
         # OpenAI (fallback)
@@ -140,7 +178,7 @@ class AIGeneratorService:
                 result = await self._call_gemini(system_prompt, user_message)
                 return result, "gemini"
             except Exception as e:
-                logger.warning(f"Gemini failed, trying OpenAI: {e}")
+                logger.warning("Gemini failed, trying OpenAI: %s", _error_summary(e))
 
         # Fallback to OpenAI
         if self.openai_client:
@@ -148,8 +186,8 @@ class AIGeneratorService:
                 result = await self._call_openai(system_prompt, user_message, temperature, max_tokens)
                 return result, "openai"
             except Exception as e:
-                logger.error(f"OpenAI also failed: {e}")
-                raise ValueError(f"All AI services failed: {e}")
+                logger.error("OpenAI also failed: %s", _error_summary(e))
+                raise ValueError(f"All AI services failed: {_error_summary(e)}") from e
 
         raise ValueError("No AI service available")
 
@@ -160,6 +198,13 @@ class AIGeneratorService:
             if text.startswith("json"):
                 text = text[4:]
         return json.loads(text.strip())
+
+    def parse_json_response(self, text: str) -> dict:
+        """The JSON in an AI answer, inside a markdown code fence or not: the public name of
+        _parse_json_response, for callers outside this module (the text that generate_text
+        returns, for example). Sends no request. Raises json.JSONDecodeError, a ValueError, when
+        the text is not JSON."""
+        return self._parse_json_response(text)
 
     async def generate_product_description(
         self,
@@ -212,11 +257,11 @@ Focus on benefits over features, emotional connection, natural keyword integrati
                 "ai_provider": provider,
             }
         except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse AI response: {e}")
-            raise ValueError("Failed to generate description")
+            logger.error("Failed to parse AI response: %s", _error_summary(e))
+            raise ValueError("Failed to generate description") from e
         except Exception as e:
-            logger.error(f"AI generation failed: {e}")
-            raise ValueError(f"AI generation failed: {e!s}")
+            logger.error("AI generation failed: %s", _error_summary(e))
+            raise ValueError(f"AI generation failed: {e!s}") from e
 
     async def generate_pricing_explanation(
         self,
@@ -275,7 +320,7 @@ Change: {direction} by ${abs(price_change):.2f}"""
                 "ai_provider": provider,
             }
         except Exception as e:
-            logger.warning(f"AI pricing explanation failed: {e}")
+            logger.warning("AI pricing explanation failed: %s", _error_summary(e))
             return self._fallback_pricing_explanation(product_name, current_price, suggested_price, factors)
 
     def _fallback_pricing_explanation(
@@ -312,7 +357,7 @@ Change: {direction} by ${abs(price_change):.2f}"""
                 if chunk.text:
                     yield chunk.text
         except Exception as e:
-            logger.error(f"Gemini streaming failed: {e}")
+            logger.error("Gemini streaming failed: %s", _error_summary(e))
 
     async def stream_image_analysis(
         self,
@@ -352,7 +397,129 @@ Change: {direction} by ${abs(price_change):.2f}"""
                 if chunk.text:
                     yield chunk.text
         except Exception as e:
-            logger.error(f"Gemini image streaming failed: {e}")
+            logger.error("Gemini image streaming failed: %s", _error_summary(e))
+
+    def supports_gemini_config(self) -> bool:
+        """True when Gemini runs on the google-genai SDK, so SDK request configs can be passed through."""
+        return self.gemini_client is not None and self._using_new_api
+
+    async def generate_content_with_config(
+        self,
+        contents: Any,
+        *,
+        config: Any = None,
+        model: str | None = None,
+        purpose: str = "",
+    ) -> Any:
+        """Send one Gemini request with the SDK's own config (tools, response schema, thinking level).
+
+        The shared entry point for Gemini calls that need more than text in and text out.
+        Returns the SDK response unchanged. There is no OpenAI fallback: tools, schemas and
+        thinking have no equivalent there. Raises GeminiUnavailableError when Gemini is not
+        configured on the google-genai SDK. An SDK error is logged by type only (never its
+        message, which can quote the prompt) and re-raised.
+        """
+        if not self.supports_gemini_config():
+            raise GeminiUnavailableError("Gemini is not configured with the google-genai SDK")
+        model_name = model or self.gemini_model_name
+        logger.debug("Gemini request: purpose=%s model=%s", purpose, model_name)
+        try:
+            return await self.gemini_client.aio.models.generate_content(
+                model=model_name, contents=contents, config=config
+            )
+        except Exception as exc:
+            logger.warning(
+                "Gemini request failed: purpose=%s model=%s error=%s", purpose, model_name, type(exc).__name__
+            )
+            raise
+
+    async def generate_text(
+        self,
+        system_prompt: str,
+        user_message: str,
+        *,
+        temperature: float = 0.3,
+        max_tokens: int = 1024,
+    ) -> tuple[str, str]:
+        """Plain text in, plain text out: Gemini first, OpenAI (gpt-4o-mini) when Gemini fails.
+
+        The shared entry point for callers outside this module that want text with the app's
+        provider order. Returns (text, provider), provider "gemini" or "openai". Gemini gets the
+        system prompt and the message as one prompt with no request config (no output cap, the
+        model's default thinking level); temperature and max_tokens apply to the OpenAI fallback.
+        Raises ValueError when no provider is configured or every provider failed. Provider
+        errors are logged by type and short status only.
+        """
+        return await self._generate(system_prompt, user_message, temperature=temperature, max_tokens=max_tokens)
+
+    async def stream_content_with_config(
+        self,
+        contents: Any,
+        *,
+        config: Any = None,
+        model: str | None = None,
+        purpose: str = "",
+    ) -> AsyncGenerator[Any, None]:
+        """Stream one Gemini request with the SDK's own config (system instruction, thinking
+        level, output cap): the streaming sibling of generate_content_with_config.
+
+        Yields the SDK's response chunks unchanged (chunk.text, and the parts for callers that
+        look for thoughts). There is no OpenAI fallback. Raises GeminiUnavailableError when
+        Gemini is not configured on the google-genai SDK. An SDK error, when the request fails
+        or when the stream breaks off, is logged by type only and re-raised. A stream the caller
+        stops reading early is closed with it.
+        """
+        if not self.supports_gemini_config():
+            raise GeminiUnavailableError("Gemini is not configured with the google-genai SDK")
+        model_name = model or self.gemini_model_name
+        logger.debug("Gemini stream: purpose=%s model=%s", purpose, model_name)
+        stream = None
+        try:
+            stream = await self.gemini_client.aio.models.generate_content_stream(
+                model=model_name, contents=contents, config=config
+            )
+            async for chunk in stream:
+                yield chunk
+        except Exception as exc:
+            logger.warning(
+                "Gemini stream failed: purpose=%s model=%s error=%s", purpose, model_name, type(exc).__name__
+            )
+            raise
+        finally:
+            if inspect.isasyncgen(stream):
+                await stream.aclose()
+
+    async def generate_openai_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.7,
+        max_tokens: int = 800,
+        timeout: float | None = None,
+        purpose: str = "",
+    ) -> str | None:
+        """Send one chat-completions request to the OpenAI fallback model (gpt-4o-mini), with no Gemini attempt.
+
+        For callers that run their own provider order: a chat whose history goes as messages,
+        or a caller that handles rate limits itself. Returns the message content unchanged (None
+        when the model sent no text). timeout (seconds) is sent only when given: openai reads
+        timeout=None as no timeout at all, so the client's own default applies otherwise. Raises
+        OpenAIUnavailableError when no OpenAI client is configured. An SDK error (rate limits
+        included) is logged by type and short status only and re-raised unchanged.
+        """
+        if self.openai_client is None:
+            raise OpenAIUnavailableError("OpenAI is not configured")
+        options: dict[str, Any] = {"temperature": temperature, "max_tokens": max_tokens}
+        if timeout is not None:
+            options["timeout"] = timeout
+        try:
+            response = await self.openai_client.chat.completions.create(
+                model=self.openai_model, messages=messages, **options
+            )
+        except Exception as exc:
+            logger.warning("OpenAI request failed: purpose=%s error=%s", purpose, _error_summary(exc))
+            raise
+        return response.choices[0].message.content
 
     def get_health(self) -> dict:
         """Health check for the service."""

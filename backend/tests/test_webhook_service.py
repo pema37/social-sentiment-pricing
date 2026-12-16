@@ -3,21 +3,148 @@ Tests for services/notification/webhook_service.py
 
 WebhookService — WebhookResult dataclass, send_alert with retries,
 HMAC-SHA256 signing, payload/header builders, URL masking.
+
+send_alert goes through core.safe_fetch (2026-12-01), and its tests drive that real
+fetch: host names resolve from a table (any other name does not resolve, so no real
+resolver is asked: the names the tests always used, test.com among them, are in it), and
+requests reach a stand-in for the wire instead of a network. Where the tests read what
+httpx's client.post was called with, they read what safe_fetch.fetch was called with
+(`fetches`, a spy that calls the real fetch) and what arrived on the wire.
+
+Also pinned: an ordinary merchant webhook is delivered as before; internal addresses are
+never contacted, on the first request or behind a redirect (a POST is not redirected, and a
+redirect whose Location httpx cannot complete is refused once); a name whose second answer
+is internal is contacted only at the address checked; an unresolvable name is refused; the
+answer is bounded and never reported; fixed errors.
 """
 
+import asyncio
 import hashlib
 import hmac
 import json
+import socket
+import threading
 import time
 from dataclasses import fields
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
 
+import core.safe_fetch as safe_fetch
+import services.notification.webhook_service as webhook_service
 from services.notification.webhook_service import WebhookResult, WebhookService
 
 SVC_MOD = "services.notification.webhook_service"
+PUBLIC = "93.184.216.34"
+
+
+# ──────────────────────────────────────────────
+# The network: names from a table, requests to a stand-in wire
+# ──────────────────────────────────────────────
+class Resolver:
+    """getaddrinfo() from a table; an entry lists one answer per lookup, the last repeating."""
+
+    def __init__(self):
+        self.table: dict[str, list] = {}
+        self.lookups: list[str] = []
+        self.threads: list[str] = []
+
+    def answers(self, name: str, *answers) -> None:
+        self.table[name] = list(answers)
+
+    def getaddrinfo(self, host, *args, **kwargs):
+        self.lookups.append(host)
+        self.threads.append(threading.current_thread().name)
+        answers = self.table.get(host)
+        if answers is None:
+            raise socket.gaierror(socket.EAI_NONAME, "no such host in the test's table")
+        answer = answers.pop(0) if len(answers) > 1 else answers[0]
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (address, 0, 0, 0))
+            if ":" in address
+            else (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0))
+            for address in answer
+        ]
+
+
+@pytest.fixture(autouse=True)
+def dns():
+    resolver = Resolver()
+    for name in ("test.com", "hooks.merchant.example"):
+        resolver.answers(name, [PUBLIC])
+    with patch("core.url_validation.socket.getaddrinfo", side_effect=resolver.getaddrinfo):
+        yield resolver
+
+
+class Network:
+    """The wire under core.safe_fetch: answers with `handler`; a request while none is set fails the test."""
+
+    def __init__(self):
+        self.handler = None
+        self.requests: list[httpx.Request] = []
+        self.bodies: list[bytes] = []
+        self.unexpected: list[str] = []
+
+    def wire(self, verify):
+        return httpx.MockTransport(self._handle)
+
+    async def _handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        self.bodies.append(await request.aread())
+        if self.handler is None:
+            self.unexpected.append(f"{request.method} {request.headers.get('host')}")
+            raise AssertionError("a request this test prepared no answer for")
+        answer = self.handler(request)
+        if asyncio.iscoroutine(answer):
+            answer = await answer
+        return answer
+
+    @property
+    def urls(self) -> list[str]:
+        return [f"{r.url.scheme}://{r.headers['host']}{r.url.raw_path.decode('ascii')}" for r in self.requests]
+
+    @property
+    def addresses(self) -> list[str]:
+        return [r.url.host for r in self.requests]
+
+
+@pytest.fixture(autouse=True)
+def net():
+    network = Network()
+    with patch("core.safe_fetch._wire_transport", side_effect=network.wire):
+        yield network
+    assert network.unexpected == [], f"requests nothing was prepared for: {network.unexpected}"
+
+
+@pytest.fixture
+def fetches():
+    """Every call of core.safe_fetch.fetch, with its arguments; each goes through to the real fetch."""
+    with patch.object(safe_fetch, "fetch", wraps=safe_fetch.fetch) as spy:
+        yield spy
+
+
+def answer(status_code: int, text: str = "") -> httpx.Response:
+    return httpx.Response(status_code, text=text)
+
+
+def in_turn(*answers):
+    remaining = list(answers)
+
+    def next_answer(request):
+        item = remaining.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    return next_answer
+
+
+def raising(exception: BaseException):
+    def handler(request):
+        raise exception
+
+    return handler
 
 
 # ──────────────────────────────────────────────
@@ -187,44 +314,48 @@ class TestBuildPayload:
 # WebhookService — _build_headers
 # ──────────────────────────────────────────────
 class TestBuildHeaders:
+    # _build_headers takes the already-serialized request body (bytes) so the
+    # signature covers exactly what goes on the wire (BUG-171).
+
     def test_content_type(self):
         svc = WebhookService()
-        headers = svc._build_headers({"key": "val"}, None)
+        headers = svc._build_headers(b'{"key": "val"}', None)
         assert headers["Content-Type"] == "application/json"
 
     def test_user_agent(self):
         svc = WebhookService()
-        headers = svc._build_headers({"key": "val"}, None)
+        headers = svc._build_headers(b'{"key": "val"}', None)
         assert headers["User-Agent"] == "SSP-Webhook/1.0"
 
     def test_no_signature_without_secret(self):
         svc = WebhookService()
-        headers = svc._build_headers({"key": "val"}, None)
+        headers = svc._build_headers(b'{"key": "val"}', None)
         assert "X-SSP-Signature" not in headers
         assert "X-SSP-Timestamp" not in headers
 
     def test_signature_with_secret(self):
         svc = WebhookService()
-        payload = {"key": "val"}
-        headers = svc._build_headers(payload, "my-secret")
+        payload_bytes = b'{"key": "val"}'
+        headers = svc._build_headers(payload_bytes, "my-secret")
         assert "X-SSP-Signature" in headers
         assert headers["X-SSP-Signature"].startswith("sha256=")
 
     def test_timestamp_with_secret(self):
         svc = WebhookService()
-        headers = svc._build_headers({"k": "v"}, "secret")
+        headers = svc._build_headers(b'{"k": "v"}', "secret")
         assert "X-SSP-Timestamp" in headers
         ts = int(headers["X-SSP-Timestamp"])
         assert abs(ts - int(time.time())) <= 2
 
     def test_signature_is_valid_hmac(self):
         svc = WebhookService()
-        payload = {"hello": "world", "num": 42}
+        # Deliberately not canonical JSON (unsorted keys, compact separators): the
+        # signature must cover these exact bytes, not a re-serialized form of them.
+        payload_bytes = b'{"num":42,"hello":"world"}'
         secret = "test-secret"
-        headers = svc._build_headers(payload, secret)
+        headers = svc._build_headers(payload_bytes, secret)
 
         # Reproduce the HMAC
-        payload_bytes = json.dumps(payload, sort_keys=True).encode("utf-8")
         expected = hmac.new(
             secret.encode("utf-8"),
             payload_bytes,
@@ -236,13 +367,13 @@ class TestBuildHeaders:
 
     def test_empty_secret_no_signature(self):
         svc = WebhookService()
-        headers = svc._build_headers({"k": "v"}, "")
+        headers = svc._build_headers(b'{"k": "v"}', "")
         # Empty string is falsy
         assert "X-SSP-Signature" not in headers
 
     def test_always_has_base_headers(self):
         svc = WebhookService()
-        headers = svc._build_headers({}, "secret")
+        headers = svc._build_headers(b"{}", "secret")
         assert "Content-Type" in headers
         assert "User-Agent" in headers
 
@@ -296,6 +427,12 @@ class TestSleep:
 
 # ──────────────────────────────────────────────
 # WebhookService — send_alert
+#
+# Inputs changed (2026-12-01): these tests replaced httpx.AsyncClient; send_alert now
+# sends through core.safe_fetch, so they answer on the stand-in wire instead (the same
+# statuses and exceptions), and read the call from `fetches` (the arguments of the real
+# fetch: positional URL, content=, headers=) where they read mock_client.post. test.com
+# resolves from the table. The assertions are unchanged.
 # ──────────────────────────────────────────────
 class TestSendAlert:
     @pytest.mark.asyncio
@@ -320,336 +457,507 @@ class TestSendAlert:
         assert result.success is False
 
     @pytest.mark.asyncio
-    async def test_success_200(self):
+    async def test_success_200(self, net):
         svc = WebhookService()
-        mock_response = MagicMock()
-        mock_response.status_code = 200
+        net.handler = lambda request: answer(200)
 
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = mock_response
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
-
-            result = await svc.send_alert(
-                webhook_url="https://test.com/hook",
-                alert_title="T",
-                alert_message="M",
-            )
+        result = await svc.send_alert(
+            webhook_url="https://test.com/hook",
+            alert_title="T",
+            alert_message="M",
+        )
 
         assert result.success is True
         assert result.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_success_202(self):
+    async def test_success_202(self, net):
         svc = WebhookService()
-        mock_response = MagicMock()
-        mock_response.status_code = 202
+        net.handler = lambda request: answer(202)
 
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = mock_response
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
-
-            result = await svc.send_alert(
-                webhook_url="https://test.com",
-                alert_title="T",
-                alert_message="M",
-            )
+        result = await svc.send_alert(
+            webhook_url="https://test.com",
+            alert_title="T",
+            alert_message="M",
+        )
 
         assert result.success is True
         assert result.status_code == 202
 
     @pytest.mark.asyncio
-    async def test_success_204(self):
+    async def test_success_204(self, net):
         svc = WebhookService()
-        mock_response = MagicMock()
-        mock_response.status_code = 204
+        net.handler = lambda request: answer(204)
 
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = mock_response
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
-
-            result = await svc.send_alert(
-                webhook_url="https://test.com",
-                alert_title="T",
-                alert_message="M",
-            )
+        result = await svc.send_alert(
+            webhook_url="https://test.com",
+            alert_title="T",
+            alert_message="M",
+        )
 
         assert result.success is True
 
     @pytest.mark.asyncio
-    async def test_non_success_status_retries_and_fails(self):
+    async def test_non_success_status_retries_and_fails(self, net):
         svc = WebhookService()
         svc.max_retries = 1
+        net.handler = lambda request: answer(500, "Internal Server Error")
 
-        mock_response = MagicMock()
-        mock_response.status_code = 500
-        mock_response.text = "Internal Server Error"
-
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = mock_response
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
-
-            with patch.object(svc, "_sleep", new_callable=AsyncMock):
-                result = await svc.send_alert(
-                    webhook_url="https://test.com",
-                    alert_title="T",
-                    alert_message="M",
-                )
-
-        assert result.success is False
-        assert "500" in result.error
-
-    @pytest.mark.asyncio
-    async def test_timeout_retries_and_fails(self):
-        svc = WebhookService()
-        svc.max_retries = 1
-
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.side_effect = httpx.TimeoutException("timeout")
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
-
-            with patch.object(svc, "_sleep", new_callable=AsyncMock):
-                result = await svc.send_alert(
-                    webhook_url="https://test.com",
-                    alert_title="T",
-                    alert_message="M",
-                )
-
-        assert result.success is False
-        assert "timed out" in result.error
-
-    @pytest.mark.asyncio
-    async def test_connect_error_retries(self):
-        svc = WebhookService()
-        svc.max_retries = 1
-
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.side_effect = httpx.ConnectError("refused")
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
-
-            with patch.object(svc, "_sleep", new_callable=AsyncMock):
-                result = await svc.send_alert(
-                    webhook_url="https://test.com",
-                    alert_title="T",
-                    alert_message="M",
-                )
-
-        assert result.success is False
-        assert "Connection failed" in result.error
-
-    @pytest.mark.asyncio
-    async def test_generic_exception_retries(self):
-        svc = WebhookService()
-        svc.max_retries = 0
-
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.side_effect = Exception("unexpected")
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
-
+        with patch.object(svc, "_sleep", new_callable=AsyncMock):
             result = await svc.send_alert(
                 webhook_url="https://test.com",
                 alert_title="T",
                 alert_message="M",
             )
+
+        assert result.success is False
+        assert "500" in result.error
+        assert "Internal Server Error" not in result.error  # the answer is never reported
+        assert len(net.requests) == 2
+
+    @pytest.mark.asyncio
+    async def test_timeout_retries_and_fails(self, net):
+        svc = WebhookService()
+        svc.max_retries = 1
+        net.handler = raising(httpx.TimeoutException("timeout"))
+
+        with patch.object(svc, "_sleep", new_callable=AsyncMock):
+            result = await svc.send_alert(
+                webhook_url="https://test.com",
+                alert_title="T",
+                alert_message="M",
+            )
+
+        assert result.success is False
+        assert "timed out" in result.error
+        assert len(net.requests) == 2
+
+    @pytest.mark.asyncio
+    async def test_connect_error_retries(self, net):
+        svc = WebhookService()
+        svc.max_retries = 1
+        net.handler = raising(httpx.ConnectError("refused"))
+
+        with patch.object(svc, "_sleep", new_callable=AsyncMock):
+            result = await svc.send_alert(
+                webhook_url="https://test.com",
+                alert_title="T",
+                alert_message="M",
+            )
+
+        assert result.success is False
+        assert "Connection failed" in result.error
+        assert "refused" not in result.error  # nor the exception's text
+        assert len(net.requests) == 2
+
+    @pytest.mark.asyncio
+    async def test_generic_exception_retries(self, net):
+        svc = WebhookService()
+        svc.max_retries = 0
+        net.handler = raising(Exception("unexpected"))
+
+        result = await svc.send_alert(
+            webhook_url="https://test.com",
+            alert_title="T",
+            alert_message="M",
+        )
 
         assert result.success is False
         assert "unexpected" in result.error
 
     @pytest.mark.asyncio
-    async def test_retries_correct_count(self):
+    async def test_retries_correct_count(self, net):
         svc = WebhookService()
         svc.max_retries = 2
+        net.handler = lambda request: answer(500, "error")
 
-        mock_response = MagicMock()
-        mock_response.status_code = 500
-        mock_response.text = "error"
-
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = mock_response
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
-
-            with patch.object(svc, "_sleep", new_callable=AsyncMock) as mock_sleep:
-                await svc.send_alert(
-                    webhook_url="https://test.com",
-                    alert_title="T",
-                    alert_message="M",
-                )
-
-            # 3 attempts total (initial + 2 retries), 2 sleeps
-            assert mock_sleep.call_count == 2
-
-    @pytest.mark.asyncio
-    async def test_exponential_backoff_delays(self):
-        svc = WebhookService()
-        svc.max_retries = 2
-
-        mock_response = MagicMock()
-        mock_response.status_code = 500
-        mock_response.text = "error"
-
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = mock_response
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
-
-            with patch.object(svc, "_sleep", new_callable=AsyncMock) as mock_sleep:
-                await svc.send_alert(
-                    webhook_url="https://test.com",
-                    alert_title="T",
-                    alert_message="M",
-                )
-
-            delays = [c[0][0] for c in mock_sleep.call_args_list]
-            assert delays == [1, 2]  # 2^0=1, 2^1=2
-
-    @pytest.mark.asyncio
-    async def test_success_on_retry(self):
-        svc = WebhookService()
-        svc.max_retries = 2
-
-        fail_response = MagicMock()
-        fail_response.status_code = 500
-        fail_response.text = "error"
-
-        ok_response = MagicMock()
-        ok_response.status_code = 200
-
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.side_effect = [fail_response, ok_response]
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
-
-            with patch.object(svc, "_sleep", new_callable=AsyncMock):
-                result = await svc.send_alert(
-                    webhook_url="https://test.com",
-                    alert_title="T",
-                    alert_message="M",
-                )
-
-        assert result.success is True
-        assert result.status_code == 200
-
-    @pytest.mark.asyncio
-    async def test_sends_json_payload(self):
-        svc = WebhookService()
-
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = mock_response
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
-
+        with patch.object(svc, "_sleep", new_callable=AsyncMock) as mock_sleep:
             await svc.send_alert(
                 webhook_url="https://test.com",
                 alert_title="T",
                 alert_message="M",
             )
 
-            call_kwargs = mock_client.post.call_args[1]
-            assert "json" in call_kwargs
-            assert call_kwargs["json"]["event"] == "alert"
+        # 3 attempts total (initial + 2 retries), 2 sleeps
+        assert mock_sleep.call_count == 2
+        assert len(net.requests) == 3
 
     @pytest.mark.asyncio
-    async def test_sends_headers(self):
+    async def test_exponential_backoff_delays(self, net):
         svc = WebhookService()
+        svc.max_retries = 2
+        net.handler = lambda request: answer(500, "error")
 
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = mock_response
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
-
+        with patch.object(svc, "_sleep", new_callable=AsyncMock) as mock_sleep:
             await svc.send_alert(
                 webhook_url="https://test.com",
                 alert_title="T",
                 alert_message="M",
-                webhook_secret="my-secret",
             )
 
-            call_kwargs = mock_client.post.call_args[1]
-            headers = call_kwargs["headers"]
-            assert "X-SSP-Signature" in headers
+        delays = [c[0][0] for c in mock_sleep.call_args_list]
+        assert delays == [1, 2]  # 2^0=1, 2^1=2
 
     @pytest.mark.asyncio
-    async def test_zero_retries(self):
+    async def test_success_on_retry(self, net):
         svc = WebhookService()
-        svc.max_retries = 0
+        svc.max_retries = 2
+        net.handler = in_turn(answer(500, "error"), answer(200))
 
-        mock_response = MagicMock()
-        mock_response.status_code = 500
-        mock_response.text = "fail"
-
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = mock_response
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
-
+        with patch.object(svc, "_sleep", new_callable=AsyncMock):
             result = await svc.send_alert(
                 webhook_url="https://test.com",
                 alert_title="T",
                 alert_message="M",
             )
 
-        assert result.success is False
-        # Only 1 attempt with 0 retries
-        assert mock_client.post.call_count == 1
+        assert result.success is True
+        assert result.status_code == 200
 
     @pytest.mark.asyncio
-    async def test_default_severity(self):
+    async def test_sends_json_payload(self, net, fetches):
         svc = WebhookService()
+        net.handler = lambda request: answer(200)
 
-        mock_response = MagicMock()
-        mock_response.status_code = 200
+        await svc.send_alert(
+            webhook_url="https://test.com",
+            alert_title="T",
+            alert_message="M",
+        )
 
-        with patch(f"{SVC_MOD}.httpx.AsyncClient") as mock_cls:
-            mock_client = AsyncMock()
-            mock_client.post.return_value = mock_response
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_cls.return_value = mock_client
+        call_kwargs = fetches.call_args[1]
+        # The body is serialized once and sent as raw bytes (content=), never
+        # json=, so nothing can re-serialize what was signed (BUG-171).
+        assert "json" not in call_kwargs
+        body = call_kwargs["content"]
+        assert isinstance(body, bytes)
+        assert json.loads(body)["event"] == "alert"
+        assert call_kwargs["headers"]["Content-Type"] == "application/json"
+        assert net.bodies == [body]  # exactly those bytes arrived
+        assert net.requests[0].headers["content-type"] == "application/json"
 
-            await svc.send_alert(
-                webhook_url="https://test.com",
-                alert_title="T",
-                alert_message="M",
-            )
+    @pytest.mark.asyncio
+    async def test_signature_matches_transmitted_body(self, net, fetches):
+        svc = WebhookService()
+        secret = "my-secret"
+        net.handler = lambda request: answer(200)
 
-            payload = mock_client.post.call_args[1]["json"]
-            assert payload["alert"]["severity"] == "medium"
+        await svc.send_alert(
+            webhook_url="https://test.com",
+            alert_title="T",
+            alert_message="M",
+            webhook_secret=secret,
+            alert_data={"zeta": 1, "alpha": 2},
+        )
+
+        call_kwargs = fetches.call_args[1]
+
+        # BUG-171: verify the way a receiver does - HMAC over the raw body received
+        expected = hmac.new(
+            secret.encode("utf-8"),
+            call_kwargs["content"],
+            hashlib.sha256,
+        ).hexdigest()
+        assert call_kwargs["headers"]["X-SSP-Signature"] == f"sha256={expected}"
+        received = hmac.new(secret.encode("utf-8"), net.bodies[0], hashlib.sha256).hexdigest()
+        assert net.requests[0].headers["x-ssp-signature"] == f"sha256={received}"
+
+    @pytest.mark.asyncio
+    async def test_sends_headers(self, net, fetches):
+        svc = WebhookService()
+        net.handler = lambda request: answer(200)
+
+        await svc.send_alert(
+            webhook_url="https://test.com",
+            alert_title="T",
+            alert_message="M",
+            webhook_secret="my-secret",
+        )
+
+        call_kwargs = fetches.call_args[1]
+        headers = call_kwargs["headers"]
+        assert "X-SSP-Signature" in headers
+        assert "x-ssp-signature" in net.requests[0].headers
+        assert "x-ssp-timestamp" in net.requests[0].headers
+
+    @pytest.mark.asyncio
+    async def test_zero_retries(self, net, fetches):
+        svc = WebhookService()
+        svc.max_retries = 0
+        net.handler = lambda request: answer(500, "fail")
+
+        result = await svc.send_alert(
+            webhook_url="https://test.com",
+            alert_title="T",
+            alert_message="M",
+        )
+
+        assert result.success is False
+        # Only 1 attempt with 0 retries
+        assert fetches.call_count == 1
+        assert len(net.requests) == 1
+
+    @pytest.mark.asyncio
+    async def test_default_severity(self, net, fetches):
+        svc = WebhookService()
+        net.handler = lambda request: answer(200)
+
+        await svc.send_alert(
+            webhook_url="https://test.com",
+            alert_title="T",
+            alert_message="M",
+        )
+
+        payload = json.loads(fetches.call_args[1]["content"])
+        assert payload["alert"]["severity"] == "medium"
+
+
+# ──────────────────────────────────────────────
+# WebhookService — through core.safe_fetch
+# ──────────────────────────────────────────────
+async def send(svc=None, url="https://hooks.merchant.example/alerts", **kwargs):
+    svc = svc or WebhookService()
+    with patch.object(svc, "_sleep", new_callable=AsyncMock):
+        return await svc.send_alert(webhook_url=url, alert_title="Price drop", alert_message="Widget -25%", **kwargs)
+
+
+class TestOrdinaryWebhooks:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("url", "requested"),
+        [
+            ("https://hooks.merchant.example/alerts", "https://hooks.merchant.example/alerts"),
+            ("http://hooks.merchant.example/alerts?key=1", "http://hooks.merchant.example/alerts?key=1"),
+            ("https://HOOKS.Merchant.Example/alerts/", "https://hooks.merchant.example/alerts/"),
+            ("https://hooks.merchant.example:8443/alerts", "https://hooks.merchant.example:8443/alerts"),
+            ("https://bücher.example/hook", "https://xn--bcher-kva.example/hook"),
+        ],
+    )
+    async def test_a_merchant_webhook_is_posted_to_the_address_that_was_checked(self, dns, net, url, requested):
+        dns.answers("xn--bcher-kva.example", [PUBLIC])
+        net.handler = lambda request: answer(200, "ok")
+
+        result = await send(url=url, webhook_secret="s3cret", alert_id="a-1")
+
+        assert result == WebhookResult(success=True, status_code=200)
+        assert net.urls == [requested]
+        assert net.addresses == [PUBLIC]
+        request = net.requests[0]
+        assert request.method == "POST"
+        assert request.headers["user-agent"] == "SSP-Webhook/1.0"
+        assert request.headers["content-type"] == "application/json"
+        assert request.headers["accept-encoding"] == "identity"
+        assert json.loads(net.bodies[0])["alert"]["id"] == "a-1"
+
+    @pytest.mark.asyncio
+    async def test_a_url_that_is_not_text_is_refused(self, net):
+        result = await send(url=12345)
+
+        assert result.error == webhook_service.URL_REFUSED
+        assert net.requests == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("secret", [12345, {"key": "value"}, ["s"], "s3cret\ud800"], ids=repr)
+    async def test_a_secret_that_is_not_text_is_refused_and_nothing_is_sent(self, dns, net, secret):
+        # channel_settings is a free-form dict: the secret in it may be anything.
+        result = await send(webhook_secret=secret)
+
+        assert result == WebhookResult(success=False, error=webhook_service.SECRET_REFUSED)
+        assert dns.lookups == []
+        assert net.requests == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("secret", [None, "", "s3cret", "clé-ünïcode"])
+    async def test_a_text_secret_or_none_is_used_as_before(self, net, secret):
+        net.handler = lambda request: answer(200)
+
+        result = await send(webhook_secret=secret)
+
+        assert result.success is True
+        signed = "x-ssp-signature" in net.requests[0].headers
+        assert signed is bool(secret)
+        if secret:
+            expected = hmac.new(secret.encode("utf-8"), net.bodies[0], hashlib.sha256).hexdigest()
+            assert net.requests[0].headers["x-ssp-signature"] == f"sha256={expected}"
+
+
+class TestOnlyPublicAddressesAreContacted:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "http://127.0.0.1:8080/hook",
+            "http://localhost/hook",
+            "http://10.0.0.5/hook",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:9000/",
+            "http://[::ffff:10.0.0.5]/",
+            "https://internal.merchant.example/hook",
+            "ftp://hooks.merchant.example/hook",
+        ],
+    )
+    async def test_an_internal_or_non_http_url_is_never_contacted_nor_retried(self, dns, net, fetches, url):
+        dns.answers("localhost", ["127.0.0.1"])
+        dns.answers("internal.merchant.example", ["172.16.0.9"])
+
+        result = await send(url=url)
+
+        assert result.success is False
+        assert result.error == webhook_service.URL_REFUSED
+        assert net.requests == []
+        assert fetches.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_webhook_names_are_looked_up_on_threads_of_their_own(self, dns, net):
+        net.handler = lambda request: answer(200)
+
+        await send()
+
+        assert len(dns.threads) == 1
+        assert dns.threads[0].startswith("webhook-dns")
+
+    @pytest.mark.asyncio
+    async def test_a_name_that_does_not_resolve_is_refused(self, dns, net, fetches):
+        result = await send(url="https://nowhere.example/hook")
+
+        assert result.error == webhook_service.HOST_UNRESOLVED
+        assert dns.lookups == ["nowhere.example"]
+        assert net.requests == []
+        assert fetches.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_name_whose_second_answer_is_internal_is_contacted_only_at_the_address_checked(self, dns, net):
+        dns.answers("hooks.merchant.example", [PUBLIC], ["10.0.0.5"])
+        net.handler = lambda request: answer(503)  # every attempt looks the name up once
+
+        result = await send()
+
+        assert dns.lookups == ["hooks.merchant.example", "hooks.merchant.example"]
+        assert net.addresses == [PUBLIC]  # the second attempt was refused before anything was sent
+        assert result.error == webhook_service.URL_REFUSED
+
+    @pytest.mark.asyncio
+    async def test_one_lookup_per_attempt_and_the_request_goes_to_its_answer(self, dns, net):
+        dns.answers("hooks.merchant.example", [PUBLIC], ["10.0.0.5"])
+        net.handler = lambda request: answer(204)
+
+        result = await send()
+
+        assert result.success is True
+        assert dns.lookups == ["hooks.merchant.example"]
+        assert net.addresses == [PUBLIC]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("location", ["http://10.0.0.5/admin", "http://127.0.0.1:6379/", "/elsewhere"])
+    async def test_a_redirect_is_not_followed(self, net, location):
+        net.handler = lambda request: httpx.Response(307, headers=[(b"Location", location.encode())])
+
+        result = await send()
+
+        assert result.error == "HTTP 307"
+        assert net.addresses == [PUBLIC] * 3  # three attempts, every one to the checked address
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("location", ["http:127.0.0.1/", "http:\\\\127.0.0.1\\"])
+    async def test_a_redirect_to_a_location_httpx_cannot_complete_is_refused_once(self, net, fetches, location):
+        # A POST is not redirected, but httpx reads the Location all the same, and completes one
+        # with a scheme and no host with the requested host: no URL here. core.safe_fetch
+        # refuses such an answer, and a refused answer is not sent again (it was taken for a
+        # failed connection: three attempts).
+        net.handler = lambda request: httpx.Response(307, headers=[(b"Location", location.encode())])
+
+        result = await send()
+
+        assert result == WebhookResult(success=False, error=webhook_service.RESPONSE_REFUSED)
+        assert net.addresses == [PUBLIC]
+        assert fetches.call_count == 1
+
+
+class TestTheAnswerIsBoundedAndNeverReported:
+    @pytest.mark.asyncio
+    async def test_an_answer_over_the_bound_is_refused_and_not_sent_again(self, net):
+        net.handler = lambda request: answer(200, "x" * (webhook_service.MAX_RESPONSE_BYTES + 1))
+
+        result = await send()
+
+        assert result.error == webhook_service.RESPONSE_REFUSED
+        assert len(net.requests) == 1  # it may have been delivered: no second copy
+
+    @pytest.mark.asyncio
+    async def test_an_answer_within_the_bound_is_success(self, net):
+        net.handler = lambda request: answer(200, "x" * webhook_service.MAX_RESPONSE_BYTES)
+
+        result = await send()
+
+        assert result.success is True
+
+    @pytest.mark.asyncio
+    async def test_neither_the_answer_nor_an_exceptions_text_is_reported(self, net):
+        net.handler = in_turn(
+            answer(500, "secret internal page"),
+            httpx.RemoteProtocolError("illegal status line: b'SSH-2.0-OpenSSH secret'"),
+            RuntimeError("secret detail"),
+        )
+
+        result = await send()
+
+        assert result.error == webhook_service.UNEXPECTED
+        assert "secret" not in result.error
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("failure", "expected"),
+        [
+            (lambda request: answer(500, "secret"), "HTTP 500"),
+            (raising(httpx.RemoteProtocolError("secret line")), webhook_service.CONNECTION_FAILED),
+            (raising(httpx.ReadTimeout("secret timeout")), webhook_service.TIMED_OUT),
+        ],
+    )
+    async def test_each_failure_is_a_fixed_message(self, net, failure, expected):
+        net.handler = failure
+
+        result = await send()
+
+        assert result.error == expected
+
+    @pytest.mark.asyncio
+    async def test_each_attempt_has_one_deadline(self, net):
+        svc = WebhookService()
+        svc.timeout = 0.2
+        svc.max_retries = 1
+
+        async def never_answers(request):
+            await asyncio.sleep(5)
+            return answer(200)
+
+        net.handler = never_answers
+        started = time.monotonic()
+
+        result = await send(svc)
+
+        assert result.error == webhook_service.TIMED_OUT
+        assert len(net.requests) == 2
+        assert time.monotonic() - started < 2.0
+
+    @pytest.mark.asyncio
+    async def test_an_attempt_ends_at_its_deadline(self, net, fetches):
+        svc = WebhookService()
+        svc.timeout = 0.4
+        svc.max_retries = 0
+
+        async def never_answers(request):
+            await asyncio.sleep(5)
+            return answer(200)
+
+        net.handler = never_answers
+        started = time.monotonic()
+
+        result = await send(svc)
+
+        elapsed = time.monotonic() - started
+        assert result.error == webhook_service.TIMED_OUT
+        assert fetches.call_args.kwargs["deadline"] == svc.timeout
+        assert 0.8 * svc.timeout <= elapsed < 1.5 * svc.timeout
+
+    def test_the_bound_is_the_one_chosen(self):
+        assert webhook_service.MAX_RESPONSE_BYTES == 1024 * 1024

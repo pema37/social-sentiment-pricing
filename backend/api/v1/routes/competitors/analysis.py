@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -56,9 +57,7 @@ async def compare_prices(
 
     # Batch-fetch all competitors in one query instead of N+1
     competitor_ids = {cp.competitor_id for cp in competitor_products}
-    comp_result = await db.execute(
-        select(Competitor).where(Competitor.id.in_(competitor_ids))
-    )
+    comp_result = await db.execute(select(Competitor).where(Competitor.id.in_(competitor_ids)))
     competitors_map = {c.id: c for c in comp_result.scalars().all()}
 
     competitor_prices = []
@@ -175,9 +174,6 @@ async def get_competitor_alerts(
 # ═══════════════════════════════════════════════════════════════════════════════
 # AI COMPETITOR ANALYSIS
 # ═══════════════════════════════════════════════════════════════════════════════
-
-
-from pydantic import BaseModel
 
 
 class AICompetitorAnalysisResponse(BaseModel):
@@ -334,7 +330,8 @@ def _generate_basic_analysis(name: str, strategy: str, avg_change: float, data_p
 
 
 async def _generate_ai_analysis(ai_generator, name: str, strategy: str, changes: list, avg_change: float) -> dict:
-    """Generate AI-powered analysis."""
+    """Generate AI-powered analysis: services/ai_generator.py's generate_text, Gemini first and
+    OpenAI (gpt-4o-mini) when Gemini fails (BUG-076). Raises when no provider answers."""
     import json
 
     prompt = f"""Analyze this competitor's pricing behavior:
@@ -351,11 +348,11 @@ Provide:
 Return JSON: {{"analysis": "...", "recommendation": "..."}}"""
 
     system_prompt = "You are a competitive pricing analyst. Be specific and actionable."
-    result_text, _provider = await ai_generator._generate(
-        system_prompt=system_prompt,
-        user_message=prompt,
+    result_text, _provider = await ai_generator.generate_text(
+        system_prompt,
+        prompt,
         temperature=0.5,
         max_tokens=300,
     )
 
-    return ai_generator._parse_json_response(result_text)
+    return ai_generator.parse_json_response(result_text)

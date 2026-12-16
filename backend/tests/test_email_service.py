@@ -1,19 +1,28 @@
 """
 Tests for services/notification/email_service.py
 
-EmailService with SendGrid — EmailResult dataclass, configuration checks,
-client initialization, send_alert_email, HTML/plain text builders.
+EmailService — EmailResult dataclass, configuration checks, send_alert_email,
+HTML/plain text builders.
+
+Updated 2026-12-11 (BUG-353): the service no longer uses the `sendgrid` package (never a
+dependency, so it never sent anything); it sends through SendGrid's v3 HTTP API with httpx
+(services/notification/sendgrid_client.py). The tests of its SendGrid client object
+(_client, _get_client), of the API key it held and of the exception text it returned as the
+error are replaced by tests of the same cases through an httpx.MockTransport. The footer names
+the product, ActualPrice. No network, no e-mail.
 """
 
 import sys
 from dataclasses import fields
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 # ── Import isolation ──────────────────────────────────────────────
 _saved = {}
-_to_mock = ["core.config", "sendgrid", "sendgrid.helpers", "sendgrid.helpers.mail"]
+_to_mock = ["core.config"]
 
 for _m in _to_mock:
     _saved[_m] = sys.modules.get(_m)
@@ -27,12 +36,7 @@ _config_mod = MagicMock()
 _config_mod.settings = _settings
 sys.modules["core.config"] = _config_mod
 
-# Fake sendgrid
-_sg_mod = MagicMock()
-sys.modules["sendgrid"] = _sg_mod
-sys.modules["sendgrid.helpers"] = MagicMock()
-sys.modules["sendgrid.helpers.mail"] = MagicMock()
-
+from services.notification import sendgrid_client
 from services.notification.email_service import EmailResult, EmailService
 
 # ── Restore ──────────────────────────────────────────────────────
@@ -43,7 +47,36 @@ for _m in _to_mock:
         sys.modules[_m] = _saved[_m]
 del _m, _saved
 
-SVC_MOD = "services.notification.email_service"
+CLIENT_MOD = "services.notification.sendgrid_client"
+
+
+def _configured(api_key="SG.test", from_email="from@test.com"):
+    """SendGrid's settings as the client reads them."""
+    return patch(f"{CLIENT_MOD}.settings", SimpleNamespace(SENDGRID_API_KEY=api_key, SENDGRID_FROM_EMAIL=from_email))
+
+
+@pytest.fixture
+def answer(monkeypatch):
+    """
+    SendGrid's API replaced: answer(...) sets what it answers (a status and headers, or an
+    exception to raise). Returns the list of requests it received.
+    """
+    requests = []
+    state = {"status": 202, "headers": {"X-Message-Id": "msg-abc"}, "raise": None}
+
+    def handler(request):
+        requests.append(request)
+        if state["raise"] is not None:
+            raise state["raise"]
+        return httpx.Response(state["status"], headers=state["headers"])
+
+    monkeypatch.setattr(sendgrid_client, "_TRANSPORT", httpx.MockTransport(handler))
+
+    def set_answer(status=202, headers=None, raises=None):
+        state.update({"status": status, "headers": headers or {}, "raise": raises})
+        return requests
+
+    return set_answer
 
 
 # ──────────────────────────────────────────────
@@ -81,26 +114,16 @@ class TestEmailResult:
 # EmailService — init
 # ──────────────────────────────────────────────
 class TestEmailServiceInit:
-    def test_reads_api_key(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = "key-123"
-            mock_settings.SENDGRID_FROM_EMAIL = "from@test.com"
+    def test_holds_no_api_key(self):
+        with _configured(api_key="key-123"):
             svc = EmailService()
-            assert svc.api_key == "key-123"
+            assert "key-123" not in repr(vars(svc))
+            assert not hasattr(svc, "api_key")
 
-    def test_reads_from_email(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = "key"
-            mock_settings.SENDGRID_FROM_EMAIL = "from@test.com"
-            svc = EmailService()
-            assert svc.from_email == "from@test.com"
-
-    def test_client_initially_none(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = "key"
-            mock_settings.SENDGRID_FROM_EMAIL = "from@test.com"
-            svc = EmailService()
-            assert svc._client is None
+    def test_has_no_sendgrid_client(self):
+        svc = EmailService()
+        assert not hasattr(svc, "_client")
+        assert not hasattr(svc, "_get_client")
 
 
 # ──────────────────────────────────────────────
@@ -108,335 +131,146 @@ class TestEmailServiceInit:
 # ──────────────────────────────────────────────
 class TestIsConfigured:
     def test_true_when_both_set(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = "key"
-            mock_settings.SENDGRID_FROM_EMAIL = "from@test.com"
-            svc = EmailService()
-            assert svc.is_configured is True
+        with _configured(api_key="key", from_email="from@test.com"):
+            assert EmailService().is_configured is True
 
     def test_false_when_no_api_key(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = ""
-            mock_settings.SENDGRID_FROM_EMAIL = "from@test.com"
-            svc = EmailService()
-            assert svc.is_configured is False
+        with _configured(api_key="", from_email="from@test.com"):
+            assert EmailService().is_configured is False
 
     def test_false_when_no_from_email(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = "key"
-            mock_settings.SENDGRID_FROM_EMAIL = ""
-            svc = EmailService()
-            assert svc.is_configured is False
+        with _configured(api_key="key", from_email=""):
+            assert EmailService().is_configured is False
 
     def test_false_when_none_api_key(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = None
-            mock_settings.SENDGRID_FROM_EMAIL = "from@test.com"
-            svc = EmailService()
-            assert svc.is_configured is False
+        with _configured(api_key=None, from_email="from@test.com"):
+            assert EmailService().is_configured is False
 
     def test_false_when_both_empty(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = ""
-            mock_settings.SENDGRID_FROM_EMAIL = ""
-            svc = EmailService()
-            assert svc.is_configured is False
+        with _configured(api_key="", from_email=""):
+            assert EmailService().is_configured is False
 
 
 # ──────────────────────────────────────────────
-# EmailService — _get_client
+# EmailService — no sendgrid package (BUG-353)
 # ──────────────────────────────────────────────
-class TestGetClient:
-    def test_returns_none_when_not_configured(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = ""
-            mock_settings.SENDGRID_FROM_EMAIL = ""
-            svc = EmailService()
-            assert svc._get_client() is None
+class TestNoSendgridPackage:
+    @pytest.mark.asyncio
+    async def test_sends_without_the_sendgrid_package(self, answer, monkeypatch):
+        monkeypatch.setitem(sys.modules, "sendgrid", None)  # `import sendgrid` raises ImportError
+        requests = answer(202, {"X-Message-Id": "msg-1"})
 
-    def test_creates_client_when_configured(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = "SG.test"
-            mock_settings.SENDGRID_FROM_EMAIL = "from@test.com"
-            svc = EmailService()
+        with _configured():
+            result = await EmailService().send_alert_email(
+                to_email="user@test.com", subject="S", alert_title="T", alert_message="M"
+            )
 
-            mock_sg_cls = MagicMock()
-            mock_sg_instance = MagicMock()
-            mock_sg_cls.return_value = mock_sg_instance
-
-            with patch.dict("sys.modules", {"sendgrid": MagicMock(SendGridAPIClient=mock_sg_cls)}):
-                client = svc._get_client()
-                assert client is mock_sg_instance
-
-    def test_caches_client(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = "SG.test"
-            mock_settings.SENDGRID_FROM_EMAIL = "from@test.com"
-            svc = EmailService()
-            sentinel = MagicMock()
-            svc._client = sentinel
-
-            result = svc._get_client()
-            assert result is sentinel
-
-    def test_import_error_returns_none(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = "SG.test"
-            mock_settings.SENDGRID_FROM_EMAIL = "from@test.com"
-            svc = EmailService()
-
-            # Simulate import failure inside _get_client
-            with patch.dict("sys.modules", {"sendgrid": None}):
-                # Force fresh import attempt
-                svc._client = None
-                # The try/except ImportError should catch
-                try:
-                    svc._get_client()
-                except (ImportError, TypeError):
-                    pass
-                # Client should still be None or the method returns None
-                # Either way, no crash
+        assert result == EmailResult(success=True, message_id="msg-1")
+        assert len(requests) == 1
 
 
 # ──────────────────────────────────────────────
 # EmailService — send_alert_email
 # ──────────────────────────────────────────────
 class TestSendAlertEmail:
-    def _make_service(self, api_key="SG.test", from_email="from@test.com"):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = api_key
-            mock_settings.SENDGRID_FROM_EMAIL = from_email
-            return EmailService()
+    async def _send(self, **changes):
+        arguments = {"to_email": "u@t.com", "subject": "S", "alert_title": "T", "alert_message": "M", **changes}
+        with _configured():
+            return await EmailService().send_alert_email(**arguments)
 
     @pytest.mark.asyncio
-    async def test_not_configured_returns_failure(self):
-        svc = self._make_service(api_key="", from_email="")
-        result = await svc.send_alert_email(
-            to_email="user@test.com",
-            subject="Test",
-            alert_title="Alert",
-            alert_message="Message",
-        )
+    async def test_not_configured_returns_failure(self, answer):
+        requests = answer()
+        with _configured(api_key="", from_email=""):
+            result = await EmailService().send_alert_email(
+                to_email="user@test.com",
+                subject="Test",
+                alert_title="Alert",
+                alert_message="Message",
+            )
         assert result.success is False
         assert "not configured" in result.error
+        assert requests == []
 
     @pytest.mark.asyncio
-    async def test_no_client_returns_failure(self):
-        svc = self._make_service()
-        svc._get_client = MagicMock(return_value=None)
+    async def test_unreachable_provider_returns_failure(self, answer):
+        answer(raises=httpx.ConnectError("connection refused"))
 
-        result = await svc.send_alert_email(
-            to_email="user@test.com",
-            subject="Test",
-            alert_title="Alert",
-            alert_message="Message",
-        )
+        result = await self._send()
+
         assert result.success is False
-        assert "Failed to initialize" in result.error
+        assert result.error == "Email provider unreachable"
 
     @pytest.mark.asyncio
-    async def test_successful_send(self):
-        svc = self._make_service()
+    async def test_successful_send(self, answer):
+        requests = answer(202, {"X-Message-Id": "msg-abc"})
 
-        mock_response = MagicMock()
-        mock_response.status_code = 202
-        mock_response.headers = {"X-Message-Id": "msg-abc"}
-
-        mock_client = MagicMock()
-        mock_client.send.return_value = mock_response
-        svc._client = mock_client
-
-        # Mock sendgrid.helpers.mail imports
-        with patch.dict(
-            "sys.modules",
-            {
-                "sendgrid": MagicMock(),
-                "sendgrid.helpers": MagicMock(),
-                "sendgrid.helpers.mail": MagicMock(),
-            },
-        ):
-            result = await svc.send_alert_email(
-                to_email="user@test.com",
-                subject="Price Alert",
-                alert_title="Sentiment Drop",
-                alert_message="Product X dropped",
-            )
+        result = await self._send(
+            to_email="user@test.com",
+            subject="Price Alert",
+            alert_title="Sentiment Drop",
+            alert_message="Product X dropped",
+        )
 
         assert result.success is True
         assert result.message_id == "msg-abc"
+        assert len(requests) == 1
+        assert str(requests[0].url) == "https://api.sendgrid.com/v3/mail/send"
 
     @pytest.mark.asyncio
-    async def test_status_200_success(self):
-        svc = self._make_service()
+    async def test_status_200_success(self, answer):
+        answer(200, {"X-Message-Id": "msg-200"})
 
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.headers = {"X-Message-Id": "msg-200"}
-
-        mock_client = MagicMock()
-        mock_client.send.return_value = mock_response
-        svc._client = mock_client
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "sendgrid": MagicMock(),
-                "sendgrid.helpers": MagicMock(),
-                "sendgrid.helpers.mail": MagicMock(),
-            },
-        ):
-            result = await svc.send_alert_email(
-                to_email="u@t.com",
-                subject="S",
-                alert_title="T",
-                alert_message="M",
-            )
+        result = await self._send()
 
         assert result.success is True
 
     @pytest.mark.asyncio
-    async def test_status_201_success(self):
-        svc = self._make_service()
+    async def test_status_201_success(self, answer):
+        answer(201, {"X-Message-Id": "msg-201"})
 
-        mock_response = MagicMock()
-        mock_response.status_code = 201
-        mock_response.headers = {"X-Message-Id": "msg-201"}
-
-        mock_client = MagicMock()
-        mock_client.send.return_value = mock_response
-        svc._client = mock_client
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "sendgrid": MagicMock(),
-                "sendgrid.helpers": MagicMock(),
-                "sendgrid.helpers.mail": MagicMock(),
-            },
-        ):
-            result = await svc.send_alert_email(
-                to_email="u@t.com",
-                subject="S",
-                alert_title="T",
-                alert_message="M",
-            )
+        result = await self._send()
 
         assert result.success is True
 
     @pytest.mark.asyncio
-    async def test_non_success_status_returns_failure(self):
-        svc = self._make_service()
+    async def test_non_success_status_returns_failure(self, answer):
+        answer(400)
 
-        mock_response = MagicMock()
-        mock_response.status_code = 400
-        mock_response.headers = {}
-
-        mock_client = MagicMock()
-        mock_client.send.return_value = mock_response
-        svc._client = mock_client
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "sendgrid": MagicMock(),
-                "sendgrid.helpers": MagicMock(),
-                "sendgrid.helpers.mail": MagicMock(),
-            },
-        ):
-            result = await svc.send_alert_email(
-                to_email="u@t.com",
-                subject="S",
-                alert_title="T",
-                alert_message="M",
-            )
+        result = await self._send()
 
         assert result.success is False
         assert "400" in result.error
 
     @pytest.mark.asyncio
-    async def test_exception_returns_failure(self):
-        svc = self._make_service()
+    async def test_exception_returns_failure_without_its_text(self, answer):
+        # The error was f"Email send error: {e!s}": the exception's own text went to the caller.
+        answer(raises=Exception("Network error"))
 
-        mock_client = MagicMock()
-        mock_client.send.side_effect = Exception("Network error")
-        svc._client = mock_client
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "sendgrid": MagicMock(),
-                "sendgrid.helpers": MagicMock(),
-                "sendgrid.helpers.mail": MagicMock(),
-            },
-        ):
-            result = await svc.send_alert_email(
-                to_email="u@t.com",
-                subject="S",
-                alert_title="T",
-                alert_message="M",
-            )
+        result = await self._send()
 
         assert result.success is False
-        assert "Network error" in result.error
+        assert "Network error" not in result.error
+        assert result.error == "Email could not be sent"
 
     @pytest.mark.asyncio
-    async def test_missing_message_id_header(self):
-        svc = self._make_service()
+    async def test_missing_message_id_header(self, answer):
+        answer(202, {})  # No X-Message-Id
 
-        mock_response = MagicMock()
-        mock_response.status_code = 202
-        mock_response.headers = {}  # No X-Message-Id
-
-        mock_client = MagicMock()
-        mock_client.send.return_value = mock_response
-        svc._client = mock_client
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "sendgrid": MagicMock(),
-                "sendgrid.helpers": MagicMock(),
-                "sendgrid.helpers.mail": MagicMock(),
-            },
-        ):
-            result = await svc.send_alert_email(
-                to_email="u@t.com",
-                subject="S",
-                alert_title="T",
-                alert_message="M",
-            )
+        result = await self._send()
 
         assert result.success is True
         assert result.message_id == "unknown"
 
     @pytest.mark.asyncio
-    async def test_default_severity_is_medium(self):
-        svc = self._make_service()
+    async def test_default_severity_is_medium(self, answer):
+        requests = answer(202, {"X-Message-Id": "msg-1"})
 
-        mock_response = MagicMock()
-        mock_response.status_code = 202
-        mock_response.headers = {"X-Message-Id": "msg-1"}
+        # Just verify it doesn't crash with default severity
+        result = await self._send()
 
-        mock_client = MagicMock()
-        mock_client.send.return_value = mock_response
-        svc._client = mock_client
-
-        with patch.dict(
-            "sys.modules",
-            {
-                "sendgrid": MagicMock(),
-                "sendgrid.helpers": MagicMock(),
-                "sendgrid.helpers.mail": MagicMock(),
-            },
-        ):
-            # Just verify it doesn't crash with default severity
-            result = await svc.send_alert_email(
-                to_email="u@t.com",
-                subject="S",
-                alert_title="T",
-                alert_message="M",
-            )
-            assert result.success is True
+        assert result.success is True
+        assert "MEDIUM PRIORITY" in requests[0].content.decode()
 
 
 # ──────────────────────────────────────────────
@@ -444,10 +278,7 @@ class TestSendAlertEmail:
 # ──────────────────────────────────────────────
 class TestBuildAlertHtml:
     def _make_service(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = "key"
-            mock_settings.SENDGRID_FROM_EMAIL = "from@test.com"
-            return EmailService()
+        return EmailService()
 
     def test_contains_title(self):
         svc = self._make_service()
@@ -511,7 +342,8 @@ class TestBuildAlertHtml:
     def test_contains_footer(self):
         svc = self._make_service()
         html = svc._build_alert_html("T", "M", None, "medium")
-        assert "Social Sentiment Pricing" in html
+        assert "This alert was generated by ActualPrice." in html
+        assert "Social Sentiment Pricing" not in html
 
     def test_is_valid_html(self):
         svc = self._make_service()
@@ -531,10 +363,7 @@ class TestBuildAlertHtml:
 # ──────────────────────────────────────────────
 class TestBuildAlertPlain:
     def _make_service(self):
-        with patch(f"{SVC_MOD}.settings") as mock_settings:
-            mock_settings.SENDGRID_API_KEY = "key"
-            mock_settings.SENDGRID_FROM_EMAIL = "from@test.com"
-            return EmailService()
+        return EmailService()
 
     def test_contains_title(self):
         svc = self._make_service()
@@ -549,7 +378,8 @@ class TestBuildAlertPlain:
     def test_contains_footer(self):
         svc = self._make_service()
         text = svc._build_alert_plain("T", "M", None)
-        assert "Social Sentiment Pricing" in text
+        assert "This alert was generated by ActualPrice." in text
+        assert "Social Sentiment Pricing" not in text
 
     def test_with_alert_data(self):
         svc = self._make_service()

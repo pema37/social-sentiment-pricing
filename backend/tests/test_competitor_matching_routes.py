@@ -1,0 +1,165 @@
+"""
+POST /api/v1/competitors/match/search, through the real route
+(api/v1/routes/competitors/matching.py), the real matching service and its real provider
+registry.
+
+After DuckDuckGo refuses a search (a 403, a 429 or its challenge page) the provider sends
+nothing for its cooldown and is not available meanwhile. On a deployment without a paid
+provider (no SerpAPI key, no Google Custom Search engine) a merchant's search then has no
+provider at all: it failed with providers_failed empty, and the merchants' page
+(frontend/lib/hooks/use-competitor-matching.ts) said "No results found", as if the product
+had no competitors. The answer now names the provider that is refusing searches, and the
+page shows it ("Errors: ...").
+
+The route module is loaded from its file on freshly imported application modules and the
+real settings (tests/test_competitor_scrape_route.py does the same): run with test values in
+the environment and without backend/.env, as CI does. Replaced: who is signed in, and the
+network beneath core.safe_fetch (a stand-in that fails the test on any request).
+"""
+
+import contextlib
+import importlib
+import importlib.util
+import socket
+import sys
+import time
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+# The first test pays for importing the models, the database layer and the services.
+pytestmark = pytest.mark.timeout(180)
+
+ROUTE_FILE = Path(__file__).resolve().parents[1] / "api" / "v1" / "routes" / "competitors" / "matching.py"
+REFUSING = "duckduckgo: refusing searches for a few minutes (rate limited)"
+
+
+@pytest.fixture(autouse=True)
+def _mock_core_config():
+    """Override tests/conftest.py: the route is loaded on the real core.config."""
+
+
+@pytest.fixture(autouse=True)
+def _mock_core_logging():
+    """Override tests/conftest.py: the route is loaded on the real core.logging."""
+
+
+# Everything first-party except models.*: a SQLModel table can be defined only once per
+# process, so the table modules that are already imported are reused.
+_APPLICATION_PACKAGES = ("api", "core", "db", "main", "schemas", "services", "workers")
+
+
+def _application_modules() -> dict:
+    return {name: module for name, module in sys.modules.items() if name.split(".", 1)[0] in _APPLICATION_PACKAGES}
+
+
+@pytest.fixture(scope="module")
+def route():
+    """matching.py on freshly imported application modules (other test files' copies may hold their stand-ins)."""
+    set_aside = _application_modules()
+    for name in set_aside:
+        del sys.modules[name]
+    try:
+        with contextlib.ExitStack() as stack:
+            if importlib.util.find_spec("redis") is not None:
+                stack.enter_context(patch("redis.from_url", side_effect=ConnectionError("no Redis in tests")))
+            spec = importlib.util.spec_from_file_location("competitor_matching_route_tests_matching", ROUTE_FILE)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        yield SimpleNamespace(
+            matching=module,
+            providers=importlib.import_module("services.competitor_matching.providers"),
+            schemas=importlib.import_module("services.competitor_matching.schemas"),
+        )
+    finally:
+        for name in _application_modules():
+            del sys.modules[name]
+        sys.modules.update(set_aside)
+
+
+@pytest.fixture
+def no_network(route):
+    """The wire under core.safe_fetch: any request fails the test (none should be sent)."""
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        raise AssertionError("no request should be sent")
+
+    with patch("core.safe_fetch._wire_transport", side_effect=lambda verify: httpx.MockTransport(handle)):
+        yield requests
+    assert requests == []
+
+
+@pytest.fixture
+def deployment_without_paid_providers(route, monkeypatch):
+    """The process's registry as a deployment without SerpAPI or Google Custom Search keys has it."""
+    registry = route.providers.provider_registry
+    search_provider = route.schemas.SearchProvider
+    for name in (search_provider.SERPAPI_GOOGLE_SHOPPING, search_provider.GOOGLE_CUSTOM_SEARCH):
+        provider = registry.get(name)
+        if provider is not None:
+            monkeypatch.setattr(provider, "is_available", lambda: False)
+    duckduckgo = registry.get(search_provider.DUCKDUCKGO)
+    monkeypatch.setattr(duckduckgo, "_blocked_until", float("-inf"))
+    monkeypatch.setattr(duckduckgo, "delay", 0)
+    route.matching.competitor_matching_service.clear_cache()
+    yield duckduckgo
+    route.matching.competitor_matching_service.clear_cache()
+
+
+async def post(route, path: str, body: dict) -> httpx.Response:
+    app = FastAPI()
+    app.include_router(route.matching.router, prefix="/api/v1/competitors")
+    app.dependency_overrides[route.matching.get_current_user] = lambda: SimpleNamespace(id=uuid.uuid4())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://api.actualprice.test"
+    ) as client:
+        return await client.post(path, json=body)
+
+
+@pytest.mark.asyncio
+async def test_a_search_while_duckduckgo_cools_down_says_why_it_found_nothing(
+    route, no_network, deployment_without_paid_providers, monkeypatch
+):
+    duckduckgo = deployment_without_paid_providers
+    monkeypatch.setattr(duckduckgo, "_blocked_until", time.monotonic() + duckduckgo.BLOCK_COOLDOWN_SECONDS)
+
+    response = await post(route, "/api/v1/competitors/match/search", {"product_name": "Blue Widget"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["success"], body["status"], body["products"], body["total_found"]) == (False, "failed", [], 0)
+    assert body["providers_failed"] == [REFUSING]  # what the merchants' page shows ("Errors: ...")
+    assert body["providers_used"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_during_the_search_is_named_too(route, deployment_without_paid_providers):
+    """DuckDuckGo refuses the search itself (a 403): the provider's own words, as before."""
+    requests: list[httpx.Request] = []
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(403, text="Forbidden")
+
+    def getaddrinfo(host, *args, **kwargs):
+        assert host == "html.duckduckgo.com"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+    with (
+        patch("core.safe_fetch._wire_transport", side_effect=lambda verify: httpx.MockTransport(refuse)),
+        patch("core.url_validation.socket.getaddrinfo", side_effect=getaddrinfo),
+    ):
+        refused = await post(route, "/api/v1/competitors/match/search", {"product_name": "Blue Widget"})
+        during_cooldown = await post(route, "/api/v1/competitors/match/search", {"product_name": "Red Widget"})
+
+    assert refused.json()["providers_failed"] == ["duckduckgo: Blocked by DuckDuckGo (try again later)"]
+    assert during_cooldown.json()["providers_failed"] == [REFUSING]
+    assert len(requests) == 1  # nothing was sent during the cooldown
+    assert deployment_without_paid_providers.is_blocked()

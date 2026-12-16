@@ -1,12 +1,12 @@
 # backend/schemas/common.py
 
-from typing import TypeVar
+from typing import Generic, TypeVar
 
 from fastapi import Query
 from pydantic import BaseModel, ConfigDict
-from typing import Generic, TypeVar
 
 T = TypeVar("T")
+
 
 class PaginatedResponse(BaseModel, Generic[T]):
     """Generic paginated response wrapper."""

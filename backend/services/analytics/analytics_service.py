@@ -5,9 +5,8 @@ Analytics service for dashboard metrics and reporting.
 
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import and_, case, func, literal
+from sqlalchemy import and_, func
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
 from sqlmodel import select
 
 from models.alert import Alert, AlertStatus
@@ -42,9 +41,7 @@ class AnalyticsService:
         total_products = result.scalar_one()
 
         result = await self.session.execute(
-            select(func.count(Product.id)).where(
-                and_(Product.user_id == self.user_id, Product.auto_pricing_enabled)
-            )
+            select(func.count(Product.id)).where(and_(Product.user_id == self.user_id, Product.auto_pricing_enabled))
         )
         auto_pricing_count = result.scalar_one()
 
@@ -176,7 +173,8 @@ class AnalyticsService:
             )
             .group_by(PriceRecommendation.product_id)
         )
-        pending_map: dict = {row[0]: row[1] for row in pending_result.all()}
+        # product_id is a UUID column; key by str so the str(p.id) lookup below matches
+        pending_map: dict = {str(row[0]): row[1] for row in pending_result.all()}
 
         summaries = []
         for p in products:

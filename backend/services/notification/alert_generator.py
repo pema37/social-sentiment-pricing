@@ -6,6 +6,7 @@ Creates alerts from system events (sentiment drops, price recommendations,
 competitor changes, trend detection) and triggers notifications.
 """
 
+import asyncio
 import contextlib
 import logging
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
 
+from core.websocket import broadcast_alert
 from models.alert import (
     Alert,
     AlertChannel,
@@ -29,6 +31,32 @@ from services.notification.notification_dispatcher import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The longest a new alert waits on its realtime event. A publish to Redis takes
+# milliseconds; this bound keeps a hung or unreachable Redis from holding up the caller
+# (core.websocket's helpers swallow Redis errors but set no timeout of their own).
+_BROADCAST_TIMEOUT_SECONDS = 1.0
+
+
+async def _broadcast_new_alert(alert: Alert) -> None:
+    """Send new_alert to the owner's open dashboards once the alert is committed.
+
+    Best effort: never raises and gives up after _BROADCAST_TIMEOUT_SECONDS.
+    """
+    try:
+        data = {
+            "id": str(alert.id),
+            "alert_type": str(alert.alert_type),
+            "severity": str(alert.severity),
+            "title": alert.title,
+            "message": alert.message,
+            "product_id": str(alert.product_id) if alert.product_id else None,
+            "created_at": alert.created_at.isoformat() if alert.created_at else None,
+        }
+        async with asyncio.timeout(_BROADCAST_TIMEOUT_SECONDS):
+            await broadcast_alert(data, str(alert.user_id))
+    except Exception as e:
+        logger.warning(f"new_alert event not sent for alert {alert.id}: {e!r}")
 
 
 class AlertGenerator:
@@ -390,6 +418,8 @@ class AlertGenerator:
 
         logger.info(f"Alert created: {alert.id} - {title}")
 
+        await _broadcast_new_alert(alert)
+
         # Dispatch to external channels if configured
         if config and config.channels:
             await self._dispatch_alert(alert, config)
@@ -414,9 +444,8 @@ class AlertGenerator:
 
         for config in configs:
             # Check product filter
-            if config.product_ids and product_id:
-                if str(product_id) not in [str(p) for p in config.product_ids]:
-                    continue
+            if config.product_ids and product_id and str(product_id) not in [str(p) for p in config.product_ids]:
+                continue
             return config
 
         return None

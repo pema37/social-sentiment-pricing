@@ -92,9 +92,8 @@ class ContentAnalyzer:
 
         # 2. Check for near-duplicates (similar content)
         similarity_to_recent = self._check_similarity(fuzzy_hash, content_id)
-        if similarity_to_recent > self.config.duplicate_similarity_threshold:
-            if RiskFlag.COPY_PASTE not in risk_flags:
-                risk_flags.append(RiskFlag.REPETITIVE_CONTENT)
+        if similarity_to_recent > self.config.duplicate_similarity_threshold and RiskFlag.COPY_PASTE not in risk_flags:
+            risk_flags.append(RiskFlag.REPETITIVE_CONTENT)
 
         # 3. Spam pattern detection
         has_excessive_hashtags = metrics["hashtag_count"] > self.config.max_hashtags

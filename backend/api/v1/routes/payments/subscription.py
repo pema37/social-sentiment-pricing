@@ -92,10 +92,11 @@ async def subscribe(
     """
     Create a subscription payment request.
 
-    Returns payment details for the user to complete via MNEE.
-    The recipient_address will be network-specific:
-    - For 'ethereum': Returns Ethereum wallet (0x...)
-    - For 'bsv': Returns BSV wallet (1... or $handle)
+    Returns payment details for the user to complete via MNEE on Ethereum: the
+    recipient_address is SSP's Ethereum wallet (0x...). The network defaults to 'ethereum'.
+
+    'bsv' answers 400 with BSV_PAYMENTS_UNAVAILABLE: no BSV payment could be verified
+    (BUG-337, services/payment/bsv_service.py).
     """
     try:
         payment_request, _ = await service.create_subscription_payment(
@@ -109,7 +110,7 @@ async def subscribe(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
-        )
+        ) from e
 
 
 # =============================================================================
@@ -148,11 +149,11 @@ async def get_payment(
     """Get payment status."""
     try:
         payment_uuid = UUID(payment_id)
-    except ValueError:
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid payment ID format",
-        )
+        ) from exc
 
     payment = await service.get_payment(payment_uuid, current_user)
 
@@ -175,14 +176,26 @@ async def confirm_payment(
     """
     Confirm a payment with transaction hash.
     Verifies the transaction on blockchain and activates subscription.
+
+    Safe to repeat with the same transaction hash (SubscriptionService.confirm_payment). HTTP 200
+    unless the payment is not the merchant's (404 "Payment not found"); in the body:
+      * success true, payment_status "confirmed": the plan is active (subscription_tier/_status);
+        also when the payment was confirmed earlier by the same transaction.
+      * success false, payment_status "processing", "Payment not confirmed yet. Try again in a
+        few minutes.": the transaction cannot be checked yet; confirm again later with it.
+      * success false, payment_status "failed": the transaction it waited for cannot pay it, or
+        Etherscan still did not show it 24 hours after the payment began to wait for it
+        (message: why).
+      * success false, payment_status unchanged ("pending", "processing", "confirmed", ...):
+        nothing was changed, message: why (e.g. a BSV transaction, BUG-337).
     """
     try:
         payment_uuid = UUID(payment_id)
-    except ValueError:
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid payment ID format",
-        )
+        ) from exc
 
     result = await service.confirm_payment(
         payment_id=payment_uuid,
@@ -191,7 +204,9 @@ async def confirm_payment(
         network=data.network,
     )
 
-    if not result.success and "not found" in result.message.lower():
+    # Only a payment that was not found has no id in the answer. (Choosing the 404 by the
+    # message, as before 2026-12-11, also sent "Transaction not found or pending" there.)
+    if not result.success and result.payment_id is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=result.message,

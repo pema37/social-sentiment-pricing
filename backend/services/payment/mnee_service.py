@@ -327,7 +327,7 @@ class MneeService:
                 raise MneeValidationError("Amount must be greater than 0", field="amount")
             return value
         except Exception as e:
-            raise MneeValidationError(f"Invalid amount: {e}", field="amount")
+            raise MneeValidationError(f"Invalid amount: {e}", field="amount") from e
 
 
 # =============================================================================

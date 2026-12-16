@@ -6,6 +6,9 @@ Multi-agent system: Scout → Analyst → Strategist
 - Analyst: Synthesizes market position using Gemini streaming
 - Strategist: Recommends optimal price with confidence score
 
+The Analyst's and the Strategist's Gemini requests go through services/ai_generator.py, the
+app's one AI entry point (BUG-358): its google-genai client and its model, GEMINI_MODEL.
+
 DeveloperWeek 2026 Hackathon - You.com Challenge Track
 """
 
@@ -21,6 +24,23 @@ from core.logging import get_logger
 from services.youcom_client import Freshness, SearchResponse, YouComClient
 
 logger = get_logger(__name__)
+
+
+def _ai():
+    """services.ai_generator's singleton, looked up on each use (tests swap it)."""
+    from services.ai_generator import ai_generator
+
+    return ai_generator
+
+
+# gemini-3.6-flash thinks before it answers ("medium" unless a request sets a level), and
+# max_output_tokens counts the thought tokens as well as the answer. A cap sized for the answer
+# alone can stop the model while it is still thinking and leave the answer cut short or empty
+# (Google's thinking docs, "Token limits and max_output_tokens"). The Analyst and Strategist
+# keep thinking at "low", a level Google documents for gemini-3.6-flash, and leave room for it
+# under the cap (BUG-465).
+GEMINI_THINKING_LEVEL = "low"
+GEMINI_MAX_OUTPUT_TOKENS = 8192
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +209,7 @@ class ScoutAgent:
         context_parts = []
         source_urls = []
 
-        for name, response in results.items():
+        for response in results.values():
             context_parts.append(response.to_context_block())
             for r in response.web_results:
                 if r.url:
@@ -254,26 +274,23 @@ class AnalystAgent:
 
         user_prompt = self._build_prompt(scout_context, request)
 
-        # Try Gemini streaming
-        if settings.GEMINI_API_KEY:
+        # Try Gemini streaming (services/ai_generator.py's google-genai client and model)
+        ai = _ai()
+        if ai.supports_gemini_config():
             full_text = ""
             try:
-                from google import genai
+                from google.genai import types
 
-                client = genai.Client(api_key=settings.GEMINI_API_KEY)
-                gemini_model = getattr(settings, "GEMINI_MODEL", "gemini-2.0-flash")
-
-                response = client.models.generate_content_stream(
-                    model=gemini_model,
-                    contents=user_prompt,
-                    config=genai.types.GenerateContentConfig(
-                        system_instruction=self.SYSTEM_PROMPT,
-                        temperature=0.3,
-                        max_output_tokens=1024,
-                    ),
+                # No temperature/top_p/top_k: deprecated and ignored from gemini-3.6-flash on (BUG-465).
+                config = types.GenerateContentConfig(
+                    system_instruction=self.SYSTEM_PROMPT,
+                    max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS,
+                    thinking_config=types.ThinkingConfig(thinking_level=GEMINI_THINKING_LEVEL),
                 )
 
-                for chunk in response:
+                async for chunk in ai.stream_content_with_config(
+                    user_prompt, config=config, purpose="market_intelligence.analyst"
+                ):
                     text = chunk.text if hasattr(chunk, "text") and chunk.text else ""
                     if text:
                         full_text += text
@@ -376,24 +393,25 @@ class StrategistAgent:
         user_prompt = self._build_prompt(scout_context, analyst_summary, request)
         recommendation: PriceRecommendation | None = None
 
-        if settings.GEMINI_API_KEY:
+        ai = _ai()
+        if ai.supports_gemini_config():
             try:
-                from google import genai
+                from google.genai import types
 
-                client = genai.Client(api_key=settings.GEMINI_API_KEY)
-                gemini_model = getattr(settings, "GEMINI_MODEL", "gemini-2.0-flash")
-
-                response = client.models.generate_content(
-                    model=gemini_model,
-                    contents=user_prompt,
-                    config=genai.types.GenerateContentConfig(
+                # No temperature/top_p/top_k: deprecated and ignored from gemini-3.6-flash on (BUG-465).
+                response = await ai.generate_content_with_config(
+                    user_prompt,
+                    config=types.GenerateContentConfig(
                         system_instruction=self.SYSTEM_PROMPT,
-                        temperature=0.2,
-                        max_output_tokens=512,
+                        max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS,
+                        thinking_config=types.ThinkingConfig(thinking_level=GEMINI_THINKING_LEVEL),
                     ),
+                    purpose="market_intelligence.strategist",
                 )
 
-                raw = response.text.strip()
+                # .text is None when the response holds no answer text (e.g. stopped while thinking):
+                # that is reported below as an answer that could not be parsed.
+                raw = (response.text or "").strip()
                 # Strip markdown fences if present
                 if raw.startswith("```"):
                     raw = raw.split("\n", 1)[-1]

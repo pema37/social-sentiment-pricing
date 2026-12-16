@@ -3,23 +3,35 @@
 """
 MNEE Webhook Endpoints
 
-Handles payment confirmations from MNEE.
+Receives MNEE's reports of BSV transfers. It confirms no payment (BUG-337).
+
+FIX (2026-12-11): MNEE payments on BSV are refused everywhere (services/payment/bsv_service.py),
+and a report here is refused the same way. The route took the amount in the report as paid,
+checked the report's signature only when MNEE_WEBHOOK_SECRET is set (it is empty by default),
+matched any pending payment, whatever its network, by the 8 characters of its memo, and then
+failed on the Payment model (it set the read-only `transaction_hash` and read SQLAlchemy's
+`metadata`): every report for a pending payment answered 500 and confirmed nothing. Now a
+report for an SSP payment answers BSV_PAYMENTS_UNAVAILABLE and changes nothing.
+
+Confirming payments from reports again needs: a valid signature always (refused when no
+secret is configured), the report's `to_address` equal to SSP_MNEE_WALLET_ADDRESS, a payment
+whose own network is "bsv", a lookup by the whole payment id, the MNEE amount the transfer
+moved as MNEE's records state it, and the Payment fields the model has (`txid`,
+`metadata_json`).
 """
 
 import hashlib
 import hmac
-from datetime import UTC, datetime, timedelta
+import logging
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
-from sqlalchemy import cast, String
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
 
 from core.config import settings
-from db.session import get_session
-from models.payment import Payment, PaymentStatus
-from models.subscription import Subscription, SubscriptionStatus, SubscriptionTier
+from services.payment.bsv_service import BSV_PAYMENTS_UNAVAILABLE
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["webhooks"])
 
@@ -72,72 +84,16 @@ def verify_webhook_signature(payload: bytes, signature: str) -> bool:
     return hmac.compare_digest(expected, signature)
 
 
-async def process_payment_confirmation(
-    payment: Payment,
-    payload: MneeWebhookPayload,
-    session: AsyncSession,
-):
-    """
-    Process a confirmed payment and activate subscription.
-    """
-    # Update payment status
-    payment.status = PaymentStatus.CONFIRMED
-    payment.transaction_hash = payload.transaction_id
-    payment.confirmed_at = datetime.now(UTC)
-    session.add(payment)
-
-    # If this is a subscription payment, create/update subscription
-    if payment.metadata and payment.metadata.get("tier"):
-        tier = SubscriptionTier(payment.metadata["tier"])
-        billing_cycle = payment.metadata.get("billing_cycle", "monthly")
-
-        # Calculate period
-        now = datetime.now(UTC)
-        if billing_cycle == "yearly":
-            period_end = now + timedelta(days=365)
-        else:
-            period_end = now + timedelta(days=30)
-
-        # Check for existing subscription
-        result = await session.execute(
-            select(Subscription)
-            .where(Subscription.user_id == payment.user_id)
-            .where(Subscription.status == SubscriptionStatus.ACTIVE)
-        )
-        existing = result.scalar_one_or_none()
-
-        if existing:
-            # Update existing subscription
-            existing.tier = tier
-            existing.current_period_start = now
-            existing.current_period_end = period_end
-            session.add(existing)
-        else:
-            # Create new subscription
-            subscription = Subscription(
-                user_id=payment.user_id,
-                tier=tier,
-                status=SubscriptionStatus.ACTIVE,
-                current_period_start=now,
-                current_period_end=period_end,
-            )
-            session.add(subscription)
-
-    await session.commit()
-
-
 # =============================================================================
 # ENDPOINTS
 # =============================================================================
 
 
 @router.post("/webhook/mnee", response_model=WebhookResponse)
-async def mnee_webhook(
-    request: Request,
-    session: AsyncSession = Depends(get_session),
-):
+async def mnee_webhook(request: Request):
     """
-    Handle MNEE payment webhooks.
+    Handle MNEE payment webhooks: check the signature and the payload, then confirm nothing
+    (BUG-337, see the module docstring).
     """
     # Get raw body for signature verification
     body = await request.body()
@@ -157,37 +113,16 @@ async def mnee_webhook(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid payload: {e!s}",
-        )
+        ) from e
 
-    # Extract payment ID from memo (format: SSP-{payment_id_prefix})
+    # Payments are found by their memo (format: SSP-{payment_id_prefix})
     if not payload.memo or not payload.memo.startswith("SSP-"):
         # Not our payment, ignore
         return WebhookResponse(success=True, message="Ignored: not SSP payment")
 
-    payment_id_prefix = payload.memo[4:]  # Remove "SSP-" prefix
-
-    # Find matching payment (cast UUID to text for prefix matching)
-    result = await session.execute(
-        select(Payment).where(cast(Payment.id, String).startswith(payment_id_prefix)).where(Payment.status == PaymentStatus.PENDING)
-    )
-    payment = result.scalar_one_or_none()
-
-    if not payment:
-        return WebhookResponse(success=True, message="Payment not found or already processed")
-
-    # Verify amount matches
-    if payload.amount_raw < payment.amount_raw:
-        payment.status = PaymentStatus.FAILED
-        payment.metadata = {**payment.metadata, "error": "Insufficient amount"}
-        session.add(payment)
-        await session.commit()
-        return WebhookResponse(success=False, message="Insufficient payment amount")
-
-    # Process payment inline (session is closed after handler returns,
-    # so background tasks cannot use it)
-    await process_payment_confirmation(payment, payload, session)
-
-    return WebhookResponse(success=True, message="Payment confirmed")
+    # A BSV transfer: no payment is confirmed from it, and nothing is changed.
+    logger.warning("Refused an MNEE webhook report for an SSP payment: BSV-network payments are not accepted (BUG-337)")
+    return WebhookResponse(success=False, message=BSV_PAYMENTS_UNAVAILABLE)
 
 
 @router.get("/webhook/mnee/test")

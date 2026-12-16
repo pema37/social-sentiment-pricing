@@ -65,7 +65,7 @@ sys.modules["praw"] = _praw_stub
 # 2. Import module under test
 # ---------------------------------------------------------------------------
 from services.ingestion.base import CollectedMention, SocialSource
-from services.ingestion.reddit_service import RedditCollector, get_reddit_collector
+from services.ingestion.reddit_service import RedditCollector, RedditNotConfiguredError, get_reddit_collector
 
 # ---------------------------------------------------------------------------
 # 3. Restore sys.modules
@@ -164,11 +164,13 @@ class TestCollect:
         assert all(m.source == SocialSource.REDDIT for m in results)
 
     @pytest.mark.asyncio
-    async def test_no_client_returns_mock_data(self):
+    async def test_no_client_raises_instead_of_making_mentions_up(self):
+        # Changed 2026-12-11 (pricecheck-r2rev-1): it fell back to the mock posts, which the
+        # merchants' ingestion stored as real mentions. Mock posts only in mock mode.
         rc = RedditCollector(mock_mode=False)
         rc.reddit = None
-        results = await rc.collect(["test"])
-        assert len(results) > 0  # Falls back to mock
+        with pytest.raises(RedditNotConfiguredError):
+            await rc.collect(["test"])
 
     @pytest.mark.asyncio
     async def test_with_client_calls_real(self):
@@ -177,7 +179,7 @@ class TestCollect:
         rc._collect_real_data = AsyncMock(return_value=[])
 
         await rc.collect(["test"])
-        rc._collect_real_data.assert_awaited_once_with(["test"], 100)
+        rc._collect_real_data.assert_awaited_once_with(["test"], 100, all_or_nothing=False)
 
 
 class TestGenerateMockData:

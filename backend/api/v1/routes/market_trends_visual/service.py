@@ -13,7 +13,7 @@ import json
 from collections.abc import AsyncGenerator
 
 from core.logging import get_logger
-from services.ai_generator import ai_generator
+from services.ai_generator import GEMINI_MODEL, ai_generator  # GEMINI_MODEL: the app's one Gemini model name
 from services.ai_trend_analysis.ai_clients import ThoughtType
 
 from .schemas import TrendAgent, TrendMessage
@@ -33,7 +33,7 @@ class MarketTrendsAnalyzer:
     Supports multimodal analysis with chart/graph images.
     """
 
-    def __init__(self, model: str = "gemini-2.0-flash"):
+    def __init__(self, model: str = GEMINI_MODEL):
         self.model = model
 
         # Analysis thresholds
@@ -163,7 +163,9 @@ class MarketTrendsAnalyzer:
 
         try:
             response = ""
-            async for text in ai_generator.stream_image_analysis(image_bytes, image_type, image_prompt, model=self.model):
+            async for text in ai_generator.stream_image_analysis(
+                image_bytes, image_type, image_prompt, model=self.model
+            ):
                 if text:
                     response += text
             return response

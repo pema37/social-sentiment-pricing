@@ -15,11 +15,26 @@ Best Practices Applied:
 FIX (2026-02-21): Added platform link enrichment to list_products endpoint.
 Products now include `platforms_linked` array showing which e-commerce
 platforms each product is connected to. See BUG-005 in audit report.
+
+FIX (2026-12-11, auth-rv-2): the 500s of delete, import and generate-description carried
+the exception's text (SQL statements and parameters, the AI provider's message), which the
+frontend shows. They log the exception and answer a fixed text now. generate-description
+logs the types of the exception chain only: the AI provider's error is chained to the one it
+catches, and its text can echo the prompt (BUG-475).
+
+FIX (2026-12-11, audit-v-1): PATCH answers 409 to a change of current_price of a product whose
+price comes from a connected store ("Apply Suggested Price" changed it locally only, and the
+next sync put the store's price back).
 """
 
+import logging
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, Field
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -27,21 +42,18 @@ from core.deps import get_current_user
 from core.rate_limit import ANALYSIS_RATE_LIMIT, BULK_RATE_LIMIT, WRITE_RATE_LIMIT, limiter
 from db.session import get_session
 from models.integration import Integration, ProductIntegrationLink
+from models.price_history import PriceHistory
+from models.product import Product
 from models.user import User
 from schemas.common import PaginatedResponse
 from schemas.product import PlatformLink, PriceSuggestion, ProductCreate, ProductRead, ProductUpdate
 
-from datetime import UTC, datetime, timedelta
-from decimal import Decimal
-
-from sqlalchemy import update
-
-from models.price_history import PriceHistory
-from models.product import Product
-
 # Import services
 from services.products import ProductImportService, ProductService
 from services.products.import_service import ImportProductRow
+from services.products.product_service import STORE_MANAGED_PRICE_MESSAGE, StoreManagedPriceError
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/products", tags=["products"])
 
@@ -225,8 +237,16 @@ async def update_product(
     current_user: User = Depends(get_current_user),
     service: ProductService = Depends(get_product_service),
 ):
-    """Update a product (partial update)."""
-    product = await service.update(product_id, current_user.id, payload)
+    """
+    Update a product (partial update).
+
+    409 when current_price would change on a product whose price comes from a connected
+    store (audit-v-1): the store keeps its price, so the change belongs in the store.
+    """
+    try:
+        product = await service.update(product_id, current_user.id, payload)
+    except StoreManagedPriceError as e:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=STORE_MANAGED_PRICE_MESSAGE) from e
 
     if not product:
         raise HTTPException(
@@ -265,17 +285,16 @@ async def delete_product(
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception("Failed to delete product %s", product_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to delete product: {e!s}",
-        )
+            detail="Failed to delete the product.",
+        ) from e
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # BULK IMPORT
 # ═══════════════════════════════════════════════════════════════════════════════
-
-from pydantic import BaseModel, Field
 
 
 class ImportProductsRequest(BaseModel):
@@ -307,9 +326,14 @@ async def import_products(
 
     Compatible with WooCommerce and Shopify CSV exports.
     """
+    # Read before the import: when its commit fails, the service rolls the request's session
+    # back, which expires current_user (loaded in that session by get_current_user). Reading
+    # current_user.id in the except block then raised MissingGreenlet: a 503 from the database
+    # handler instead of the answer below, and no log of the failure.
+    user_id = current_user.id
     try:
         result = await service.import_products(
-            user_id=current_user.id,
+            user_id=user_id,
             products=payload.products,
             skip_duplicates=True,
         )
@@ -326,12 +350,13 @@ async def import_products(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
-        )
+        ) from e
     except Exception as e:
+        logger.exception("Product import failed for user %s", user_id)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Import failed: {e!s}",
-        )
+            detail="Failed to import the products.",
+        ) from e
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -423,7 +448,7 @@ async def generate_description(
     - Keywords configured for sentiment tracking
     - Existing description (if any) for improvement
     """
-    from services.ai_generator import ai_generator
+    from services.ai_generator import ai_generator, error_summary
 
     if not ai_generator.is_available():
         raise HTTPException(
@@ -453,10 +478,18 @@ async def generate_description(
         return GenerateDescriptionResponse(**result)
 
     except ValueError as e:
+        # Not logger.exception: ai_generator chains the AI provider's error to this one
+        # (`raise ... from e`), and a traceback prints it with its text, which can echo the
+        # prompt (merchant data; BUG-475). The log gets the types of the chain.
+        causes, cause = [], e
+        while cause is not None and len(causes) < 5:
+            causes.append(error_summary(cause))
+            cause = cause.__cause__ or cause.__context__
+        logger.error("Description generation failed for product %s: %s", product_id, " <- ".join(causes))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=str(e),
-        )
+            detail="Failed to generate the product description.",
+        ) from e
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -544,5 +577,3 @@ async def bulk_set_auto_pricing(
     result = await session.execute(stmt)
     await session.commit()
     return BulkAutoPricingResponse(updated_count=result.rowcount or 0)
-
-

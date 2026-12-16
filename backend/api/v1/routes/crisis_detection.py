@@ -1,7 +1,7 @@
 """Crisis Detection API - SSE streaming endpoint."""
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Query
 from fastapi.responses import StreamingResponse
@@ -17,7 +17,7 @@ def generate_mock_data(product: str, crisis: bool = False) -> list[SentimentData
     """Generate mock sentiment data for demo."""
     import random
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     data = []
 
     for i in range(24):  # 24 hours of data

@@ -2,10 +2,10 @@
 """Price scraping and history endpoints."""
 
 import uuid as uuid_lib
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -13,12 +13,10 @@ from core.deps import get_current_user
 from core.rate_limit import BULK_RATE_LIMIT, limiter
 from db.session import get_session
 from models.competitor import Competitor
-from models.competitor_price_history import CompetitorPriceHistory
 from models.competitor_product import CompetitorProduct
 from models.product import Product
 from models.user import User
 from schemas.competitor import (
-    CompetitorPriceHistoryListResponse,
     CompetitorPriceHistoryResponse,
 )
 from services.competitor_scraper import competitor_scraper
@@ -93,5 +91,3 @@ async def scrape_competitor_price(
         is_available=scrape_result.is_available,
         observed_at=scrape_result.scraped_at,
     )
-
-

@@ -33,13 +33,46 @@ def _compound_to_label(compound: Decimal) -> str:
     return "neutral"
 
 
-async def _verify_product_ownership(
-    product_id: UUID, user_id: UUID, session: AsyncSession
-) -> Product:
-    """Verify the product belongs to the current user."""
-    result = await session.execute(
-        select(Product).where(Product.id == product_id, Product.user_id == user_id)
+def _record_label(compound: Decimal) -> str:
+    """The five-level label SentimentAnalyzer gives the same compound score (±0.5 and ±0.05)."""
+    if compound >= Decimal("0.5"):
+        return "very_positive"
+    if compound <= Decimal("-0.5"):
+        return "very_negative"
+    return _compound_to_label(compound)
+
+
+def _sentiment_response(record: Sentiment) -> SentimentResponse:
+    """
+    A stored Sentiment row as the API's SentimentResponse.
+
+    The table keeps the four VADER-style scores only (models/sentiment.py), not the label,
+    confidence or AI flag that the analyze routes return. Building the response straight
+    from the row (model_validate with from_attributes) therefore failed validation and
+    every read answered 500. The label and confidence are derived here the way
+    SentimentAnalyzer derives them from the same scores; topics and sarcasm are not stored.
+    The analyze route stores the AI provider as the source when one was used, so that is
+    the only AI flag a row carries (ingested rows store their platform instead).
+    """
+    compound = float(record.compound_score)
+    positive = float(record.positive_score)
+    negative = float(record.negative_score)
+    # SentimentAnalyzer._calculate_confidence, same arithmetic: decisive scores, high confidence.
+    confidence = round(min((abs(compound) + (positive + negative)) / 2 * 1.2, 1.0), 3)
+    return SentimentResponse(
+        sentiment_id=record.id,
+        text=record.raw_text,
+        sentiment_score=compound,
+        sentiment_label=_record_label(record.compound_score),
+        confidence=confidence,
+        emotions={"positive": positive, "negative": negative, "neutral": float(record.neutral_score)},
+        ai_powered=record.source in ("gemini", "openai"),
     )
+
+
+async def _verify_product_ownership(product_id: UUID, user_id: UUID, session: AsyncSession) -> Product:
+    """Verify the product belongs to the current user."""
+    result = await session.execute(select(Product).where(Product.id == product_id, Product.user_id == user_id))
     product = result.scalar_one_or_none()
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
@@ -64,7 +97,7 @@ async def get_sentiment(
     if not record:
         raise HTTPException(status_code=404, detail="Sentiment record not found")
 
-    return SentimentResponse.model_validate(record, from_attributes=True)
+    return _sentiment_response(record)
 
 
 @router.get("/product/{product_id}", response_model=PaginatedResponse[SentimentResponse])
@@ -90,10 +123,7 @@ async def get_product_sentiments(
     result = await session.execute(query)
     records = list(result.scalars().all())
 
-    items = [
-        SentimentResponse.model_validate(r, from_attributes=True)
-        for r in records
-    ]
+    items = [_sentiment_response(r) for r in records]
 
     total_pages = (total + pagination.page_size - 1) // pagination.page_size
 
@@ -205,6 +235,3 @@ async def get_product_mentions(
         page_size=pagination.page_size,
         total_pages=total_pages,
     )
-
-
-

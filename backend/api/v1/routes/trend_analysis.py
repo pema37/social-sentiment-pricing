@@ -3,8 +3,13 @@ Trend Analysis API Routes
 
 Endpoints for AI-powered trend analysis, pricing opportunities,
 risk detection, and market insights.
+
+FIX (2026-12-11, auth-rv-2): a failure answered 500 with the exception's text (the AI
+provider's message, SQL from the database), which the frontend shows. It is logged, and the
+answer is a fixed text.
 """
 
+import logging
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -24,6 +29,8 @@ from schemas.trend_analysis import (
     TrendDirection,
 )
 from services.ai_trend_analysis import AITrendAnalyzer
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/trend-analysis", tags=["Trend Analysis"])
 
@@ -61,7 +68,8 @@ async def run_trend_analysis(
         return TrendAnalysisResponse(**result.to_dict())
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Analysis failed: {e!s}")
+        logger.exception("Trend analysis failed for user %s", current_user.id)
+        raise HTTPException(status_code=500, detail="Failed to run the trend analysis.") from e
 
 
 # ============================================
@@ -108,9 +116,10 @@ async def analyze_product_opportunity(
         )
 
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail=str(e)) from e
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Analysis failed: {e!s}")
+        logger.exception("Opportunity analysis failed for product %s", product_id)
+        raise HTTPException(status_code=500, detail="Failed to analyze the product's pricing opportunity.") from e
 
 
 # ============================================
@@ -175,7 +184,8 @@ async def detect_risks(
         )
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Risk detection failed: {e!s}")
+        logger.exception("Risk detection failed for user %s", current_user.id)
+        raise HTTPException(status_code=500, detail="Failed to detect risks.") from e
 
 
 # ============================================
@@ -218,7 +228,8 @@ async def generate_insight(
         )
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Insight generation failed: {e!s}")
+        logger.exception("Insight generation failed for user %s", current_user.id)
+        raise HTTPException(status_code=500, detail="Failed to generate the market insight.") from e
 
 
 # ============================================
@@ -379,4 +390,5 @@ async def get_quick_stats(
         )
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to get stats: {e!s}")
+        logger.exception("Quick stats failed for user %s", user_id)
+        raise HTTPException(status_code=500, detail="Failed to load the trend statistics.") from e

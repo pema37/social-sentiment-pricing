@@ -4,7 +4,13 @@
 Wallet Management Endpoints
 
 Handles BSV wallet address management for MNEE payments.
+
+FIX (2026-12-11, auth-rv-2): a failed balance lookup answered 502 with the exception's text
+(the MNEE API's or the HTTP client's message), which the frontend shows. It is logged, and
+the answer is a fixed text.
 """
+
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, field_validator
@@ -14,6 +20,8 @@ from core.deps import get_current_user
 from db.session import get_session
 from models.user import User
 from services.payment import MneeValidationError, get_mnee_service
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["payments"])
 
@@ -119,7 +127,7 @@ async def update_wallet(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
-        )
+        ) from e
 
     # Update user's wallet address
     current_user.bsv_wallet_address = data.bsv_wallet_address
@@ -179,9 +187,11 @@ async def check_balance(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
-        )
+        ) from e
     except Exception as e:
+        # The exception's text stays in the log.
+        logger.exception("Balance lookup failed for user %s", current_user.id)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed to fetch balance: {e!s}",
-        )
+            detail="Failed to fetch the balance.",
+        ) from e

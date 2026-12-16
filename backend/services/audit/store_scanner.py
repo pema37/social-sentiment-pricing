@@ -4,23 +4,110 @@ Store Scanner — fetches public product catalogs from Shopify / WooCommerce.
 No API keys required. Uses the public storefront JSON endpoints:
   - Shopify:      GET https://{store}/products.json?limit=30
   - WooCommerce:  GET https://{store}/wp-json/wc/store/products?per_page=30
+
+SECURITY (2026-12-01): this runs behind the public, unauthenticated
+GET /api/v1/audit/price-check/stream, for any store URL a stranger types. Nothing was
+checked before: the caller chose scheme, host, port, path and query (the fixed suffix was
+appended to whatever was typed), every request followed up to 20 redirects to any
+address, bodies were read whole whatever their size or encoding, there was no deadline,
+and exception text and the store's HTTP status went back into the stream. Now:
+
+  * every request goes through core.safe_fetch: each hop's host must be public by every
+    address it resolves to, the connection goes to the address that was checked (there is
+    no second lookup to answer differently), at most MAX_STORE_REDIRECTS redirects, each
+    checked the same way, and the body, its encoding and its JSON are bounded;
+  * the URL is rebuilt from the scheme and the host the caller typed, as the prospect
+    audit does: port, user, path, query and fragment are dropped;
+  * one request per platform, Shopify first, then WooCommerce: the catalogue answer that
+    identifies the platform is the one that is read, and MAX_PRODUCTS caps the rows read,
+    not only the limit asked for;
+  * one deadline for the whole scan (SCAN_DEADLINE_SECONDS); at most
+    MAX_CONCURRENT_STORE_FETCHES fetches at once in the process, and a scan keeps no
+    answer while it waits for its next fetch, so memory does not grow with the scans in
+    flight;
+  * what a store answers is hostile until checked: a row that is not a usable product is
+    skipped, never raised on; text is taken only as text, numbers only as short numbers,
+    and URLs handed on to a browser (a product page, an image) only as http(s);
+  * the caller gets fixed messages only; the details go to the log, quoted and cut (an
+    error and its cause as type and text, never as a repr that could hold a whole body).
 """
 
 from __future__ import annotations
 
-import contextlib
+import asyncio
 import logging
+import math
 import re
 from dataclasses import dataclass, field
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse, urlsplit
 
-import httpx
+from core import safe_fetch, url_validation
 
 logger = logging.getLogger(__name__)
 
-TIMEOUT = 15.0
 MAX_PRODUCTS = 30
 USER_AGENT = "ActualPrice-Scanner/1.0 (+https://getactualprice.com)"
+
+# ── Limits ────────────────────────────────────────────────────────────
+
+# Everything a scan does, both platforms and every redirect, DNS and waiting for a turn
+# included. (httpx's own timeout, 15 s, is per socket operation: a store sending a byte
+# now and then held a scan open indefinitely.)
+SCAN_DEADLINE_SECONDS = 30.0
+MAX_STORE_REDIRECTS = 3  # e.g. http -> https -> www, or myshopify.com -> the store's own domain
+# Decoded bytes of one catalogue answer. Public Shopify stores answered 0.6 to 1.7 MB for
+# 250 products (measured for the prospect audit, which has the same cap); 30 products are a
+# fraction of that. The cap stops a hostile host, it is not meant to be tight.
+MAX_STORE_RESPONSE_BYTES = 10 * 1024 * 1024
+MAX_STORE_WIRE_BYTES = MAX_STORE_RESPONSE_BYTES + safe_fetch.WIRE_BYTES_OVER_THE_BODY
+# Values in one catalogue answer (core.safe_fetch.parse_json counts them before parsing):
+# what bounds the time a parse holds the event loop, and the memory it takes. 250 products
+# with 250 variants each measured 1.2 million (safe_fetch's default, 2,000,000, is sized
+# for the prospect audit's 250 products); 30 such products are about 150,000 to 190,000.
+MAX_STORE_JSON_VALUES = 500_000
+# A fetch holds a lookup thread, an answer of up to MAX_STORE_RESPONSE_BYTES and what it
+# parses to (several times that), and a share of the event loop; the others wait their
+# turn, inside their deadline. A scan keeps no answer while it waits for its next fetch
+# (see scan_store), so these slots bound the memory answers take, however many scans are
+# in flight. The lookup threads are the scanner's own: anyone can make it look up a name
+# of their choosing, and a lookup that never gets an answer keeps its thread after the
+# fetch has given up, so the lookups of the API's other fetches must not depend on these.
+MAX_CONCURRENT_STORE_FETCHES = 4
+STORE_LOOKUP_THREADS = MAX_CONCURRENT_STORE_FETCHES
+# A store URL longer than this is no store URL (the route stores at most 500 characters).
+# Checked before urllib parses it, as is the count of characters that are not ASCII
+# (urllib normalises a non-ASCII host part in time quadratic in its length).
+MAX_STORE_URL_INPUT_LENGTH = 2048
+
+# What is taken from a store's answer.
+MAX_TEXT_LENGTH = 500  # a title, product type or vendor
+MAX_PRICE_TEXT_LENGTH = 64  # "19.99": a longer text is no price
+MAX_URL_LENGTH = 2048  # a product page or image URL
+MAX_HANDLE_LENGTH = 255  # Shopify's limit for a product handle
+MAX_CATEGORIES = 10  # WooCommerce categories joined into product_type
+# Turning a JSON number into anything costs time that grows with its digits, on the event
+# loop: numbers are taken only up to 30 digits, text only as text.
+_LARGEST_NUMBER_TAKEN = 10**30
+
+_fetch_slots = safe_fetch.FetchSlots(MAX_CONCURRENT_STORE_FETCHES)
+_lookups = safe_fetch.LookupPool(STORE_LOOKUP_THREADS, "price-check-dns")
+
+# ── What the caller is told (fixed texts: nothing from the store, the URL or an exception) ──
+
+DETECTION_FAILED = (
+    "Could not detect a Shopify or WooCommerce store at this URL. "
+    "Make sure the store is public and not password-protected."
+)
+NO_PRODUCTS = (
+    "Found a {platform} store but no products. The catalog may be empty or the store may be password-protected."
+)
+TIMED_OUT = "Store took too long to respond. Please try again."
+SCAN_FAILED = "Could not scan the store. Please try again."
+
+_LEADING_SCHEME = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://")
+# An absolute http(s) URL with a host, and nothing a browser could read another way: no
+# control character or space anywhere, and no user part or backslash before the path.
+_BROWSER_URL = re.compile(r"https?://[^\x00-\x20\x7f-\x9f\\/?#@]+(?:[/?#][^\x00-\x20\x7f-\x9f]*)?", re.IGNORECASE)
 
 
 # ── Data classes ──────────────────────────────────────────────────────
@@ -49,12 +136,31 @@ class ScanResult:
 # ── URL normalisation ─────────────────────────────────────────────────
 
 
-def _normalise_url(raw: str) -> str:
-    """Ensure the URL has a scheme and strip trailing slashes."""
-    raw = raw.strip().rstrip("/")
-    if not raw.startswith(("http://", "https://")):
-        raw = f"https://{raw}"
-    return raw
+def _store_origin(raw: str) -> tuple[str, str] | None:
+    """
+    The scheme and host of the store the caller typed, or None when it names none.
+
+    A bare host gets https://; anything else must already be http(s). Only a scheme at the
+    very start counts ("shop.example/?ref=https://x" is a bare host, "shop.example:443"
+    too). Nothing else typed is kept, but a URL whose port is not a port is no URL
+    ("javascript:alert(1)" would otherwise be host "javascript").
+    """
+    url = raw.strip()
+    if len(url) > MAX_STORE_URL_INPUT_LENGTH or url_validation.non_ascii_characters(url) > (
+        url_validation.MAX_NON_ASCII_IN_URL
+    ):
+        return None
+    if not _LEADING_SCHEME.match(url):
+        url = f"https://{url}"
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        _ = parts.port  # raises for a port that is not a number from 0 to 65535
+    except ValueError:  # e.g. "https://[" -> "Invalid IPv6 URL"
+        return None
+    if parts.scheme not in ("http", "https") or not host:
+        return None
+    return parts.scheme, host
 
 
 def _extract_store_name(url: str) -> str:
@@ -67,147 +173,184 @@ def _extract_store_name(url: str) -> str:
     return name.strip().title() or "Unknown Store"
 
 
-# ── Platform detection ────────────────────────────────────────────────
+def _named(error: BaseException) -> str:
+    """The type of `error` and the start of its text, quoted ("ValueError('...')"): bounded, however long the text."""
+    return f"{type(error).__name__}({str(error)[:200]!r})"
 
 
-async def _detect_platform(client: httpx.AsyncClient, base_url: str) -> str:
-    """Try Shopify first (more common), then WooCommerce."""
-    # Shopify check
-    try:
-        r = await client.get(f"{base_url}/products.json?limit=1", follow_redirects=True)
-        if r.status_code == 200:
-            data = r.json()
-            if "products" in data:
-                return "shopify"
-    except Exception:
-        pass
-
-    # WooCommerce check
-    try:
-        r = await client.get(
-            f"{base_url}/wp-json/wc/store/products?per_page=1",
-            follow_redirects=True,
-        )
-        if r.status_code == 200:
-            data = r.json()
-            if isinstance(data, list) and len(data) > 0:
-                return "woocommerce"
-    except Exception:
-        pass
-
-    return "unknown"
-
-
-# ── Shopify scanner ───────────────────────────────────────────────────
-
-
-async def _scan_shopify(client: httpx.AsyncClient, base_url: str) -> list[ScannedProduct]:
+def _what_failed(error: BaseException) -> str:
     """
-    Fetch products from Shopify's public /products.json endpoint.
-
-    NOTE: Uses Shopify's public storefront /products.json — NOT the Admin API.
-    No OAuth token available for prospect stores (they haven't installed the app yet).
-    The authenticated Admin GraphQL API (2025-10) is used separately for installed merchants.
+    A failure for a log line: the error and its cause, each as its type and the start of
+    its text, quoted (a cause's text may come from the store). Never a repr of the cause:
+    the UnicodeDecodeError behind a body that is not UTF-8 holds the whole body (up to
+    MAX_STORE_RESPONSE_BYTES), and its repr writes all of it out, four characters a byte,
+    on the event loop, for a line that keeps 300; its text names one byte and its position.
     """
-    url = f"{base_url}/products.json?limit={MAX_PRODUCTS}"
-    r = await client.get(url, follow_redirects=True)
-    r.raise_for_status()
-    data = r.json()
+    described = _named(error)
+    if error.__cause__ is not None:
+        described += f" from {_named(error.__cause__)}"
+    return described[:300]
 
-    products: list[ScannedProduct] = []
-    for p in data.get("products", []):
-        # Use the first variant's price
-        variants = p.get("variants", [])
-        if not variants:
-            continue
 
-        price_str = variants[0].get("price", "0")
-        compare_str = variants[0].get("compare_at_price")
+# ── What is taken from a store's answer ───────────────────────────────
 
+
+def _text(value: object, default: str) -> str:
+    return value[:MAX_TEXT_LENGTH] if isinstance(value, str) and value else default
+
+
+def _amount(value: object) -> float | None:
+    """A finite number from a price field: text of a number, a JSON number, or None."""
+    if isinstance(value, str):
+        if len(value) > MAX_PRICE_TEXT_LENGTH:
+            return None
         try:
-            price = float(price_str)
-        except (ValueError, TypeError):
+            number = float(value)
+        except ValueError:
+            return None
+    elif isinstance(value, float):
+        number = value
+    elif type(value) is int and -_LARGEST_NUMBER_TAKEN < value < _LARGEST_NUMBER_TAKEN:  # not a bool
+        number = float(value)
+    else:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _browser_url(value: object) -> str:
+    """`value` if it is an http(s) URL that may be handed to a browser as it is, else ""."""
+    if isinstance(value, str) and len(value) <= MAX_URL_LENGTH and _BROWSER_URL.fullmatch(value):
+        return value
+    return ""
+
+
+def _first_image_url(row: dict) -> str:
+    images = row.get("images")
+    if isinstance(images, list) and images and isinstance(images[0], dict):
+        return _browser_url(images[0].get("src"))
+    return ""
+
+
+def _shopify_product_url(base_url: str, handle: object) -> str:
+    """The product's page on the store the caller typed; the handle percent-quoted, so it stays one path segment."""
+    if not isinstance(handle, str) or not handle or len(handle) > MAX_HANDLE_LENGTH:
+        return ""
+    try:
+        return f"{base_url}/products/{quote(handle, safe='')}"
+    except UnicodeEncodeError:  # a lone surrogate ("\ud800" is valid JSON): no page, the product stays
+        return ""
+
+
+def _shopify_product(row: object, base_url: str) -> ScannedProduct | None:
+    """One row of a Shopify /products.json answer as a product, or None when it is not a usable one."""
+    if not isinstance(row, dict):
+        return None
+    variants = row.get("variants")
+    if not isinstance(variants, list) or not variants or not isinstance(variants[0], dict):
+        return None
+    variant = variants[0]  # the first variant's price
+    price = _amount(variant.get("price", "0"))
+    if price is None or price <= 0:
+        return None
+    compare_at = _amount(variant.get("compare_at_price"))
+    return ScannedProduct(
+        title=_text(row.get("title"), "Untitled"),
+        price=price,
+        compare_at_price=compare_at if compare_at is not None and compare_at > 0 else None,
+        product_type=_text(row.get("product_type"), ""),
+        vendor=_text(row.get("vendor"), ""),
+        image_url=_first_image_url(row),
+        url=_shopify_product_url(base_url, row.get("handle")),
+    )
+
+
+def _woocommerce_product(row: object, base_url: str) -> ScannedProduct | None:
+    """One row of a WooCommerce Store API answer as a product, or None when it is not a usable one."""
+    if not isinstance(row, dict):
+        return None
+    prices = row.get("prices")
+    if not isinstance(prices, dict):
+        prices = {}
+    # The Store API gives prices in the currency's minor unit (cents), as text.
+    amount = _amount(prices.get("price", "0"))
+    if amount is None or amount / 100 <= 0:
+        return None
+    price = amount / 100
+    regular = _amount(prices.get("regular_price", "0"))
+    compare_at = regular / 100 if regular is not None and regular / 100 > price else None
+    categories = row.get("categories")
+    names = []
+    if isinstance(categories, list):
+        for category in categories[:MAX_CATEGORIES]:
+            name = category.get("name") if isinstance(category, dict) else None
+            if isinstance(name, str) and name:
+                names.append(name[:MAX_TEXT_LENGTH])
+    return ScannedProduct(
+        title=_text(row.get("name"), "Untitled"),
+        price=price,
+        compare_at_price=compare_at,
+        product_type=", ".join(names)[:MAX_TEXT_LENGTH],
+        vendor="",
+        image_url=_first_image_url(row),
+        url=_browser_url(row.get("permalink")),
+    )
+
+
+def _products(rows: list, read_row, base_url: str) -> list[ScannedProduct]:
+    """The usable products among the first MAX_PRODUCTS rows; a row that cannot be read is skipped."""
+    products = []
+    for row in rows[:MAX_PRODUCTS]:
+        try:
+            product = read_row(row, base_url)
+        except Exception:  # whatever a store sends, a bad row is skipped, never raised on
             continue
-
-        if price <= 0:
-            continue
-
-        compare_at = None
-        if compare_str:
-            with contextlib.suppress(ValueError, TypeError):
-                compare_at = float(compare_str)
-
-        image_url = ""
-        images = p.get("images", [])
-        if images:
-            image_url = images[0].get("src", "")
-
-        products.append(
-            ScannedProduct(
-                title=p.get("title", "Untitled"),
-                price=price,
-                compare_at_price=compare_at,
-                product_type=p.get("product_type", ""),
-                vendor=p.get("vendor", ""),
-                image_url=image_url,
-                url=f"{base_url}/products/{p.get('handle', '')}",
-            )
-        )
-
+        if product is not None:
+            products.append(product)
     return products
 
 
-# ── WooCommerce scanner ───────────────────────────────────────────────
+def _shopify_catalogue(data: object, base_url: str) -> list[ScannedProduct] | None:
+    """None when `data` is not a Shopify /products.json answer (a JSON object with "products"), else its products."""
+    if not isinstance(data, dict) or "products" not in data:
+        return None
+    rows = data["products"]
+    return _products(rows, _shopify_product, base_url) if isinstance(rows, list) else []
 
 
-async def _scan_woocommerce(client: httpx.AsyncClient, base_url: str) -> list[ScannedProduct]:
-    """Fetch products from WooCommerce's public Store API."""
-    url = f"{base_url}/wp-json/wc/store/products?per_page={MAX_PRODUCTS}"
-    r = await client.get(url, follow_redirects=True)
-    r.raise_for_status()
-    data = r.json()
+def _woocommerce_catalogue(data: object, base_url: str) -> list[ScannedProduct] | None:
+    """None when `data` is not a WooCommerce Store API answer (a non-empty JSON list), else its products."""
+    if not isinstance(data, list) or not data:
+        return None
+    return _products(data, _woocommerce_product, base_url)
 
-    products: list[ScannedProduct] = []
-    for p in data:
-        # WooCommerce Store API returns prices in cents as strings
-        price_str = p.get("prices", {}).get("price", "0")
-        try:
-            price = float(price_str) / 100  # cents to dollars
-        except (ValueError, TypeError):
-            continue
 
-        if price <= 0:
-            continue
+# Shopify first (more common), then WooCommerce.
+_PLATFORMS = (
+    ("shopify", f"/products.json?limit={MAX_PRODUCTS}", _shopify_catalogue),
+    ("woocommerce", f"/wp-json/wc/store/products?per_page={MAX_PRODUCTS}", _woocommerce_catalogue),
+)
 
-        regular_str = p.get("prices", {}).get("regular_price", "0")
-        compare_at = None
-        try:
-            regular = float(regular_str) / 100
-            if regular > price:
-                compare_at = regular
-        except (ValueError, TypeError):
-            pass
 
-        image_url = ""
-        images = p.get("images", [])
-        if images:
-            image_url = images[0].get("src", "")
+# ── Fetching ──────────────────────────────────────────────────────────
 
-        permalink = p.get("permalink", "")
 
-        products.append(
-            ScannedProduct(
-                title=p.get("name", "Untitled"),
-                price=price,
-                compare_at_price=compare_at,
-                product_type=", ".join(c.get("name", "") for c in p.get("categories", [])),
-                vendor="",
-                image_url=image_url,
-                url=permalink,
-            )
-        )
-
-    return products
+async def _get_json(url: str, deadline_at: float) -> object:
+    """GET `url` through core.safe_fetch with what remains of the scan's deadline (FetchTimeoutError when nothing does)."""
+    remaining = deadline_at - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        raise safe_fetch.FetchTimeoutError("the remote host did not answer in time")
+    return await safe_fetch.fetch_json(
+        url,
+        headers={"Accept": "application/json"},
+        user_agent=USER_AGENT,
+        max_bytes=MAX_STORE_RESPONSE_BYTES,
+        max_wire_bytes=MAX_STORE_WIRE_BYTES,
+        max_json_tokens=MAX_STORE_JSON_VALUES,
+        deadline=remaining,
+        max_redirects=MAX_STORE_REDIRECTS,
+        slots=_fetch_slots,
+        lookups=_lookups,
+    )
 
 
 # ── Public API ────────────────────────────────────────────────────────
@@ -219,56 +362,58 @@ async def scan_store(raw_url: str) -> ScanResult:
 
     Works with both Shopify and WooCommerce stores.
     No authentication required — uses publicly accessible JSON endpoints.
+    Never raises for what the caller typed or the store answered: `error` then holds one
+    of the fixed messages above.
     """
-    base_url = _normalise_url(raw_url)
-    store_name = _extract_store_name(base_url)
+    origin = _store_origin(raw_url)
+    if origin is None:
+        logger.warning("Price check store URL refused: unsupported URL %r", raw_url[:100])
+        return ScanResult(store_name="Unknown Store", error=DETECTION_FAILED)
 
-    result = ScanResult(
-        store_name=store_name,
-        store_url=base_url,
-    )
+    scheme, host = origin
+    base_url = f"{scheme}://[{host}]" if ":" in host else f"{scheme}://{host}"
+    result = ScanResult(store_name=_extract_store_name(base_url), store_url=base_url)
+    # The host and every reason are logged quoted (!r): both come from the caller or the store.
+    deadline_at = asyncio.get_running_loop().time() + SCAN_DEADLINE_SECONDS
+    timed_out = False
 
     try:
-        async with httpx.AsyncClient(
-            timeout=TIMEOUT,
-            headers={"User-Agent": USER_AGENT},
-        ) as client:
-            # Detect platform
-            platform = await _detect_platform(client, base_url)
-            result.platform = platform
+        for platform, path, read_catalogue in _PLATFORMS:
+            try:
+                # Read as soon as it is parsed, and held by no name: while a scan waits for its
+                # next fetch (for a fetch slot, too), it keeps no store's answer, which can
+                # take tens of MB parsed (see MAX_CONCURRENT_STORE_FETCHES).
+                products = read_catalogue(await _get_json(f"{base_url}{path}", deadline_at), base_url)
+            except safe_fetch.UnsafeUrlError as error:
+                # The store's host, or where it redirected, is not one a request may go to
+                # (or does not resolve): the other platform's URL is on the same host.
+                logger.warning("Price check store URL refused for %r: %s", host, _what_failed(error))
+                break
+            except safe_fetch.FetchTimeoutError:
+                timed_out = True
+                logger.warning("Price check: %s catalogue of %r not fetched in time", platform, host)
+                continue
+            except safe_fetch.HTTPStatusError as error:
+                logger.info("Price check: %s catalogue of %r answered HTTP %d", platform, host, error.status_code)
+                continue
+            except safe_fetch.SafeFetchError as error:  # refused answer, failed connection
+                logger.info("Price check: %s catalogue of %r not read: %s", platform, host, _what_failed(error))
+                continue
+            if products is not None:
+                result.platform = platform
+                result.products = products
+                break
+    except Exception as error:  # nothing the store sends should get here: a fixed message all the same
+        logger.error("Unexpected error scanning %r: %s", host, _what_failed(error))
+        result.error = SCAN_FAILED
+        return result
 
-            if platform == "shopify":
-                result.products = await _scan_shopify(client, base_url)
-            elif platform == "woocommerce":
-                result.products = await _scan_woocommerce(client, base_url)
-            else:
-                result.error = (
-                    "Could not detect a Shopify or WooCommerce store at this URL. "
-                    "Make sure the store is public and not password-protected."
-                )
-                return result
+    if result.platform == "unknown":
+        result.error = TIMED_OUT if timed_out else DETECTION_FAILED
+        return result
 
-            if not result.products:
-                result.error = (
-                    f"Found a {platform} store but no products. "
-                    "The catalog may be empty or the store may be password-protected."
-                )
+    if not result.products:
+        result.error = NO_PRODUCTS.format(platform=result.platform)
 
-            logger.info(
-                "Scanned %s (%s): %d products found",
-                store_name,
-                platform,
-                len(result.products),
-            )
-
-    except httpx.TimeoutException:
-        result.error = "Store took too long to respond. Please try again."
-        logger.warning("Timeout scanning %s", base_url)
-    except httpx.HTTPStatusError as e:
-        result.error = f"Store returned an error (HTTP {e.response.status_code})."
-        logger.warning("HTTP error scanning %s: %s", base_url, e)
-    except Exception as e:
-        result.error = f"Could not scan the store: {e!s}"
-        logger.exception("Unexpected error scanning %s", base_url)
-
+    logger.info("Scanned %r (%s): %d products found", host, result.platform, len(result.products))
     return result

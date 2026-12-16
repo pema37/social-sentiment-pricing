@@ -27,12 +27,12 @@ from .schemas import (
     MarketDataInput,
     MarketDataPoint,
     TrendAgent,
-    TrendAnalysisResponse,
     TrendDirection,
     TrendForecast,
     TrendHealthResponse,
     TrendMessage,
     TrendTimeframe,
+    VisualTrendAnalysisResponse,
 )
 
 # Export service for direct usage
@@ -45,13 +45,13 @@ __all__ = [
     "MarketTrendsAnalyzer",
     # Enums
     "TrendAgent",
-    "TrendAnalysisResponse",
     "TrendDirection",
     "TrendForecast",
     "TrendHealthResponse",
     # Data classes
     "TrendMessage",
     "TrendTimeframe",
+    "VisualTrendAnalysisResponse",
     # Service
     "market_trends_analyzer",
     # Router

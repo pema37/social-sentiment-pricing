@@ -18,8 +18,7 @@ import re
 from decimal import ROUND_HALF_UP, Decimal
 from urllib.parse import urlparse
 
-import httpx
-
+from core import safe_fetch
 from core.logging import get_logger
 from schemas.prospect_audit import (
     ProspectAuditRequest,
@@ -37,6 +36,45 @@ ALIGNMENT_THRESHOLD = Decimal("0.02")  # ±2%
 ELASTICITY_FACTOR = Decimal("0.015")
 DEFAULT_DAILY_UNITS = 3  # Conservative for unknown stores
 SHOPIFY_PRODUCTS_LIMIT = 250  # Max per page from Shopify
+MAX_STORE_REDIRECTS = 3  # e.g. http -> https -> www, or myshopify.com -> custom domain
+# Decoded bytes. Three large public Shopify stores answered 0.6 to 1.7 MB for 250
+# products (measured 2026-11-30); the cap is there to stop a hostile host, not to be tight.
+MAX_STORE_RESPONSE_BYTES = 10 * 1024 * 1024
+STORE_FETCH_DEADLINE_SECONDS = 20.0  # whole fetch, all hops (httpx's timeout is per socket operation)
+# Everything read from the socket for one fetch, all hops: the body with its chunk framing
+# and TLS records, headers, handshakes.
+MAX_STORE_WIRE_BYTES = MAX_STORE_RESPONSE_BYTES + safe_fetch.WIRE_BYTES_OVER_THE_BODY
+# A fetch holds a DNS lookup thread, up to MAX_STORE_RESPONSE_BYTES of memory and a share
+# of the event loop. The others wait their turn, inside their own deadline.
+MAX_CONCURRENT_STORE_FETCHES = 2
+# Anyone can make this endpoint look up a name of their choosing, and a lookup that never
+# gets an answer holds its thread after the fetch has given up on it. So the store fetch
+# has lookup threads of its own: however many of them a caller keeps busy, the lookups of
+# every other user of core.safe_fetch do not wait for them.
+STORE_LOOKUP_THREADS = MAX_CONCURRENT_STORE_FETCHES
+STORE_USER_AGENT = "ActualPrice-Audit/1.0"
+_LEADING_SCHEME = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://")
+# Turning a JSON number into text takes time quadratic in its digits, on the event loop: a
+# title that was a list of 2,400 numbers of 4,300 digits each cost 1.2 s. So a store's
+# title and SKU are taken only as text (a SKU also as a number of at most 30 digits) and its
+# price only as text or a number (an integer of at most 30 digits), before anything turns
+# them into text. Anything else is no title, no SKU, or no price.
+_LARGEST_NUMBER_TAKEN = 10**30
+
+_fetch_slots = safe_fetch.FetchSlots(MAX_CONCURRENT_STORE_FETCHES)
+_lookups = safe_fetch.LookupPool(STORE_LOOKUP_THREADS, "prospect-store-dns")
+
+
+def _what_failed(error: Exception) -> str:
+    """A fetch failure for a log line: the fixed reason, and the cause quoted (its text may come from the remote)."""
+    cause = error.__cause__
+    described = repr(str(error)) if cause is None else f"{str(error)!r} ({cause!r})"
+    return described[:300]
+
+
+def _short_integer(value: object) -> bool:
+    """An int (not a bool) of at most 30 digits: cheap to turn into text."""
+    return type(value) is int and -_LARGEST_NUMBER_TAKEN < value < _LARGEST_NUMBER_TAKEN
 
 
 class ProspectAuditService:
@@ -118,6 +156,34 @@ class ProspectAuditService:
     # SHOPIFY SCRAPER
     # ══════════════════════════════════════════════════════════
 
+    async def _get_public_json(self, url: str) -> dict:
+        """
+        GET a JSON object from a public internet host, through core.safe_fetch.
+
+        This endpoint is unauthenticated and fetches whatever host the caller typed, so
+        it must not be usable to reach loopback, private-network or cloud-metadata
+        addresses (SSRF), directly, through a redirect or through a DNS answer that
+        changes between the check and the connection: safe_fetch connects to the address
+        it checked. The remote host is not trusted with the API's time, memory or event
+        loop either (safe_fetch's bounds, and the limits below).
+
+        The limits are read here, at every call, and handed over.
+        """
+        data = await safe_fetch.fetch_json(
+            url,
+            headers={"Accept": "application/json"},
+            user_agent=STORE_USER_AGENT,
+            max_bytes=MAX_STORE_RESPONSE_BYTES,
+            max_wire_bytes=MAX_STORE_WIRE_BYTES,
+            deadline=STORE_FETCH_DEADLINE_SECONDS,
+            max_redirects=MAX_STORE_REDIRECTS,
+            slots=_fetch_slots,
+            lookups=_lookups,
+        )
+        if not isinstance(data, dict):
+            raise safe_fetch.ResponseRefusedError("the response is not a JSON object")
+        return data
+
     async def _fetch_shopify_products(self, store_url: str) -> tuple[str | None, list[ProspectProductRow]]:
         """
         Fetch products from a Shopify store's public /products.json endpoint.
@@ -128,13 +194,23 @@ class ProspectAuditService:
 
         Returns (store_name, products).
         """
-        # Normalize URL
-        url = store_url.strip().rstrip("/")
-        if not url.startswith("http"):
+        # Normalize URL: a bare host name gets https://, anything else must already be http(s).
+        # (Prefixing unconditionally turned "ftp://example.com" into a request to a host
+        # literally called "ftp".) Only a scheme at the very start counts, and it is looked
+        # for before anything is stripped: "shop.example/?ref=https://x" is a bare host,
+        # and "ftp://" must not lose its slashes and be taken for one.
+        url = store_url.strip()
+        if not _LEADING_SCHEME.match(url):
             url = f"https://{url}"
 
-        parsed = urlparse(url)
-        hostname = parsed.hostname or ""
+        try:
+            parsed = urlparse(url)
+            hostname = parsed.hostname or ""
+        except ValueError:  # e.g. "https://[" -> "Invalid IPv6 URL"
+            parsed, hostname = None, ""
+        if parsed is None or parsed.scheme not in ("http", "https") or not hostname:
+            logger.warning(f"Prospect audit store URL rejected: unsupported URL {store_url[:100]!r}")
+            return None, []
 
         # Extract store name from hostname
         store_name = hostname.replace(".myshopify.com", "").replace("www.", "")
@@ -142,57 +218,50 @@ class ProspectAuditService:
 
         products_url = f"{parsed.scheme}://{hostname}/products.json?limit={SHOPIFY_PRODUCTS_LIMIT}"
 
+        # The host name and the reason are logged quoted (!r): both come from the caller or
+        # from a redirect and may hold control characters.
         try:
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-                resp = await client.get(
-                    products_url,
-                    headers={
-                        "User-Agent": "ActualPrice-Audit/1.0",
-                        "Accept": "application/json",
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
+            data = await self._get_public_json(products_url)
 
-        except httpx.HTTPStatusError as e:
-            logger.warning(f"Shopify products.json returned {e.response.status_code} for {hostname}")
+        except (safe_fetch.UnsafeUrlError, safe_fetch.ResponseRefusedError) as e:
+            logger.warning(f"Prospect audit store URL rejected for {hostname!r}: {str(e)!r}")
             return store_name, []
-        except Exception as e:
-            logger.warning(f"Failed to fetch products from {hostname}: {e}")
+        except safe_fetch.HTTPStatusError as e:
+            logger.warning(f"Shopify products.json returned {e.status_code} for {hostname!r}")
+            return store_name, []
+        except Exception as e:  # a timeout, a connection that failed, anything unexpected
+            logger.warning(f"Failed to fetch products from {hostname!r}: {_what_failed(e)}")
             return store_name, []
 
-        shopify_products = data.get("products", [])
+        shopify_products = data.get("products")
+        if not isinstance(shopify_products, list):
+            shopify_products = []
         rows: list[ProspectProductRow] = []
 
-        for p in shopify_products:
-            title = p.get("title", "Unknown")
-            variants = p.get("variants", [])
-
-            if not variants:
-                continue
-
-            # Use first variant price
-            first_variant = variants[0]
-            price_str = first_variant.get("price", "0")
-            sku = first_variant.get("sku", None)
-
+        # The remote host decides what comes back: take nothing on trust, and turn nothing
+        # into text that is not text already or a short number (_LARGEST_NUMBER_TAKEN).
+        for p in shopify_products[:SHOPIFY_PRODUCTS_LIMIT]:
             try:
-                price = Decimal(str(price_str))
-            except Exception:
-                continue
-
-            if price <= 0:
-                continue
-
-            rows.append(
-                ProspectProductRow(
-                    name=title[:500],
-                    price=price,
-                    sku=sku,
+                first_variant = p["variants"][0]
+                price = first_variant.get("price", "0")
+                if not (isinstance(price, str | float) or _short_integer(price)):
+                    continue  # no price: a list, an object, true, null, a long integer
+                price = Decimal(str(price))
+                if not price.is_finite() or price <= 0:
+                    continue
+                title = p.get("title")
+                sku = first_variant.get("sku")
+                rows.append(
+                    ProspectProductRow(
+                        name=title[:500] if isinstance(title, str) and title else "Unknown",
+                        price=price,
+                        sku=sku[:100] if isinstance(sku, str) else str(sku) if _short_integer(sku) else None,
+                    )
                 )
-            )
+            except Exception:
+                continue  # not a Shopify product object
 
-        logger.info(f"Fetched {len(rows)} products from {hostname}")
+        logger.info(f"Fetched {len(rows)} products from {hostname!r}")
         return store_name, rows
 
     # ══════════════════════════════════════════════════════════

@@ -4,18 +4,113 @@ Slack notification service using webhooks.
 
 Simple webhook integration - user provides their webhook URL.
 No Slack app installation required.
+
+SECURITY (2026-12-01): only Slack's own webhook hosts are posted to, through core.safe_fetch.
+Before: any URL a user stored was checked once (a blocking lookup on the event loop), the
+client resolved the name again when it connected, and the whole answer of any non-200
+status went into the error and the log. Now the URL must be https on SLACK_WEBHOOK_HOSTS
+(Slack's incoming webhooks, workflow webhooks and GovSlack), the request goes through
+safe_fetch.PinnedTransport (the name looked up once, public addresses only, the
+connection made to the address checked), is never redirected and has one deadline; of a
+non-200 answer at most MAX_SLACK_ERROR_BYTES are read, and only an error code Slack
+documents (SLACK_ERROR_CODES) is reported with the status. SlackResult.error is one of
+the fixed messages below.
+
+(Not fetch(): it never reads the body of a non-2xx answer, and Slack names the problem
+there. With the hosts limited to Slack's own, reading that much of it is safe.)
 """
 
+import asyncio
+import json
 import logging
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
+from core import safe_fetch
 from core.config import settings
-from core.url_validation import validate_webhook_url
 
 logger = logging.getLogger(__name__)
+
+SLACK_WEBHOOK_HOSTS = frozenset({"hooks.slack.com", "hooks.slack-gov.com"})
+MAX_SLACK_URL_LENGTH = 2048  # Slack's webhook URLs are under 100 characters
+MAX_SLACK_ERROR_BYTES = 64  # longer than any code below
+# The errors Slack's incoming webhooks answer with, in the body of a 400/403/404/410/500.
+SLACK_ERROR_CODES = frozenset(
+    {
+        "action_prohibited",
+        "channel_is_archived",
+        "channel_not_found",
+        "invalid_blocks",
+        "invalid_blocks_format",
+        "invalid_payload",
+        "invalid_token",
+        "missing_text_or_fallback_or_attachments",
+        "no_service",
+        "no_service_id",
+        "no_team",
+        "no_text",
+        "posting_to_general_channel_denied",
+        "rollup_error",
+        "team_disabled",
+        "too_many_attachments",
+        "user_not_found",
+    }
+)
+# Lookups of Slack's hosts on threads of their own (the shared pool serves the other fetches).
+_SLACK_LOOKUPS = safe_fetch.LookupPool(2, "slack-dns")
+
+# What SlackResult.error says. Nothing from the URL, the remote (beyond a code above) or an exception.
+NO_URL = "No Slack webhook URL configured"
+NOT_A_SLACK_URL = "Invalid webhook URL: not a Slack webhook URL (https://hooks.slack.com/...)"
+HOST_UNRESOLVED = "Invalid webhook URL: the host name could not be resolved"
+ADDRESS_REFUSED = "Invalid webhook URL: the host is not a public internet address"
+TIMED_OUT = "Slack webhook request timed out"
+RESPONSE_REFUSED = "Slack send failed: the answer was refused"
+NETWORK_ERROR = "Slack send failed: network error"
+UNEXPECTED = "Slack send failed: unexpected network error"
+
+
+class _NotASlackWebhookUrlError(Exception):
+    """The URL is not https on one of SLACK_WEBHOOK_HOSTS (nothing was looked up or sent)."""
+
+
+def _slack_webhook_url(url: object) -> str:
+    """
+    `url` if it is a Slack webhook URL: ASCII, https, host in SLACK_WEBHOOK_HOSTS (any
+    case), default port, no credentials. Checked as httpx reads it, before httpx is
+    handed it for a request (PinnedTransport then checks the host again, and every
+    address it resolves to).
+    """
+    if not isinstance(url, str) or len(url) > MAX_SLACK_URL_LENGTH or not url.isascii():
+        raise _NotASlackWebhookUrlError
+    try:
+        parsed = httpx.URL(url.strip())
+        host = parsed.raw_host.decode("ascii")
+    except (httpx.InvalidURL, ValueError, UnicodeError):
+        raise _NotASlackWebhookUrlError from None
+    host = host[:-1] if host.endswith(".") else host
+    if parsed.scheme != "https" or host not in SLACK_WEBHOOK_HOSTS or parsed.userinfo or parsed.port is not None:
+        raise _NotASlackWebhookUrlError
+    return str(parsed)
+
+
+async def _slack_error_code(response: httpx.Response) -> str | None:
+    """
+    The error code a non-200 answer from Slack names, if it is one of SLACK_ERROR_CODES:
+    at most MAX_SLACK_ERROR_BYTES + 1 bytes are read, and none of a compressed answer
+    (identity was asked for; a compressed piece would be inflated whole).
+    """
+    if response.headers.get("content-encoding", "identity").strip().lower() not in ("", "identity"):
+        return None
+    head = bytearray()
+    async for chunk in response.aiter_bytes():
+        head += chunk[: MAX_SLACK_ERROR_BYTES + 1 - len(head)]
+        if len(head) > MAX_SLACK_ERROR_BYTES:
+            return None
+    code = bytes(head).strip().decode("ascii", "replace")
+    return code if code in SLACK_ERROR_CODES else None
 
 
 @dataclass
@@ -63,19 +158,14 @@ class SlackService:
             alert_data: Optional extra data to include
 
         Returns:
-            SlackResult with success status and any error message
+            SlackResult with success status and any error message (a fixed message of
+            this module, with Slack's error code when Slack names a documented one)
         """
         url = webhook_url or self.default_webhook_url
 
         if not url:
             logger.warning("No Slack webhook URL configured - skipping notification")
-            return SlackResult(success=False, error="No Slack webhook URL configured")
-
-        # Validate URL to prevent SSRF
-        url_error = validate_webhook_url(url)
-        if url_error:
-            logger.warning(f"Slack webhook URL rejected: {url_error}")
-            return SlackResult(success=False, error=f"Invalid webhook URL: {url_error}")
+            return SlackResult(success=False, error=NO_URL)
 
         # Build Slack message payload
         payload = self._build_payload(
@@ -86,25 +176,65 @@ class SlackService:
         )
 
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.post(url, json=payload)
+            status_code, slack_error = await self._post(url, payload)
+        except _NotASlackWebhookUrlError:
+            logger.warning("Slack webhook URL refused: not https on a Slack webhook host")
+            return SlackResult(success=False, error=NOT_A_SLACK_URL)
+        except safe_fetch.UnsafeUrlError as e:
+            logger.warning("Slack webhook URL refused (%s)", e.category)
+            unresolved = isinstance(e, safe_fetch.UnresolvableHostError)
+            return SlackResult(success=False, error=HOST_UNRESOLVED if unresolved else ADDRESS_REFUSED)
+        except (TimeoutError, httpx.TimeoutException):
+            logger.error(TIMED_OUT)
+            return SlackResult(success=False, error=TIMED_OUT)
+        except safe_fetch.ResponseRefusedError as e:
+            logger.error("Slack send failed: answer refused (%s)", e)
+            return SlackResult(success=False, error=RESPONSE_REFUSED)
+        except httpx.InvalidURL:
+            # httpx reads the Location of a redirect it does not follow too, and raises this
+            # (no httpx.HTTPError) when it cannot build the URL it names. PinnedTransport
+            # refuses the Locations known to do that first ("http:127.0.0.1/", answered
+            # above as a refused answer); any other is a refused answer all the same.
+            logger.error("Slack send failed: answer refused (a Location httpx cannot read)")
+            return SlackResult(success=False, error=RESPONSE_REFUSED)
+        except (httpx.HTTPError, OSError) as e:
+            logger.error("Slack send failed: %r", e)
+            return SlackResult(success=False, error=NETWORK_ERROR)
+        except Exception:
+            logger.exception("Slack send error")
+            return SlackResult(success=False, error=UNEXPECTED)
 
-                if response.status_code == 200:
-                    logger.info(f"Slack notification sent: {alert_title}")
-                    return SlackResult(success=True)
-                else:
-                    error_msg = f"Slack returned status {response.status_code}: {response.text}"
-                    logger.error(f"Slack send failed: {error_msg}")
-                    return SlackResult(success=False, error=error_msg)
+        if status_code == 200:
+            logger.info("Slack notification sent: %r", alert_title)
+            return SlackResult(success=True)
+        error_msg = f"Slack returned status {status_code}" + (f": {slack_error}" if slack_error else "")
+        logger.error("Slack send failed: %s", error_msg)
+        return SlackResult(success=False, error=error_msg)
 
-        except httpx.TimeoutException:
-            error_msg = "Slack webhook request timed out"
-            logger.error(error_msg)
-            return SlackResult(success=False, error=error_msg)
-        except Exception as e:
-            error_msg = f"Slack send error: {e!s}"
-            logger.exception(error_msg)
-            return SlackResult(success=False, error=error_msg)
+    async def _post(self, url: str, payload: dict[str, Any]) -> tuple[int, str | None]:
+        """POST `payload` as JSON to the Slack webhook `url`: (status, Slack's error code or None)."""
+        target = _slack_webhook_url(url)
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": safe_fetch.DEFAULT_USER_AGENT,
+            "Accept-Encoding": "identity",
+        }
+        transport = safe_fetch.PinnedTransport(allowed_hosts=SLACK_WEBHOOK_HOSTS, lookups=_SLACK_LOOKUPS)
+        async with (
+            asyncio.timeout(self.timeout),
+            httpx.AsyncClient(
+                transport=transport,
+                cookies=safe_fetch.IgnoredCookies(),
+                follow_redirects=False,
+                timeout=self.timeout,
+                trust_env=False,
+            ) as client,
+            client.stream("POST", target, content=body, headers=headers) as response,
+        ):
+            if response.status_code == 200:
+                return 200, None
+            return response.status_code, await _slack_error_code(response)
 
     def _build_payload(
         self,

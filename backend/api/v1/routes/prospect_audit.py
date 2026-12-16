@@ -11,12 +11,19 @@ Endpoints:
   POST /api/v1/prospect/audit/pdf       — Full PDF (requires email capture)
 """
 
+import re
+import unicodedata
 import uuid
+from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from fastapi.routing import APIRoute
 
 from core.logging import get_logger
 from core.rate_limit import limiter
@@ -36,12 +43,89 @@ from services.prospect_lead_capture import capture_lead
 
 logger = get_logger(__name__)
 
-router = APIRouter(prefix="/prospect", tags=["Prospect Audit (Public)"])
+# These endpoints are public, and FastAPI reads and validates the body before the rate
+# limiter is reached. Its stock 422 also sends every rejected value back: megabytes of
+# it, built on the event loop, and a 500 instead whenever the body held something JSON
+# cannot carry (NaN, Infinity, a lone surrogate, bytes that are not UTF-8).
+# The largest body the schemas describe (1000 rows with 500-character names and
+# 100-character SKUs) is about 2.5 MB as UTF-8.
+MAX_PROSPECT_BODY_BYTES = 4 * 1024 * 1024
+MAX_VALIDATION_ERRORS_REPORTED = 25
+BODY_TOO_LARGE = "Request body too large."
+
+
+class _BoundedBodyRequest(Request):
+    """A request whose body is read up to MAX_PROSPECT_BODY_BYTES and no further."""
+
+    async def body(self) -> bytes:
+        if not hasattr(self, "_body"):
+            received = bytearray()
+            async for chunk in self.stream():
+                received += chunk
+                if len(received) > MAX_PROSPECT_BODY_BYTES:
+                    raise HTTPException(status_code=413, detail=BODY_TOO_LARGE)
+            self._body = bytes(received)
+        return self._body
+
+
+def _plain_text(value: object) -> str:
+    """Short and encodable: an error message can quote a few characters of the input."""
+    return str(value)[:200].encode("utf-8", "replace").decode("utf-8")
+
+
+def _reported_errors(exc: RequestValidationError) -> list[dict[str, Any]]:
+    """What a 422 says about a rejected body: where and why, never the rejected input."""
+    return [
+        {
+            "type": _plain_text(error.get("type")),
+            "loc": [part if isinstance(part, int) else _plain_text(part) for part in error.get("loc", ())],
+            "msg": _plain_text(error.get("msg")),
+        }
+        for error in exc.errors()[:MAX_VALIDATION_ERRORS_REPORTED]
+    ]
+
+
+class _PublicBodyRoute(APIRoute):
+    """Bounds the request body and keeps rejected input out of the response."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def bounded_handler(request: Request) -> Response:
+            try:
+                declared = int(request.headers.get("content-length", "0"))
+            except ValueError:
+                declared = 0  # not a number: the cap on what is actually read still applies
+            if declared > MAX_PROSPECT_BODY_BYTES:
+                raise HTTPException(status_code=413, detail=BODY_TOO_LARGE)
+            try:
+                return await handler(_BoundedBodyRequest(request.scope, request.receive))
+            except RequestValidationError as exc:
+                return JSONResponse(status_code=422, content={"detail": _reported_errors(exc)})
+
+        return bounded_handler
+
+
+router = APIRouter(prefix="/prospect", tags=["Prospect Audit (Public)"], route_class=_PublicBodyRoute)
+
+
+def _filename_slug(value: str | None, fallback: str = "store", max_length: int = 30) -> str:
+    """
+    Lower-case ASCII slug for use inside a Content-Disposition header.
+
+    HTTP header values are Latin-1 and must not contain quotes or line breaks.
+    A raw company name with, say, a curly apostrophe made Starlette raise
+    UnicodeEncodeError while building the response: a 500 after the lead had
+    already been captured.
+    """
+    ascii_text = unicodedata.normalize("NFKD", value or "").encode("ascii", "ignore").decode("ascii")
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_text.lower()).strip("-")[:max_length].strip("-")
+    return slug or fallback
 
 
 @router.post("/audit", response_model=ProspectAuditTeaser)
 @limiter.limit("10/minute")
-async def generate_prospect_audit(request: ProspectAuditRequest, req: Request):
+async def generate_prospect_audit(payload: ProspectAuditRequest, request: Request):
     """
     Generate a free pricing audit teaser.
 
@@ -54,47 +138,50 @@ async def generate_prospect_audit(request: ProspectAuditRequest, req: Request):
     Returns headline impact numbers + top 5 worst offenders.
     Full report + PDF requires email (see /prospect/audit/pdf).
     """
-    if not request.store_url and not request.products:
+    if not payload.store_url and not payload.products:
         raise HTTPException(status_code=422, detail="Provide either a store_url or a list of products.")
 
     service = ProspectAuditService()
-    teaser = await service.generate_teaser(request)
+    teaser = await service.generate_teaser(payload)
     return teaser
 
 
 @router.post("/audit/pdf")
 @limiter.limit("5/minute")
-async def generate_prospect_pdf(request: ProspectPDFRequest, req: Request):
+async def generate_prospect_pdf(payload: ProspectPDFRequest, request: Request):
     """
     Generate the full pricing audit PDF.
 
     Requires email capture. Rate limited to 5 requests/minute per IP.
     The email gets pushed to HubSpot CRM for follow-up outreach.
     """
-    if not request.store_url and not request.products:
+    if not payload.store_url and not payload.products:
         raise HTTPException(status_code=422, detail="Provide either a store_url or a list of products.")
 
     # Capture the lead (logs + pushes to CRM)
     await capture_lead(
-        email=request.email,
-        company_name=request.company_name,
-        store_url=request.store_url,
+        email=payload.email,
+        company_name=payload.company_name,
+        store_url=payload.store_url,
         source="free_pricing_audit_pdf",
     )
 
     # Rebuild the full audit
     service = ProspectAuditService()
 
-    products = request.products or []
+    products = payload.products or []
 
-    if request.store_url:
-        _store_name, products = await service._fetch_shopify_products(request.store_url)
+    if payload.store_url:
+        _store_name, products = await service._fetch_shopify_products(payload.store_url)
 
     if not products:
         raise HTTPException(status_code=422, detail="Could not fetch products from the provided store URL.")
 
     # Get full results (ungated)
     all_results = service.get_all_results(products)
+    if not all_results:
+        # Every submitted price was zero, so there is nothing to compare.
+        raise HTTPException(status_code=422, detail="None of the products has a price above zero.")
 
     # Convert to RetrospectiveAuditResponse format for PDF generator
     now = datetime.now(UTC)
@@ -153,8 +240,12 @@ async def generate_prospect_pdf(request: ProspectPDFRequest, req: Request):
             analysis_period_start=now,
             analysis_period_end=now,
             total_estimated_impact=total_impact.quantize(Decimal("0.01")),
-            total_lost_revenue=sum(s.estimated_lost_revenue for s in sku_results).quantize(Decimal("0.01")),
-            total_missed_margin=sum(s.estimated_missed_margin for s in sku_results).quantize(Decimal("0.01")),
+            total_lost_revenue=sum((s.estimated_lost_revenue for s in sku_results), Decimal("0")).quantize(
+                Decimal("0.01")
+            ),
+            total_missed_margin=sum((s.estimated_missed_margin for s in sku_results), Decimal("0")).quantize(
+                Decimal("0.01")
+            ),
             avg_days_overpriced=Decimal("30") if overpriced else Decimal("0"),
             avg_days_underpriced=Decimal("30") if underpriced else Decimal("0"),
             avg_overpriced_gap_percent=None,
@@ -171,10 +262,11 @@ async def generate_prospect_pdf(request: ProspectPDFRequest, req: Request):
         ),
     )
 
-    pdf_bytes = generate_audit_pdf(audit)
+    # fpdf2 is synchronous and CPU-bound; the API runs a single worker, so render
+    # in the threadpool instead of stalling every other request on the event loop.
+    pdf_bytes = await run_in_threadpool(generate_audit_pdf, audit)
 
-    company_slug = (request.company_name or "store").lower().replace(" ", "-")[:30]
-    filename = f"pricing-audit-{company_slug}.pdf"
+    filename = f"pricing-audit-{_filename_slug(payload.company_name)}.pdf"
 
     return Response(
         content=pdf_bytes,

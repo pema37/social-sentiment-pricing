@@ -8,6 +8,10 @@ Thin routing layer that:
 - Formats responses
 
 Follows FastAPI best practices with clear separation from business logic.
+
+FIX (2026-12-11, auth-rv-2): a failure answered 500, or ended a stream with an
+{"error": ...} event, carrying the exception's text (the AI provider's or SDK's message),
+which the frontend shows. It is logged with its traceback, and the client gets a fixed text.
 """
 
 import json
@@ -19,12 +23,16 @@ from core.deps import get_current_user
 from core.logging import get_logger
 from models.user import User
 
-from .schemas import MarketDataInput, TrendAnalysisResponse, TrendHealthResponse
+from .schemas import MarketDataInput, TrendHealthResponse, VisualTrendAnalysisResponse
 from .service import market_trends_analyzer
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/trends-visual", tags=["Market Trends Visual"])
+
+# What the client is told when an analysis fails; the exception goes to the log.
+ANALYSIS_FAILED = "Failed to analyze market trends."
+IMAGE_ANALYSIS_FAILED = "Failed to analyze the chart image."
 
 
 # =========================================================================
@@ -32,7 +40,7 @@ router = APIRouter(prefix="/trends-visual", tags=["Market Trends Visual"])
 # =========================================================================
 
 
-@router.post("/analyze", response_model=TrendAnalysisResponse)
+@router.post("/analyze", response_model=VisualTrendAnalysisResponse)
 async def analyze_trends(data: MarketDataInput, current_user: User = Depends(get_current_user)):
     """
     Analyze market trends for a product (non-streaming).
@@ -50,7 +58,7 @@ async def analyze_trends(data: MarketDataInput, current_user: User = Depends(get
         ):
             message_count += 1
 
-        return TrendAnalysisResponse(
+        return VisualTrendAnalysisResponse(
             status="success",
             message=f"Analysis complete. {message_count} messages generated.",
             product=data.product,
@@ -59,8 +67,8 @@ async def analyze_trends(data: MarketDataInput, current_user: User = Depends(get
         )
 
     except Exception as e:
-        logger.error(f"Trend analysis failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Trend analysis failed")
+        raise HTTPException(status_code=500, detail=ANALYSIS_FAILED) from e
 
 
 @router.post("/analyze/stream")
@@ -87,9 +95,9 @@ async def analyze_trends_stream(data: MarketDataInput, current_user: User = Depe
 
             yield f"data: {json.dumps({'done': True})}\n\n"
 
-        except Exception as e:
-            logger.error(f"Streaming analysis failed: {e}")
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+        except Exception:
+            logger.exception("Streaming analysis failed")
+            yield f"data: {json.dumps({'error': ANALYSIS_FAILED})}\n\n"
 
     return StreamingResponse(
         generate(),
@@ -164,9 +172,9 @@ async def analyze_trends_with_image(
 
             yield f"data: {json.dumps({'done': True})}\n\n"
 
-        except Exception as e:
-            logger.error(f"Image analysis failed: {e}")
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+        except Exception:
+            logger.exception("Image analysis failed")
+            yield f"data: {json.dumps({'error': ANALYSIS_FAILED})}\n\n"
 
     return StreamingResponse(
         generate(),
@@ -180,7 +188,12 @@ async def analyze_trends_with_image(
 
 
 @router.post("/analyze/image-only")
-async def analyze_image_only(product: str = Form(...), category: str = Form(...), image: UploadFile = File(...), current_user: User = Depends(get_current_user)):
+async def analyze_image_only(
+    product: str = Form(...),
+    category: str = Form(...),
+    image: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+):
     """
     Analyze just a chart image without additional market data.
 
@@ -201,8 +214,8 @@ async def analyze_image_only(product: str = Form(...), category: str = Form(...)
         return {"status": "success", "product": product, "category": category, "analysis": analysis}
 
     except Exception as e:
-        logger.error(f"Image-only analysis failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.exception("Image-only analysis failed")
+        raise HTTPException(status_code=500, detail=IMAGE_ANALYSIS_FAILED) from e
 
 
 @router.get("/health", response_model=TrendHealthResponse)

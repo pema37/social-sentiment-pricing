@@ -45,8 +45,16 @@ _schema_mod = MagicMock()
 _schema_mod.TransactionVerification = _FakeVerification
 sys.modules["schemas.payment"] = _schema_mod
 
+# Force fresh import of the service under test. services/payment/__init__.py imports
+# every payment service, so whichever test module touches the package first leaves an
+# eth_service built on *its* stand-ins (e.g. a MagicMock base class) in sys.modules.
+sys.modules.pop("services.payment.eth_service", None)
 from services.payment.eth_service import (
+    ETH_TX_AMOUNT_TOO_LOW,
+    ETH_TX_UNCHECKED,
+    ETH_TX_WRONG_RECIPIENT,
     MNEE_CONTRACT_ADDRESS,
+    TOKEN_UNITS_PER_PRICE_UNIT,
     EthereumPaymentService,
 )
 
@@ -79,8 +87,19 @@ class TestInit:
         assert svc.network_name == "ethereum"
 
     def test_is_available_true(self):
-        svc = EthereumPaymentService()
+        """Available once an Etherscan API key is configured (BUG-179)."""
+        with patch(f"{SVC_MOD}.settings") as mock_settings:
+            mock_settings.ETHERSCAN_API_KEY = "etherscan-key"
+            svc = EthereumPaymentService()
+        assert svc.api_key == "etherscan-key"
         assert svc.is_available is True
+
+    def test_is_available_false_without_api_key(self):
+        """No Etherscan API key -> Ethereum must not be reported as available (BUG-179)."""
+        with patch(f"{SVC_MOD}.settings") as mock_settings:
+            mock_settings.ETHERSCAN_API_KEY = ""
+            svc = EthereumPaymentService()
+        assert svc.is_available is False
 
     def test_client_initially_none(self):
         svc = EthereumPaymentService()
@@ -204,75 +223,86 @@ class TestParseTransferLogs:
 # ──────────────────────────────────────────────
 # verify_transaction
 # ──────────────────────────────────────────────
-class TestVerifyTransaction:
-    @pytest.mark.asyncio
-    async def test_not_verified_passes_through(self):
-        svc = _make_service()
-        failed_result = MagicMock(verified=False)
-        svc.get_transaction_status = AsyncMock(return_value=failed_result)
+TX_HASH = "0x" + "ab" * 32
+SSP = "0x" + "5b" * 20
+PRICE = 2_900_000  # 29 MNEE as Payment.amount_raw stores it (10**-5 MNEE)
 
-        result = await svc.verify_transaction("0xabc", 2900000, "0xrecip")
-        assert result is failed_result
+
+def _receipt(*transfers):
+    """A successful receipt whose logs are MNEE Transfer events (recipient, amount in token units)."""
+    return {
+        "status": "0x1",
+        "blockNumber": hex(100),
+        "logs": [
+            {
+                "address": MNEE_CONTRACT_ADDRESS.lower(),
+                "topics": [TestParseTransferLogs.TRANSFER_TOPIC, "0x" + "0" * 24 + "a" * 40, "0x" + "0" * 24 + to[2:]],
+                "data": hex(amount),
+            }
+            for to, amount in transfers
+        ],
+    }
+
+
+def _service_reading(receipt):
+    svc = _make_service()
+    svc._successful_receipt = AsyncMock(return_value=(receipt, None))
+    svc._get_confirmations = AsyncMock(return_value=10)
+    svc._get_block_timestamp = AsyncMock(return_value=None)
+    return svc
+
+
+class TestVerifyTransaction:
+    """
+    Until 2026-12-11 (auth-rv-1) verify_transaction took get_transaction_status's first MNEE
+    transfer and compared its amount, when it was not 0, within 1% of the price, in another unit;
+    these tests pinned that (with "0xabc" as the hash). Now: the receipt's MNEE transfers to the
+    recipient must add up to at least the price in the token's units (10**13 per price unit).
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_receipt_that_cannot_pay_passes_through(self):
+        svc = _make_service()
+        refused = MagicMock(verified=False)
+        svc._successful_receipt = AsyncMock(return_value=(None, refused))
+
+        result = await svc.verify_transaction(TX_HASH, PRICE, SSP)
+        assert result is refused
 
     @pytest.mark.asyncio
     async def test_recipient_mismatch(self):
-        svc = _make_service()
-        tx_result = MagicMock(
-            verified=True,
-            to_address="0xwrong",
-            from_address="0xsender",
-            amount_raw=2900000,
-        )
-        svc.get_transaction_status = AsyncMock(return_value=tx_result)
-        svc._create_verification_result = MagicMock(return_value=MagicMock(verified=False))
+        svc = _service_reading(_receipt(("0x" + "c" * 40, PRICE * TOKEN_UNITS_PER_PRICE_UNIT)))
 
-        result = await svc.verify_transaction("0xabc", 2900000, "0xexpected")
-        assert result.verified is False
+        result = await svc.verify_transaction(TX_HASH, PRICE, SSP)
+        assert (result.verified, result.error) == (False, ETH_TX_WRONG_RECIPIENT)
 
     @pytest.mark.asyncio
-    async def test_amount_mismatch(self):
-        svc = _make_service()
-        tx_result = MagicMock(
-            verified=True,
-            to_address="0xrecip",
-            from_address="0xsender",
-            amount_raw=1000000,  # Way off from 2900000
-        )
-        svc.get_transaction_status = AsyncMock(return_value=tx_result)
-        svc._create_verification_result = MagicMock(return_value=MagicMock(verified=False))
+    @pytest.mark.parametrize(
+        "amount",
+        [0, PRICE, PRICE * TOKEN_UNITS_PER_PRICE_UNIT - 1],
+        ids=["zero", "the-price-in-price-units", "one-token-unit-short"],
+    )
+    async def test_amount_mismatch(self, amount):
+        svc = _service_reading(_receipt((SSP, amount)))
 
-        result = await svc.verify_transaction("0xabc", 2900000, "0xrecip")
-        assert result.verified is False
+        result = await svc.verify_transaction(TX_HASH, PRICE, SSP)
+        assert (result.verified, result.error) == (False, ETH_TX_AMOUNT_TOO_LOW)
 
     @pytest.mark.asyncio
-    async def test_amount_within_tolerance(self):
-        svc = _make_service()
-        expected = 2900000
-        actual = 2900000 + 100  # within 1%
-        tx_result = MagicMock(
-            verified=True,
-            to_address="0xrecip",
-            from_address="0xsender",
-            amount_raw=actual,
-            amount="29.00",
-            confirmations=10,
-            block_height=100,
-            timestamp=None,
-        )
-        svc.get_transaction_status = AsyncMock(return_value=tx_result)
-        svc._create_verification_result = MagicMock(return_value=MagicMock(verified=True))
+    async def test_the_price_in_token_units_is_verified(self):
+        svc = _service_reading(_receipt((SSP, PRICE * TOKEN_UNITS_PER_PRICE_UNIT)))
 
-        result = await svc.verify_transaction("0xabc", expected, "0xrecip")
-        assert result.verified is True
+        result = await svc.verify_transaction(TX_HASH, PRICE, SSP)
+        assert (result.verified, result.amount, result.amount_raw) == (True, "29.00", 29 * 10**18)
+        assert (result.to_address, result.confirmations, result.block_height) == (SSP, 10, 100)
 
     @pytest.mark.asyncio
     async def test_exception_returns_unverified(self):
         svc = _make_service()
-        svc.get_transaction_status = AsyncMock(side_effect=Exception("network"))
-        svc._create_verification_result = MagicMock(return_value=MagicMock(verified=False))
+        svc._get_client = AsyncMock(side_effect=Exception("network"))
 
-        result = await svc.verify_transaction("0xabc", 100, "0xrecip")
-        assert result.verified is False
+        result = await svc.verify_transaction(TX_HASH, PRICE, SSP)
+        assert (result.verified, result.error, result.retryable) == (False, ETH_TX_UNCHECKED, True)
 
 
 # ──────────────────────────────────────────────
