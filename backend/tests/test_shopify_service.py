@@ -13,7 +13,9 @@ from datetime import datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+from celery.exceptions import SoftTimeLimitExceeded
 
 # ---------------------------------------------------------------------------
 # Stub heavy external deps
@@ -192,6 +194,8 @@ for _clean in ["services.integration.shopify_service", "services.integration.woo
 # --- import under test ---
 from services.integration.shopify_service import ShopifyService
 
+_shopify_service_mod = sys.modules["services.integration.shopify_service"]
+
 # Restore
 for _name, _mod in _stubs.items():
     if _name in sys.modules and sys.modules[_name] is _mod:
@@ -261,6 +265,25 @@ def _gql_product_node(
 def _gql_response(data: dict) -> dict:
     """Wrap data in a standard GraphQL response envelope."""
     return {"data": data}
+
+
+class _IdleGraphQLBudget:
+    """Keep existing Shopify tests off Redis. Sync #7 covers the real budget."""
+
+    async def record_response(self, *args, **kwargs):
+        return None
+
+    async def remaining(self, *args, **kwargs):
+        return None
+
+
+@pytest.fixture(autouse=True)
+def _keep_graphql_budget_off_redis(monkeypatch):
+    # Patch the module object captured at import. A string path re-imports
+    # through whatever stub is in sys.modules and breaks this file in the full suite.
+    if not hasattr(_shopify_service_mod, "shopify_graphql_budget"):
+        return
+    monkeypatch.setattr(_shopify_service_mod, "shopify_graphql_budget", _IdleGraphQLBudget())
 
 
 def _mock_httpx_response(data, status_code=200):
@@ -706,6 +729,17 @@ class TestFetchProducts:
         assert result.has_more is False
 
     @pytest.mark.asyncio
+    async def test_missing_products_key_is_failure(self):
+        svc = ShopifyService()
+
+        with patch.object(svc, "_graphql", new=AsyncMock(return_value={})):
+            result = await svc.fetch_products("myshop.myshopify.com", "token")
+
+        assert result.success is False
+        assert result.error
+        assert "products" in result.error.lower()
+
+    @pytest.mark.asyncio
     async def test_graphql_error_returns_failure(self):
         svc = ShopifyService()
 
@@ -718,6 +752,85 @@ class TestFetchProducts:
 
         assert result.success is False
         assert "Throttled" in result.error
+
+
+def _http_status(code: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "https://demo.myshopify.com/admin/api/graphql.json")
+    response = httpx.Response(code, request=request)
+    return httpx.HTTPStatusError(f"HTTP {code}", request=request, response=response)
+
+
+class TestFetchProductCursors:
+    @pytest.mark.asyncio
+    async def test_page_two_http_503_propagates(self):
+        svc = ShopifyService()
+        calls = {"n": 0}
+
+        async def _graphql(_rc, _domain, _token, _query):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {
+                    "products": {
+                        "edges": [{"cursor": "cursor-1"}],
+                        "pageInfo": {"hasNextPage": True},
+                    }
+                }
+            raise _http_status(503)
+
+        with patch.object(svc, "_graphql", side_effect=_graphql):
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                await svc.fetch_product_cursors("myshop.myshopify.com", "token")
+
+        assert exc_info.value.response.status_code == 503
+        assert calls["n"] == 2
+
+    @pytest.mark.asyncio
+    async def test_soft_time_limit_propagates(self):
+        svc = ShopifyService()
+
+        async def _graphql(_rc, _domain, _token, _query):
+            raise SoftTimeLimitExceeded()
+
+        with patch.object(svc, "_graphql", side_effect=_graphql):
+            with pytest.raises(SoftTimeLimitExceeded):
+                await svc.fetch_product_cursors("myshop.myshopify.com", "token")
+
+    @pytest.mark.asyncio
+    async def test_throttled_retries_then_raises(self):
+        svc = ShopifyService()
+        calls = {"n": 0}
+
+        async def _graphql(_rc, _domain, _token, _query):
+            calls["n"] += 1
+            raise ValueError("GraphQL error: Throttled")
+
+        with (
+            patch.object(svc, "_graphql", side_effect=_graphql),
+            patch("services.integration.shopify_products.asyncio.sleep", new=AsyncMock()),
+        ):
+            with pytest.raises(ValueError, match="Throttled"):
+                await svc.fetch_product_cursors("myshop.myshopify.com", "token")
+
+        assert calls["n"] == 3
+
+    @pytest.mark.asyncio
+    async def test_max_page_guard_raises(self):
+        svc = ShopifyService()
+
+        async def _graphql(_rc, _domain, _token, _query):
+            return {
+                "products": {
+                    "edges": [{"cursor": "cursor-same"}],
+                    "pageInfo": {"hasNextPage": True},
+                }
+            }
+
+        with (
+            patch.object(svc, "_graphql", side_effect=_graphql),
+            patch("services.integration.shopify_products._CURSOR_PAGE_LIMIT", 2),
+        ):
+            with pytest.raises(RuntimeError, match="exceeded 2 pages"):
+                await svc.fetch_product_cursors("myshop.myshopify.com", "token")
 
 
 class TestFetchSingleProduct:

@@ -314,6 +314,32 @@ class TestInit:
     def test_stuck_sync_timeout(self):
         assert SyncService.STUCK_SYNC_TIMEOUT_MINUTES == 15
 
+    def test_recover_clocks_stay_ordered_and_the_route_does_not_say_five_minutes(self):
+        """Manual recover, the UI poll, and the beat watchdog are different on purpose."""
+        from pathlib import Path
+
+        assert SyncService.MANUAL_RECOVER_AFTER_MINUTES == 6
+        assert SyncService.MANUAL_RECOVER_AFTER_MINUTES * 60 > SyncService.SYNC_TIMEOUT_SECONDS
+        assert SyncService.STUCK_SYNC_TIMEOUT_MINUTES > SyncService.MANUAL_RECOVER_AFTER_MINUTES
+
+        root = Path(__file__).resolve().parents[2]
+        route = (root / "backend/api/v1/routes/integrations/sync.py").read_text()
+        start = route.index("async def recover_stuck_sync")
+        docstring = route[start:start + 1600]
+        assert "after 5 minutes" not in docstring
+        assert "6 minute" in docstring
+        assert "7 minute" in docstring
+        assert "15 minute" in docstring
+
+        hook = (root / "frontend/lib/hooks/use-integrations.ts").read_text()
+        assert "const SYNC_POLLING_TIMEOUT_MS = 7 * 60 * 1000" in hook
+        assert "6 minute" in hook
+        assert "15 minute" in hook
+
+        beat = (root / "backend/workers/tasks/sync_verification_tasks.py").read_text()
+        assert "STUCK_SYNC_TIMEOUT_MINUTES = 15" in beat
+        assert "MANUAL_RECOVER_AFTER_MINUTES" in beat
+
 
 class TestExceptions:
     def test_sync_error_is_exception(self):
@@ -630,6 +656,78 @@ class TestRecoverStuckSyncs:
 
         recovered = await svc.recover_stuck_syncs()
         assert recovered == 0
+
+
+class TestManualRecoverUsesOpenLogStart:
+    """Manual recover judges the open log's started_at, not updated_at.
+
+    The UI used to call recover at 5 minutes while this required updated_at
+    older than 15. The window is about 6 minutes, above the 300s hard limit.
+    """
+
+    @staticmethod
+    def _execute(integ, log, filtered):
+        calls = {"n": 0}
+
+        async def execute(_stmt):
+            calls["n"] += 1
+            result = MagicMock()
+            scalars = MagicMock()
+            if calls["n"] == 1:
+                rows = [integ]
+                cutoff = filtered.get("cutoff")
+                if cutoff is not None and integ.updated_at >= cutoff:
+                    rows = []
+                scalars.all.return_value = rows
+            else:
+                scalars.first.return_value = log
+                scalars.all.return_value = []
+            result.scalars.return_value = scalars
+            return result
+
+        return execute
+
+    async def _run(self, started_minutes_ago: int, *, honor_updated_at_filter: bool):
+        svc, db = _make_service()
+        integ = _FakeIntegration(sync_status="syncing")
+        integ.updated_at = datetime.now(UTC)
+        log = _FakeSyncLog(
+            integration_id=integ.id,
+            started_at=datetime.now(UTC) - timedelta(minutes=started_minutes_ago),
+            completed_at=None,
+        )
+        filtered = {}
+
+        def tracking_lt(self, other):
+            if self is _FakeIntegration.updated_at:
+                filtered["cutoff"] = other
+            return MagicMock()
+
+        db.execute = self._execute(integ, log, filtered if honor_updated_at_filter else {})
+        with patch.object(_ColumnMock, "__lt__", tracking_lt):
+            recovered = await svc.recover_stuck_syncs()
+        return recovered, integ, log, db
+
+    @pytest.mark.asyncio
+    async def test_open_log_at_7min_with_fresh_updated_at_is_recovered(self):
+        recovered, integ, log, db = await self._run(7, honor_updated_at_filter=True)
+
+        assert recovered == 1
+        assert integ.sync_status == "error"
+        assert integ.error_message
+        assert log.success is False
+        assert log.completed_at is not None
+        assert log.error_details
+        db.commit.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_open_log_at_2min_is_not_recovered(self):
+        recovered, integ, log, db = await self._run(2, honor_updated_at_filter=False)
+
+        assert recovered == 0
+        assert integ.sync_status == "syncing"
+        assert log.completed_at is None
+        db.commit.assert_not_awaited()
 
 
 class TestBackgroundFunctions:
