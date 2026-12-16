@@ -20,6 +20,10 @@ NEW (2026-05-17): WS event bridge subscriber added to lifespan. Allows
 REMOVED (2026-05-17): x402 payment middleware and /api/v1/agent endpoints
                       (SF Agentic Commerce hackathon dead code). Drops
                       fastapi_x402 dependency and PAY_TO_ADDRESS setting.
+RESTORED (2026-11-30): Two fixes that merge ee00eac (2026-03-26) dropped when it
+                       took an older copy of this file: the BUG-137 guard that
+                       refuses CORS_ORIGINS='*' in production, and the BUG-177
+                       shutdown close() of the ETH/BSV payment HTTP clients.
 """
 
 import asyncio
@@ -93,6 +97,7 @@ from api.v1.routes.price_check import router as price_check_router
 # ── Optional: Autonomous pipeline ─────────────────────────
 try:
     from api.v1.routes.autonomous_pipeline import router as autonomous_pipeline_router
+
     HAS_AUTONOMOUS = True
 except ImportError:
     HAS_AUTONOMOUS = False
@@ -112,12 +117,14 @@ async def lifespan(app: FastAPI):
     # (dead browser tabs, network drops, mobile sleep) so they don't
     # accumulate unboundedly in active_connections.
     from core.websocket import start_heartbeat
+
     heartbeat_task = asyncio.create_task(start_heartbeat())
 
     # WS event bridge: subscribes to Redis pub/sub and dispatches
     # broadcast envelopes to the in-process ConnectionManager. Required
     # so producers in Celery workers can reach connected WS clients.
     from core.ws_bridge import subscribe_loop
+
     ws_bridge_task = asyncio.create_task(subscribe_loop())
 
     yield
@@ -130,6 +137,13 @@ async def lifespan(app: FastAPI):
     for task in (heartbeat_task, ws_bridge_task):
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+    # BUG-177: close payment service HTTP clients to prevent connection leaks.
+    from services.payment.bsv_service import bsv_payment_service
+    from services.payment.eth_service import ethereum_payment_service
+
+    await ethereum_payment_service.close()
+    await bsv_payment_service.close()
 
     logger.info("Application shutting down")
 
@@ -155,6 +169,13 @@ app.add_middleware(RequestLoggingMiddleware)
 
 cors_origins = settings.cors_origins_list
 if "*" in cors_origins:
+    # BUG-137: a wildcard origin must never reach production.
+    if settings.ENVIRONMENT == "production":
+        raise RuntimeError(
+            "CORS_ORIGINS='*' is not allowed in production. "
+            "Set explicit origins to prevent unrestricted cross-origin access."
+        )
+    logger.warning("CORS wildcard enabled — acceptable only in development/staging")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -167,7 +188,6 @@ else:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
-        allow_origin_regex=r"https://.*\.vercel\.app",
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -229,5 +249,3 @@ async def root():
         "status": "running",
         "docs": "/docs",
     }
-
-

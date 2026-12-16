@@ -3,7 +3,8 @@
 
 # FIRST THING - prove the script runs at all
 echo "SCRIPT STARTED AT $(date)"
-env | grep -E "^(PORT|DATABASE|REDIS|ENVIRONMENT)" | head -10
+# Never print the environment or a connection string: DATABASE_URL and REDIS_URL carry
+# their passwords, and this output goes to the deploy logs. Below, only whether each is set.
 
 set -e
 

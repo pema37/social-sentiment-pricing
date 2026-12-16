@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import Column, DateTime, ForeignKey, String, Text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
-from sqlmodel import Column, Field, Relationship, SQLModel
+from sqlmodel import Field, Relationship, SQLModel
 
 
 class AlertType(StrEnum):
@@ -133,7 +133,9 @@ class Alert(SQLModel, table=True):
     )
     configuration_id: UUID | None = Field(
         default=None,
-        sa_column=Column(PG_UUID(as_uuid=True), ForeignKey("alert_configurations.id", ondelete="SET NULL"), nullable=True),
+        sa_column=Column(
+            PG_UUID(as_uuid=True), ForeignKey("alert_configurations.id", ondelete="SET NULL"), nullable=True
+        ),
     )
 
     # Alert details
@@ -153,7 +155,9 @@ class Alert(SQLModel, table=True):
     )
     recommendation_id: UUID | None = Field(
         default=None,
-        sa_column=Column(PG_UUID(as_uuid=True), ForeignKey("price_recommendations.id", ondelete="SET NULL"), nullable=True),
+        sa_column=Column(
+            PG_UUID(as_uuid=True), ForeignKey("price_recommendations.id", ondelete="SET NULL"), nullable=True
+        ),
     )
 
     # Rich data payload

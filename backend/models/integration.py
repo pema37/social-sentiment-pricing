@@ -53,9 +53,9 @@ class EcommercePlatform(StrEnum):
 class IntegrationStatus(StrEnum):
     """Connection status states - matches architecture doc"""
 
-    ACTIVE = "active"       # Successfully authenticated and working
-    ERROR = "error"         # Auth failed or token expired
-    PAUSED = "paused"       # User paused the integration
+    ACTIVE = "active"  # Successfully authenticated and working
+    ERROR = "error"  # Auth failed or token expired
+    PAUSED = "paused"  # User paused the integration
     DISCONNECTED = "disconnected"  # User disconnected
 
 
@@ -104,9 +104,7 @@ class Integration(SQLModel, table=True):
     # Stored as BYTEA for proper binary encryption.
     # Access via decrypt_token(integration.access_token_encrypted).
     # The @property access_token below raises AttributeError on direct access.
-    access_token_encrypted: bytes = Field(
-        sa_column=SAColumn(LargeBinary, nullable=False)
-    )
+    access_token_encrypted: bytes = Field(sa_column=SAColumn(LargeBinary, nullable=False))
     refresh_token_encrypted: bytes | None = Field(
         default=None,
         sa_column=SAColumn(LargeBinary, nullable=True),
@@ -174,8 +172,7 @@ class Integration(SQLModel, table=True):
     @property
     def access_token(self) -> None:  # type: ignore[override]
         raise AttributeError(
-            "Do not access integration.access_token directly. "
-            "Use: decrypt_token(integration.access_token_encrypted)"
+            "Do not access integration.access_token directly. Use: decrypt_token(integration.access_token_encrypted)"
         )
 
     @access_token.setter
@@ -308,8 +305,3 @@ class ProductIntegrationLink(SQLModel, table=True):
 
     integration: Optional["Integration"] = Relationship(back_populates="product_links")
     product: Optional["Product"] = Relationship(back_populates="integration_links")
-
-
-
-
-    

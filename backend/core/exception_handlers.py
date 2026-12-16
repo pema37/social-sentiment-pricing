@@ -17,7 +17,16 @@ logger = get_logger(__name__)
 
 
 async def http_exception_handler(request: Request, exc: HTTPException):
-    """Handle HTTP exceptions."""
+    """
+    Handle HTTP exceptions: {detail, error, status_code, correlation_id}, with the exception's headers.
+
+    FIX (2026-12-11): `detail` is the key FastAPI's own handler answers with, and the one the
+    frontend reads (parseErrorMessage in lib/api/client.ts). This body had only `error`, so in
+    production every message of the API gave way to a text chosen by the status code: a wrong
+    password at sign-in read "Your session has expired". `error` stays, with the same value,
+    for the clients that read it. The exception's headers (WWW-Authenticate on a 401) were
+    dropped; they are sent now, as FastAPI's handler sends them.
+    """
     # Log 5xx errors
     if exc.status_code >= 500:
         logger.error(
@@ -30,10 +39,12 @@ async def http_exception_handler(request: Request, exc: HTTPException):
     return JSONResponse(
         status_code=exc.status_code,
         content={
+            "detail": exc.detail,
             "error": exc.detail,
             "status_code": exc.status_code,
             "correlation_id": get_correlation_id(),
         },
+        headers=getattr(exc, "headers", None),
     )
 
 

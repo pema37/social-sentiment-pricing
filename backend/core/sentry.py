@@ -1,6 +1,10 @@
 # backend/core/sentry.py
 """
 Sentry error tracking and performance monitoring.
+
+FIX (2026-12-10): tokens in the request's query string and URL are redacted before an
+event or a transaction is sent (_scrub_request_tokens). The WebSocket endpoints take the
+JWT as ?token=..., and the SDK reports a request's query string as it came.
 """
 
 import sentry_sdk
@@ -11,7 +15,7 @@ from sentry_sdk.integrations.redis import RedisIntegration
 from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
 
 from core.config import settings
-from core.logging import get_logger
+from core.logging import REDACTED, get_logger, redact_tokens
 
 logger = get_logger(__name__)
 
@@ -66,10 +70,14 @@ def _before_send(event, hint):
         exc_type, exc_value, _ = hint["exc_info"]
 
         # Skip 404s and validation errors
-        if exc_type.__name__ in ("HTTPException",):
-            if hasattr(exc_value, "status_code") and exc_value.status_code in (404, 422):
-                return None
+        if (
+            exc_type.__name__ in ("HTTPException",)
+            and hasattr(exc_value, "status_code")
+            and exc_value.status_code in (404, 422)
+        ):
+            return None
 
+    _scrub_request_tokens(event)
     return event
 
 
@@ -80,7 +88,40 @@ def _before_send_transaction(event, hint):
     if any(path in transaction_name for path in ["/health", "/ready", "/live"]):
         return None
 
+    _scrub_request_tokens(event)
     return event
+
+
+def _scrub_request_tokens(event) -> None:
+    """
+    Redact tokens (token=..., access_token=...) in the event's request query string and URL,
+    in place. The SDK sends the query string as text; a dict or a list of pairs, which the
+    event format allows as well, has the values of its token parameters redacted.
+    """
+    request = event.get("request") if isinstance(event, dict) else None
+    if not isinstance(request, dict):
+        return
+
+    query = request.get("query_string")
+    if isinstance(query, bytes):
+        query = query.decode("latin-1")
+    if isinstance(query, str):
+        request["query_string"] = redact_tokens(query)
+    elif isinstance(query, dict):
+        request["query_string"] = {
+            name: REDACTED if "token" in str(name).lower() else value for name, value in query.items()
+        }
+    elif isinstance(query, list):
+        request["query_string"] = [
+            [pair[0], REDACTED]
+            if isinstance(pair, list | tuple) and len(pair) == 2 and "token" in str(pair[0]).lower()
+            else pair
+            for pair in query
+        ]
+
+    url = request.get("url")
+    if isinstance(url, str):
+        request["url"] = redact_tokens(url)
 
 
 def capture_exception(error: Exception, **context) -> None:

@@ -20,7 +20,9 @@ class SocialMention(SQLModel, table=True):
     )
     product_id: uuid_lib.UUID | None = Field(
         default=None,
-        sa_column=Column(PG_UUID(as_uuid=True), ForeignKey("products.id", ondelete="SET NULL"), nullable=True, index=True),
+        sa_column=Column(
+            PG_UUID(as_uuid=True), ForeignKey("products.id", ondelete="SET NULL"), nullable=True, index=True
+        ),
     )
 
     # Source info

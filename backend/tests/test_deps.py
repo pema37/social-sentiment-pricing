@@ -2,6 +2,10 @@
 Test Suite: backend/core/deps.py
 Covers: oauth2_scheme config, get_current_user, require_admin.
 
+get_current_user resolves the JWT from the httpOnly ``ssp_access_token``
+cookie first and falls back to the Authorization header (BUG-001), so every
+call needs the incoming Request alongside the header token.
+
 NOTE: db/session.py creates async engines at import time, which fails
 in test environments without asyncpg. We mock the module in sys.modules
 before importing core.deps.
@@ -15,7 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 # =====================================================================
 # Import Isolation: mock db.session before importing core.deps
@@ -30,11 +34,25 @@ _mock_session_module.get_session = AsyncMock()
 sys.modules.setdefault("db.session", _mock_session_module)
 
 # Now safe to import core.deps (it does `from db.session import get_session`)
-from core.deps import get_current_user, oauth2_scheme, require_admin  # noqa: E402
+from core.deps import get_current_user, oauth2_scheme, require_admin
 
 # =====================================================================
 # Helpers
 # =====================================================================
+
+# Name of the httpOnly cookie set by the login/refresh endpoints.
+ACCESS_COOKIE = "ssp_access_token"
+
+
+def make_request(cookies=None, authorization=None):
+    """Build a real Starlette Request carrying the given cookies / Authorization header."""
+    headers = []
+    if cookies:
+        cookie_header = "; ".join(f"{name}={value}" for name, value in cookies.items())
+        headers.append((b"cookie", cookie_header.encode()))
+    if authorization:
+        headers.append((b"authorization", authorization.encode()))
+    return Request({"type": "http", "method": "GET", "path": "/", "headers": headers})
 
 
 def make_mock_user(user_id=None, is_active=True, role="USER"):
@@ -67,6 +85,15 @@ class TestOAuth2Scheme:
     def test_token_url(self):
         assert oauth2_scheme.model.flows.password.tokenUrl == "/api/v1/auth/login/oauth"
 
+    @pytest.mark.asyncio
+    async def test_missing_authorization_header_does_not_raise(self):
+        """auto_error=False: a cookie-only request must reach get_current_user, not 401 here."""
+        assert await oauth2_scheme(make_request()) is None
+
+    @pytest.mark.asyncio
+    async def test_bearer_header_is_extracted(self):
+        assert await oauth2_scheme(make_request(authorization="Bearer header-token")) == "header-token"
+
 
 # =====================================================================
 # get_current_user
@@ -77,14 +104,66 @@ class TestGetCurrentUser:
     @pytest.mark.asyncio
     @patch("core.deps.decode_access_token")
     async def test_valid_token_returns_user(self, mock_decode):
+        """Authorization header fallback: no cookie, bearer token only."""
         user_id = uuid4()
         mock_decode.return_value = {"sub": str(user_id), "type": "access"}
         user = make_mock_user(user_id=user_id)
         db = make_mock_db(user=user)
 
-        result = await get_current_user(token="valid-token", db=db)
+        result = await get_current_user(request=make_request(), token="valid-token", db=db)
         assert result.id == user_id
         mock_decode.assert_called_once_with("valid-token")
+
+    @pytest.mark.asyncio
+    @patch("core.deps.decode_access_token")
+    async def test_cookie_token_returns_user(self, mock_decode):
+        """The httpOnly cookie alone authenticates (browser flow, no Authorization header)."""
+        user_id = uuid4()
+        mock_decode.return_value = {"sub": str(user_id), "type": "access"}
+        user = make_mock_user(user_id=user_id)
+        db = make_mock_db(user=user)
+        request = make_request(cookies={ACCESS_COOKIE: "cookie-token"})
+
+        result = await get_current_user(request=request, token=None, db=db)
+        assert result.id == user_id
+        mock_decode.assert_called_once_with("cookie-token")
+
+    @pytest.mark.asyncio
+    @patch("core.deps.decode_access_token")
+    async def test_cookie_takes_precedence_over_header(self, mock_decode):
+        user_id = uuid4()
+        mock_decode.return_value = {"sub": str(user_id), "type": "access"}
+        user = make_mock_user(user_id=user_id)
+        db = make_mock_db(user=user)
+        request = make_request(cookies={ACCESS_COOKIE: "cookie-token"})
+
+        result = await get_current_user(request=request, token="header-token", db=db)
+        assert result.id == user_id
+        mock_decode.assert_called_once_with("cookie-token")
+
+    @pytest.mark.asyncio
+    @patch("core.deps.decode_access_token")
+    async def test_no_cookie_and_no_header_raises_401(self, mock_decode):
+        db = make_mock_db()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(request=make_request(), token=None, db=db)
+        assert exc_info.value.status_code == 401
+        mock_decode.assert_not_called()
+        db.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @patch("core.deps.decode_access_token")
+    async def test_other_cookies_do_not_authenticate(self, mock_decode):
+        """Only ssp_access_token is read — the refresh cookie is not an access credential."""
+        db = make_mock_db()
+        request = make_request(cookies={"ssp_refresh_token": "refresh-token"})
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(request=request, token=None, db=db)
+        assert exc_info.value.status_code == 401
+        mock_decode.assert_not_called()
+        db.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
     @patch("core.deps.decode_access_token")
@@ -93,8 +172,21 @@ class TestGetCurrentUser:
         db = make_mock_db()
 
         with pytest.raises(HTTPException) as exc_info:
-            await get_current_user(token="bad-token", db=db)
+            await get_current_user(request=make_request(), token="bad-token", db=db)
         assert exc_info.value.status_code == 401
+        mock_decode.assert_called_once_with("bad-token")
+
+    @pytest.mark.asyncio
+    @patch("core.deps.decode_access_token")
+    async def test_invalid_cookie_token_raises_401(self, mock_decode):
+        mock_decode.return_value = None
+        db = make_mock_db()
+        request = make_request(cookies={ACCESS_COOKIE: "bad-cookie-token"})
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(request=request, token=None, db=db)
+        assert exc_info.value.status_code == 401
+        mock_decode.assert_called_once_with("bad-cookie-token")
 
     @pytest.mark.asyncio
     @patch("core.deps.decode_access_token")
@@ -103,7 +195,7 @@ class TestGetCurrentUser:
         db = make_mock_db()
 
         with pytest.raises(HTTPException) as exc_info:
-            await get_current_user(token="token", db=db)
+            await get_current_user(request=make_request(), token="token", db=db)
         assert exc_info.value.status_code == 401
 
     @pytest.mark.asyncio
@@ -113,7 +205,7 @@ class TestGetCurrentUser:
         db = make_mock_db()
 
         with pytest.raises(HTTPException) as exc_info:
-            await get_current_user(token="token", db=db)
+            await get_current_user(request=make_request(), token="token", db=db)
         assert exc_info.value.status_code == 401
 
     @pytest.mark.asyncio
@@ -124,7 +216,7 @@ class TestGetCurrentUser:
         db = make_mock_db(user=None)
 
         with pytest.raises(HTTPException) as exc_info:
-            await get_current_user(token="token", db=db)
+            await get_current_user(request=make_request(), token="token", db=db)
         assert exc_info.value.status_code == 401
 
     @pytest.mark.asyncio
@@ -136,7 +228,7 @@ class TestGetCurrentUser:
         db = make_mock_db(user=user)
 
         with pytest.raises(HTTPException) as exc_info:
-            await get_current_user(token="token", db=db)
+            await get_current_user(request=make_request(), token="token", db=db)
         assert exc_info.value.status_code == 403
         assert "Inactive" in exc_info.value.detail
 

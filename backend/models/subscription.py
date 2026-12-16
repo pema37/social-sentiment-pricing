@@ -33,6 +33,9 @@ class SubscriptionStatus(StrEnum):
     PAST_DUE = "past_due"
     CANCELLED = "cancelled"
     TRIALING = "trialing"
+    # Shopify froze the store's billing (app_subscriptions/update status FROZEN); the
+    # billing webhook sets it back to active or downgrades when Shopify says which.
+    FROZEN = "frozen"
 
 
 # =============================================================================

@@ -14,6 +14,11 @@ every broadcast attempt to a dead connection logs an exception.
 Fix: ConnectionManager.heartbeat() runs as an asyncio background task
 (started in main.py lifespan), pings every connection every 30s, and
 removes any that fail to respond. Called via start_heartbeat() helper.
+
+FIXED (2026-12-10): the broadcast helpers stop publishing for a while after a
+publish that timed out or could not reach Redis (see PUBLISH_PAUSE_SECONDS), so
+that a batch sending one event per item waits out a hung Redis once, not once
+per item.
 """
 
 import asyncio
@@ -21,6 +26,8 @@ import contextlib
 import logging
 
 from fastapi import WebSocket
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -176,11 +183,7 @@ class ConnectionManager:
         counts: dict[str, int] = {}
         for channel, users in self.active_connections.items():
             counts[channel] = sum(len(conns) for conns in users.values())
-        sentiment_total = sum(
-            len(conns)
-            for users in self.sentiment_connections.values()
-            for conns in users.values()
-        )
+        sentiment_total = sum(len(conns) for users in self.sentiment_connections.values() for conns in users.values())
         counts["sentiment"] = sentiment_total
         return counts
 
@@ -205,6 +208,7 @@ async def start_heartbeat() -> None:
     """
     await manager.heartbeat()
 
+
 # ───────────────────── Broadcast Helpers ───────────────────── #
 #
 # These helpers route through the Redis-backed ws_bridge instead of calling
@@ -219,64 +223,134 @@ async def start_heartbeat() -> None:
 # fail just because a WS broadcast couldn't go out).
 
 
+# The longest a broadcast helper waits for its publish. The bridge's client has socket
+# timeouts of its own (ws_bridge.PUBLISH_SOCKET_TIMEOUT_SECONDS), which bound each read and
+# each connect; this bounds the whole publish, so that a Redis that accepts and then stalls
+# cannot hold the price apply or the request that sent the event. Callers may wait less.
+PUBLISH_TIMEOUT_SECONDS = 2.0
+
+# Circuit breaker (2026-12-10). After a publish that timed out or could not reach Redis,
+# the publishes of the next PUBLISH_PAUSE_SECONDS on that event loop are skipped (with a
+# debug log). Before, each publish waited out the timeout again, so a batch that sends one
+# event per item (process_auto_approvals, generate-all, the Celery jobs) paid it once per
+# item, the request or task held up all the while. Now a batch pays it once. Events are
+# best effort: an open dashboard that misses one catches up at its next refetch.
+#
+# What trips it: this helper's own timeout, a Redis timeout or a Redis ConnectionError (the
+# client retries a refused connection, with backoff, before it raises one), and any other
+# failure once the publish had waited PUBLISH_STALLED_SECONDS, the cancellation by a
+# caller's own cap included. The callers' caps (1 s) are shorter than
+# PUBLISH_TIMEOUT_SECONDS, so a stall mostly shows up here as a cancellation; one that
+# lands on a publish that had only just started (a request being torn down) is not taken
+# for a stall.
+PUBLISH_STALLED_SECONDS = 0.5
+PUBLISH_PAUSE_SECONDS = 30.0
+
+_REDIS_UNREACHABLE = (TimeoutError, RedisConnectionError, RedisTimeoutError)
+
+# The event loop the breaker was tripped on and, on that loop's clock, when it closes again.
+# Per loop, like ws_bridge's publish client: the API process and each worker process run
+# one loop. The loop itself is kept (not its id, which a later loop may reuse).
+_paused_loop: asyncio.AbstractEventLoop | None = None
+_paused_until = 0.0
+
+
+def _publishing_paused(loop: asyncio.AbstractEventLoop) -> bool:
+    return _paused_loop is loop and loop.time() < _paused_until
+
+
+def _pause_publishing_after(loop: asyncio.AbstractEventLoop, started: float, error: BaseException) -> bool:
+    """Trip the breaker if `error`, from a publish begun at `started`, means Redis cannot be reached in time."""
+    global _paused_loop, _paused_until
+    waited = loop.time() - started
+    if not isinstance(error, _REDIS_UNREACHABLE) and waited < PUBLISH_STALLED_SECONDS:
+        return False
+    _paused_loop, _paused_until = loop, loop.time() + PUBLISH_PAUSE_SECONDS
+    logger.warning(
+        "ws broadcast publish failed after %.1f s (%r): broadcasts are skipped for the next %.0f s",
+        waited,
+        error,
+        PUBLISH_PAUSE_SECONDS,
+    )
+    return True
+
+
 async def _publish_best_effort(envelope: dict) -> None:
-    """Publish via the WS bridge, swallowing Redis errors. Broadcasts are
-    fire-and-forget; never propagate failure to the caller."""
-    # Deferred import to avoid circular dependency with ws_bridge.
-    from core.ws_bridge import publish
+    """Publish via the WS bridge, swallowing Redis errors and giving up after
+    PUBLISH_TIMEOUT_SECONDS. Broadcasts are fire-and-forget; never propagate failure
+    to the caller. For PUBLISH_PAUSE_SECONDS after a publish that timed out or could
+    not reach Redis, nothing is published."""
+    loop = asyncio.get_running_loop()
+    if _publishing_paused(loop):
+        logger.debug("ws broadcast skipped: Redis timed out or was unreachable a moment ago")
+        return
+
+    started = loop.time()
     try:
-        await publish(envelope)
-    except Exception:
-        logger.exception("ws broadcast publish failed (swallowed)")
+        # Deferred import to avoid circular dependency with ws_bridge.
+        from core.ws_bridge import publish
+
+        async with asyncio.timeout(PUBLISH_TIMEOUT_SECONDS):
+            await publish(envelope)
+    except asyncio.CancelledError as e:
+        _pause_publishing_after(loop, started, e)
+        raise
+    except Exception as e:
+        if not _pause_publishing_after(loop, started, e):
+            logger.exception("ws broadcast publish failed (swallowed)")
 
 
 async def broadcast_price_update(product_id: str, data: dict, user_id: str):
     """Call from pricing service when prices change."""
-    await _publish_best_effort({
-        "method": "broadcast",
-        "kwargs": {
-            "channel": "prices",
-            "message": {"type": "price_update", "product_id": product_id, "data": data},
-            "user_id": user_id,
-        },
-    })
+    await _publish_best_effort(
+        {
+            "method": "broadcast",
+            "kwargs": {
+                "channel": "prices",
+                "message": {"type": "price_update", "product_id": product_id, "data": data},
+                "user_id": user_id,
+            },
+        }
+    )
 
 
 async def broadcast_alert(alert_data: dict, user_id: str):
     """Call from alert service when new alerts are created."""
-    await _publish_best_effort({
-        "method": "broadcast",
-        "kwargs": {
-            "channel": "alerts",
-            "message": {"type": "new_alert", "data": alert_data},
-            "user_id": user_id,
-        },
-    })
+    await _publish_best_effort(
+        {
+            "method": "broadcast",
+            "kwargs": {
+                "channel": "alerts",
+                "message": {"type": "new_alert", "data": alert_data},
+                "user_id": user_id,
+            },
+        }
+    )
 
 
 async def broadcast_sentiment_update(product_id: str, sentiment_data: dict, user_id: str):
     """Call from sentiment service when new analysis is complete."""
-    await _publish_best_effort({
-        "method": "broadcast_sentiment",
-        "kwargs": {
-            "product_id": product_id,
-            "message": {"type": "sentiment_update", "product_id": product_id, "data": sentiment_data},
-            "user_id": user_id,
-        },
-    })
+    await _publish_best_effort(
+        {
+            "method": "broadcast_sentiment",
+            "kwargs": {
+                "product_id": product_id,
+                "message": {"type": "sentiment_update", "product_id": product_id, "data": sentiment_data},
+                "user_id": user_id,
+            },
+        }
+    )
 
 
 async def broadcast_mention_received(product_id: str, mention_data: dict, user_id: str):
     """Call when a new social mention is received."""
-    await _publish_best_effort({
-        "method": "broadcast_sentiment",
-        "kwargs": {
-            "product_id": product_id,
-            "message": {"type": "new_mention", "product_id": product_id, "data": mention_data},
-            "user_id": user_id,
-        },
-    })
-
-
-
-    
+    await _publish_best_effort(
+        {
+            "method": "broadcast_sentiment",
+            "kwargs": {
+                "product_id": product_id,
+                "message": {"type": "new_mention", "product_id": product_id, "data": mention_data},
+                "user_id": user_id,
+            },
+        }
+    )

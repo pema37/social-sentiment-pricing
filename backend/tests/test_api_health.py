@@ -5,14 +5,23 @@ Tests route registration and non-DB endpoints.
 Note: Full integration tests (auth, CRUD) require PostgreSQL due to
 ARRAY columns in pricing_rules model. These tests verify the API
 surface is correctly wired without hitting the database.
+
+This file builds the application from the REAL settings: the environment variables
+and, when one exists, backend/.env. Importing the application runs main.py's
+import-time setup with those values (core.rate_limit, for one, connects to REDIS_URL
+unless it names localhost or 127.0.0.1), so run it with test values, as CI does.
 """
 
-import os
+import logging
+import sys
+from unittest.mock import NonCallableMock, patch
 
 import pytest
+import structlog
 
-# fastapi_x402 requires PAY_TO_ADDRESS when app initializes
-os.environ.setdefault("PAY_TO_ADDRESS", "0xTEST_ADDRESS")
+# The first test pays for importing the whole application, which takes far longer
+# than the suite-wide per-test limit allows for on a busy machine or under coverage.
+pytestmark = pytest.mark.timeout(300)
 
 
 # ===================================================================
@@ -31,30 +40,71 @@ def _mock_core_logging():
     pass
 
 
-@pytest.fixture(autouse=True)
-def _clean_polluted_modules():
-    """Remove stub modules left by other test files so real app can import."""
-    import sys as _sys
+# Everything first-party except the models.* table modules: SQLModel tables can be
+# defined only once per process, so the already-imported table modules have to be
+# reused.
+_APPLICATION_PACKAGES = ("api", "core", "db", "main", "schemas", "services", "workers")
 
-    [
-        k
-        for k in _sys.modules
-        if isinstance(_sys.modules[k], type(_sys)) is False
-        and k.startswith(("services.", "models."))
-        and hasattr(_sys.modules[k], "__path__") is False
-        and not hasattr(_sys.modules[k], "__file__")
-    ]
-    # Also remove any services.* that are plain ModuleType stubs without __file__
-    from types import ModuleType
 
-    to_remove = []
-    for k, v in _sys.modules.items():
-        if k.startswith("services.") and isinstance(v, ModuleType) and not hasattr(v, "__file__"):
-            to_remove.append(k)
-    saved = {k: _sys.modules.pop(k) for k in to_remove if k in _sys.modules}
-    yield
-    # Restore after test (in case other tests need them)
-    _sys.modules.update(saved)
+def _application_modules() -> dict:
+    # "models" is the package module only. models/__init__.py just re-exports the
+    # table classes, so running it again defines no table, and the cached copy may
+    # have been imported while another file's stand-in models.* modules were
+    # installed: it then hands mocks to every `from models import Product`.
+    return {
+        name: module
+        for name, module in sys.modules.items()
+        if name.split(".", 1)[0] in _APPLICATION_PACKAGES or name == "models"
+    }
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _fresh_application_modules():
+    """
+    Build the application from disk for this file; `from main import app` in the
+    tests below returns that copy.
+
+    Other test files import application modules while their own fakes are installed
+    (a stand-in db.session, a mocked select, ...). conftest.py removes the fakes again
+    once such a file has been collected, but the module objects imported in the
+    meantime stay cached in sys.modules and keep the fake names they bound. An app
+    assembled from those is not the real app: protected routes answered 422 instead
+    of 401, because a dependency was a mock whose (*args, **kwargs) signature FastAPI
+    read as required query parameters.
+
+    So set the cached modules aside, import real ones, and put the cached ones back
+    afterwards, because the files that created them still use them.
+
+    Importing main.py also changes the process, and that must not reach the files
+    that run after this one: configure_logging() replaces the root logger's handlers
+    (pytest's own included) and its level and configures structlog, and
+    configure_sentry() starts the Sentry SDK when a DSN is set. The root logger is
+    put back at once, structlog when this file is done, and Sentry is not started.
+    """
+    set_aside = _application_modules()
+    for name in set_aside:
+        del sys.modules[name]
+
+    root_logger = logging.getLogger()
+    handlers, level = list(root_logger.handlers), root_logger.level
+    structlog_config = structlog.get_config() if structlog.is_configured() else None
+    try:
+        try:
+            with patch("sentry_sdk.init"):
+                import main  # noqa: F401 - builds the application
+        finally:
+            root_logger.handlers[:] = handlers
+            root_logger.setLevel(level)
+
+        yield
+    finally:
+        if structlog_config is None:
+            structlog.reset_defaults()
+        else:
+            structlog.configure(**structlog_config)
+        for name in _application_modules():
+            del sys.modules[name]
+        sys.modules.update(set_aside)
 
 
 # ===================================================================
@@ -79,6 +129,24 @@ class TestAppInitialization:
 
         routes = [r.path for r in app.routes]
         assert len(routes) > 0
+
+    def test_app_is_built_without_other_files_fakes(self):
+        """
+        No module of the application under test may hold a mock. If one does, a
+        cached module that another test file imported under its fakes was reused
+        (see _fresh_application_modules), and the assertions in this file would be
+        made against something that is not the application.
+        """
+        from main import app  # noqa: F401 - the application modules must be loaded
+
+        mocks = sorted(
+            f"{module_name}.{name} ({type(value).__name__})"
+            for module_name, module in _application_modules().items()
+            for name, value in list(vars(module).items())
+            if isinstance(value, NonCallableMock)
+        )
+
+        assert not mocks, "the application was built from modules that hold mocks:\n  " + "\n  ".join(mocks)
 
 
 # ===================================================================

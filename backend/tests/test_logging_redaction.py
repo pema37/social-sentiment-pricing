@@ -1,0 +1,281 @@
+"""
+Tokens in request paths are kept out of the logs and of Sentry events (fixed 2026-12-10).
+
+The WebSocket endpoints take the JWT in the query string (?token=...). uvicorn logs every
+handshake with its path and query string on "uvicorn.error" ('%s - "WebSocket %s"
+[accepted]'), and Sentry reports a request's query string as it came: until 2026-12-10
+each connection wrote a valid token into both.
+
+  * the TokenRedactingFilter replaces the value of token=... (access_token=..., in any
+    case) in a record's message, and leaves a record without one as it is. It redacts the
+    arguments in place, so that a formatter that reads them itself (uvicorn's access
+    formatter) still can, and a structlog event stays the dict that the root handler's
+    formatter renders;
+  * core.logging.configure_logging() puts one on each logger that writes request paths
+    (once, however often it runs) and on its root handler;
+  * core.sentry's _before_send and _before_send_transaction redact the token in the
+    event's request query string and URL, and still drop what they dropped.
+
+core/logging.py and core/sentry.py are loaded from their files on conftest's mocked settings.
+"""
+
+import importlib.util
+import json
+import logging
+import sys
+from pathlib import Path
+
+import pytest
+import structlog
+from uvicorn.logging import AccessFormatter
+
+CORE = Path(__file__).resolve().parents[1] / "core"
+
+TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.c2lnbmF0dXJl"
+HANDSHAKE = '%s - "WebSocket %s" [accepted]'  # what uvicorn logs on "uvicorn.error"
+REQUEST_PATH_LOGGERS = ("uvicorn.error", "uvicorn.access", "uvicorn.asgi")
+
+
+def load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def core_logging(mock_core_config):
+    settings = mock_core_config.settings
+    settings.LOG_LEVEL, settings.LOG_FORMAT = "INFO", "json"
+    settings.APP_NAME, settings.APP_VERSION, settings.ENVIRONMENT = "actualprice", "test", "test"
+    return load("logging_redaction_tests_core_logging", CORE / "logging.py")
+
+
+@pytest.fixture
+def logging_left_as_it_was():
+    """configure_logging() changes the process: put the loggers it touches and structlog back."""
+    names = ("", "uvicorn", *REQUEST_PATH_LOGGERS, "sqlalchemy.engine", "httpx", "httpcore")
+    saved = {
+        name: (
+            list(logging.getLogger(name).handlers),
+            list(logging.getLogger(name).filters),
+            logging.getLogger(name).level,
+            logging.getLogger(name).propagate,
+        )
+        for name in names
+    }
+    structlog_config = structlog.get_config() if structlog.is_configured() else None
+    yield
+    for name, (handlers, filters, level, propagate) in saved.items():
+        logger = logging.getLogger(name)
+        logger.handlers[:] = handlers
+        logger.filters[:] = filters
+        logger.setLevel(level)
+        logger.propagate = propagate
+    if structlog_config is None:
+        structlog.reset_defaults()
+    else:
+        structlog.configure(**structlog_config)
+
+
+class Capture(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.DEBUG)
+        self.messages: list[str] = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+def handshake_record(path: str) -> logging.LogRecord:
+    return logging.LogRecord("uvicorn.error", logging.INFO, __file__, 1, HANDSHAKE, ("127.0.0.1:52000", path), None)
+
+
+# =====================================================================
+# The filter
+# =====================================================================
+
+
+def test_the_token_of_a_websocket_handshake_is_redacted(core_logging):
+    record = handshake_record(f"/api/v1/ws/prices?token={TOKEN}&channel=prices")
+
+    assert core_logging.TokenRedactingFilter().filter(record) is True
+    assert record.getMessage() == (
+        '127.0.0.1:52000 - "WebSocket /api/v1/ws/prices?token=[REDACTED]&channel=prices" [accepted]'
+    )
+    assert (record.msg, record.args) == (
+        HANDSHAKE,
+        ("127.0.0.1:52000", "/api/v1/ws/prices?token=[REDACTED]&channel=prices"),
+    )
+
+
+def test_an_access_line_keeps_the_arguments_uvicorns_formatter_unpacks(core_logging):
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:52000", "GET", f"/api/v1/auth/verify-email?token={TOKEN}", "1.1", 200),
+        None,
+    )
+
+    core_logging.TokenRedactingFilter().filter(record)
+
+    formatter = AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False)
+    assert (
+        formatter.format(record) == '127.0.0.1:52000 - "GET /api/v1/auth/verify-email?token=[REDACTED] HTTP/1.1" 200 OK'
+    )
+
+
+@pytest.mark.parametrize(
+    ("msg", "args", "message"),
+    [
+        (f"connect /ws?token={TOKEN}", (), "connect /ws?token=[REDACTED]"),  # in the msg itself
+        ("connect /ws?token=%s", (TOKEN,), "connect /ws?token=[REDACTED]"),  # its value an argument of its own
+        ("%(path)s rejected", ({"path": f"/ws?token={TOKEN}"},), "/ws?token=[REDACTED] rejected"),  # by name
+    ],
+)
+def test_a_token_anywhere_in_the_message_is_redacted(core_logging, msg, args, message):
+    record = logging.LogRecord("uvicorn.error", logging.INFO, __file__, 1, msg, args, None)
+
+    core_logging.TokenRedactingFilter().filter(record)
+
+    assert record.getMessage() == message
+
+
+def test_a_record_without_a_token_is_left_as_it_is(core_logging):
+    record = handshake_record("/api/v1/ws/prices?channel=prices")
+    msg, args = record.msg, record.args
+
+    assert core_logging.TokenRedactingFilter().filter(record) is True
+    assert (record.msg, record.args) == (msg, args)
+
+
+def test_a_record_whose_message_cannot_be_formatted_is_passed_on(core_logging):
+    record = logging.LogRecord("uvicorn.error", logging.INFO, __file__, 1, "%s and %s", ("one",), None)
+
+    assert core_logging.TokenRedactingFilter().filter(record) is True
+    assert record.args == ("one",)
+
+
+@pytest.mark.parametrize(
+    ("text", "redacted"),
+    [
+        (f"/ws?token={TOKEN}", "/ws?token=[REDACTED]"),
+        (f"/ws?channel=alerts&token={TOKEN}", "/ws?channel=alerts&token=[REDACTED]"),
+        (f"/callback?access_token={TOKEN}&state=1", "/callback?access_token=[REDACTED]&state=1"),
+        (f"/ws?Token={TOKEN} HTTP/1.1", "/ws?Token=[REDACTED] HTTP/1.1"),
+        (f"{{'query_string': b'token={TOKEN}'}}", "{'query_string': b'token=[REDACTED]'}"),
+        (f'"GET /ws?token={TOKEN}"', '"GET /ws?token=[REDACTED]"'),
+        ("/ws?tokens=3", "/ws?tokens=3"),
+        ("/ws?token=[REDACTED]", "/ws?token=[REDACTED]"),
+    ],
+)
+def test_redact_tokens(core_logging, text, redacted):
+    assert core_logging.redact_tokens(text) == redacted
+
+
+# =====================================================================
+# configure_logging()
+# =====================================================================
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was")
+def test_configure_logging_redacts_the_handshakes_uvicorn_logs(core_logging):
+    capture = Capture()
+    uvicorn = logging.getLogger("uvicorn")  # where uvicorn's own handler sits ("uvicorn.error" propagates to it)
+    uvicorn.addHandler(capture)
+    uvicorn.setLevel(logging.INFO)
+
+    core_logging.configure_logging()
+    logging.getLogger("uvicorn.error").info(HANDSHAKE, "127.0.0.1:52000", f"/api/v1/ws/alerts?token={TOKEN}")
+
+    assert capture.messages == ['127.0.0.1:52000 - "WebSocket /api/v1/ws/alerts?token=[REDACTED]" [accepted]']
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was")
+def test_a_structlog_event_is_still_rendered_with_its_token_redacted(core_logging, capsys):
+    core_logging.configure_logging()
+    structlog.get_logger("logging_redaction_tests").info("ws connected", path=f"/api/v1/ws/prices?token={TOKEN}")
+
+    out, err = capsys.readouterr()
+    [line] = [json.loads(line) for line in out.splitlines() if "ws connected" in line]
+    assert line["path"] == "/api/v1/ws/prices?token=[REDACTED]"
+    assert TOKEN not in out
+    assert "Logging error" not in err
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was")
+def test_configure_logging_adds_one_filter_per_logger_however_often_it_runs(core_logging):
+    core_logging.configure_logging()
+    core_logging.configure_logging()
+
+    for name in REQUEST_PATH_LOGGERS:
+        filters = [f for f in logging.getLogger(name).filters if getattr(f, "redacts_tokens", False)]
+        assert len(filters) == 1, name
+    [root_handler] = logging.getLogger().handlers
+    assert any(isinstance(f, core_logging.TokenRedactingFilter) for f in root_handler.filters)
+
+
+# =====================================================================
+# Sentry
+# =====================================================================
+
+
+@pytest.fixture
+def core_sentry(core_logging, monkeypatch):
+    monkeypatch.setitem(sys.modules, "core.logging", core_logging)
+    return load("logging_redaction_tests_core_sentry", CORE / "sentry.py")
+
+
+@pytest.mark.parametrize("hook", ["_before_send", "_before_send_transaction"])
+def test_sentry_events_carry_no_token(core_sentry, hook):
+    event = {
+        "transaction": "websocket_prices",
+        "request": {
+            "url": f"wss://api.actualprice.test/api/v1/ws/prices?token={TOKEN}",
+            "query_string": f"token={TOKEN}&channel=prices",
+            "headers": {"host": "api.actualprice.test"},
+        },
+    }
+
+    result = getattr(core_sentry, hook)(event, {})
+
+    assert result["request"] == {
+        "url": "wss://api.actualprice.test/api/v1/ws/prices?token=[REDACTED]",
+        "query_string": "token=[REDACTED]&channel=prices",
+        "headers": {"host": "api.actualprice.test"},
+    }
+
+
+@pytest.mark.parametrize(
+    ("query_string", "scrubbed"),
+    [
+        (f"token={TOKEN}".encode(), "token=[REDACTED]"),
+        ({"token": TOKEN, "page": "2"}, {"token": "[REDACTED]", "page": "2"}),
+        ([["access_token", TOKEN], ["page", "2"]], [["access_token", "[REDACTED]"], ["page", "2"]]),
+        ("page=2", "page=2"),
+    ],
+)
+def test_every_form_of_query_string_is_scrubbed(core_sentry, query_string, scrubbed):
+    event = core_sentry._before_send({"request": {"query_string": query_string}}, {})
+
+    assert event["request"]["query_string"] == scrubbed
+
+
+def test_an_event_without_a_request_is_sent_as_it_is(core_sentry):
+    event = {"message": "something happened", "level": "error"}
+
+    assert core_sentry._before_send(dict(event), {}) == event
+
+
+def test_what_was_dropped_is_still_dropped(core_sentry):
+    class HTTPException(Exception):
+        status_code = 404
+
+    error = HTTPException()
+    request = {"request": {"query_string": f"token={TOKEN}"}}
+
+    assert core_sentry._before_send(request, {"exc_info": (HTTPException, error, None)}) is None
+    assert core_sentry._before_send_transaction({"transaction": "/health", **request}, {}) is None

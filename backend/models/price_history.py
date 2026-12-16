@@ -21,6 +21,7 @@ class ChangeReason(StrEnum):
     ROLLBACK = "rollback"  # Reverted a previous change
     SYNC = "sync"  # Synced from e-commerce platform
     INITIAL = "initial"  # Initial price when product created
+    IMPORT = "import"  # Product import (CSV/JSON) updated an existing product
 
 
 class PriceHistory(SQLModel, table=True):
@@ -30,7 +31,9 @@ class PriceHistory(SQLModel, table=True):
 
     # Ownership
     user_id: UUID = Field(sa_column=Column(PG_UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True))
-    product_id: UUID = Field(sa_column=Column(PG_UUID(as_uuid=True), ForeignKey("products.id"), nullable=False, index=True))
+    product_id: UUID = Field(
+        sa_column=Column(PG_UUID(as_uuid=True), ForeignKey("products.id"), nullable=False, index=True)
+    )
 
     # Price data
     old_price: Decimal = Field(decimal_places=2)

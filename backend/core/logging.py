@@ -1,9 +1,15 @@
 # backend/core/logging.py
 """
 Structured logging configuration with correlation IDs for request tracing.
+
+FIX (2026-12-10): tokens in request paths are redacted (TokenRedactingFilter). The
+WebSocket endpoints take the JWT in the query string (?token=...), and uvicorn logs
+every handshake with its path and query string: each connection wrote a valid token
+into the logs, and into the Sentry breadcrumbs made from them.
 """
 
 import logging
+import re
 import sys
 import uuid
 from contextvars import ContextVar
@@ -18,6 +24,91 @@ if TYPE_CHECKING:
 
 # Context variable for request correlation ID
 correlation_id_ctx: ContextVar[str] = ContextVar("correlation_id", default="")
+
+REDACTED = "[REDACTED]"
+
+# The value of a token passed in a query string: token=..., also access_token=... and the
+# like. It ends at the next parameter, at whitespace, at a quote (a path inside a quoted
+# log message or a repr) or at a fragment. A value already redacted does not match.
+_TOKEN_IN_QUERY = re.compile(rf"(token=)(?!{re.escape(REDACTED)})[^&\s\"'#]+", re.IGNORECASE)
+
+# The loggers that write request paths with their query strings: uvicorn's handshake and
+# connection lines (and the websockets library's, which uvicorn routes through
+# "uvicorn.error"), its access lines, and its ASGI trace.
+_REQUEST_PATH_LOGGERS = ("uvicorn.error", "uvicorn.access", "uvicorn.asgi")
+
+
+def redact_tokens(text: str) -> str:
+    """text with the value of every token=<value> in it replaced by [REDACTED]."""
+    return _TOKEN_IN_QUERY.sub(lambda match: match.group(1) + REDACTED, text)
+
+
+def _redacted_values(values: Any) -> Any:
+    """
+    Log arguments (a tuple or a dict) or a structlog event dict with token=<value> redacted
+    in their text values, keeping their shape; the same object when there is nothing to redact.
+    """
+    if isinstance(values, tuple):
+        items = enumerate(values)
+    elif isinstance(values, dict):
+        items = values.items()
+    else:
+        return values
+    changed = {
+        key: redact_tokens(value) for key, value in items if isinstance(value, str) and _TOKEN_IN_QUERY.search(value)
+    }
+    if not changed:
+        return values
+    if isinstance(values, tuple):
+        return tuple(changed.get(index, value) for index, value in enumerate(values))
+    return {**values, **changed}
+
+
+class TokenRedactingFilter(logging.Filter):
+    """
+    Redacts token=<value> in the records it sees; drops nothing.
+
+    A record is changed only when it holds a token. Its arguments are redacted one by one,
+    keeping their shape: uvicorn passes the path as an argument, and its access formatter
+    unpacks the arguments itself. Only when the token is not in an argument of its own (it
+    is in the msg, or its value is an argument of its own after a "token=" in the msg) does
+    the msg become the formatted message, redacted, with no arguments. The event dict of a
+    structlog record, which the root handler's formatter renders itself, stays a dict with
+    its text values redacted.
+
+    On a logger, a filter sees the records made on that logger, before any handler and
+    before Sentry's logging integration, which reads the records as the logger hands them
+    to its handlers. A record propagated from a child logger is not filtered again.
+    """
+
+    redacts_tokens = True  # marks the filter, so that configure_logging adds it only once
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, dict):
+            record.msg = _redacted_values(record.msg)
+            return True
+        try:
+            message = record.getMessage()
+        except Exception:
+            return True  # a message that cannot be formatted is left to the handler's error path
+        if not _TOKEN_IN_QUERY.search(message):
+            return True
+        record.args = _redacted_values(record.args)
+        try:
+            redacted_in_place = not _TOKEN_IN_QUERY.search(record.getMessage())
+        except Exception:
+            redacted_in_place = False
+        if not redacted_in_place:
+            record.msg, record.args = redact_tokens(message), ()
+        return True
+
+
+def install_token_redaction() -> None:
+    """Add a TokenRedactingFilter to each logger that writes request paths (once)."""
+    for name in _REQUEST_PATH_LOGGERS:
+        logger = logging.getLogger(name)
+        if not any(getattr(f, "redacts_tokens", False) for f in logger.filters):
+            logger.addFilter(TokenRedactingFilter())
 
 
 def get_correlation_id() -> str:
@@ -92,6 +183,8 @@ def configure_logging() -> None:
 
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(formatter)
+    # Whatever reaches the root handler from any logger, too
+    handler.addFilter(TokenRedactingFilter())
 
     # Configure root logger
     root_logger = logging.getLogger()
@@ -104,6 +197,9 @@ def configure_logging() -> None:
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+    # No tokens from request paths in the logs (uvicorn has configured its loggers by now)
+    install_token_redaction()
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

@@ -38,8 +38,8 @@ def _validate_and_load() -> Fernet:
         raise RuntimeError(
             "ENCRYPTION_KEY is not set. "
             "Generate one with:\n"
-            "  python -c \"from cryptography.fernet import Fernet; "
-            "print(Fernet.generate_key().decode())\""
+            '  python -c "from cryptography.fernet import Fernet; '
+            'print(Fernet.generate_key().decode())"'
         )
 
     key_bytes = raw.strip().encode()
@@ -47,20 +47,20 @@ def _validate_and_load() -> Fernet:
     # Detect the secrets.token_hex() mistake before Fernet gives a cryptic error.
     try:
         decoded = base64.urlsafe_b64decode(key_bytes + b"==")  # pad for urlsafe_b64decode
-    except (binascii.Error, ValueError):
+    except (binascii.Error, ValueError) as err:
         raise RuntimeError(
             "ENCRYPTION_KEY is not valid base64url. "
             "Did you use secrets.token_hex()? That produces a hex string — not a Fernet key.\n"
-            "Fix: python -c \"from cryptography.fernet import Fernet; "
-            "print(Fernet.generate_key().decode())\""
-        )
+            'Fix: python -c "from cryptography.fernet import Fernet; '
+            'print(Fernet.generate_key().decode())"'
+        ) from err
 
     if len(decoded) != 32:
         raise RuntimeError(
             f"ENCRYPTION_KEY decodes to {len(decoded)} bytes — Fernet requires exactly 32.\n"
             "Generate a fresh key:\n"
-            "  python -c \"from cryptography.fernet import Fernet; "
-            "print(Fernet.generate_key().decode())\""
+            '  python -c "from cryptography.fernet import Fernet; '
+            'print(Fernet.generate_key().decode())"'
         )
 
     try:
@@ -69,8 +69,8 @@ def _validate_and_load() -> Fernet:
         raise RuntimeError(
             f"ENCRYPTION_KEY failed Fernet validation: {exc}\n"
             "Generate a fresh key:\n"
-            "  python -c \"from cryptography.fernet import Fernet; "
-            "print(Fernet.generate_key().decode())\""
+            '  python -c "from cryptography.fernet import Fernet; '
+            'print(Fernet.generate_key().decode())"'
         ) from exc
 
     logger.info("ENCRYPTION_KEY validated successfully (32-byte Fernet key).")
@@ -121,13 +121,13 @@ def decrypt_token(encrypted: bytes | str | None) -> str:
 
     try:
         return _fernet.decrypt(encrypted).decode()
-    except InvalidToken:
+    except InvalidToken as exc:
         logger.error(
             "decrypt_token: InvalidToken — ciphertext may have been encrypted under a "
             "different ENCRYPTION_KEY. This occurs after key rotation without re-encrypting "
             "stored tokens. See BUG-012 in BUGS.md."
         )
-        raise ValueError("Token decryption failed — reconnect required.")
+        raise ValueError("Token decryption failed — reconnect required.") from exc
 
 
 def rotate_token(old_ciphertext: bytes, new_key: str) -> bytes:
@@ -157,8 +157,3 @@ def rotate_token(old_ciphertext: bytes, new_key: str) -> bytes:
     plaintext = decrypt_token(old_ciphertext)
     new_fernet = Fernet(new_key.encode())
     return new_fernet.encrypt(plaintext.encode())
-
-
-
-
-    

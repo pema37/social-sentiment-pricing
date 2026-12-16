@@ -48,7 +48,9 @@ class PricingRule(SQLModel, table=True):
     user_id: UUID = Field(sa_column=Column(PG_UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True))
 
     # Legacy single product targeting (nullable for backward compatibility)
-    product_id: UUID | None = Field(default=None, sa_column=Column(PG_UUID(as_uuid=True), ForeignKey("products.id"), nullable=True, index=True))
+    product_id: UUID | None = Field(
+        default=None, sa_column=Column(PG_UUID(as_uuid=True), ForeignKey("products.id"), nullable=True, index=True)
+    )
 
     # NEW: Scoping - which products this rule applies to
     applies_to_all_products: bool = Field(default=False)

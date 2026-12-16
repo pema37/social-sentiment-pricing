@@ -167,19 +167,18 @@ async def send_email_alert(
                 },
             )
 
+            # FIXED (2026-12-11): no e-mail address in these log lines. They held the recipient,
+            # SendGrid's answer (which can quote the addresses it was sent) and the exception's
+            # text: now the subject, the HTTP status, the exception's class name.
             if response.status_code in (200, 202):
-                logger.info("Email alert sent", subject=subject, to=recipient)
+                logger.info("Email alert sent", subject=subject)
                 return True
             else:
-                logger.error(
-                    "Email alert failed",
-                    status_code=response.status_code,
-                    response=response.text,
-                )
+                logger.error("Email alert failed", status_code=response.status_code)
                 return False
 
     except Exception as e:
-        logger.error("Failed to send email alert", error=str(e))
+        logger.error("Failed to send email alert", error_type=type(e).__name__)
         return False
 
 

@@ -20,12 +20,18 @@ Envelope schema:
         }
     }
 """
+
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
+from datetime import date, datetime
+from decimal import Decimal
+from enum import Enum
 from typing import Any
+from uuid import UUID
 
 import redis.asyncio as aioredis
 
@@ -35,30 +41,86 @@ logger = logging.getLogger(__name__)
 
 WS_CHANNEL = "ws:events"
 
-# Lazily-initialized publish client. Reused across calls in a process.
+# How long a publish may wait for Redis to accept the connection, then to answer. Without
+# a bound a Redis that stopped answering held the publishing request or task forever.
+PUBLISH_SOCKET_TIMEOUT_SECONDS = 5.0
+
+# The publish client, made on first use, and the event loop it was made on. A Redis
+# connection belongs to the loop that opened it. Until 2026-12-10 one client served the
+# whole process while Celery task modules ran each task on a loop of their own and
+# closed it afterwards, so the first publish of each later task went through a
+# connection of a closed loop and failed. A publish on another loop than the client's
+# makes a client for that loop (there is no await between the check and the assignment,
+# so two publishes on one loop cannot both make one). The API process has one loop, and
+# since 2026-12-10 so has each worker process (workers/event_loop.py): one client each.
+# A client is closed with close_publish_client(), on its own loop, before that loop is
+# closed; workers/event_loop.py does so when it gives up a loop.
 _publish_client: aioredis.Redis | None = None
-_publish_lock = asyncio.Lock()
+_publish_client_loop: asyncio.AbstractEventLoop | None = None
 
 
 async def _get_publish_client() -> aioredis.Redis:
-    global _publish_client
-    if _publish_client is None:
-        async with _publish_lock:
-            if _publish_client is None:
-                _publish_client = aioredis.from_url(
-                    settings.REDIS_URL,
-                    decode_responses=True,
-                )
+    global _publish_client, _publish_client_loop
+    loop = asyncio.get_running_loop()
+    if _publish_client is None or _publish_client_loop is not loop:
+        _publish_client = aioredis.from_url(
+            settings.REDIS_URL,
+            decode_responses=True,
+            socket_connect_timeout=PUBLISH_SOCKET_TIMEOUT_SECONDS,
+            socket_timeout=PUBLISH_SOCKET_TIMEOUT_SECONDS,
+        )
+        _publish_client_loop = loop
     return _publish_client
+
+
+def publish_client_loop() -> asyncio.AbstractEventLoop | None:
+    """The event loop the publish client was made on; None while there is no client."""
+    return _publish_client_loop
+
+
+async def close_publish_client() -> None:
+    """
+    Close the publish client and its Redis connection, if it was made on the running loop
+    (a connection can only be closed on its own loop: a client of another loop is left
+    alone). The next publish makes a new client. Never raises.
+    """
+    global _publish_client, _publish_client_loop
+    if _publish_client is None or _publish_client_loop is not asyncio.get_running_loop():
+        return
+    client, _publish_client, _publish_client_loop = _publish_client, None, None
+    try:
+        await client.aclose()
+    except Exception as e:
+        logger.warning("ws_bridge: closing the publish client failed: %r", e)
+
+
+def _json_value(value: object) -> object:
+    """
+    json.dumps' fallback for the values event data is made of: a Decimal (a price, a score)
+    as a number, a UUID as its text, a date or datetime in ISO format, an enum as its value.
+    Anything else raises TypeError, as json.dumps would.
+    """
+    if isinstance(value, Decimal):
+        return float(value)
+    if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, datetime | date):
+        return value.isoformat()
+    if isinstance(value, Enum):
+        return value.value
+    raise TypeError(f"{type(value).__name__} is not JSON serializable")
 
 
 async def publish(envelope: dict[str, Any]) -> None:
     """
     Publish a WS event envelope to Redis. Safe to call from any process.
     Raises on Redis failure — callers decide whether to swallow.
+
+    Event data may hold Decimal, UUID, date/datetime and enum values (_json_value): before
+    2026-12-10 json.dumps raised on a Decimal, and the best-effort callers swallowed it.
     """
     client = await _get_publish_client()
-    payload = json.dumps(envelope)
+    payload = json.dumps(envelope, default=_json_value)
     await client.publish(WS_CHANNEL, payload)
 
 
@@ -91,10 +153,8 @@ async def _safe_close(pubsub, client) -> None:
         except Exception:
             pass
     if client is not None:
-        try:
+        with contextlib.suppress(Exception):
             await client.close()
-        except Exception:
-            pass
 
 
 async def subscribe_loop() -> None:

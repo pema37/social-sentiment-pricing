@@ -74,8 +74,8 @@ class Settings(BaseSettings):
             raise ValueError(
                 "ENCRYPTION_KEY is required.\n"
                 "Generate a valid key with:\n"
-                "  python -c \"from cryptography.fernet import Fernet; "
-                "print(Fernet.generate_key().decode())\""
+                '  python -c "from cryptography.fernet import Fernet; '
+                'print(Fernet.generate_key().decode())"'
             )
 
         # urlsafe_b64decode is strict about padding — normalise before checking length.
@@ -87,16 +87,16 @@ class Settings(BaseSettings):
             raise ValueError(
                 "ENCRYPTION_KEY is not valid base64url. "
                 "Did you use secrets.token_hex()? That produces a hex string — not a Fernet key.\n"
-                "Fix: python -c \"from cryptography.fernet import Fernet; "
-                "print(Fernet.generate_key().decode())\""
+                'Fix: python -c "from cryptography.fernet import Fernet; '
+                'print(Fernet.generate_key().decode())"'
             )
 
         if len(decoded) != 32:
             raise ValueError(
                 f"ENCRYPTION_KEY decodes to {len(decoded)} bytes — Fernet requires exactly 32.\n"
                 "Generate a fresh key:\n"
-                "  python -c \"from cryptography.fernet import Fernet; "
-                "print(Fernet.generate_key().decode())\""
+                '  python -c "from cryptography.fernet import Fernet; '
+                'print(Fernet.generate_key().decode())"'
             )
 
         return v
@@ -116,6 +116,11 @@ class Settings(BaseSettings):
     # ===================
     REDIS_URL: str = "redis://localhost:6379/0"
     CELERY_BROKER_URL: str = "redis://localhost:6379/1"
+    # Celery limits in seconds (workers/celery_app.py).
+    # Keep CELERY_VISIBILITY_TIMEOUT > CELERY_TASK_TIME_LIMIT > CELERY_TASK_SOFT_TIME_LIMIT.
+    CELERY_TASK_TIME_LIMIT: int = 300
+    CELERY_TASK_SOFT_TIME_LIMIT: int = 270
+    CELERY_VISIBILITY_TIMEOUT: int = 43200
 
     # ===================
     # Monitoring & Observability
@@ -189,13 +194,5 @@ class Settings(BaseSettings):
     WHATSONCHAIN_API_KEY: str = ""  # WhatsOnChain API key for BSV verification
     ETHERSCAN_API_KEY: str = ""  # Etherscan API key for ETH verification
 
-    # ===================
-    # x402 Payment Middleware
-    # ===================
-   
-    PAY_TO_ADDRESS: str | None = None
 
 settings = Settings()
-
-
-
