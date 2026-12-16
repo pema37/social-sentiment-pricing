@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from kombu.exceptions import OperationalError
 from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -96,13 +97,39 @@ async def trigger_sync(
     db.add(sync_log)
     await db.commit()
 
-    # Dispatch to Celery sync queue — proper retries, error handling, status reset
+    # Dispatch to Celery sync queue — proper retries, error handling, status reset.
+    # syncing is already committed. If the broker is down, roll that back to
+    # error here. The watchdog is not a substitute for a failed publish.
     from workers.tasks.sync_tasks import sync_integration_products
 
-    sync_integration_products.apply_async(
-        args=[str(integration_id), str(current_user.id)],
-        queue="sync",
-    )
+    try:
+        sync_integration_products.apply_async(
+            args=[str(integration_id), str(current_user.id)],
+            queue="sync",
+        )
+    except OperationalError as exc:
+        # Do not log str(exc): a broker URL can carry a password.
+        logger.error(
+            "Sync dispatch failed for integration %s (%s)",
+            integration_id,
+            type(exc).__name__,
+        )
+        finished = datetime.now(UTC)
+        integration.sync_status = "error"
+        integration.error_message = (
+            "Could not start the sync because the job queue is unavailable. Please try again."
+        )
+        sync_log.success = False
+        sync_log.completed_at = finished
+        sync_log.duration_seconds = (finished - sync_log.started_at).total_seconds()
+        sync_log.error_details = integration.error_message
+        db.add(integration)
+        db.add(sync_log)
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=integration.error_message,
+        )
 
     logger.info(
         f"Sync dispatched to Celery for integration {integration_id} "
@@ -411,8 +438,21 @@ async def recover_stuck_sync(
     """
     Recover an integration stuck in 'syncing' status.
 
-    Called by the frontend when sync polling times out after 5 minutes.
-    Resets the integration sync_status to 'error' so the user can retry.
+    Three clocks, and they are different on purpose:
+
+    - The Celery hard limit is 300 seconds. A task still inside that limit
+      is not marked failed.
+    - This route uses the open sync log's started_at and a 6 minute cutoff
+      (SyncService.MANUAL_RECOVER_AFTER_MINUTES), not integration.updated_at.
+    - The UI polls for 7 minutes, then calls this route, so the log is
+      already past 6 minutes. A 5 minute call was always too early and did
+      nothing.
+    - The beat watchdog stays at 15 minutes and runs every 5 minutes. It
+      ends a sync when nobody has the page open. It is longer so it does
+      not race a sync the UI is still polling.
+
+    A recovered sync is stored as sync_status "error" (the failed end
+    state). The response returns that status.
     """
     stmt = select(Integration).where(
         Integration.id == integration_id,
@@ -437,7 +477,7 @@ async def recover_stuck_sync(
     return {
         "recovered": recovered > 0,
         "message": f"Recovered {recovered} stuck sync(s)" if recovered > 0 else "No stuck syncs found to recover",
-        "sync_status": "error" if recovered > 0 else integration.sync_status,
+        "sync_status": integration.sync_status,
     }
 
 
