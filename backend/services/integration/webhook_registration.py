@@ -16,6 +16,7 @@ from sqlmodel import select
 from core.config import settings
 from core.encryption import decrypt_token
 from models.integration import EcommercePlatform, Integration, IntegrationStatus
+from services.integration.token_manager import get_access_token
 
 from .schemas import WebhookRegistration
 from .shopify_service import ShopifyService
@@ -39,7 +40,14 @@ class WebhookRegistrationService:
         self._woocommerce = WooCommerceService()
 
     def _get_callback_url(self, platform: EcommercePlatform, integration_id: UUID) -> str:
-        """Get the webhook callback URL for a platform."""
+        """
+        Get the webhook callback URL for a platform: the integration's own route.
+
+        For Shopify it receives the product topics only. The app topics (app/uninstalled,
+        app_subscriptions/update) are registered at the billing webhook routes, whatever
+        URL is passed (shopify_webhooks.webhook_callback_url); until 2026-12-01 they were
+        sent here too, where nothing handles them.
+        """
         base_url = settings.BACKEND_URL.rstrip("/")
 
         if platform == EcommercePlatform.SHOPIFY:
@@ -77,7 +85,7 @@ class WebhookRegistrationService:
 
         # Get service and decrypt token
         service = self._get_service(integration.platform)
-        access_token = decrypt_token(integration.access_token_encrypted)
+        access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
         callback_url = self._get_callback_url(integration.platform, integration_id)
 
         logger.info(f"Registering webhooks for {integration.store_url}")
@@ -141,7 +149,7 @@ class WebhookRegistrationService:
 
         # Token might be invalid if disconnecting due to auth failure
         try:
-            access_token = decrypt_token(integration.access_token_encrypted)
+            access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
         except Exception:
             logger.warning(f"Could not decrypt token for webhook cleanup: {integration.store_url}")
             return False

@@ -533,7 +533,7 @@ class TestSyncProductsEmptyFetchGuard:
 
     @staticmethod
     def _service_returning(products):
-        svc, db = _make_service()
+        svc, _db = _make_service()
         fetch_result = MagicMock(success=True, products=products, has_more=False, next_cursor=None)
         platform_service = MagicMock()
         platform_service.fetch_products = AsyncMock(return_value=fetch_result)

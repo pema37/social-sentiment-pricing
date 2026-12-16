@@ -27,7 +27,6 @@ Wire into Celery Beat schedule (celery_app.py or equivalent):
     },
 """
 
-import asyncio
 import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -41,12 +40,20 @@ from sqlmodel import select
 from core.config import settings
 from core.encryption import decrypt_token
 from core.logging import get_logger
-from models.integration import Integration, IntegrationStatus, IntegrationSyncLog, ProductIntegrationLink
+from models.integration import (
+    EcommercePlatform,
+    Integration,
+    IntegrationStatus,
+    IntegrationSyncLog,
+    ProductIntegrationLink,
+)
 from models.product import Product
 from services.integration.schemas import ConnectionStatus
 from services.integration.shopify_service import ShopifyService
+from services.integration.token_manager import get_access_token
 from services.integration.woocommerce_service import WooCommerceService
 from workers.celery_app import celery_app
+from workers.event_loop import run_async
 
 logger = get_logger(__name__)
 
@@ -117,25 +124,6 @@ def get_task_session_maker():
     )
 
 
-def run_async(coro):
-    """Run async code in sync Celery task."""
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        try:
-            pending = asyncio.all_tasks(loop)
-            for task in pending:
-                task.cancel()
-            if pending:
-                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-        except Exception:
-            pass
-        finally:
-            loop.close()
-
-
 # ==============================================================================
 # ASYNC IMPLEMENTATIONS
 # ==============================================================================
@@ -202,7 +190,7 @@ async def _verify_all_price_syncs() -> dict:
 
             try:
                 try:
-                    access_token = decrypt_token(integration.access_token_encrypted)
+                    access_token = await get_access_token(db, integration, decrypt=decrypt_token)
                 except Exception as e:
                     results["errors"] += 1
                     results["error_details"].append(
@@ -256,10 +244,15 @@ async def _verify_all_price_syncs() -> dict:
                 price_diff = abs(our_price - their_price)
 
                 if price_diff <= PRICE_MISMATCH_THRESHOLD:
-                    results["matched"] += 1
-                    link.external_price = their_price
-                    link.last_sync_verified_at = datetime.now(UTC)
+                    # The price just read from the platform, and when: the fields the sync
+                    # code keeps for that (link_repo.update_prices). FIXED (2026-11-30): this
+                    # wrote link.last_sync_verified_at, which ProductIntegrationLink does not
+                    # have (no migration creates that column), so SQLModel raised ValueError
+                    # and every matching price was counted as matched and as an error.
+                    link.external_price = float(their_price)
+                    link.last_price_pull_at = datetime.now(UTC)
                     db.add(link)
+                    results["matched"] += 1
                 else:
                     results["mismatched"] += 1
                     mismatch_info = {
@@ -272,6 +265,9 @@ async def _verify_all_price_syncs() -> dict:
                         "store_url": integration.store_url,
                         "external_product_id": link.external_product_id,
                         "last_push_at": link.last_price_push_at.isoformat() if link.last_price_push_at else None,
+                        # The link whose price this is: _auto_fix_price_mismatches pushes through it.
+                        "link_id": str(link.id),
+                        "integration_id": str(integration.id),
                     }
                     results["mismatches"].append(mismatch_info)
                     logger.warning(
@@ -315,6 +311,12 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
     """
     Automatically fix price mismatches by pushing ActualPrice to platform.
 
+    Each mismatch is pushed through the link whose price was found to differ: that link's
+    integration, external product and variant. FIXED (2026-12-01): it was pushed through
+    the product's first sync-enabled link, whichever integration that link belongs to, so
+    for a product linked to two stores (or to two variants) the price could be pushed to
+    the store that matched and never to the one that did not.
+
     Args:
         dry_run: If True, only report what would be fixed without making changes
 
@@ -356,6 +358,7 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
 
             link_stmt = (
                 select(ProductIntegrationLink)
+                .where(ProductIntegrationLink.id == UUID(mismatch["link_id"]))
                 .where(ProductIntegrationLink.product_id == product_id)
                 .where(ProductIntegrationLink.sync_enabled)
             )
@@ -375,12 +378,13 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
                 continue
 
             try:
-                access_token = decrypt_token(integration.access_token_encrypted)
+                access_token = await get_access_token(db, integration, decrypt=decrypt_token)
 
                 from services.integration.schemas import PriceUpdateRequest
 
                 request = PriceUpdateRequest(
                     external_product_id=link.external_product_id,
+                    external_variant_id=link.external_variant_id,
                     new_price=product.current_price,
                 )
 
@@ -649,7 +653,7 @@ async def _check_all_integration_health() -> dict:
 
             # ── Decrypt ────────────────────────────────────────────────────
             try:
-                access_token = decrypt_token(integration.access_token_encrypted)
+                access_token = await get_access_token(db, integration, decrypt=decrypt_token)
             except Exception as exc:
                 logger.warning(
                     f"Health poll: failed to decrypt token for "
@@ -830,3 +834,61 @@ def check_all_integration_health():
     a health check.
     """
     return run_async(_check_all_integration_health())
+
+
+# ==============================================================================
+# EXPIRING SHOPIFY TOKENS (ADDED 2026-12-14)
+# ==============================================================================
+
+# Integrations migrated per run, to stay well inside the task time limit (each one is a
+# single token request under the shop's lock). The hourly run picks up the rest.
+MAX_TOKEN_MIGRATIONS_PER_RUN = 200
+
+
+async def _migrate_shopify_tokens_to_expiring() -> dict:
+    """
+    Swap every stored non-expiring Shopify offline token for an expiring pair.
+
+    Candidates are Shopify integrations without a refresh token; token_manager decides
+    under the shop's lock whether each still needs it (placeholders and already migrated
+    rows are skipped). One session, and one commit, per integration: a failure leaves the
+    others alone, and an integration that failed is tried again next run.
+    """
+    from services.integration.token_manager import migrate_integration_token
+
+    session_maker = get_task_session_maker()
+    async with session_maker() as db:
+        rows = await db.execute(
+            select(Integration.id)
+            .where(Integration.platform == EcommercePlatform.SHOPIFY)
+            .where(Integration.refresh_token_encrypted.is_(None))
+            .limit(MAX_TOKEN_MIGRATIONS_PER_RUN)
+        )
+        integration_ids = list(rows.scalars().all())
+
+    counts: dict[str, int] = {}
+    for integration_id in integration_ids:
+        try:
+            async with session_maker() as db:
+                result = await migrate_integration_token(db, integration_id)
+            outcome = result.outcome
+        except Exception as exc:
+            logger.error("Token migration of integration %s failed: %s", integration_id, type(exc).__name__)
+            outcome = "failed"
+        counts[outcome] = counts.get(outcome, 0) + 1
+
+    if counts:
+        logger.info("Shopify token migration run: %s", counts)
+    return {"candidates": len(integration_ids), **counts}
+
+
+@celery_app.task(name="workers.tasks.sync_verification_tasks.migrate_shopify_tokens_to_expiring")
+def migrate_shopify_tokens_to_expiring():
+    """
+    Migrate stored non-expiring Shopify tokens to expiring ones (hourly, Celery Beat).
+
+    Shopify delists public apps still on non-expiring offline tokens from 2027-01-01.
+    New installs already get expiring tokens (exchange_oauth_code asks for them); this
+    moves the installs made before that. Safe to run any number of times.
+    """
+    return run_async(_migrate_shopify_tokens_to_expiring())

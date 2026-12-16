@@ -12,6 +12,10 @@ PATCHED (2026-02-21):
 
 PATCHED (2026-02-22):
 - update(): Added base_price param (Shopify-owned, synced from platform)
+
+PATCHED (2026-12-11):
+- update(): a changed current_price adds its PriceHistory row (reason SYNC), which the
+  caller's commit writes with the price
 """
 
 import logging
@@ -110,14 +114,29 @@ class ProductRepository:
         - name: platform-owned (Shopify sync updates this)
         - sku: set-once (only filled if empty)
         - base_price: platform-owned (Shopify sync updates this)
-        - current_price: SSP-owned (pricing engine only)
+        - current_price: SSP-owned (pricing engine only). A price set here is the store's:
+          its PriceHistory row (reason SYNC) is added for the caller's commit.
         """
         if name is not None:
             product.name = name
         if sku is not None:
             product.sku = sku
         if current_price is not None:
+            old_price = product.current_price
             product.current_price = current_price
+            # Deferred imports: importing this module stays free of services.pricing.
+            from models.price_history import ChangeReason
+            from services.pricing.price_audit import record_price_change
+
+            # Nothing is recorded when the price is the one it was.
+            record_price_change(
+                self.db,
+                product_id=product.id,
+                user_id=product.user_id,
+                old_price=old_price,
+                new_price=current_price,
+                reason=ChangeReason.SYNC,
+            )
         if base_price is not None:
             product.base_price = base_price
 

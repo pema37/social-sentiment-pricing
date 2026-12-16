@@ -11,9 +11,11 @@ Covers:
 
 import os
 import sys
+import time
 from types import ModuleType
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 # ---------------------------------------------------------------------------
@@ -85,7 +87,8 @@ sys.modules["services.integration.circuit_breaker"] = _cb_stub
 # ---------------------------------------------------------------------------
 # 2. Import module under test
 # ---------------------------------------------------------------------------
-from services.integration.http_client import RetryableClient
+from core import safe_fetch
+from services.integration.http_client import RetryableClient, StoreUrlNotAllowedError
 
 # ---------------------------------------------------------------------------
 # 3. Restore sys.modules
@@ -106,6 +109,9 @@ _circuit_breaker_registry = _fake_registry
 # ===========================================================================
 # Helpers
 # ===========================================================================
+
+
+_REQUEST = httpx.Request("GET", "https://s.com/url")  # what a real answer carries
 
 
 def _make_response(status_code=200, headers=None, json_data=None):
@@ -164,8 +170,23 @@ class TestRetryableClientLifecycle:
             MockClient.return_value = mock_instance
             result = await rc.__aenter__()
             assert result is rc
-            MockClient.assert_called_once_with(timeout=30.0)
+            # Changed 2026-12-01 (BUG-343, "Remaining"): this was
+            # assert_called_once_with(timeout=30.0). The client is now built to send every
+            # request through PinnedTransport, with a cookie jar that keeps nothing and no
+            # redirects followed; the timeout is still the client's.
+            MockClient.assert_called_once_with(timeout=30.0, transport=ANY, cookies=ANY, follow_redirects=False)
+            assert isinstance(MockClient.call_args.kwargs["transport"], safe_fetch.PinnedTransport)
+            assert isinstance(MockClient.call_args.kwargs["cookies"], safe_fetch.IgnoredCookies)
             assert rc._client is mock_instance
+
+    @pytest.mark.asyncio
+    async def test_aenter_gives_the_client_its_own_timeout(self):
+        """The health check asks for 10 s and WooCommerce for 15 s: not the default 30 s."""
+        rc = RetryableClient("https://s.com", "woocommerce", timeout=10.0)
+        with patch("services.integration.http_client.httpx.AsyncClient") as MockClient:
+            await rc.__aenter__()
+
+        assert MockClient.call_args.kwargs["timeout"] == 10.0
 
     @pytest.mark.asyncio
     async def test_aenter_gets_circuit_breaker(self):
@@ -200,26 +221,75 @@ class TestRetryableClientLifecycle:
 class TestRequestWithCircuitBreaker:
     """Test _request dispatches through circuit breaker when enabled."""
 
+    # _request() only sends a Shopify request to a shop host (ensure_request_shape), so
+    # these two pass a full shop URL where they used to pass "/test" and "/x".
     @pytest.mark.asyncio
     async def test_request_with_circuit_breaker(self):
-        rc = RetryableClient("https://s.com", "shopify")
+        rc = RetryableClient("https://s.myshopify.com", "shopify")
         cb = _FakeCircuitBreaker()
         rc._circuit_breaker = cb
         rc._do_request_with_retry = AsyncMock(return_value="ok")
 
-        result = await rc._request("GET", "/test", "op")
-        rc._do_request_with_retry.assert_awaited_once_with("GET", "/test", "op")
+        result = await rc._request("GET", "https://s.myshopify.com/test", "op")
+        rc._do_request_with_retry.assert_awaited_once_with("GET", "https://s.myshopify.com/test", "op")
         assert result == "ok"
 
     @pytest.mark.asyncio
     async def test_request_without_circuit_breaker(self):
-        rc = RetryableClient("https://s.com", "shopify")
+        rc = RetryableClient("https://s.myshopify.com", "shopify")
         rc._circuit_breaker = None
         rc._do_request_with_retry = AsyncMock(return_value="direct")
 
-        result = await rc._request("POST", "/x", "op")
-        rc._do_request_with_retry.assert_awaited_once_with("POST", "/x", "op")
+        result = await rc._request("POST", "https://s.myshopify.com/x", "op")
+        rc._do_request_with_retry.assert_awaited_once_with("POST", "https://s.myshopify.com/x", "op")
         assert result == "direct"
+
+
+class _RecordingBreaker:
+    """A circuit breaker that notes what each call ended with (None: success)."""
+
+    def __init__(self):
+        self.outcomes = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        self.outcomes.append(exc_type)
+        return False
+
+
+class TestRefusalsAndTheCircuitBreaker:
+    """
+    The transport refuses a host whose addresses are not public (StoreUrlNotAllowedError)
+    inside the breaker's block. Such a refusal is no news about the store: it used to be
+    raised before the breaker, which never heard of it, and still is not told.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_request_refused_before_it_was_sent_is_not_reported_to_the_breaker(self):
+        rc = RetryableClient("https://s.myshopify.com", "shopify")
+        rc._circuit_breaker = breaker = _RecordingBreaker()
+        rc._do_request_with_retry = AsyncMock(side_effect=StoreUrlNotAllowedError())
+
+        with pytest.raises(StoreUrlNotAllowedError):
+            await rc._request("GET", "https://s.myshopify.com/x", "op")
+
+        assert breaker.outcomes == []
+
+    @pytest.mark.asyncio
+    async def test_failures_and_successes_are_reported_as_before(self):
+        rc = RetryableClient("https://s.myshopify.com", "shopify")
+        rc._circuit_breaker = breaker = _RecordingBreaker()
+        rc._do_request_with_retry = AsyncMock(side_effect=[httpx.ConnectError("down"), ValueError("bad JSON"), "ok"])
+
+        with pytest.raises(httpx.ConnectError):
+            await rc._request("GET", "https://s.myshopify.com/x", "op")
+        with pytest.raises(ValueError):
+            await rc._request("GET", "https://s.myshopify.com/x", "op")
+        assert await rc._request("GET", "https://s.myshopify.com/x", "op") == "ok"
+
+        assert breaker.outcomes == [httpx.ConnectError, ValueError, None]
 
 
 class TestDoRequestWithRetry:
@@ -266,6 +336,51 @@ class TestDoRequestWithRetry:
 
                 await rc._do_request_with_retry("GET", "/url", "op")
                 _rate_limit_tracker.update_from_response.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_the_rate_limit_tracker_gets_every_header_once_by_its_lower_case_name(self):
+        """As dict(response.headers) gave them: repeated fields joined with ", "."""
+        rc = RetryableClient("https://s.com", "shopify")
+        rc._client = AsyncMock()
+        headers = [("X-Shopify-Shop-Api-Call-Limit", "32/40"), ("Link", "<a>"), ("link", "<b>")]
+        rc._client.request = AsyncMock(return_value=httpx.Response(200, headers=headers, request=_REQUEST))
+
+        with patch("services.integration.http_client.rate_limit_tracker", _rate_limit_tracker):
+            with patch("services.integration.http_client.execute_with_retry", new_callable=AsyncMock) as mock_ewr:
+
+                async def run_callback(fn, config=None, operation_name=None):
+                    return await fn()
+
+                mock_ewr.side_effect = run_callback
+
+                await rc._do_request_with_retry("GET", "/url", "op")
+
+        _rate_limit_tracker.update_from_response.assert_awaited_once_with(
+            "https://s.com", {"x-shopify-shop-api-call-limit": "32/40", "link": "<a>, <b>"}, "shopify"
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_answer_with_many_header_fields_is_read_in_linear_time(self):
+        """dict(response.headers) took 7.5 s of event-loop CPU for 13,000 fields (under httpcore's 100 KiB head)."""
+        rc = RetryableClient("https://s.com", "woocommerce")
+        rc._client = AsyncMock()
+        many = httpx.Response(200, headers=[(f"x-{i}", "v") for i in range(13_000)], request=_REQUEST)
+        rc._client.request = AsyncMock(return_value=many)
+
+        with patch("services.integration.http_client.rate_limit_tracker", _rate_limit_tracker):
+            with patch("services.integration.http_client.execute_with_retry", new_callable=AsyncMock) as mock_ewr:
+
+                async def run_callback(fn, config=None, operation_name=None):
+                    return await fn()
+
+                mock_ewr.side_effect = run_callback
+
+                started = time.process_time()
+                await rc._do_request_with_retry("GET", "/url", "op")
+                elapsed = time.process_time() - started
+
+        assert len(_rate_limit_tracker.update_from_response.await_args.args[1]) == 13_000
+        assert elapsed < 0.5, elapsed
 
     @pytest.mark.asyncio
     async def test_429_marks_rate_limited(self):

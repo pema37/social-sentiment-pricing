@@ -88,7 +88,15 @@ _integ_mod.EcommercePlatform = _FakeEcommercePlatform
 sys.modules["core.encryption"].decrypt_token = MagicMock(return_value="key|secret")
 
 # --- import under test ---
-from services.integration.product_sync_service import ProductSyncService
+from services.integration.product_sync_service import (
+    SHOPIFY_PRODUCT_INCOMPLETE,
+    SHOPIFY_PRODUCT_REMOVED,
+    ProductSyncService,
+    _money_text,
+    _shopify_numeric_id,
+    _user_error_text,
+)
+from services.integration.schemas import ExternalProduct, ExternalProductVariant
 
 # Restore
 for _name, _mod in _stubs.items():
@@ -376,3 +384,126 @@ class TestBulkPushProducts:
 
         result = await svc.bulk_push_products(uuid4())
         assert result["pushed"] == 0
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# The Shopify push's helpers (BUG-469) and the relink's prices (BUG-461 follow-up)
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+class TestMoneyText:
+    """Shopify's Money scalar takes a decimal string: never a float's repr, never exponent notation."""
+
+    @pytest.mark.parametrize(
+        ("amount", "text"),
+        [
+            (Decimal("19.99"), "19.99"),
+            (Decimal("1234.50"), "1234.50"),
+            (Decimal("0.00"), "0.00"),
+            (Decimal("1E+1"), "10"),
+            (Decimal("2.5E-1"), "0.25"),
+            (19.99, "19.99"),
+            (5, "5"),
+            (None, "0"),
+        ],
+    )
+    def test_text(self, amount, text):
+        assert _money_text(amount) == text
+
+
+class TestShopifyNumericId:
+    @pytest.mark.parametrize(
+        ("gid", "resource", "numeric"),
+        [
+            ("gid://shopify/Product/42", "Product", "42"),
+            ("gid://shopify/ProductVariant/7", "ProductVariant", "7"),
+            ("gid://shopify/ProductVariant/7", "Product", None),
+            ("gid://shopify/Product/", "Product", None),
+            ("gid://shopify/Product/4/2", "Product", None),
+            ("gid://shopify/Product/42?x=1", "Product", None),
+            ("gid://shopify/Product/٤٢", "Product", None),  # digits, but not ASCII ones
+            ("42", "Product", None),
+            (None, "Product", None),
+            (42, "Product", None),
+        ],
+    )
+    def test_numeric_id(self, gid, resource, numeric):
+        assert _shopify_numeric_id(gid, resource) == numeric
+
+
+class TestUserErrorText:
+    def test_the_messages_joined(self):
+        errors = [{"field": ["title"], "message": "Title can't be blank"}, {"message": "Price is invalid"}]
+        assert _user_error_text(errors) == "Title can't be blank; Price is invalid"
+
+    @pytest.mark.parametrize("errors", [{"message": "x"}, "Error", [{"field": ["title"]}], [None, 1]])
+    def test_an_answer_without_messages(self, errors):
+        assert _user_error_text(errors) == "Shopify refused the request"
+
+
+class TestStorePrices:
+    """What a relink takes from the store's answer for a link (ProductSyncService._store_prices)."""
+
+    @staticmethod
+    def _store_product(price=22.0, compare_at=26.0, variants=None):
+        return ExternalProduct(id="42", title="Widget", price=price, compare_at_price=compare_at, variants=variants)
+
+    @staticmethod
+    def _link(variant_id=None):
+        return _FakeProductIntegrationLink(external_variant_id=variant_id)
+
+    def test_a_variant_link_takes_its_variants_prices(self):
+        variants = [
+            ExternalProductVariant(id="6", title="S", price=24.5, compare_at_price=None),
+            ExternalProductVariant(id="7", title="M", price=25.0, compare_at_price=30.0),
+        ]
+        store_product = self._store_product(variants=variants)
+
+        assert ProductSyncService._store_prices(self._link("7"), store_product) == (25.0, 30.0)
+        assert ProductSyncService._store_prices(self._link("6"), store_product) == (24.5, None)
+
+    @pytest.mark.parametrize(
+        "variants",
+        [None, [], [ExternalProductVariant(id="6", title="S", price=24.5)]],
+        ids=["no-variant-list", "empty", "another-variant"],
+    )
+    def test_a_variant_link_the_answer_says_nothing_about(self, variants):
+        """WooCommerce's product answer lists no variations: the product's price is not the variation's."""
+        assert ProductSyncService._store_prices(self._link("7"), self._store_product(variants=variants)) is None
+
+    def test_a_variant_without_a_price(self):
+        variants = [ExternalProductVariant(id="7", title="M", price=None)]
+        assert ProductSyncService._store_prices(self._link("7"), self._store_product(variants=variants)) is None
+
+    def test_a_link_without_a_variant_takes_the_products_prices(self):
+        assert ProductSyncService._store_prices(self._link(), self._store_product()) == (22.0, 26.0)
+        assert ProductSyncService._store_prices(self._link(), self._store_product(compare_at=None)) == (22.0, None)
+
+    def test_a_product_without_a_price(self):
+        assert ProductSyncService._store_prices(self._link(), self._store_product(price=None)) is None
+
+
+class TestWhatAPushLinks:
+    @pytest.mark.parametrize(
+        ("result", "linked"),
+        [
+            ({"success": True, "external_product_id": "42"}, True),
+            ({"success": False, "error_code": SHOPIFY_PRODUCT_INCOMPLETE, "external_product_id": "42"}, True),
+            ({"success": False, "error_code": SHOPIFY_PRODUCT_INCOMPLETE}, False),
+            ({"success": False, "error_code": SHOPIFY_PRODUCT_REMOVED}, False),
+            ({"success": False, "error_code": "API_ERROR", "external_product_id": "42"}, False),
+        ],
+    )
+    def test_names_a_store_product(self, result, linked):
+        assert ProductSyncService._names_a_store_product(result) is linked
+
+    def test_the_price_a_push_set(self):
+        assert ProductSyncService._pushed_price(_make_product(), {"success": True}) == 19.99
+
+    @pytest.mark.parametrize(
+        ("current_price", "success"),
+        [(Decimal("19.99"), False), (Decimal("0"), True), (None, True)],
+    )
+    def test_no_price_when_none_was_set(self, current_price, success):
+        product = _make_product(current_price=current_price)
+        assert ProductSyncService._pushed_price(product, {"success": success}) is None

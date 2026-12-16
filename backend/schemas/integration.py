@@ -12,10 +12,14 @@ FIX (2026-01-27): Added consumer_key/consumer_secret to IntegrationUpdate for cr
 from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import Any, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+# The one rule for what a Shopify shop is. A pure module (no I/O, no settings); it lives
+# with the Shopify client because that is where the rule protects the requests.
+from services.integration.shopify_auth import InvalidShopDomainError, normalize_shop_domain
 
 # ==================== Enums ====================
 
@@ -36,7 +40,15 @@ class IntegrationStatus(StrEnum):
 
 
 class OAuthInitRequest(BaseModel):
-    """Request to start OAuth flow"""
+    """
+    Request to start OAuth flow
+
+    For Shopify the store URL has to name a shop: `my-store`, `my-store.myshopify.com`
+    or `https://my-store.myshopify.com`. The value is stored on the integration, and the
+    OAuth callback posts the app's client secret to the host it names, so a custom
+    domain or any other host is refused here (422) instead of being stored. The value
+    itself is kept as typed (lower-cased), so reconnecting finds the existing row.
+    """
 
     platform: EcommercePlatform
     store_url: str = Field(..., min_length=3, max_length=255)
@@ -52,6 +64,15 @@ class OAuthInitRequest(BaseModel):
             return "https://" + v[8:].lower()
         # No protocol provided - just lowercase
         return v.lower()
+
+    @model_validator(mode="after")
+    def shopify_store_url_must_be_a_shop(self) -> Self:
+        if self.platform == EcommercePlatform.SHOPIFY:
+            try:
+                normalize_shop_domain(self.store_url)
+            except InvalidShopDomainError as exc:
+                raise ValueError("Enter your Shopify store domain, for example my-store.myshopify.com") from exc
+        return self
 
 
 class OAuthInitResponse(BaseModel):

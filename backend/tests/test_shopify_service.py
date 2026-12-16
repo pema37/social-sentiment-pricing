@@ -182,6 +182,10 @@ class _FakeRetryableClient:
 
 
 sys.modules["services.integration.http_client"].RetryableClient = _FakeRetryableClient
+# The service also imports the Retry-After parser. Only the stand-in module lacks it; the
+# real module, when an earlier test file imported it, keeps its own.
+if not hasattr(sys.modules["services.integration.http_client"], "retry_after_seconds"):
+    sys.modules["services.integration.http_client"].retry_after_seconds = lambda header: None
 sys.modules["services.integration.circuit_breaker"].CircuitOpenError = type("CircuitOpenError", (Exception,), {})
 
 # Force-clean any MagicMock pollution from earlier tests
@@ -190,6 +194,7 @@ for _clean in ["services.integration.shopify_service", "services.integration.woo
         del sys.modules[_clean]
 
 # --- import under test ---
+import services.integration.shopify_service as _shopify_service_module
 from services.integration.shopify_service import ShopifyService
 
 # Restore
@@ -226,7 +231,13 @@ def _gql_product_node(
     created_at="2024-01-15T10:30:00Z",
     updated_at="2024-01-16T10:30:00Z",
 ):
-    """Build a GraphQL product node in Shopify's edges/node format."""
+    """
+    Build a GraphQL product node in Shopify's edges/node format.
+
+    In the shape of the ProductFields fragment since BUG-468: the description is
+    descriptionHtml (was bodyHtml) and each image a MediaImage under media (was a node of
+    images); both old fields are deprecated in 2026-01. `images` are the image objects.
+    """
     if tags is None:
         tags = ["tag1", "tag2"]
     if variants is None:
@@ -246,7 +257,7 @@ def _gql_product_node(
     return {
         "id": f"gid://shopify/Product/{product_id}",
         "title": title,
-        "bodyHtml": body_html,
+        "descriptionHtml": body_html,
         "productType": product_type,
         "vendor": vendor,
         "tags": tags,
@@ -254,7 +265,7 @@ def _gql_product_node(
         "createdAt": created_at,
         "updatedAt": updated_at,
         "variants": {"edges": [{"node": v} for v in variants]},
-        "images": {"edges": [{"node": img} for img in images]},
+        "media": {"edges": [{"node": {"image": img}} for img in images]},
     }
 
 
@@ -315,11 +326,16 @@ class TestGetShopDomain:
         result = svc._get_shop_domain("https://myshop.myshopify.com/")
         assert not result.endswith("/")
 
-    def test_custom_domain_preserved(self):
+    def test_custom_domain_is_refused(self):
+        """
+        Was test_custom_domain_preserved, asserting that "shop.example.com" comes back
+        unchanged. That pass-through was the defect: the client secret and the access
+        token were then sent to whatever host the stored value named. Only
+        <name>.myshopify.com is a shop.
+        """
         svc = ShopifyService()
-        result = svc._get_shop_domain("shop.example.com")
-        # Has a dot, so should NOT append .myshopify.com
-        assert result == "shop.example.com"
+        with pytest.raises(ValueError, match="not a Shopify shop domain"):
+            svc._get_shop_domain("shop.example.com")
 
 
 class TestAuthHeaders:
@@ -337,8 +353,12 @@ class TestAuthHeaders:
 class TestGenerateOauthUrl:
     def test_contains_client_id(self):
         svc = ShopifyService()
-        url = svc.generate_oauth_url("myshop.myshopify.com", "state123", "https://callback.com")
-        assert "test-client-id" in url
+        # Patched for the call instead of relying on the settings stub above having
+        # been in place when the service module was first imported: another test file
+        # may have imported the module earlier, bound to different settings.
+        with patch.object(_shopify_service_module, "settings", _settings):
+            url = svc.generate_oauth_url("myshop.myshopify.com", "state123", "https://callback.com")
+        assert "client_id=test-client-id" in url
 
     def test_contains_redirect_uri(self):
         svc = ShopifyService()
@@ -352,12 +372,14 @@ class TestGenerateOauthUrl:
 
 
 class TestRefreshAccessToken:
+    # Expiring offline tokens are refreshed (2026-12-14); the requests themselves are
+    # tested in tests/integration_security/test_shopify_expiring_tokens.py.
     @pytest.mark.asyncio
-    async def test_returns_failure(self):
+    async def test_refuses_a_store_that_is_not_a_shop(self):
         svc = ShopifyService()
-        result = await svc.refresh_access_token("url", "token")
+        result = await svc.refresh_access_token("attacker.example", "token")
         assert result.success is False
-        assert "expire" in result.error.lower()
+        assert result.error == "invalid_shop_domain"
 
 
 class TestGidHelpers:
@@ -778,7 +800,13 @@ class TestFetchProductSalesData:
     """Tests for ShopifyOrdersMixin.fetch_product_sales_data (GraphQL 2025-10)."""
 
     def _orders_response(self, line_items, has_next=False, cursor="cur1"):
-        """Build a minimal GraphQL orders response for one order."""
+        """
+        Build a minimal GraphQL orders response for one order.
+
+        With the order's createdAt (in the tests' range) and both pageInfo objects, hasNextPage
+        and endCursor: the query asks for them and the fetch reads them since BUG-484, so an
+        answer without them is one it cannot read (None), no longer zero sales.
+        """
         return {
             "data": {
                 "orders": {
@@ -786,17 +814,15 @@ class TestFetchProductSalesData:
                         {
                             "node": {
                                 "id": "gid://shopify/Order/1",
+                                "createdAt": "2025-01-15T12:00:00Z",
                                 "lineItems": {
-                                    "edges": [
-                                        {"node": li}
-                                        for li in line_items
-                                    ]
+                                    "edges": [{"node": li} for li in line_items],
+                                    "pageInfo": {"hasNextPage": False, "endCursor": "li-1"},
                                 },
                             },
-                            "cursor": cursor,
                         }
                     ],
-                    "pageInfo": {"hasNextPage": has_next},
+                    "pageInfo": {"hasNextPage": has_next, "endCursor": cursor},
                 }
             }
         }
@@ -818,8 +844,11 @@ class TestFetchProductSalesData:
             MockRC.return_value = mock_rc
 
             result = await svc.fetch_product_sales_data(
-                "myshop.myshopify.com", "token", "42",
-                "2025-01-01T00:00:00Z", "2025-01-31T23:59:59Z",
+                "myshop.myshopify.com",
+                "token",
+                "42",
+                "2025-01-01T00:00:00Z",
+                "2025-01-31T23:59:59Z",
             )
 
         assert result is not None
@@ -843,14 +872,15 @@ class TestFetchProductSalesData:
 
         with patch("services.integration.shopify_orders.RetryableClient") as MockRC:
             mock_rc = _FakeRetryableClient()
-            mock_rc.post.return_value = _mock_httpx_response(
-                self._orders_response([li_match, li_other])
-            )
+            mock_rc.post.return_value = _mock_httpx_response(self._orders_response([li_match, li_other]))
             MockRC.return_value = mock_rc
 
             result = await svc.fetch_product_sales_data(
-                "myshop.myshopify.com", "token", "42",
-                "2025-01-01T00:00:00Z", "2025-01-31T23:59:59Z",
+                "myshop.myshopify.com",
+                "token",
+                "42",
+                "2025-01-01T00:00:00Z",
+                "2025-01-31T23:59:59Z",
             )
 
         assert result["units"] == 2
@@ -868,14 +898,15 @@ class TestFetchProductSalesData:
 
         with patch("services.integration.shopify_orders.RetryableClient") as MockRC:
             mock_rc = _FakeRetryableClient()
-            mock_rc.post.return_value = _mock_httpx_response(
-                self._orders_response([li_no_product])
-            )
+            mock_rc.post.return_value = _mock_httpx_response(self._orders_response([li_no_product]))
             MockRC.return_value = mock_rc
 
             result = await svc.fetch_product_sales_data(
-                "myshop.myshopify.com", "token", "42",
-                "2025-01-01T00:00:00Z", "2025-01-31T23:59:59Z",
+                "myshop.myshopify.com",
+                "token",
+                "42",
+                "2025-01-01T00:00:00Z",
+                "2025-01-31T23:59:59Z",
             )
 
         assert result["units"] == 0
@@ -891,8 +922,11 @@ class TestFetchProductSalesData:
             MockRC.return_value = mock_rc
 
             result = await svc.fetch_product_sales_data(
-                "myshop.myshopify.com", "token", "42",
-                "2025-01-01T00:00:00Z", "2025-01-31T23:59:59Z",
+                "myshop.myshopify.com",
+                "token",
+                "42",
+                "2025-01-01T00:00:00Z",
+                "2025-01-31T23:59:59Z",
             )
 
         assert result is None
@@ -917,8 +951,11 @@ class TestFetchProductSalesData:
             MockRC.return_value = mock_rc
 
             await svc.fetch_product_sales_data(
-                "myshop.myshopify.com", "token", "42",
-                "2025-01-01T00:00:00Z", "2025-01-31T23:59:59Z",
+                "myshop.myshopify.com",
+                "token",
+                "42",
+                "2025-01-01T00:00:00Z",
+                "2025-01-31T23:59:59Z",
             )
 
             call_kwargs = mock_rc.post.call_args
@@ -947,8 +984,11 @@ class TestFetchProductSalesData:
             MockRC.return_value = mock_rc
 
             result = await svc.fetch_product_sales_data(
-                "myshop.myshopify.com", "token", "42",
-                "2025-01-01T00:00:00Z", "2025-01-31T23:59:59Z",
+                "myshop.myshopify.com",
+                "token",
+                "42",
+                "2025-01-01T00:00:00Z",
+                "2025-01-31T23:59:59Z",
             )
 
         assert result is not None
@@ -980,3 +1020,92 @@ class TestHealthCheck:
 
             status = await svc.health_check("myshop.myshopify.com", "token")
             assert status == _FakeConnectionStatus.UNHEALTHY
+
+    @pytest.mark.asyncio
+    async def test_rate_limited_when_shopify_throttled_the_query(self):
+        """BUG-472: Shopify's GraphQL rate limit is THROTTLED (HTTP 200), reported like a 429."""
+        svc = ShopifyService()
+        throttled = {"errors": [{"message": "Throttled", "extensions": {"code": "THROTTLED"}}]}
+
+        with patch("services.integration.shopify_service.RetryableClient") as MockRC:
+            mock_rc = _FakeRetryableClient()
+            mock_rc.post.return_value = _mock_httpx_response(throttled)
+            MockRC.return_value = mock_rc
+
+            status = await svc.health_check("myshop.myshopify.com", "token")
+            assert status == _FakeConnectionStatus.RATE_LIMITED
+
+
+class TestGraphqlAnswers:
+    """
+    _graphql on a stand-in client, which has no store_url: the answers BUG-471 and BUG-472 are
+    about. The real client and tracker: tests/integration_security/test_shopify_graphql_answers.py.
+    """
+
+    @staticmethod
+    async def _graphql(body):
+        rc = _FakeRetryableClient()
+        rc.post.return_value = _mock_httpx_response(body)
+        return await ShopifyService()._graphql(rc, "myshop.myshopify.com", "token", "{ shop { id } }")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body", [[], ["x"], "text", 7, None], ids=["list", "list-of-text", "text", "number", "null"]
+    )
+    async def test_a_body_that_is_not_an_object_is_a_value_error(self, body):
+        with pytest.raises(ValueError) as raised:
+            await self._graphql(body)
+
+        assert type(raised.value) is ValueError
+        assert str(raised.value) == _shopify_service_module.GRAPHQL_ANSWER_NOT_AN_OBJECT
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("errors", ["Not Found", {"query": "invalid"}, [None]], ids=["text", "object", "null"])
+    async def test_errors_that_are_not_a_list_of_objects_are_a_value_error(self, errors):
+        with pytest.raises(ValueError) as raised:
+            await self._graphql({"errors": errors})
+
+        assert str(raised.value) == _shopify_service_module.GRAPHQL_ERRORS_UNREADABLE
+
+    @pytest.mark.asyncio
+    async def test_data_that_is_not_an_object_is_a_value_error(self):
+        with pytest.raises(ValueError) as raised:
+            await self._graphql({"data": ["x"]})
+
+        assert str(raised.value) == _shopify_service_module.GRAPHQL_DATA_NOT_AN_OBJECT
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("body", [{"data": None}, {}, {"data": None, "errors": []}], ids=["null", "none", "empty"])
+    async def test_an_answer_with_neither_data_nor_errors_is_a_value_error(self, body):
+        """Not {}: callers that take a missing payload for success took it for one (BUG-471 follow-up)."""
+        with pytest.raises(ValueError) as raised:
+            await self._graphql(body)
+
+        assert type(raised.value) is ValueError
+        assert str(raised.value) == _shopify_service_module.GRAPHQL_NO_DATA
+
+    @pytest.mark.asyncio
+    async def test_throttled_is_a_rate_limited_value_error_with_the_wait(self):
+        """Without a store_url no store state is updated, and the wait is still computed from the cost."""
+        tracker = _shopify_service_module.rate_limit_tracker
+        stores_before = set(tracker._states)
+        body = {
+            "errors": [{"message": "Throttled", "extensions": {"code": "THROTTLED"}}],
+            "extensions": {
+                "cost": {
+                    "requestedQueryCost": 752,
+                    "actualQueryCost": None,
+                    "throttleStatus": {"maximumAvailable": 1000.0, "currentlyAvailable": 92, "restoreRate": 50.0},
+                }
+            },
+        }
+
+        with pytest.raises(_shopify_service_module.ShopifyThrottledError) as raised:
+            await self._graphql(body)
+
+        assert isinstance(raised.value, ValueError)
+        assert isinstance(raised.value, _shopify_service_module.RateLimitedError)
+        assert str(raised.value) == "GraphQL error: Throttled"
+        assert raised.value.retry_after == 14  # (752 - 92) / 50 = 13.2 s
+        assert raised.value.store_url == "myshop.myshopify.com"
+        assert set(tracker._states) == stores_before

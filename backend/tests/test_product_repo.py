@@ -10,6 +10,7 @@ PATCHED (2026-02-22): Updated assertions to match repo changes:
 import sys
 import types
 from datetime import datetime
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
@@ -61,6 +62,15 @@ from services.integration.repositories.product_repo import ProductRepository, ut
 for _name, _mod in _stubs.items():
     if _name in sys.modules and sys.modules[_name] is _mod:
         del sys.modules[_name]
+
+# Forget the repository module just imported (2026-12-11): it is bound to the stand-ins above
+# (select, Product). Left cached, it was what a later test file got when it imported the
+# repository for real (tests/test_product_sync_real_session.py: ArgumentError, "Executable SQL
+# or text() construct expected"). ProductRepository above keeps its own module.
+_repo_module = sys.modules.pop("services.integration.repositories.product_repo", None)
+_repo_package = sys.modules.get("services.integration.repositories")
+if _repo_module is not None and getattr(_repo_package, "product_repo", None) is _repo_module:
+    delattr(_repo_package, "product_repo")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -204,11 +214,22 @@ class TestUpdate:
 
     @pytest.mark.asyncio
     async def test_updates_current_price(self):
-        repo, _db = _make_repo()
-        product = _FakeProduct(id=uuid4(), name="W", sku="S", current_price=10.0, updated_at=None)
+        repo, db = _make_repo()
+        db.add = MagicMock()
+        product = _FakeProduct(id=uuid4(), user_id=uuid4(), name="W", sku="S", current_price=10.0, updated_at=None)
 
         await repo.update(product, current_price=20.0)
         assert product.current_price == 20.0
+        # Since 2026-12-11: the PriceHistory row of the store's price, for the caller's commit
+        # (more in tests/test_price_audit_rows.py).
+        (row,) = [call.args[0] for call in db.add.call_args_list if type(call.args[0]).__name__ == "PriceHistory"]
+        assert (row.product_id, row.user_id, row.old_price, row.new_price, row.change_reason) == (
+            product.id,
+            product.user_id,
+            Decimal("10.00"),
+            Decimal("20.00"),
+            "sync",
+        )
 
     @pytest.mark.asyncio
     async def test_updates_base_price(self):

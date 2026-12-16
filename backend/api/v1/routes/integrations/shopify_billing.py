@@ -12,7 +12,10 @@ Plans:
 Flow:
   1. GET  /plans         → list available plans including Free/$0 (public)
   2. POST /subscribe     → create subscription → returns confirmationUrl
-  3. [Merchant approves on Shopify → redirected back to frontend with charge_id]
+  3. [Merchant approves on Shopify → Shopify sends the browser to GET /callback (the
+     returnUrl) with charge_id; no login needed: it activates the plan when the returnUrl's
+     signed state holds and Shopify reports the charge ACTIVE, then forwards the browser
+     to the frontend's billing page with charge_id]
   4. POST /verify        → frontend calls this with charge_id to confirm activation
   5. GET  /status        → check active billing status
   6. POST /change-plan   → upgrade/downgrade between Free, Starter, Professional
@@ -21,6 +24,7 @@ Flow:
 
 import logging
 import re
+from urllib.parse import quote, urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
@@ -44,11 +48,17 @@ from schemas.shopify_billing import (
     ShopifySubscribeRequest,
     ShopifySubscribeResponse,
 )
+from services.integration.shopify_auth import is_shop_host
 from services.integration.shopify_billing import ShopifyBillingService
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/shopify/billing", tags=["shopify-billing"])
+
+# A Shopify charge id is either the bare number or the AppSubscription GID. ASCII digits
+# only, matched whole (fullmatch): "\d" also took other scripts' digits, and "$" a trailing
+# newline.
+_CHARGE_ID_RE = re.compile(r"(?:gid://shopify/AppSubscription/)?[0-9]{1,20}")
 
 
 # =============================================================================
@@ -84,20 +94,10 @@ async def list_shopify_plans():
     No auth required — this can be called from the embedded app
     before the merchant has logged in, to display pricing.
     """
-    # Free tier has no Shopify subscription — display only
-    free_plan = ShopifyPlanInfo(
-        tier="free",
-        name="ActualPrice Free",
-        price_monthly=0.0,
-        trial_days=0,
-        product_limit=5,
-        features=[
-            "Up to 5 products",
-            "Basic competitor tracking",
-            "Manual pricing only",
-        ],
-    )
-    paid_plans = [
+    # SHOPIFY_PLANS holds all three tiers, Free included. Free has no Shopify
+    # subscription — it is listed for display only — so it must not be prepended
+    # here as well, or the billing page shows it twice.
+    plans = [
         ShopifyPlanInfo(
             tier=plan.tier,
             name=plan.name,
@@ -108,12 +108,18 @@ async def list_shopify_plans():
         )
         for plan in SHOPIFY_PLANS.values()
     ]
-    return ShopifyPlansListResponse(plans=[free_plan] + paid_plans)
+    return ShopifyPlansListResponse(plans=plans)
 
 
 # =============================================================================
 # AUTHENTICATED ENDPOINTS
 # =============================================================================
+#
+# Each of these hands the billing service the signed-in user's id. The service resolves
+# an integration that this user owns and nothing else: `shop_domain` in a request only
+# chooses among the caller's own shops (services/integration/shopify_billing.py).
+# GET /callback is the one route here without a login: it hands the service the user a
+# returnUrl's signed state names instead (see shopify_billing_callback).
 
 
 @router.post("/subscribe", response_model=ShopifySubscribeResponse)
@@ -186,9 +192,11 @@ async def verify_shopify_charge(
             message="No shop domain found. Please provide shop_domain.",
         )
 
+    # user_id: the charge is only ever verified on an integration the caller owns.
     is_active, tier, _gid = await service.verify_subscription(
         charge_id=data.charge_id,
         shop_domain=shop_domain,
+        user_id=current_user.id,
     )
 
     if is_active:
@@ -208,35 +216,79 @@ async def verify_shopify_charge(
 
 
 @router.get("/callback")
+@limiter.limit(WRITE_RATE_LIMIT)
 async def shopify_billing_callback(
+    request: Request,
     charge_id: str,
     shop: str | None = None,
-    current_user: User = Depends(get_current_user),
+    state: str | None = None,
+    db: AsyncSession = Depends(get_session),
 ):
     """
-    Legacy billing callback (GET redirect).
+    Shopify's returnUrl: where the merchant's browser lands after approving a charge
+    (create_subscription builds it: ?shop=..&state=.., and Shopify adds charge_id).
 
-    For embedded apps, Shopify redirects to the app URL (frontend) instead
-    of this endpoint. This is a fallback that forwards to the frontend.
+    No login (BUG-361). It used to require one (get_current_user), and the browser coming
+    back from Shopify may carry no session for this API: the embedded app keeps its
+    session inside the Shopify admin's frame, and many browsers block the cookie there. So
+    the merchant got 401 right after approving. A session is not looked at now; what the
+    request may do comes from its `state`:
+
+      * a state this API signed for the user and the shop, less than an hour old: the
+        charge is verified with Shopify, with that shop's stored token, and the local
+        subscription activated only if Shopify reports it ACTIVE
+        (ShopifyBillingService.complete_billing_return);
+      * no state (a returnUrl made before the state existed, or one the state would have
+        made longer than Shopify's 255 characters), or one that does not hold (altered,
+        expired, another shop's): nothing is looked up or sent.
+
+    Either way the browser is then sent to the frontend's billing page with charge_id and
+    shop, as before, where a signed-in billing page verifies the charge too (POST /verify):
+    that is still how a state that does not hold, or an approval that took longer than an
+    hour, completes. The redirect goes to FRONTEND_URL only, with validated values.
+
+    So does a return whose verification failed for another reason (BUG-361 follow-up): a
+    stored token that cannot be decrypted (another ENCRYPTION_KEY, Bug 313.01) or a database
+    error used to answer 500 to the merchant who had just approved the charge.
     """
-    # Validate charge_id is a numeric GID (Shopify format: numeric string or gid://...)
-    _CHARGE_ID_RE = re.compile(r"^(\d+|gid://shopify/AppSubscription/\d+)$")
-    if not _CHARGE_ID_RE.match(charge_id):
+    # Validate charge_id: the AppSubscription's number or its GID
+    if not _CHARGE_ID_RE.fullmatch(charge_id):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid charge_id format",
         )
 
-    # Validate shop domain if provided
-    if shop and not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9\-]*\.myshopify\.com$", shop):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid shop domain format",
-        )
-
-    redirect_url = f"{settings.FRONTEND_URL}/settings/billing?charge_id={charge_id}"
+    # Validate shop domain if provided: <name>.myshopify.com, nothing around it
     if shop:
-        redirect_url += f"&shop={shop}"
+        shop = shop.lower()
+        if not is_shop_host(shop):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid shop domain format",
+            )
+
+    if state is not None:
+        try:
+            outcome = await ShopifyBillingService(db).complete_billing_return(
+                charge_id=charge_id, shop=shop or None, state=state
+            )
+        except Exception as exc:
+            # The merchant approved a charge on Shopify: whatever failed here (the database,
+            # say), they still land on the billing page, which verifies the charge itself
+            # (POST /verify), not on a 500 (BUG-361 follow-up). The exception's type only:
+            # neither its text nor a traceback, whose frames hold the signed state.
+            logger.error(
+                "Shopify billing return for charge %s failed (%s); forwarding to the billing page",
+                charge_id,
+                type(exc).__name__,
+            )
+        else:
+            logger.info("Shopify billing return for charge %s: %s", charge_id, outcome)
+
+    query = {"charge_id": charge_id}
+    if shop:
+        query["shop"] = shop
+    redirect_url = f"{settings.FRONTEND_URL}/settings/billing?{urlencode(query, quote_via=quote)}"
 
     return RedirectResponse(url=redirect_url, status_code=status.HTTP_302_FOUND)
 

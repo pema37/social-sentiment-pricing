@@ -14,10 +14,20 @@ Now:
 - decrypt failure           → writes IntegrationStatus.ERROR immediately
 
 This is the single source of truth for integration health state.
+
+FIXED (2026-12-11, audit-r2-5): push_price changed the store's price and recorded only the
+link's store price: the product's current_price stayed stale and no PriceHistory row recorded
+the change. It now sets the price of the link's product, through EcommercePushService.push_price
+(every active link of the product, refused when their store prices differ), and commits it with
+its MANUAL PriceHistory row; a price outside the product's min/max bounds is refused (422).
+Neither route logs an exception's text when a token cannot be decrypted, only its type.
+When one store took the price and another did not, nothing changes in ActualPrice (AP-003) and
+the answer names the stores that already have the new price.
 """
 
 import logging
 from datetime import UTC, datetime
+from decimal import Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -34,6 +44,8 @@ from models.integration import (
     IntegrationStatus,
     ProductIntegrationLink,
 )
+from models.price_history import ChangeReason
+from models.product import Product
 from models.user import User
 from schemas.integration import (
     IntegrationHealthResponse,
@@ -42,16 +54,54 @@ from schemas.integration import (
 )
 from services.integration import (
     EcommerceService,
-    PriceUpdateRequest,
-    PriceUpdateResult,
     ShopifyService,
     WooCommerceService,
 )
 from services.integration.schemas import ConnectionStatus
+from services.integration.token_manager import get_access_token
+from services.pricing.ecommerce_push_service import (
+    VARIANT_PRICES_DIFFER,
+    VARIANT_PRICES_DIFFER_MESSAGE,
+    EcommercePushService,
+)
+from services.pricing.price_audit import record_price_change
+from services.pricing.price_events import emit_price_changed
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# What push_price answers when the push failed: fixed texts, never a store's or an exception's own.
+_SYNC_OFF = "Price sync is turned off for this product link. Turn it on to push prices to it."
+_PUSH_FAILED = "The price could not be updated in every linked store. Check your store and try again."
+_PUSH_FAILURE_TEXT = {
+    "CREDENTIALS_INVALID_RECONNECT_REQUIRED": (
+        "Your store refused ActualPrice's credentials. Reconnect your store in Settings → Integrations."
+    ),
+    "METADATA_FLUSH_FAILED": "The store took the new price, but ActualPrice could not record the push. Try again.",
+}
+
+
+async def _stores_that_took_the_price(db: AsyncSession, push: dict) -> list[str]:
+    """
+    The stores (their URLs) of the links that took the new price in a push that failed at
+    another link, in the order of the pushes; [] when none did, or when they cannot be read.
+    """
+    took = [detail.get("link_id") for detail in push.get("details") or [] if detail.get("success")]
+    took = [link_id for link_id in took if link_id]
+    if not took:
+        return []
+    try:
+        rows = await db.execute(
+            select(ProductIntegrationLink.id, Integration.store_url)
+            .join(Integration, ProductIntegrationLink.integration_id == Integration.id)
+            .where(ProductIntegrationLink.id.in_([UUID(link_id) for link_id in took]))
+        )
+        store_of = {str(link_id): store_url for link_id, store_url in rows.all()}
+    except Exception as exc:
+        logger.warning(f"Could not read the stores that took the new price: {type(exc).__name__}")
+        return []
+    return list(dict.fromkeys(store_of[link_id] for link_id in took if link_id in store_of))
 
 
 def get_ecommerce_service(platform: EcommercePlatform) -> EcommerceService:
@@ -76,10 +126,22 @@ async def push_price(
     db: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
-    """Push a price update to the e-commerce platform."""
+    """
+    Set the price of the link's product and push it to the store.
+
+    audit-r2-5 (2026-12-11): the product has one price, so the new price goes to every active
+    link of the product (its variants, in every connected store) through
+    EcommercePushService.push_price, as an applied recommendation's does; when their store
+    prices differ, nothing is pushed (409). When every store took the price, the product's
+    current_price is the new price, committed with its MANUAL PriceHistory row. Refused first:
+    a price outside the product's min/max bounds (422) and a link whose price sync is off (422).
+    A failed push changes nothing in ActualPrice and answers success false with a fixed text,
+    which names the stores that already took the new price (they keep it; AP-003).
+    """
+    user_id = current_user.id  # read now: a rollback below expires the instance
     stmt = select(Integration).where(
         Integration.id == integration_id,
-        Integration.user_id == current_user.id,
+        Integration.user_id == user_id,
     )
     db_result = await db.execute(stmt)
     integration = db_result.scalars().first()
@@ -109,57 +171,102 @@ async def push_price(
             detail="Product link not found",
         )
 
+    product = await db.get(Product, link.product_id)
+    if product is None or product.user_id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Product link not found",
+        )
+
+    # EcommercePushService.push_price pushes to the links whose price sync is on only.
+    if not link.sync_enabled:
+        # 422 as a number: Starlette deprecates the name HTTP_422_UNPROCESSABLE_ENTITY.
+        raise HTTPException(status_code=422, detail=_SYNC_OFF)
+
+    new_price = price_request.new_price
+    min_price, max_price = product.min_price, product.max_price
+    if (min_price is not None and new_price < min_price) or (max_price is not None and new_price > max_price):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"The new price {new_price} is outside this product's price bounds "
+                f"(min {min_price if min_price is not None else 'none'}, "
+                f"max {max_price if max_price is not None else 'none'}). Change the price, or the bounds."
+            ),
+        )
+
+    # No store is called when this store's credentials cannot be read.
     try:
-        access_token = decrypt_token(integration.access_token_encrypted)
+        decrypt_token(integration.access_token_encrypted)
     except Exception as exc:
-        logger.warning(f"Failed to decrypt token for integration {integration_id}: {exc}")
+        # The exception's type only: never a token, nor text that could hold one.
+        logger.warning(f"Failed to decrypt token for integration {integration_id}: {type(exc).__name__}")
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Stored credentials are invalid. Please reconnect your integration.",
-        )
+        ) from exc
 
-    service = get_ecommerce_service(integration.platform)
-
-    update_request = PriceUpdateRequest(
-        external_product_id=link.external_product_id,
-        external_variant_id=link.external_variant_id,
-        new_price=price_request.new_price,
-        compare_at_price=price_request.compare_at_price,
+    link_id, product_id, old_price = link.id, product.id, product.current_price
+    compare_at_price = price_request.compare_at_price
+    product.current_price = new_price
+    push = await EcommercePushService(db).push_price(
+        product,
+        compare_at_price=None if compare_at_price is None else float(compare_at_price),
     )
 
-    price_response = await service.update_price(
-        store_url=integration.store_url,
-        access_token=access_token,
-        request=update_request,
-    )
-
-    is_success = False
-    if price_response and price_response.result is not None:
-        is_success = price_response.result == PriceUpdateResult.SUCCESS
-
-    if is_success:
-        link.external_price = float(price_request.new_price)
-        if price_request.compare_at_price:
-            link.external_compare_at_price = float(price_request.compare_at_price)
-        link.last_price_push_at = datetime.now(UTC)
-        link.updated_at = datetime.now(UTC)
-        db.add(link)
-        await db.commit()
-
-        logger.info(
-            f"Price pushed for product link {link.id}: ${price_response.old_price} -> ${price_request.new_price}"
-        )
-    else:
+    if not push.get("success"):
+        error_code = push.get("error_code")
+        # Nothing of the push is kept: the product's price and the links' store prices.
+        await db.rollback()
         logger.warning(
-            f"Price push failed for product link {link.id}: {price_response.error if price_response else 'No response'}"
+            f"Price push failed for product link {link_id} (product {product_id}): {error_code}; "
+            f"{push.get('platforms_pushed') or 0} store link(s) took the new price"
+        )
+        if error_code == VARIANT_PRICES_DIFFER:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=VARIANT_PRICES_DIFFER_MESSAGE)
+        text = _PUSH_FAILURE_TEXT.get(error_code, _PUSH_FAILED)
+        # A store that took the price keeps it (AP-003 keeps the old one in ActualPrice): say which.
+        stores = await _stores_that_took_the_price(db, push)
+        if stores:
+            text = (
+                f"{text} Stores that already have the new price: {', '.join(stores)}. ActualPrice kept the old price."
+            )
+        return PricePushResponse(
+            success=False,
+            product_link_id=link_id,
+            old_price=None,
+            new_price=new_price,
+            error=text,
         )
 
+    product.updated_at = datetime.now(UTC)
+    db.add(product)
+    record_price_change(
+        db,
+        product_id=product_id,
+        user_id=user_id,
+        old_price=old_price,
+        new_price=new_price,
+        reason=ChangeReason.MANUAL,
+    )
+    await db.commit()
+    await emit_price_changed(product_id, user_id, old_price, new_price)
+
+    # The store's price of the requested link before the push, as the store reported it.
+    store_old_price = next(
+        (detail.get("old_price") for detail in push.get("details", []) if detail.get("link_id") == str(link_id)),
+        None,
+    )
+    logger.info(
+        f"Price pushed for product link {link_id} (product {product_id}): {old_price} -> {new_price}, "
+        f"{push.get('platforms_pushed')} store link(s)"
+    )
     return PricePushResponse(
-        success=is_success,
-        product_link_id=link.id,
-        old_price=price_response.old_price if price_response else None,
-        new_price=price_request.new_price,
-        error=price_response.error if price_response else "No response from service",
+        success=True,
+        product_link_id=link_id,
+        old_price=None if store_old_price is None else Decimal(str(store_old_price)),
+        new_price=new_price,
+        error=None,
     )
 
 
@@ -196,9 +303,10 @@ async def check_integration_health(
     # Guard: if the stored blob is corrupt / placeholder, fail fast and
     # write ERROR immediately so the frontend shows the reconnect CTA.
     try:
-        access_token = decrypt_token(integration.access_token_encrypted)
+        access_token = await get_access_token(db, integration, decrypt=decrypt_token)
     except Exception as exc:
-        logger.warning(f"Failed to decrypt token for integration {integration_id}: {exc}")
+        # The exception's type only: never a token, nor text that could hold one.
+        logger.warning(f"Failed to decrypt token for integration {integration_id}: {type(exc).__name__}")
         integration.status = IntegrationStatus.ERROR
         integration.error_message = "Stored credentials are invalid. Please reconnect."
         integration.updated_at = datetime.now(UTC)

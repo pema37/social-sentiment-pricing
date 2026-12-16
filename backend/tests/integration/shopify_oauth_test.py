@@ -54,7 +54,7 @@ def test_backend_health():
             if r.status_code == 200:
                 log_test(f"Health endpoint at {path}", True, f"Response: {r.text[:200]}")
                 break
-        except:
+        except Exception:
             continue
 
     for path in ["/docs", "/api/docs"]:
@@ -63,7 +63,7 @@ def test_backend_health():
             if r.status_code == 200:
                 log_test(f"API docs at {path}", True)
                 break
-        except:
+        except Exception:
             continue
     return True
 

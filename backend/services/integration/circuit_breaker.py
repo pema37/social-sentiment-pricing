@@ -110,10 +110,9 @@ class CircuitBreaker:
                 logger.warning(f"Circuit {self.name}: HALF_OPEN -> OPEN")
                 self._state = CircuitState.OPEN
 
-            elif self._state == CircuitState.CLOSED:
-                if self._failure_count >= self.config.failure_threshold:
-                    logger.warning(f"Circuit {self.name}: CLOSED -> OPEN ({self._failure_count} failures)")
-                    self._state = CircuitState.OPEN
+            elif self._state == CircuitState.CLOSED and self._failure_count >= self.config.failure_threshold:
+                logger.warning(f"Circuit {self.name}: CLOSED -> OPEN ({self._failure_count} failures)")
+                self._state = CircuitState.OPEN
 
     async def __aenter__(self):
         """Check if request is allowed"""

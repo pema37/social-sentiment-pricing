@@ -4,12 +4,20 @@ FIXED (2026-03-08): State token is now persisted to DB before redirecting
 to Shopify OAuth. Previously state was generated but never saved, causing
 the callback to miss the state match, create an orphaned integration with
 user_id=None, and leave the real integration in ERROR/DISCONNECTED status.
+
+SECURITY (2026-12-14, BUG-487): a signed install URL can no longer be replayed. Shopify's
+HMAC covers `timestamp`, but a signature never expires, and the timestamp was not looked
+at: whoever kept an install URL (browser history, a proxy or access log) could send it
+again at any time. Each replay wrote a new oauth_state into the shop's integration, so the
+callback of a connection in progress then failed with 400 "Invalid OAuth state parameter".
+Now the timestamp must lie in the window the OAuth callback uses (is_fresh_shopify_timestamp
+in services/integration/shopify_auth.py): checked right after the HMAC, before anything
+is read, written or sent (401 otherwise).
 """
 
-import hashlib
-import hmac as hmac_lib
 import logging
 import secrets
+import time
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -20,37 +28,20 @@ from sqlmodel import select
 from core.config import settings
 from db.session import get_session
 from models.integration import EcommercePlatform, Integration, IntegrationStatus
+from services.integration.shopify_auth import (
+    OAUTH_CALLBACK_MAX_AGE_SECONDS,
+    OAUTH_CALLBACK_MAX_SKEW_SECONDS,
+    InvalidShopDomainError,
+    choose_shop_integration,
+    is_fresh_shopify_timestamp,
+    normalize_shop_domain,
+    shopify_timestamp_offset,
+    verify_shopify_query_hmac,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-
-
-def _verify_shopify_install_hmac(
-    query_params: dict[str, str],
-    secret: str,
-) -> bool:
-    """
-    Verify the HMAC on a Shopify install/auth request.
-
-    Shopify signs the query string: sort all params except 'hmac',
-    join as key=value with '&', HMAC-SHA256 with the client secret.
-    """
-    hmac_value = query_params.get("hmac", "")
-    if not hmac_value or not secret:
-        return False
-
-    # Build the message: sorted params excluding 'hmac'
-    filtered = {k: v for k, v in query_params.items() if k != "hmac"}
-    message = "&".join(f"{k}={v}" for k, v in sorted(filtered.items()))
-
-    computed = hmac_lib.new(
-        secret.encode("utf-8"),
-        message.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-
-    return hmac_lib.compare_digest(computed, hmac_value)
 
 
 @router.get("/shopify/install")
@@ -65,30 +56,75 @@ async def shopify_install(
     Entry point for Shopify App Store installs.
     No auth required — this is the first thing Shopify hits.
     Redirects merchant to Shopify's OAuth permission screen.
+
+    Before anything is read, written or sent, the request must be Shopify's and recent:
+    the HMAC over its query string must verify (401 "Invalid HMAC signature"), then its
+    signed `timestamp` must be whole seconds, at most OAUTH_CALLBACK_MAX_AGE_SECONDS (10
+    minutes) old and at most OAUTH_CALLBACK_MAX_SKEW_SECONDS (90 seconds) ahead of the
+    server's clock (401 "Invalid or expired timestamp", BUG-487), the rule of the OAuth
+    callback. Shopify signs this URL each time the app is installed or opened.
     """
-    # Verify Shopify HMAC signature on the install request
-    query_params = dict(request.query_params)
-    if not _verify_shopify_install_hmac(query_params, settings.SHOPIFY_CLIENT_SECRET):
-        logger.warning(f"Shopify install HMAC verification failed for shop={shop}")
+    # Verify Shopify HMAC signature on the install request. The shared verifier (also
+    # used by the OAuth callback) gets the parameters as pairs: a repeated name, or a
+    # missing client secret, fails the check.
+    if not verify_shopify_query_hmac(request.query_params.multi_items(), settings.SHOPIFY_CLIENT_SECRET):
+        # Nothing from the request in the log: it is not known to come from Shopify.
+        logger.warning("Shopify install refused: HMAC verification failed")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid HMAC signature",
         )
 
-    if not shop.endswith(".myshopify.com"):
-        shop = f"{shop}.myshopify.com"
+    # The signature holds, so `timestamp` is Shopify's: now it must be recent (BUG-487). A
+    # signature never expires, and every install request writes a new oauth_state into the
+    # shop's integration below: a replayed one made the callback of a connection in progress
+    # fail with "Invalid OAuth state parameter".
+    now = time.time()
+    if not is_fresh_shopify_timestamp(timestamp, now):
+        offset = shopify_timestamp_offset(timestamp, now)
+        if offset is not None:
+            # The offset tells a replay apart from a server clock that is off.
+            logger.warning(
+                "Shopify install refused: the signed timestamp is %+d seconds from the server's clock "
+                "(accepted: -%d to +%d)",
+                offset,
+                OAUTH_CALLBACK_MAX_AGE_SECONDS,
+                OAUTH_CALLBACK_MAX_SKEW_SECONDS,
+            )
+        else:
+            logger.warning("Shopify install refused: the timestamp is missing or not whole seconds")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired timestamp",
+        )
+
+    # The value is stored as the integration's store_url and is where the OAuth callback
+    # later posts the client secret, so it has to be a shop host even though it is signed.
+    try:
+        shop = normalize_shop_domain(shop)
+    except InvalidShopDomainError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid shop domain",
+        ) from exc
 
     state = secrets.token_urlsafe(32)
 
     # Persist state to DB so the OAuth callback can match it.
     # Without this, callback falls back to find-by-shop and creates
     # an orphaned integration with user_id=None.
+    #
+    # Several integrations can name the shop, among them ones that any signed-in user
+    # can create by typing the shop's name into /oauth/init. choose_shop_integration
+    # prefers one that already holds a token, then an unowned one. If the state lands in
+    # an integration a user started that never held a token, the callback gives that
+    # user the token only when the browser completing OAuth is signed in as them.
     stmt = select(Integration).where(
         Integration.platform == EcommercePlatform.SHOPIFY,
         Integration.store_url == shop,
     )
     result = await db.execute(stmt)
-    integration = result.scalars().first()
+    integration = choose_shop_integration(result.scalars().all())
 
     if integration:
         integration.oauth_state = state

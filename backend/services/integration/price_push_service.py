@@ -11,6 +11,27 @@ PATCHED (2026-02-21):
 - Added optional external_variant_id param for variant-level targeting
 - push_all_pending_prices now handles multiple variant links per product
 - Cleaned up unused List import
+
+PATCHED (2026-12-10):
+- push_price_to_platform sends a price_update event (services/pricing/price_events.py)
+  once a changed product price is committed
+
+PATCHED (2026-12-11):
+- push_price_to_platform commits a changed product price with its PriceHistory row
+  (reason MANUAL, services/pricing/price_audit.py)
+- pricing-r3-2 / audit-r2-1: push_all_pending_prices pushed the product's one price to every
+  variant link whose store price differed, overwriting variants that have another price. A
+  product whose active links do not share one store price is now pushed to none of them
+  (VARIANT_PRICES_DIFFER), as EcommercePushService.push_price does.
+- push_all_pending_prices no longer returns an exception's text; a decrypt failure logs only
+  the exception's type.
+- A store that did not take the price is answered with a fixed text per error_code
+  (_PUSH_FAILURE_TEXT): the store client's own text (an exception's, such as a connection
+  error's, or the store's answer) reached the merchant through POST /integrations/{id}/push-prices.
+  It is logged only.
+- The variant check of push_all_pending_prices chooses the store's products by a subquery: one
+  bind parameter per product broke a store with more than about 32,766 linked products
+  (asyncpg takes at most 32767).
 """
 
 import asyncio
@@ -28,11 +49,21 @@ from models.integration import (
     ProductIntegrationLink,
 )
 from models.product import Product
+from services.integration.token_manager import get_access_token
 
 from .schemas import PriceUpdateRequest, PriceUpdateResult
 from .sync_service import SyncService  # Reuse get_service()
 
 logger = logging.getLogger(__name__)
+
+# What push_price_to_platform answers for a store that did not take the price: a fixed text per
+# error_code, never the store client's own (an exception's text, or the store's answer).
+_PUSH_FAILURE_TEXT = {
+    "UPDATE_FAILED": "The store did not take the new price",
+    "INVALID_CREDENTIALS": "The store refused ActualPrice's credentials",
+    "PRODUCT_NOT_FOUND_IN_STORE": "The product was not found in the store",
+    "RATE_LIMITED": "The store refused the update: too many requests",
+}
 
 
 def utc_now() -> datetime:
@@ -160,9 +191,10 @@ class PricePushService:
         service = SyncService.get_service(integration.platform)
 
         try:
-            access_token = decrypt_token(integration.access_token_encrypted)
+            access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
         except Exception as e:
-            logger.error(f"Failed to decrypt credentials for integration {integration_id}: {e}")
+            # The exception's type only: never a token, nor text that could hold one.
+            logger.error(f"Failed to decrypt credentials for integration {integration_id}: {type(e).__name__}")
             return {
                 "success": False,
                 "product_id": str(product_id),
@@ -207,10 +239,26 @@ class PricePushService:
             stmt = select(Product).where(Product.id == product_id)
             result = await self.db.execute(stmt)
             product = result.scalars().first()
+            price_change = None  # (owner, old price) when the product's price is set here
             if product:
+                price_change = (product.user_id, product.current_price)
                 product.current_price = new_price
                 product.updated_at = now
                 self.db.add(product)
+                # Deferred imports: importing this module stays free of services.pricing.
+                from models.price_history import ChangeReason
+                from services.pricing.price_audit import record_price_change
+
+                # A price chosen by the merchant, not by a recommendation. Nothing is recorded
+                # when it is the product's price already (what push_all_pending_prices pushes).
+                record_price_change(
+                    self.db,
+                    product_id=product.id,
+                    user_id=price_change[0],
+                    old_price=price_change[1],
+                    new_price=new_price,
+                    reason=ChangeReason.MANUAL,
+                )
 
             await self.db.commit()
 
@@ -218,6 +266,13 @@ class PricePushService:
                 f"Price pushed to {integration.platform.value}: "
                 f"product={product_id}, variant={link.external_variant_id}, price={new_price}"
             )
+
+            if price_change is not None:
+                # Deferred import: importing this module stays free of services.pricing.
+                from services.pricing.price_events import emit_price_changed
+
+                owner_id, old_price = price_change
+                await emit_price_changed(product_id, owner_id, old_price, new_price)
 
             return {
                 "success": True,
@@ -241,6 +296,7 @@ class PricePushService:
                 error_code = "RATE_LIMITED"
                 suggestion = "Too many requests to your store. Please wait a few minutes."
 
+            # The store client's text (an exception's, or the store's answer) is logged, not returned.
             logger.error(f"Price push failed for product {product_id}: {response.error} (code: {error_code})")
 
             return {
@@ -248,7 +304,7 @@ class PricePushService:
                 "product_id": str(product_id),
                 "external_product_id": link.external_product_id,
                 "external_variant_id": link.external_variant_id,
-                "error": response.error or response.result.value,
+                "error": _PUSH_FAILURE_TEXT[error_code],
                 "error_code": error_code,
                 "suggestion": suggestion,
             }
@@ -264,6 +320,10 @@ class PricePushService:
         FIX: Now iterates over variant-level links, so each variant gets
         pushed individually with the correct external_variant_id.
 
+        pricing-r3-2 (2026-12-11): a product whose active links do not share one store
+        price is pushed to none of them: its links that need a push are counted as failed,
+        with error_code VARIANT_PRICES_DIFFER.
+
         Returns:
             dict with summary of results
         """
@@ -278,6 +338,9 @@ class PricePushService:
         result = await self.db.execute(stmt)
         links_with_products = result.all()
 
+        # Decided before any store is called, from the store prices as they are now.
+        variants_differ = await self._products_whose_variant_prices_differ(integration_id)
+
         pushed = 0
         failed = 0
         skipped = 0
@@ -290,6 +353,24 @@ class PricePushService:
             # Skip if prices match (within $0.01)
             if abs(local_price - external_price) < 0.01:
                 skipped += 1
+                continue
+
+            if product.id in variants_differ:
+                from services.pricing.ecommerce_push_service import (
+                    VARIANT_PRICES_DIFFER,
+                    VARIANT_PRICES_DIFFER_MESSAGE,
+                )
+
+                failed += 1
+                errors.append(
+                    {
+                        "product_id": str(product.id),
+                        "product_name": product.name,
+                        "external_variant_id": link.external_variant_id,
+                        "error": VARIANT_PRICES_DIFFER_MESSAGE,
+                        "error_code": VARIANT_PRICES_DIFFER,
+                    }
+                )
                 continue
 
             try:
@@ -317,14 +398,16 @@ class PricePushService:
                     )
 
             except Exception as e:
-                logger.error(f"Failed to push price for product {product.id}: {e}")
+                # The type only: the text of an exception (SQL and its parameters, a store's
+                # answer) is neither logged here nor returned.
+                logger.error(f"Failed to push price for product {product.id}: {type(e).__name__}")
                 failed += 1
                 errors.append(
                     {
                         "product_id": str(product.id),
                         "product_name": product.name,
                         "external_variant_id": link.external_variant_id,
-                        "error": str(e),
+                        "error": "Unexpected error while pushing the price to the store",
                         "error_code": "UNKNOWN_ERROR",
                     }
                 )
@@ -340,6 +423,38 @@ class PricePushService:
             "skipped": skipped,
             "errors": errors[:10],
         }
+
+    async def _products_whose_variant_prices_differ(self, integration_id: UUID) -> set[UUID]:
+        """
+        pricing-r3-2 / audit-r2-1: the products linked to this integration (by a sync-enabled
+        link: those push_all_pending_prices pushes) whose active links (sync enabled, on an active
+        integration of any store: the links EcommercePushService.push_price pushes to) do not
+        share one store price, or have one that is unknown. One price pushed to all of them would
+        overwrite the variants that have another.
+
+        The products are chosen by a subquery, not listed: one bind parameter per product broke a
+        store with more than about 32,766 linked products (asyncpg takes at most 32767).
+        """
+        # Deferred import: importing this module stays free of services.pricing.
+        from services.pricing.ecommerce_push_service import variant_prices_differ
+
+        products_of_this_store = (
+            select(ProductIntegrationLink.product_id)
+            .where(ProductIntegrationLink.integration_id == integration_id)
+            .where(ProductIntegrationLink.sync_enabled)
+        )
+        stmt = (
+            select(ProductIntegrationLink.product_id, ProductIntegrationLink.external_price)
+            .join(Integration, ProductIntegrationLink.integration_id == Integration.id)
+            .where(ProductIntegrationLink.product_id.in_(products_of_this_store))
+            .where(ProductIntegrationLink.sync_enabled)
+            .where(Integration.status == IntegrationStatus.ACTIVE)
+        )
+        result = await self.db.execute(stmt)
+        store_prices: dict[UUID, list] = {}
+        for product_id, external_price in result.all():
+            store_prices.setdefault(product_id, []).append(external_price)
+        return {product_id for product_id, prices in store_prices.items() if variant_prices_differ(prices)}
 
     async def check_product_can_push(
         self,

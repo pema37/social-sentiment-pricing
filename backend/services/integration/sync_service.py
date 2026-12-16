@@ -22,6 +22,16 @@ FIXED (2026-03-29): AP-002 — Token validation before sync.
 - run_sync() calls validate_token_or_raise() before _create_sync_log()
   so a revoked token never puts the integration into sync_status="syncing"
 - On 401: integration.status=ERROR, sync_status="idle", reconnect CTA shown
+
+FIXED (2026-12-11, BUG-489): start_integration_sync() starts a full sync in the sync
+worker for any route, as POST /integrations/{id}/sync does: one conditional UPDATE claims
+the integration (a sync already running refuses the start: SyncAlreadyRunningError), the
+sync's IntegrationSyncLog is created, and the task goes to the "sync" queue with its id.
+A task the queue does not take is recorded as a failed sync (SyncNotQueuedError), not left
+"syncing". POST /product-sync/sync/bulk used to send the task with none of that.
+2026-12-14: start_integration_sync(adopt_by_sku=True) for that route only, the merchant's
+relink of the store's products: a routine sync never links an existing product by SKU, so
+the sync it started linked none of the products without a link.
 """
 
 import asyncio
@@ -42,6 +52,7 @@ from models.integration import (
     ProductIntegrationLink,
 )
 from models.product import Product
+from services.integration.token_manager import get_access_token
 
 from .base import EcommerceService
 from .circuit_breaker import CircuitOpenError
@@ -64,7 +75,7 @@ class SyncError(Exception):
     pass
 
 
-class SyncTemporarilyUnavailable(SyncError):
+class SyncTemporarilyUnavailable(SyncError):  # noqa: N818 - established public name used by routes and tests
     """Raised when external service is temporarily unavailable"""
 
     pass
@@ -74,6 +85,14 @@ class SyncTimeoutError(SyncError):
     """Raised when sync operation times out"""
 
     pass
+
+
+class SyncAlreadyRunningError(SyncError):
+    """A sync of the integration is running: start_integration_sync started no second one."""
+
+
+class SyncNotQueuedError(SyncError):
+    """The queue did not take the sync's task: no sync runs (start_integration_sync recorded it as failed)."""
 
 
 class SyncService:
@@ -188,8 +207,7 @@ class SyncService:
                     self.db.add(integration)
                     recovered += 1
                     logger.warning(
-                        f"Recovered inconsistent sync status for integration "
-                        f"{integration.id} ({integration.store_url})"
+                        f"Recovered inconsistent sync status for integration {integration.id} ({integration.store_url})"
                     )
 
         if recovered > 0:
@@ -239,9 +257,7 @@ class SyncService:
                             else str(integration.platform)
                         ),
                         "started_at": sync_log.started_at.isoformat(),
-                        "stuck_for_minutes": (
-                            (utc_now() - sync_log.started_at).total_seconds() / 60
-                        ),
+                        "stuck_for_minutes": ((utc_now() - sync_log.started_at).total_seconds() / 60),
                         "sync_log_id": str(sync_log.id),
                     }
                 )
@@ -267,7 +283,7 @@ class SyncService:
             The upserted ProductIntegrationLink, or None
         """
         integration = await self._get_integration(integration_id, user_id=None)
-        access_token = decrypt_token(integration.access_token_encrypted)
+        access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
 
         if action == "delete":
             stmt = select(ProductIntegrationLink).where(
@@ -294,8 +310,7 @@ class SyncService:
 
         if not product:
             logger.warning(
-                f"Product {external_product_id} not found on {integration.platform} "
-                f"for integration {integration_id}"
+                f"Product {external_product_id} not found on {integration.platform} for integration {integration_id}"
             )
             return None
 
@@ -323,10 +338,10 @@ class SyncService:
         # Step 1: Validate decryption — catches missing/sentinel tokens before
         # setting sync_status = "syncing".
         try:
-            access_token = decrypt_token(integration.access_token_encrypted)
+            access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
         except Exception as e:
             logger.error(f"Token decryption failed for integration {integration_id}: {e}")
-            raise SyncError(f"Failed to decrypt store credentials: {e}")
+            raise SyncError(f"Failed to decrypt store credentials: {e}") from e
 
         # Step 2 (AP-002): Validate the token is still accepted by Shopify BEFORE
         # setting sync_status = "syncing". A revoked token decrypts fine but
@@ -341,13 +356,13 @@ class SyncService:
                     access_token=access_token,
                     integration_id=str(integration_id),
                 )
-            except CredentialsInvalidError:
+            except CredentialsInvalidError as exc:
                 integration.status = IntegrationStatus.ERROR
                 integration.error_message = CredentialsInvalidError.DEFAULT_MESSAGE
                 integration.sync_status = "idle"
                 self.db.add(integration)
                 await self.db.commit()
-                raise SyncError(CredentialsInvalidError.DEFAULT_MESSAGE)
+                raise SyncError(CredentialsInvalidError.DEFAULT_MESSAGE) from exc
 
         sync_log = await self._create_sync_log(integration, sync_type)
 
@@ -358,16 +373,16 @@ class SyncService:
             )
             await self._finalize_success(integration, sync_log, counts)
 
-        except TimeoutError:
+        except TimeoutError as exc:
             error_msg = f"Sync timed out after {self.SYNC_TIMEOUT_SECONDS} seconds"
             logger.error(f"{error_msg} for integration {integration_id}")
             await self._finalize_failure(integration, sync_log, error_msg)
-            raise SyncTimeoutError(error_msg)
+            raise SyncTimeoutError(error_msg) from exc
 
         except CircuitOpenError as e:
             logger.warning(f"Sync blocked by circuit breaker: {integration.store_url}")
             await self._finalize_failure(integration, sync_log, "Service temporarily unavailable")
-            raise SyncTemporarilyUnavailable(str(e))
+            raise SyncTemporarilyUnavailable(str(e)) from e
 
         except Exception as e:
             logger.exception(f"Sync failed for integration {integration_id}")
@@ -441,8 +456,7 @@ class SyncService:
         await self.db.refresh(sync_log)
 
         logger.info(
-            f"Sync completed for {integration.store_url}: "
-            f"created={created}, updated={updated}, deleted={deleted}"
+            f"Sync completed for {integration.store_url}: created={created}, updated={updated}, deleted={deleted}"
         )
 
     async def _finalize_failure(
@@ -469,9 +483,7 @@ class SyncService:
 
     # ─── Product sync logic ──────────────────────────────────────
 
-    async def _sync_products(
-        self, integration: Integration, sync_type: str
-    ) -> tuple[int, int, int]:
+    async def _sync_products(self, integration: Integration, sync_type: str) -> tuple[int, int, int]:
         """Fetch products from platform and sync to database.
 
         Commits are batched per page (100 products) for performance,
@@ -479,7 +491,7 @@ class SyncService:
         """
         service = self.get_service(integration.platform)
         # Token already validated in run_sync, safe to decrypt again
-        access_token = decrypt_token(integration.access_token_encrypted)
+        access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
 
         created, updated, deleted = 0, 0, 0
         seen_link_keys: set = set()
@@ -532,9 +544,7 @@ class SyncService:
 
         return created, updated, deleted
 
-    async def _upsert_product(
-        self, integration: Integration, external_product: ExternalProduct
-    ) -> tuple[int, int]:
+    async def _upsert_product(self, integration: Integration, external_product: ExternalProduct) -> tuple[int, int]:
         """Create or update product + variant links from external data."""
         created, updated = 0, 0
 
@@ -695,9 +705,7 @@ class SyncService:
 
         return 1, 0
 
-    async def _handle_deletions(
-        self, integration: Integration, seen_link_keys: set
-    ) -> int:
+    async def _handle_deletions(self, integration: Integration, seen_link_keys: set) -> int:
         """Handle products/variants deleted from external platform."""
         stmt = select(ProductIntegrationLink).where(
             ProductIntegrationLink.integration_id == integration.id,
@@ -731,12 +739,141 @@ class SyncService:
         return result.scalar() or 0
 
 
+# ─── Starting a full sync in the worker (BUG-489) ────────────
+
+# What the merchant reads when start_integration_sync starts nothing.
+SYNC_ALREADY_RUNNING_MESSAGE = "Sync already in progress"
+SYNC_NOT_QUEUED_MESSAGE = "The sync could not be started. Try again in a few minutes."
+
+
+async def start_integration_sync(
+    db: AsyncSession,
+    integration: Integration,
+    user_id: UUID | str,
+    *,
+    adopt_by_sku: bool = False,
+) -> str:
+    """
+    Start a full product sync of `integration` in the sync worker, and return the id of its
+    IntegrationSyncLog (the task's sync_log_id).
+
+    What POST /integrations/{id}/sync (trigger_sync) does, for every route that starts one:
+      1. Claims the integration with one conditional UPDATE: sync_status becomes "syncing"
+         where it is anything else. Of two requests at once, the second one's UPDATE finds
+         "syncing" and changes nothing (on Postgres it waits for the first one's commit, then
+         reads the row again), so it raises SyncAlreadyRunningError and starts nothing. A check
+         of the row as loaded, then a write, let both through: two full syncs of one store.
+      2. Creates the sync's IntegrationSyncLog (full, started now) in the same transaction and
+         commits: recover_stuck_syncs has its anchor, and the task closes this log, by its id.
+      3. Sends sync_integration_products to the "sync" queue with the log's id (sync_log_id).
+
+    adopt_by_sku (2026-12-14): only for a sync the merchant started to relink the store's
+    products (POST /product-sync/sync/bulk). The task then links each item of the store to the
+    merchant's existing product with the same SKU (ProductSyncHandler._refuse_adoption: never
+    through a SKU made from the store's id, nor a product actively linked to another store),
+    products the merchant unlinked included. A routine sync never does, by the owner's decision
+    (round 2b), and skips such items. The key is sent only when True: a routine start sends
+    the task exactly as trigger_sync does.
+
+    The caller checks first that the integration is the user's and may be synced (ACTIVE or
+    ERROR), and passes the user's id for the task. A refused start writes nothing; its session
+    is left as it was (no rollback, which would expire the caller's loaded objects).
+
+    When the queue does not take the task (apply_async raises, e.g. the broker is down), no
+    sync runs, and the integration is not left "syncing" until recover_stuck_syncs (15
+    minutes). The attempt is recorded as a failed sync instead: sync_status "error",
+    error_message and the log's error_details SYNC_NOT_QUEUED_MESSAGE, the log closed; then
+    SyncNotQueuedError is raised. The next start can go ahead at once. Only the exception's
+    type is logged: a broker error can carry its URL. If apply_async raised although the
+    message did reach the broker, the sync still runs and records its real outcome on this
+    log (its handlers close it by id); meanwhile the integration does not read "syncing".
+    """
+    # Here, not at the top: tests/test_sync_service.py imports this module over a stand-in
+    # sqlalchemy that has nothing but func.
+    from sqlalchemy import update
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    # Before anything is written: a task that cannot be imported is not claimed for.
+    from workers.tasks.sync_tasks import sync_integration_products
+
+    now = utc_now()
+    claim = (
+        update(Integration)
+        .where(Integration.id == integration.id, Integration.sync_status.is_distinct_from("syncing"))
+        .values(sync_status="syncing", updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if (await db.execute(claim)).rowcount != 1:
+        raise SyncAlreadyRunningError(SYNC_ALREADY_RUNNING_MESSAGE)
+
+    sync_log = IntegrationSyncLog(integration_id=integration.id, sync_type="full", started_at=now)
+    sync_log_id = str(sync_log.id)  # made on construction (uuid4)
+    db.add(sync_log)
+    await db.commit()
+    # The caller's object says what the row says, without a second UPDATE.
+    set_committed_value(integration, "sync_status", "syncing")
+
+    task_kwargs: dict[str, str | bool] = {"sync_log_id": sync_log_id}
+    if adopt_by_sku:
+        task_kwargs["adopt_by_sku"] = True
+    try:
+        sync_integration_products.apply_async(
+            args=[str(integration.id), str(user_id)],
+            kwargs=task_kwargs,
+            queue="sync",
+        )
+    except Exception as exc:
+        logger.error(
+            "Product sync of integration %s could not be queued (%s): recording it as failed",
+            integration.id,
+            type(exc).__name__,
+        )
+        try:
+            await _record_unqueued_sync(db, integration, sync_log)
+        except Exception as record_exc:
+            # The claim stays then: recover_stuck_syncs closes the open log and resets the status.
+            logger.error(
+                "The unqueued sync of integration %s could not be recorded (%s): recover_stuck_syncs will release it",
+                integration.id,
+                type(record_exc).__name__,
+            )
+        raise SyncNotQueuedError(SYNC_NOT_QUEUED_MESSAGE) from exc
+
+    logger.info("Product sync of integration %s queued (sync log %s)", integration.id, sync_log_id)
+    return sync_log_id
+
+
+async def _record_unqueued_sync(db: AsyncSession, integration: Integration, sync_log: IntegrationSyncLog) -> None:
+    """
+    Record a start whose task the queue did not take as a failed sync: the integration gets
+    sync_status "error" and SYNC_NOT_QUEUED_MESSAGE, only while it is still "syncing" (nothing
+    but recover_stuck_syncs changes it meanwhile), and the sync's log is closed as failed with
+    the same text.
+    """
+    from sqlalchemy import update  # see start_integration_sync
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    now = utc_now()
+    await db.execute(
+        update(Integration)
+        .where(Integration.id == integration.id, Integration.sync_status == "syncing")
+        .values(sync_status="error", error_message=SYNC_NOT_QUEUED_MESSAGE, updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    sync_log.success = False
+    sync_log.completed_at = now
+    sync_log.duration_seconds = (now - sync_log.started_at).total_seconds()
+    sync_log.error_details = SYNC_NOT_QUEUED_MESSAGE
+    db.add(sync_log)
+    await db.commit()
+    set_committed_value(integration, "sync_status", "error")
+    set_committed_value(integration, "error_message", SYNC_NOT_QUEUED_MESSAGE)
+
+
 # ─── Background task functions ───────────────────────────────
 
 
-async def run_product_sync(
-    db: AsyncSession, integration_id: UUID, sync_type: str = "full"
-) -> IntegrationSyncLog:
+async def run_product_sync(db: AsyncSession, integration_id: UUID, sync_type: str = "full") -> IntegrationSyncLog:
     """Background task function for running product sync."""
     sync_service = SyncService(db)
     return await sync_service.run_sync(integration_id=integration_id, sync_type=sync_type)
@@ -753,8 +890,3 @@ async def recover_stuck_syncs_async(db: AsyncSession) -> int:
     """
     sync_service = SyncService(db)
     return await sync_service.recover_stuck_syncs()
-
-
-
-
-    

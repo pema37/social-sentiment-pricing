@@ -49,15 +49,8 @@ class RateLimitedError(IntegrationError):
     def __init__(self, store_url: str, retry_after: int = 60) -> None:
         self.store_url = store_url
         self.retry_after = retry_after
-        super().__init__(
-            f"Rate limited by Shopify for {store_url}. "
-            f"Retry after {retry_after}s."
-        )
+        super().__init__(f"Rate limited by Shopify for {store_url}. Retry after {retry_after}s.")
 
 
 class SyncError(IntegrationError):
     """Raised when a sync operation fails for a recoverable reason."""
-
-
-
-    

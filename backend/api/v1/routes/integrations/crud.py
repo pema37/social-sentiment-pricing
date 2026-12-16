@@ -17,6 +17,13 @@ FIX (2026-03-29): Moved UUID import out of TYPE_CHECKING block so FastAPI
 can resolve path parameter annotations at runtime (from __future__ import
 annotations turns all annotations into strings).
 
+FIX (2026-11-30): The hard delete deleted nothing. `db` is an AsyncSession and
+AsyncSession.delete() is a coroutine function: BUGS.md BUG-038 had removed the three
+`await`s ("Session.delete() is synchronous"), after which each call only created a
+coroutine that was never run, the commit had nothing to delete, and the route still
+answered 204. The awaits are back; tests/integration_security/test_async_deletes.py
+runs the route against a real AsyncSession.
+
 Now:
 - Active/Paused integrations → Soft delete (status = DISCONNECTED)
 - Already Disconnected integrations → Hard delete (removed from database)
@@ -228,8 +235,9 @@ async def disconnect_integration(
         sync_logs_result = await db.execute(sync_logs_stmt)
         sync_logs = list(sync_logs_result.scalars().all())
 
+        # AsyncSession.delete() is a coroutine: without `await` nothing is deleted.
         for log in sync_logs:
-            db.delete(log)
+            await db.delete(log)
 
         # Delete associated product links (foreign key constraint)
         links_stmt = select(ProductIntegrationLink).where(ProductIntegrationLink.integration_id == integration_id)
@@ -237,10 +245,10 @@ async def disconnect_integration(
         links = list(links_result.scalars().all())
 
         for link in links:
-            db.delete(link)
+            await db.delete(link)
 
         # Now delete the integration itself
-        db.delete(integration)
+        await db.delete(integration)
         await db.commit()
 
         logger.info(
@@ -266,6 +274,3 @@ async def disconnect_integration(
     await db.commit()
 
     logger.info(f"Integration {integration_id} disconnected by user {current_user.id}")
-
-
-    

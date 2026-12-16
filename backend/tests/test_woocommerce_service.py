@@ -2,12 +2,14 @@
 Tests for services.integration.woocommerce_service
 """
 
+import logging
 import sys
 import types
 from datetime import datetime
 from decimal import Decimal
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 
 # ---------------------------------------------------------------------------
@@ -123,6 +125,9 @@ _models.ConnectionStatus = _FakeConnectionStatus
 
 sys.modules["services.integration.retry"].RetryConfig = _FakeRetryConfig
 sys.modules["services.integration.http_client"].RetryableClient = MagicMock
+# The service also imports the error RetryableClient raises for a store URL it refuses.
+_StoreUrlNotAllowedError = type("StoreUrlNotAllowedError", (ValueError,), {})
+sys.modules["services.integration.http_client"].StoreUrlNotAllowedError = _StoreUrlNotAllowedError
 sys.modules["services.integration.circuit_breaker"].CircuitOpenError = type("CircuitOpenError", (Exception,), {})
 
 # --- import under test ---
@@ -331,3 +336,129 @@ class TestVerifyWebhookSignature:
     def test_invalid_signature(self):
         svc = WooCommerceService()
         assert svc.verify_webhook_signature(b"data", "bad-sig", "secret") is False
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# fetch_products: paging (fixed 2026-12-10)
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# A page's X-WP-TotalPages header says how many pages there are. Some hosts and proxies
+# strip the X-WP-* headers; a missing count used to read as "1 page", so a sync stopped
+# after the first page and the full sync then unlinked every product it had not seen.
+# Without the count, a full page means there may be more: paging goes on until a page
+# comes back short, with a warning.
+
+
+class _StoreAnswer:
+    """A products page as RetryableClient returns it: the JSON list and the response headers."""
+
+    def __init__(self, products, headers):
+        self._products = products
+        self.headers = httpx.Headers(headers)
+
+    def json(self):
+        return self._products
+
+
+def _woo_product(number):
+    return {
+        "id": number,
+        "name": f"Product {number}",
+        "sku": f"SKU-{number}",
+        "price": "10.00",
+        "regular_price": "10.00",
+        "sale_price": "",
+        "type": "simple",
+        "tags": [],
+        "images": [],
+        "variations": [],
+    }
+
+
+@pytest.fixture
+def store(monkeypatch):
+    """store(count, headers): every products request gets `count` products and `headers`; store.requests holds the params sent."""
+    module = sys.modules[WooCommerceService.__module__]
+    requests = []
+
+    def answer(count, headers):
+        class _Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc_info):
+                return False
+
+            async def get(self, url, auth=None, params=None):
+                requests.append(dict(params))
+                return _StoreAnswer([_woo_product(n) for n in range(count)], headers)
+
+        monkeypatch.setattr(module, "RetryableClient", _Client)
+
+    answer.requests = requests
+    return answer
+
+
+async def _fetch_page(page, per_page=2):
+    return await WooCommerceService().fetch_products(
+        "https://shop.example.com", "ck_test:cs_test", cursor=str(page), limit=per_page
+    )
+
+
+class TestFetchProductsPaging:
+    async def test_the_page_count_header_says_whether_there_is_more(self, store):
+        store(2, {"X-WP-TotalPages": "3"})
+
+        first = await _fetch_page(1)
+        last = await _fetch_page(3)
+
+        assert first.success
+        assert (first.has_more, first.next_cursor) == (True, "2")
+        assert (last.has_more, last.next_cursor) == (False, None)
+        assert [request["page"] for request in store.requests] == [1, 3]
+
+    async def test_the_header_is_read_whatever_its_case(self, store):
+        store(1, {"x-wp-totalpages": "2"})
+
+        result = await _fetch_page(1)
+
+        assert (result.has_more, result.next_cursor) == (True, "2")
+
+    async def test_without_the_header_a_full_page_means_paging_on(self, store, caplog):
+        store(2, {})
+
+        with caplog.at_level(logging.WARNING, logger=WooCommerceService.__module__):
+            result = await _fetch_page(1)
+
+        assert result.success
+        assert len(result.products) == 2
+        assert (result.has_more, result.next_cursor) == (True, "2")
+        assert any("X-WP-TotalPages" in record.getMessage() for record in caplog.records)
+
+    async def test_without_the_header_a_short_page_is_the_last(self, store):
+        store(1, {})
+
+        result = await _fetch_page(4)
+
+        assert len(result.products) == 1
+        assert (result.has_more, result.next_cursor) == (False, None)
+
+    async def test_without_the_header_an_empty_page_is_the_last(self, store):
+        store(0, {})
+
+        result = await _fetch_page(5)
+
+        assert result.success
+        assert result.products == []
+        assert (result.has_more, result.next_cursor) == (False, None)
+
+    async def test_a_page_count_that_is_not_a_number_is_an_unexpected_answer(self, store):
+        store(2, {"X-WP-TotalPages": "many"})
+
+        result = await _fetch_page(1)
+
+        assert not result.success
+        assert result.error == "The store returned an unexpected answer"

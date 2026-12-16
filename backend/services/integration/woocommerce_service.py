@@ -8,6 +8,15 @@ when WooCommerce silently rejects or modifies price updates.
 
 PATCHED (2026-01-28): Bug #4 fix - fetch_products now includes all product
 statuses by default (publish, draft, private, pending) to ensure complete sync.
+
+SECURITY (2026-11-30): the store URL is whatever host a user typed, so
+- every request goes through RetryableClient, which refuses a URL that is not a public
+  http(s) address: its form before anything is sent (http_client.ensure_request_shape),
+  its host's addresses on the one lookup whose answer the connection uses (since
+  2026-12-01, http_client.store_api_client); the methods below answer that refusal with
+  their usual failure result;
+- nothing the remote host sent comes back as text: no status line, no response body,
+  no exception message. Failures are reported with the fixed texts below.
 """
 
 import base64
@@ -21,7 +30,7 @@ import httpx
 
 from .base import EcommerceService
 from .circuit_breaker import CircuitOpenError
-from .http_client import RetryableClient
+from .http_client import RetryableClient, StoreUrlNotAllowedError
 from .retry import RetryConfig
 from .schemas import (
     ConnectionStatus,
@@ -36,6 +45,34 @@ from .schemas import (
 )
 
 logger = logging.getLogger(__name__)
+
+# What callers get, what is stored in integrations.error_message and what merchants see
+# when a store call fails. Fixed texts: see the SECURITY note above.
+ERROR_URL_NOT_ALLOWED = "Store URL is not allowed. Check the store address."
+ERROR_UNREACHABLE = "Could not reach the store"
+ERROR_STORE_ERROR = "The store returned an error"
+ERROR_UNEXPECTED_ANSWER = "The store returned an unexpected answer"
+
+# A response that is not what the WooCommerce API sends: not JSON, not the expected
+# structure, a price that is not a number.
+_UNEXPECTED_ANSWER = (ValueError, TypeError, AttributeError, KeyError, IndexError)
+
+
+def parse_credentials(stored: str) -> tuple[str, str]:
+    """
+    The consumer key and the consumer secret in what a WooCommerce integration stores
+    (access_token_encrypted, decrypted): "<consumer_key>:<consumer_secret>".
+
+    The one reader of that value, for every WooCommerce call and the product push. It is
+    written by POST /woocommerce/connect and PATCH /integrations/{id}, in this form, and
+    no code path has ever written another one (the product push used to look for
+    "key|secret" and found it nowhere). Raises ValueError, with a fixed text that never
+    contains the value, for anything else.
+    """
+    if not isinstance(stored, str) or ":" not in stored:
+        raise ValueError("Expected 'consumer_key:consumer_secret'")
+    key, secret = stored.split(":", 1)
+    return key, secret
 
 
 class WooCommerceService(EcommerceService):
@@ -118,9 +155,13 @@ class WooCommerceService(EcommerceService):
         from sync. See Bug #4 in SSP_AUDIT_REPORT.md.
         """
         try:
-            base_url = self.normalize_store_url(store_url)
             key, secret = self._parse_credentials(access_token)
             page = int(cursor) if cursor else 1
+        except ValueError as e:
+            return ProductSyncResult(success=False, error=f"Invalid credentials: {e}")
+
+        try:
+            base_url = self.normalize_store_url(store_url)
 
             # Build params - only filter by status if explicitly requested
             params = {
@@ -140,27 +181,41 @@ class WooCommerceService(EcommerceService):
                     auth=(key, secret),
                     params=params,
                 )
-                products_data = response.json()
-                total_pages = int(response.headers.get("X-WP-TotalPages", 1))
-                has_more = page < total_pages
+                products = [self._parse_product(p) for p in response.json()]
+                total_pages = response.headers.get("X-WP-TotalPages")
+                if total_pages is not None:
+                    has_more = page < int(total_pages)
+                else:
+                    # FIXED (2026-12-10): a missing page count read as "1 page", so a sync
+                    # stopped after the first page, and the full sync then unlinked every
+                    # product it had not seen. Some hosts and proxies strip the X-WP-*
+                    # headers: without the count, a full page means there may be more, so
+                    # keep paging until a page comes back short.
+                    has_more = params["per_page"] > 0 and len(products) >= params["per_page"]
+                    logger.warning(
+                        "WooCommerce answered without X-WP-TotalPages (page %d, %d products): "
+                        "paging on until a short page",
+                        page,
+                        len(products),
+                    )
 
                 return ProductSyncResult(
                     success=True,
-                    products=[self._parse_product(p) for p in products_data],
+                    products=products,
                     has_more=has_more,
                     next_cursor=str(page + 1) if has_more else None,
                 )
         except CircuitOpenError:
             return ProductSyncResult(success=False, error="Service temporarily unavailable")
-        except ValueError as e:
-            return ProductSyncResult(success=False, error=f"Invalid credentials: {e}")
+        except StoreUrlNotAllowedError:
+            return ProductSyncResult(success=False, error=ERROR_URL_NOT_ALLOWED)
         except httpx.HTTPStatusError as e:
             error_map = {401: "Unauthorized", 429: "Rate limited"}
-            return ProductSyncResult(
-                success=False, error=error_map.get(e.response.status_code, f"HTTP {e.response.status_code}")
-            )
-        except httpx.RequestError as e:
-            return ProductSyncResult(success=False, error=f"Network error: {e}")
+            return ProductSyncResult(success=False, error=error_map.get(e.response.status_code, ERROR_STORE_ERROR))
+        except httpx.RequestError:
+            return ProductSyncResult(success=False, error=ERROR_UNREACHABLE)
+        except _UNEXPECTED_ANSWER:
+            return ProductSyncResult(success=False, error=ERROR_UNEXPECTED_ANSWER)
 
     async def fetch_single_product(
         self, store_url: str, access_token: str, external_product_id: str
@@ -174,7 +229,8 @@ class WooCommerceService(EcommerceService):
                     auth=(key, secret),
                 )
                 return self._parse_product(response.json())
-        except (httpx.HTTPStatusError, httpx.RequestError):
+        except (httpx.HTTPStatusError, httpx.RequestError, *_UNEXPECTED_ANSWER):
+            # Includes StoreUrlNotAllowedError (a ValueError) and credentials in the wrong format.
             return None
 
     async def update_price(self, store_url: str, access_token: str, request: PriceUpdateRequest) -> PriceUpdateResponse:
@@ -242,20 +298,35 @@ class WooCommerceService(EcommerceService):
                 external_product_id=request.external_product_id,
                 error="Service temporarily unavailable",
             )
+        except StoreUrlNotAllowedError:
+            return PriceUpdateResponse(
+                result=PriceUpdateResult.FAILED,
+                external_product_id=request.external_product_id,
+                error=ERROR_URL_NOT_ALLOWED,
+            )
         except httpx.HTTPStatusError as e:
             result_map = {
                 401: PriceUpdateResult.UNAUTHORIZED,
                 404: PriceUpdateResult.PRODUCT_NOT_FOUND,
                 429: PriceUpdateResult.RATE_LIMITED,
             }
+            error_map = {401: "Unauthorized", 404: "Product not found", 429: "Rate limited"}
             return PriceUpdateResponse(
                 result=result_map.get(e.response.status_code, PriceUpdateResult.FAILED),
                 external_product_id=request.external_product_id,
-                error=f"HTTP {e.response.status_code}",
+                error=error_map.get(e.response.status_code, ERROR_STORE_ERROR),
             )
-        except httpx.RequestError as e:
+        except httpx.RequestError:
             return PriceUpdateResponse(
-                result=PriceUpdateResult.FAILED, external_product_id=request.external_product_id, error=str(e)
+                result=PriceUpdateResult.FAILED,
+                external_product_id=request.external_product_id,
+                error=ERROR_UNREACHABLE,
+            )
+        except _UNEXPECTED_ANSWER:
+            return PriceUpdateResponse(
+                result=PriceUpdateResult.FAILED,
+                external_product_id=request.external_product_id,
+                error=ERROR_UNEXPECTED_ANSWER,
             )
 
     # ========== NEW: Price verification method ==========
@@ -321,9 +392,10 @@ class WooCommerceService(EcommerceService):
                     "error": f"Expected ${expected_price}, but WooCommerce shows ${actual_price}",
                 }
 
-        except Exception as e:
+        except Exception:
             logger.exception(f"Error verifying price update for product {external_product_id}")
-            return {"success": False, "actual_price": None, "error": f"Verification error: {e!s}"}
+            # Not the exception text: it can quote the store's answer.
+            return {"success": False, "actual_price": None, "error": "Verification error"}
 
     # ========== END NEW ==========
 
@@ -352,8 +424,14 @@ class WooCommerceService(EcommerceService):
                     )
                     data = response.json()
                     results.append(WebhookRegistration(success=True, webhook_id=str(data.get("id")), topic=topic))
-                except (httpx.HTTPStatusError, httpx.RequestError) as e:
-                    results.append(WebhookRegistration(success=False, topic=topic, error=str(e)))
+                except StoreUrlNotAllowedError:
+                    results.append(WebhookRegistration(success=False, topic=topic, error=ERROR_URL_NOT_ALLOWED))
+                except httpx.HTTPStatusError:
+                    results.append(WebhookRegistration(success=False, topic=topic, error=ERROR_STORE_ERROR))
+                except httpx.RequestError:
+                    results.append(WebhookRegistration(success=False, topic=topic, error=ERROR_UNREACHABLE))
+                except _UNEXPECTED_ANSWER:
+                    results.append(WebhookRegistration(success=False, topic=topic, error=ERROR_UNEXPECTED_ANSWER))
         return results
 
     async def unregister_webhooks(self, store_url: str, access_token: str, webhook_ids: list[str]) -> bool:
@@ -369,13 +447,17 @@ class WooCommerceService(EcommerceService):
                         auth=(key, secret),
                         params={"force": "true"},
                     )
-                except (httpx.HTTPStatusError, httpx.RequestError):
+                except (httpx.HTTPStatusError, httpx.RequestError, StoreUrlNotAllowedError):
                     success = False
         return success
 
     def verify_webhook_signature(self, payload: bytes, signature: str, secret: str) -> bool:
-        expected = base64.b64encode(hmac.new(secret.encode(), payload, hashlib.sha256).digest()).decode()
-        return hmac.compare_digest(signature, expected)
+        # Compared as bytes: hmac.compare_digest() raises TypeError for a str with non-ASCII
+        # characters, so such an X-WC-Webhook-Signature header was a 500 instead of a 401.
+        if not isinstance(signature, str) or not isinstance(secret, str):
+            return False
+        expected = base64.b64encode(hmac.new(secret.encode(), payload, hashlib.sha256).digest())
+        return hmac.compare_digest(expected, signature.encode("utf-8", "surrogatepass"))
 
     # ========== Health ==========
 
@@ -393,16 +475,16 @@ class WooCommerceService(EcommerceService):
         except httpx.HTTPStatusError as e:
             status_map = {401: ConnectionStatus.UNAUTHORIZED, 429: ConnectionStatus.RATE_LIMITED}
             return status_map.get(e.response.status_code, ConnectionStatus.UNHEALTHY)
-        except httpx.RequestError:
+        except (httpx.RequestError, ValueError):
+            # ValueError: the store URL is not allowed (StoreUrlNotAllowedError), or the
+            # stored credentials are not "key:secret". Either way the health poll, which
+            # loops over every integration, gets an answer instead of an exception.
             return ConnectionStatus.UNHEALTHY
 
     # ========== Helpers ==========
 
     def _parse_credentials(self, access_token: str) -> tuple[str, str]:
-        if ":" in access_token:
-            parts = access_token.split(":", 1)
-            return parts[0], parts[1]
-        raise ValueError("Expected 'consumer_key:consumer_secret'")
+        return parse_credentials(access_token)
 
     def _parse_product(self, data: dict) -> ExternalProduct:
         # WooCommerce returns variations as IDs (integers) in product list,

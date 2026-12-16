@@ -10,12 +10,18 @@ from abc import ABC, abstractmethod
 from .http_client import RetryableClient
 from .rate_limit import rate_limit_tracker
 from .retry import DEFAULT_RETRY_CONFIG, RetryConfig
+
+# PriceUpdateResult is not used in this module: it is re-exported for
+# services/pricing/ecommerce_push_service.py, which imports it from here. Without
+# it that module cannot be imported and every price apply fails with ImportError.
+# Keep the noqa - `ruff check --fix` has removed this "unused" import once already.
 from .schemas import (
     ConnectionStatus,
     ExternalProduct,
     OAuthResult,
     PriceUpdateRequest,
     PriceUpdateResponse,
+    PriceUpdateResult,  # noqa: F401
     ProductSyncResult,
     WebhookRegistration,
 )

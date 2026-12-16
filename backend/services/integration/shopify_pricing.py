@@ -34,6 +34,10 @@ BUG 3 — Scope errors buried in generic FAILED: userErrors containing a
   with no signal for the caller to surface a reconnect/re-auth CTA.
   Fixed: scan userErrors for "ACCESS_DENIED" / "unauthorized" and return
   PriceUpdateResult.UNAUTHORIZED so approval_service can surface the right error.
+
+FIXED (2026-12-11): BUG-323 — the same missing scope reported as a top-level
+  GraphQL error ("Access denied for ... field", raised by _graphql() as a
+  ValueError) is UNAUTHORIZED too, no longer a plain FAILED push.
 """
 
 import asyncio
@@ -183,8 +187,7 @@ class ShopifyPricingMixin:
                 )
 
             logger.info(
-                f"Price update verified for product {request.external_product_id}: "
-                f"${old_price} -> ${request.new_price}"
+                f"Price update verified for product {request.external_product_id}: ${old_price} -> ${request.new_price}"
             )
             return PriceUpdateResponse(
                 result=PriceUpdateResult.SUCCESS,
@@ -210,11 +213,34 @@ class ShopifyPricingMixin:
                 external_product_id=request.external_product_id,
                 error=f"HTTP {e.response.status_code}",
             )
-        except (httpx.RequestError, ValueError) as e:
+        except httpx.RequestError as e:
             return PriceUpdateResponse(
                 result=PriceUpdateResult.FAILED,
                 external_product_id=request.external_product_id,
                 error=str(e),
+            )
+        except ValueError as e:
+            # BUG-323: a missing access scope comes back as a top-level GraphQL error
+            # (HTTP 200, "Access denied for productVariantsBulkUpdate field. Required
+            # access: `write_products` access scope."), which _graphql() raises as
+            # ValueError("GraphQL error: ..."). Until 2026-12-11 it was reported as a
+            # plain FAILED push, so the merchant was never asked to reconnect.
+            message = str(e)
+            if "access denied" in message.lower():
+                logger.warning(
+                    f"Shopify price update refused — access denied for product "
+                    f"{request.external_product_id}: {message}. "
+                    "Merchant may need to reconnect to grant write_products scope."
+                )
+                return PriceUpdateResponse(
+                    result=PriceUpdateResult.UNAUTHORIZED,
+                    external_product_id=request.external_product_id,
+                    error=f"Missing write_products scope — reconnect required: {message}",
+                )
+            return PriceUpdateResponse(
+                result=PriceUpdateResult.FAILED,
+                external_product_id=request.external_product_id,
+                error=message,
             )
 
     async def _verify_price_update(
@@ -267,7 +293,3 @@ class ShopifyPricingMixin:
         except Exception as e:
             logger.exception(f"Error verifying price update for product {external_product_id}")
             return {"success": False, "actual_price": None, "error": f"Verification error: {e!s}"}
-        
-
-
-        

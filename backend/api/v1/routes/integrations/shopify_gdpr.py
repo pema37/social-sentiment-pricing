@@ -8,6 +8,12 @@ Shopify REQUIRES these 3 endpoints for App Store submission:
 3. shop/redact - Store uninstalls, delete all store data
 
 See: https://shopify.dev/docs/apps/build/privacy-law-compliance
+
+FIX (2026-11-30): shop/redact answered "Shop data redacted" and deleted nothing.
+`db` is an AsyncSession, AsyncSession.delete() is a coroutine function, and the three
+calls below were made without `await`: no row was ever marked for deletion.
+tests/integration_security/test_async_deletes.py runs the webhook against a real
+AsyncSession.
 """
 
 import base64
@@ -28,6 +34,7 @@ from models.integration import (
     IntegrationSyncLog,
     ProductIntegrationLink,
 )
+from services.integration.shopify_auth import InvalidShopDomainError, normalize_shop_domain
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +45,28 @@ def verify_shopify_hmac(payload: bytes, hmac_header: str, secret: str) -> bool:
     """Verify Shopify webhook HMAC-SHA256 signature."""
     if not hmac_header or not secret:
         return False
-    computed = base64.b64encode(hmac_lib.new(secret.encode("utf-8"), payload, hashlib.sha256).digest()).decode("utf-8")
-    return hmac_lib.compare_digest(computed, hmac_header)
+    computed = base64.b64encode(hmac_lib.new(secret.encode("utf-8"), payload, hashlib.sha256).digest())
+    # Compared as bytes: compare_digest() raises TypeError for a str with non-ASCII
+    # characters, and a header can carry any byte (that was a 500 instead of a 401).
+    return hmac_lib.compare_digest(computed, hmac_header.encode("utf-8", "surrogatepass"))
+
+
+def _is_shop(store_url: str, shop_domain: str) -> bool:
+    """
+    True if an integration's store_url is the shop a webhook names.
+
+    Shopify sends the shop host (my-store.myshopify.com). store_url holds the shop the
+    way it was entered when the integration was created: that host for App Store
+    installs, but POST /oauth/init stores what the merchant typed, which may be
+    https://my-store.myshopify.com or the bare store name. They are compared as shop
+    hosts, by the rule the Shopify client itself uses to address the shop.
+    """
+    if store_url == shop_domain:
+        return True
+    try:
+        return normalize_shop_domain(store_url) == normalize_shop_domain(shop_domain)
+    except InvalidShopDomainError:
+        return False
 
 
 async def _verify_webhook(request: Request, hmac_sha256: str | None) -> bytes:
@@ -125,13 +152,16 @@ async def shop_redact(
 
     logger.info(f"GDPR shop redact: starting cleanup for shop={shop_domain}")
 
-    # Find all integrations for this shop
-    stmt = select(Integration).where(
-        Integration.platform == EcommercePlatform.SHOPIFY,
-        Integration.store_url == shop_domain,
-    )
-    result = await db.execute(stmt)
-    integrations = list(result.scalars().all())
+    # Find all integrations for this shop, in whichever form their store_url names it
+    # (see _is_shop). The comparison needs the helper, so the candidates are narrowed
+    # here rather than in SQL: ids and store URLs only, then the matching rows.
+    stmt = select(Integration.id, Integration.store_url).where(Integration.platform == EcommercePlatform.SHOPIFY)
+    shop_integration_ids = [row.id for row in (await db.execute(stmt)).all() if _is_shop(row.store_url, shop_domain)]
+
+    integrations = []
+    if shop_integration_ids:
+        result = await db.execute(select(Integration).where(Integration.id.in_(shop_integration_ids)))
+        integrations = list(result.scalars().all())
 
     if not integrations:
         logger.info(f"GDPR shop redact: no integrations found for shop={shop_domain}")
@@ -142,27 +172,24 @@ async def shop_redact(
 
     for integration in integrations:
         # Delete sync logs
-        logs_stmt = select(IntegrationSyncLog).where(
-            IntegrationSyncLog.integration_id == integration.id
-        )
+        logs_stmt = select(IntegrationSyncLog).where(IntegrationSyncLog.integration_id == integration.id)
         logs_result = await db.execute(logs_stmt)
         logs = list(logs_result.scalars().all())
+        # AsyncSession.delete() is a coroutine: without `await` nothing is deleted.
         for log in logs:
-            db.delete(log)
+            await db.delete(log)
         total_logs += len(logs)
 
         # Delete product links
-        links_stmt = select(ProductIntegrationLink).where(
-            ProductIntegrationLink.integration_id == integration.id
-        )
+        links_stmt = select(ProductIntegrationLink).where(ProductIntegrationLink.integration_id == integration.id)
         links_result = await db.execute(links_stmt)
         links = list(links_result.scalars().all())
         for link in links:
-            db.delete(link)
+            await db.delete(link)
         total_links += len(links)
 
         # Delete the integration record
-        db.delete(integration)
+        await db.delete(integration)
 
     await db.commit()
 

@@ -101,7 +101,6 @@ def should_retry(exception: Exception | None, status_code: int | None, attempt: 
 async def execute_with_retry(
     func: Callable[..., T], *args, config: RetryConfig | None = None, operation_name: str = "operation", **kwargs
 ) -> T:
-
     """
     Execute an async function with retry logic.
 

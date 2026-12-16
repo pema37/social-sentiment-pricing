@@ -15,6 +15,10 @@ before dispatching to Celery. Without a log record, recover_stuck_syncs falls to
 fragile else branch that silently skips integrations that have previously synced
 successfully. The Celery task closes the log via _close_open_sync_log() in all
 terminal paths (success, failure, chord error, orchestrator safety net).
+
+FIX (2026-12-11): trigger_sync passes that log's id to the task (sync_log_id), so the
+sync closes its own log rather than the newest open one, and leaves the integration's
+status alone once a newer sync has started.
 """
 
 import logging
@@ -28,7 +32,7 @@ from sqlmodel import select
 
 from core.deps import get_current_user
 from core.rate_limit import BULK_RATE_LIMIT, WRITE_RATE_LIMIT, limiter
-from db.session import async_session, get_session
+from db.session import get_session
 from models.integration import Integration, IntegrationStatus, IntegrationSyncLog
 from models.user import User
 from schemas.common import PaginatedResponse, PaginationParams
@@ -93,21 +97,22 @@ async def trigger_sync(
         sync_type="full",
         started_at=now,
     )
+    sync_log_id = str(sync_log.id)  # made on construction (uuid4)
     db.add(sync_log)
     await db.commit()
 
-    # Dispatch to Celery sync queue — proper retries, error handling, status reset
+    # Dispatch to Celery sync queue — proper retries, error handling, status reset.
+    # The task gets the log's id (2026-12-11): it closes this log, and its terminal steps
+    # change the integration's status only while this log is the integration's newest.
     from workers.tasks.sync_tasks import sync_integration_products
 
     sync_integration_products.apply_async(
         args=[str(integration_id), str(current_user.id)],
+        kwargs={"sync_log_id": sync_log_id},
         queue="sync",
     )
 
-    logger.info(
-        f"Sync dispatched to Celery for integration {integration_id} "
-        f"by user {current_user.id}"
-    )
+    logger.info(f"Sync dispatched to Celery for integration {integration_id} by user {current_user.id}")
 
     return SyncStatusResponse(
         integration_id=integration.id,
@@ -328,7 +333,7 @@ async def push_prices_to_platform(
         return result
 
     except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
 
 
 @router.get("/{integration_id}/sync/status", response_model=SyncStatusResponse)
@@ -439,7 +444,3 @@ async def recover_stuck_sync(
         "message": f"Recovered {recovered} stuck sync(s)" if recovered > 0 else "No stuck syncs found to recover",
         "sync_status": "error" if recovered > 0 else integration.sync_status,
     }
-
-
-
-
