@@ -10,6 +10,7 @@ These three tasks run in sequence. Each one is independently idempotent
 (safe to retry). Together they form the weekly learning cycle:
 
   1. Query DB for outcome records from the last 90 days
+     (recommendation_outcomes, through outcome_records.py)
   2. FeatureEngineer.compute() → CategoryFeatures per category
   3. PriorUpdater.update_all() → dampened Bayesian prior updates
   4. Cache CategoryFeatures for ContextInjector at recommendation time
@@ -28,7 +29,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from .context_injector import ContextInjector, ScoringContext
@@ -311,75 +312,34 @@ class LearningCycleOrchestrator:
 
 def build_outcome_fetcher_sql(lookback_days: int = 90) -> str:
     """
-    SQL query to fetch outcome records for the learning cycle.
+    SQL query to fetch outcome records for the learning cycle (PostgreSQL).
 
-    This is the query the Celery task executes against PostgreSQL.
-    Returns rows that map directly to OutcomeRecord fields.
+    Fixed 2026-12-11: it read pricing_recommendations, pricing_outcomes and pricing_impacts,
+    which no migration creates. It is now outcome_records.decided_outcomes_query() for the
+    last `lookback_days` days: recommendation_outcomes with the recommended price joined from
+    price_recommendations. Its rows convert with row_to_outcome_record().
 
     The actual DB session management happens in the Celery task,
     not here — keeping this as a pure string builder.
     """
-    return f"""
-    SELECT
-        pr.recommendation_id,
-        pr.category_id AS category,
-        pr.created_at,
-        pr.recommended_price,
-        pr.original_price,
-        pr.recommended_change_pct,
-        pr.confidence_score,
-        po.action,
-        po.actual_price_set,
-        po.merchant_modified_to,
-        pi.revenue_baseline_7d AS revenue_before_7d,
-        pi.revenue_after_7d,
-        pi.revenue_delta_pct,
-        pi.units_baseline_7d AS units_before_7d,
-        pi.units_after_7d,
-        pi.margin_before,
-        pi.margin_after,
-        po.strategy_arm,
-        po.is_exploration
-    FROM pricing_recommendations pr
-    JOIN pricing_outcomes po
-        ON pr.recommendation_id = po.recommendation_id
-    LEFT JOIN pricing_impacts pi
-        ON pr.recommendation_id = pi.recommendation_id
-        AND pi.measurement_window = '7d'
-    WHERE pr.created_at >= NOW() - INTERVAL '{lookback_days} days'
-        AND po.action IS NOT NULL
-    ORDER BY pr.created_at DESC
-    """
+    from sqlalchemy import literal_column
+    from sqlalchemy.dialects import postgresql
+
+    from .outcome_records import decided_outcomes_query
+
+    cutoff = literal_column(f"NOW() - INTERVAL '{int(lookback_days)} days'")
+    statement = decided_outcomes_query(cutoff)
+    return str(statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
 
 
-def row_to_outcome_record(row: dict) -> OutcomeRecord:
+def row_to_outcome_record(row: Any) -> OutcomeRecord:
     """
-    Convert a DB row (dict) to an OutcomeRecord.
+    Convert a row of build_outcome_fetcher_sql() / decided_outcomes_query() (or a dict with
+    its column names) to an OutcomeRecord: outcome_records.to_outcome_record().
+    """
+    from .outcome_records import to_outcome_record
 
-    The Celery task calls this for each row returned by the SQL query.
-    Handles type coercion and None values.
-    """
-    return OutcomeRecord(
-        recommendation_id=str(row["recommendation_id"]),
-        category=str(row.get("category", "unknown")),
-        created_at=row["created_at"],
-        recommended_price=float(row["recommended_price"]),
-        original_price=float(row["original_price"]),
-        recommended_change_pct=float(row.get("recommended_change_pct", 0)),
-        confidence_score=float(row.get("confidence_score", 0.5)),
-        action=str(row["action"]),
-        actual_price_set=float(row["actual_price_set"]) if row.get("actual_price_set") else None,
-        merchant_modified_to=float(row["merchant_modified_to"]) if row.get("merchant_modified_to") else None,
-        revenue_before_7d=float(row["revenue_before_7d"]) if row.get("revenue_before_7d") else None,
-        revenue_after_7d=float(row["revenue_after_7d"]) if row.get("revenue_after_7d") else None,
-        revenue_delta_pct=float(row["revenue_delta_pct"]) if row.get("revenue_delta_pct") else None,
-        units_before_7d=int(row["units_before_7d"]) if row.get("units_before_7d") else None,
-        units_after_7d=int(row["units_after_7d"]) if row.get("units_after_7d") else None,
-        margin_before=float(row["margin_before"]) if row.get("margin_before") else None,
-        margin_after=float(row["margin_after"]) if row.get("margin_after") else None,
-        strategy_arm=str(row["strategy_arm"]) if row.get("strategy_arm") else None,
-        is_exploration=bool(row.get("is_exploration", False)),
-    )
+    return to_outcome_record(row)
 
 
 # ──────────────────────────────────────────────────────────
@@ -464,13 +424,15 @@ def _get_orchestrator() -> LearningCycleOrchestrator:
         _feature_cache = FeatureCache()
 
     def fetch_outcomes(lookback_days: int) -> list[OutcomeRecord]:
-        """Query DB for outcome records."""
+        """Query DB for outcome records (recommendation_outcomes)."""
         from db.session import get_sync_session
 
-        sql = build_outcome_fetcher_sql(lookback_days)
+        from .outcome_records import decided_outcomes_query
+
+        cutoff = datetime.now(UTC) - timedelta(days=lookback_days)
         with get_sync_session() as session:
-            rows = session.execute(sql).mappings().all()
-            return [row_to_outcome_record(dict(r)) for r in rows]
+            rows = session.execute(decided_outcomes_query(cutoff)).all()
+            return [row_to_outcome_record(r) for r in rows]
 
     return LearningCycleOrchestrator(
         outcome_fetcher=fetch_outcomes,

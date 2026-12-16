@@ -63,13 +63,20 @@ async def update_settings(
     FIX: After saving new settings, automatically re-process any PENDING
     recommendations to check if they now qualify for auto-approval under
     the updated thresholds.
+
+    FIX (2026-12-10): a failed push inside process_auto_approvals rolls the session
+    back, which expires every instance loaded in it, current_user and settings
+    included; reading them afterwards raised MissingGreenlet and the route answered
+    500 although the settings were saved. The user id and the response are now
+    taken before.
     """
-    stmt = select(PricingSettings).where(PricingSettings.user_id == current_user.id)
+    user_id = current_user.id
+    stmt = select(PricingSettings).where(PricingSettings.user_id == user_id)
     result = await db.execute(stmt)
     settings = result.scalars().first()
 
     if not settings:
-        settings = PricingSettings(user_id=current_user.id)
+        settings = PricingSettings(user_id=user_id)
 
     update_data = data.model_dump(exclude_unset=True)
     for key, value in update_data.items():
@@ -78,6 +85,7 @@ async def update_settings(
     db.add(settings)
     await db.commit()
     await db.refresh(settings)
+    response = PricingSettingsResponse.model_validate(settings)
 
     # ═══════════════════════════════════════════════════════════════════════════
     # FIX: Re-process pending recommendations with new settings
@@ -87,19 +95,17 @@ async def update_settings(
     # Without this, recommendations created before the settings change would
     # remain stuck as PENDING even though they now qualify for auto-approval.
     # ═══════════════════════════════════════════════════════════════════════════
-    if settings.auto_approve_enabled:
+    if response.auto_approve_enabled:
         try:
             service = ApprovalService(db)
-            applied = await service.process_auto_approvals(current_user.id)
+            applied = await service.process_auto_approvals(user_id)
             if applied:
-                logger.info(
-                    f"Auto-applied {len(applied)} recommendations after settings update for user {current_user.id}"
-                )
+                logger.info(f"Auto-applied {len(applied)} recommendations after settings update for user {user_id}")
         except Exception as e:
             # Log but don't fail the settings update - the settings were saved successfully
-            logger.warning(f"Failed to process auto-approvals after settings update for user {current_user.id}: {e}")
+            logger.warning(f"Failed to process auto-approvals after settings update for user {user_id}: {e}")
 
-    return settings
+    return response
 
 
 @router.get("/stats")

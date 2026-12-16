@@ -46,8 +46,8 @@ class OutcomeWithComponents:
     for successful vs failed recommendations, we learn which components
     are actually predictive.
 
-    The component scores come from the recommendation metadata JSONB
-    column in pricing_recommendations (set by engine.py at scoring time).
+    The component scores come from recommendation_outcomes.confidence_elasticity,
+    _position, _urgency and _data_quality (outcome_records.to_component_record()).
     """
 
     recommendation_id: str

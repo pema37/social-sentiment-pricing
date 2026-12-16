@@ -19,13 +19,20 @@ FIXED (2026-03-28): Moved `datetime` import out of TYPE_CHECKING block so
   resolve the `datetime` annotation at runtime. With `from __future__ import
   annotations`, all annotations are strings — model_rebuild() evaluates them
   at call time and needs `datetime` in scope.
+
+FIXED (2026-12-14): Each optional read (the health section's experiment
+  counts, the categories, the dashboard's calibration report, the category
+  detail's experiment) runs in its own SAVEPOINT (see _optional_read). On
+  PostgreSQL a failed statement aborts the transaction, so one failed read
+  made every later read of the request fail as well.
 """
 
 from __future__ import annotations
 
 import logging
-from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -83,9 +90,7 @@ class CalibrationReport(BaseModel):
         description="Per-band accuracy: [{band: '0.7-0.8', predicted: 0.75, actual: 0.68, count: 42}]",
     )
     is_reliable: bool = Field(description="True if sample_count >= 30")
-    overconfidence_score: float | None = Field(
-        None, description="Positive = overconfident, negative = underconfident"
-    )
+    overconfidence_score: float | None = Field(None, description="Positive = overconfident, negative = underconfident")
     last_calibrated: datetime | None = None
 
 
@@ -94,9 +99,7 @@ class DriftAlert(BaseModel):
 
     alert_id: str
     category_id: str
-    drift_type: str = Field(
-        description="correlation_drop | distribution_shift | acceptance_change | lift_decline"
-    )
+    drift_type: str = Field(description="correlation_drop | distribution_shift | acceptance_change | lift_decline")
     severity: str = Field(description="info | warning | critical")
     metric_name: str
     current_value: float
@@ -181,7 +184,8 @@ async def get_ie_health(
         health = await _build_health_status(db, current_user)
         return health
     except Exception as exc:
-        logger.error("IE health check failed: %s", exc, exc_info=True)
+        # The type only: an exception's text (and its traceback) can quote a statement and its parameters.
+        logger.error("IE health check failed: %s", type(exc).__name__)
         return IEHealthStatus(
             status="unhealthy",
             scoring_engine_healthy=False,
@@ -206,12 +210,20 @@ async def get_ie_dashboard(
     Combined dashboard payload — single call for the frontend.
 
     Returns health, top categories by recommendation volume,
-    active drift alerts, and latest calibration report.
+    active drift alerts, and latest calibration report. Each section's read runs
+    in its own savepoint: a failed read costs only its own section (_optional_read).
     """
     health = await _build_health_status(db, current_user)
     categories = await _get_top_categories(db, current_user, top_n)
     alerts = await _get_active_drift_alerts(db, current_user)
-    calibration = await _get_latest_calibration(db, current_user)
+    # _get_calibration_reports catches its database errors itself (an "error" report); its
+    # savepoint is rolled back to all the same, which leaves the transaction usable.
+    calibration = await _optional_read(
+        db,
+        "the latest calibration report",
+        lambda: _get_latest_calibration(db, current_user),
+        lambda: CalibrationReport(sample_count=0, calibration_method="error", is_reliable=False),
+    )
 
     return IEDashboard(
         health=health,
@@ -324,14 +336,21 @@ async def get_calibration_reports(
     db: AsyncSession = Depends(get_session),
     current_user: Any = Depends(get_current_user),
     category_id: str | None = Query(default=None),
+    days: int | None = Query(
+        default=None,
+        ge=1,
+        le=365,
+        description="Count only outcomes recorded in the last N days (1-365). Without it, outcomes of any date.",
+    ),
 ):
     """
     Get calibration accuracy reports.
 
     Shows how well predicted confidence correlates with actual outcomes,
-    broken down by confidence bands.
+    broken down by confidence bands. With `days`, only outcomes recorded in the
+    last `days` days count (the Intelligence page sends its time range).
     """
-    reports = await _get_calibration_reports(db, current_user, category_id)
+    reports = await _get_calibration_reports(db, current_user, category_id, days=days)
     return reports
 
 
@@ -367,9 +386,7 @@ async def get_category_performance(
 
     Reads from mv_category_benchmarks materialized view for fast lookups.
     """
-    categories = await _get_top_categories(
-        db, current_user, limit=100, min_recommendations=min_recommendations
-    )
+    categories = await _get_top_categories(db, current_user, limit=100, min_recommendations=min_recommendations)
     return categories
 
 
@@ -411,11 +428,15 @@ async def get_category_detail(
     total = row.total_recommendations or 1
     acceptance_rate = (row.accepted or 0) / total
 
-    exp_result = await db.execute(
-        text("SELECT converged_arm FROM bandit_state WHERE category_id = :cid"),
-        {"cid": category_id},
-    )
-    exp_row = exp_result.fetchone()
+    async def read_experiment():
+        exp_result = await db.execute(
+            text("SELECT converged_arm FROM bandit_state WHERE category_id = :cid"),
+            {"cid": category_id},
+        )
+        return exp_result.fetchone()
+
+    # Optional, as in the health section: an unreadable bandit_state counts as no experiment.
+    exp_row = await _optional_read(db, "bandit_state (category detail)", read_experiment, lambda: None)
 
     return CategoryPerformance(
         category_id=row.category_id,
@@ -425,12 +446,8 @@ async def get_category_detail(
         avg_revenue_lift_7d=round(row.avg_revenue_lift_7d, 3) if row.avg_revenue_lift_7d else None,
         avg_revenue_lift_14d=round(row.avg_revenue_lift_14d, 3) if row.avg_revenue_lift_14d else None,
         avg_revenue_lift_30d=round(row.avg_revenue_lift_30d, 3) if row.avg_revenue_lift_30d else None,
-        confidence_accuracy_corr=(
-            round(row.confidence_accuracy_corr, 3) if row.confidence_accuracy_corr else None
-        ),
-        active_experiment=(
-            exp_row is not None and exp_row.converged_arm is None if exp_row else False
-        ),
+        confidence_accuracy_corr=(round(row.confidence_accuracy_corr, 3) if row.confidence_accuracy_corr else None),
+        active_experiment=(exp_row is not None and exp_row.converged_arm is None if exp_row else False),
         converged_strategy=exp_row.converged_arm if exp_row else None,
         data_quality_score=min(1.0, total / 50),
         merchant_count=1,
@@ -440,6 +457,48 @@ async def get_category_detail(
 # ---------------------------------------------------------------------------
 # Private helpers
 # ---------------------------------------------------------------------------
+
+_T = TypeVar("_T")
+_NOT_READ: Any = object()
+
+
+async def _optional_read(
+    db: AsyncSession, what: str, read: Callable[[], Awaitable[_T]], fallback: Callable[[], _T]
+) -> _T:
+    """
+    Run one optional read of a request in its own SAVEPOINT: if it fails, only its own section falls back.
+
+    Fixed 2026-12-14. On PostgreSQL an error in a statement aborts the whole transaction: every
+    later statement fails ("current transaction is aborted, commands ignored until end of
+    transaction block") until ROLLBACK or ROLLBACK TO SAVEPOINT. The dashboard reads its sections
+    in one request session, so one failed read used to cost every section read after it.
+
+    The savepoint always ends with ROLLBACK TO SAVEPOINT, never RELEASE. These reads write nothing,
+    and PostgreSQL accepts ROLLBACK TO SAVEPOINT in an aborted transaction, so the request's
+    transaction is usable afterwards whether `read` succeeded, raised, or caught a database error
+    itself (_get_calibration_reports does). In that last case RELEASE would be refused, and
+    SQLAlchemy does not roll back to the savepoint after a refused RELEASE.
+
+    Returns what `read` returned, or fallback() if it raised or no savepoint could be started.
+    `what` names the read in the log. Logged: the exception's type only, because a database error's
+    text quotes the statement and its parameters.
+    """
+    try:
+        savepoint = await db.begin_nested()
+    except Exception as exc:
+        logger.warning("Failed to read %s: %s", what, type(exc).__name__)
+        return fallback()
+    value: Any = _NOT_READ
+    try:
+        value = await read()
+    except Exception as exc:
+        logger.warning("Failed to read %s: %s", what, type(exc).__name__)
+    finally:
+        try:
+            await savepoint.rollback()
+        except Exception as exc:
+            logger.warning("Rolling back to the savepoint of %s failed: %s", what, type(exc).__name__)
+    return fallback() if value is _NOT_READ else value
 
 
 async def _build_health_status(db: AsyncSession, user: Any) -> IEHealthStatus:
@@ -470,7 +529,7 @@ async def _build_health_status(db: AsyncSession, user: Any) -> IEHealthStatus:
     except Exception:
         context_healthy = False
 
-    try:
+    async def count_experiments() -> tuple[int, int]:
         result = await db.execute(
             text("""
                 SELECT COUNT(*) as total, COUNT(converged_arm) as converged
@@ -483,13 +542,11 @@ async def _build_health_status(db: AsyncSession, user: Any) -> IEHealthStatus:
             {"user_id": str(user.id)},
         )
         row = result.fetchone()
-        total_cats = row.total if row else 0
-        converged_cats = row.converged if row else 0
-        active_experiments = total_cats - converged_cats
-    except Exception:
-        total_cats = 0
-        converged_cats = 0
-        active_experiments = 0
+        return (row.total, row.converged) if row else (0, 0)
+
+    # No experiment counted when bandit_state cannot be read.
+    total_cats, converged_cats = await _optional_read(db, "bandit_state (IE health)", count_experiments, lambda: (0, 0))
+    active_experiments = total_cats - converged_cats
 
     all_healthy = all([scoring_healthy, experiment_healthy, calibrator_healthy, context_healthy])
     some_healthy = any([scoring_healthy, experiment_healthy, calibrator_healthy, context_healthy])
@@ -512,10 +569,10 @@ async def _build_health_status(db: AsyncSession, user: Any) -> IEHealthStatus:
 async def _get_top_categories(
     db: AsyncSession, user: Any, limit: int = 10, min_recommendations: int = 5
 ) -> list[CategoryPerformance]:
-    """Read category performance from mv_category_benchmarks."""
+    """Read category performance from mv_category_benchmarks; [] when it cannot be read."""
     from sqlalchemy import text
 
-    try:
+    async def read_categories() -> list[CategoryPerformance]:
         result = await db.execute(
             text("""
                 SELECT
@@ -547,13 +604,9 @@ async def _get_top_categories(
                     total_recommendations=total,
                     acceptance_rate=round((row.accepted or 0) / total, 3),
                     avg_confidence=round(row.avg_confidence or 0, 3),
-                    avg_revenue_lift_7d=(
-                        round(row.avg_revenue_lift_7d, 3) if row.avg_revenue_lift_7d else None
-                    ),
+                    avg_revenue_lift_7d=(round(row.avg_revenue_lift_7d, 3) if row.avg_revenue_lift_7d else None),
                     confidence_accuracy_corr=(
-                        round(row.confidence_accuracy_corr, 3)
-                        if row.confidence_accuracy_corr
-                        else None
+                        round(row.confidence_accuracy_corr, 3) if row.confidence_accuracy_corr else None
                     ),
                     active_experiment=False,
                     data_quality_score=min(1.0, total / 50),
@@ -561,14 +614,11 @@ async def _get_top_categories(
                 )
             )
         return categories
-    except Exception as exc:
-        logger.warning("Failed to read mv_category_benchmarks: %s", exc)
-        return []
+
+    return await _optional_read(db, "mv_category_benchmarks", read_categories, list)
 
 
-async def _get_active_drift_alerts(
-    db: AsyncSession, user: Any, severity: str | None = None
-) -> list[DriftAlert]:
+async def _get_active_drift_alerts(db: AsyncSession, user: Any, severity: str | None = None) -> list[DriftAlert]:
     """
     Get active drift alerts.
 
@@ -579,42 +629,31 @@ async def _get_active_drift_alerts(
 
 
 async def _get_calibration_reports(
-    db: AsyncSession, user: Any, category_id: str | None = None
+    db: AsyncSession, user: Any, category_id: str | None = None, days: int | None = None
 ) -> list[CalibrationReport]:
     """
     Get calibration reports.
 
-    Computes per-band accuracy from pricing_outcomes with measured results.
+    Computes per-band accuracy from recommendation_outcomes (fixed 2026-12-11: it read
+    pricing_outcomes, pricing_recommendations and pricing_impacts, tables no migration
+    creates, so every report was "error"). Counted: the user's outcomes whose price was
+    applied (merchant_decision accepted, modified or auto_applied) and whose 7-day revenue
+    lift is measured. The confidence is original_confidence (0-1); a success is a 7-day
+    revenue lift above 0. category_id compares product_category. With `days`, only outcomes
+    created in the last `days` days count; without it, outcomes of any date. The latest 500
+    either way. A database error is reported as calibration_method "error" and logged by
+    its type only (its text carries the statement and the user's id).
     """
-    from sqlalchemy import text
+    from services.pricing.outcome_calibration import OutcomeCalibrationService
 
-    base_sql = """
-        SELECT
-            po.confidence_decomposition->>'overall' as raw_confidence,
-            CASE WHEN pi.revenue_delta_pct > 0 THEN 1 ELSE 0 END as success,
-            pr.category_id
-        FROM pricing_outcomes po
-        JOIN pricing_recommendations pr ON po.recommendation_id = pr.recommendation_id
-        LEFT JOIN pricing_impacts pi ON pr.recommendation_id = pi.recommendation_id
-            AND pi.measurement_window = '7d'
-        WHERE po.action IN ('accepted', 'modified')
-        AND pi.revenue_delta_pct IS NOT NULL
-        AND pr.user_id = :user_id
-    """
-    if category_id:
-        base_sql += " AND pr.category_id = :category_id"
-    base_sql += " ORDER BY po.created_at DESC LIMIT 500"
-    query = text(base_sql)
-
-    params: dict[str, Any] = {"user_id": str(user.id)}
-    if category_id:
-        params["category_id"] = category_id
+    since = datetime.now(UTC) - timedelta(days=days) if days is not None else None
 
     try:
-        result = await db.execute(query, params)
-        rows = result.fetchall()
+        samples = await OutcomeCalibrationService(db).get_calibration_samples(
+            user.id, product_category=category_id, since=since
+        )
 
-        if not rows:
+        if not samples:
             return [
                 CalibrationReport(
                     category_id=category_id,
@@ -628,12 +667,8 @@ async def _get_calibration_reports(
         confidences = []
         outcomes = []
 
-        for row in rows:
-            try:
-                conf = float(row.raw_confidence) if row.raw_confidence else 0.5
-            except (ValueError, TypeError):
-                conf = 0.5
-            success = row.success or 0
+        for conf, lift_7d in samples:
+            success = 1 if lift_7d > 0 else 0
 
             confidences.append(conf)
             outcomes.append(success)
@@ -687,7 +722,7 @@ async def _get_calibration_reports(
         ]
 
     except Exception as exc:
-        logger.warning("Calibration report query failed: %s", exc)
+        logger.warning("Calibration report query failed: %s", type(exc).__name__)
         return [
             CalibrationReport(
                 category_id=category_id,
@@ -702,7 +737,3 @@ async def _get_latest_calibration(db: AsyncSession, user: Any) -> CalibrationRep
     """Get the most recent global calibration report."""
     reports = await _get_calibration_reports(db, user, category_id=None)
     return reports[0] if reports else None
-
-
-
-

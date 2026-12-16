@@ -14,6 +14,7 @@ Tests cover:
 - get_pending_recommendations query with filters
 - expire_old_recommendations batch update
 - Edge cases: no rule match, pending exists, no price change, auto-apply failure
+- Intelligence Environment layer: _try_ie_recommendation + price/confidence override
 
 Total: ~65 tests
 """
@@ -21,7 +22,7 @@ Total: ~65 tests
 import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import uuid4
 
 # === Import isolation ===
@@ -104,6 +105,55 @@ def make_mock_settings(
     settings.auto_approve_enabled = auto_approve_enabled
     settings.recommendation_valid_hours = recommendation_valid_hours
     return settings
+
+
+def make_ie_result(status="success", suggested_price=120.0, calibrated_confidence=0.91):
+    """A real IERecommendation, shaped like IEOrchestrator.generate_recommendation() output."""
+    from services.scoring.ie_orchestrator import (
+        CalibrationAdjustment,
+        ComponentTiming,
+        ExperimentContext,
+        IERecommendation,
+        IEStatus,
+    )
+
+    return IERecommendation(
+        recommendation_id="ie-rec-1",
+        product_id=str(PRODUCT_ID),
+        merchant_id=str(USER_ID),
+        category_id="electronics",
+        timestamp=datetime.now(UTC),
+        current_price=100.0,
+        suggested_price=suggested_price,
+        change_pct=round(suggested_price - 100.0, 2),
+        direction="increase" if suggested_price > 100.0 else "decrease",
+        raw_confidence=0.75,
+        calibrated_confidence=calibrated_confidence,
+        confidence_decomposition={},
+        scoring_evidence={},
+        experiment=ExperimentContext(
+            strategy_name="aggressive",
+            arm_index=2,
+            is_exploration=True,
+            magnitude_multiplier=1.0,
+            guardrail_overrides={},
+            weight_overrides={},
+        ),
+        calibration=CalibrationAdjustment(
+            raw_confidence=0.75,
+            calibrated_confidence=calibrated_confidence,
+            calibration_method="isotonic",
+            sample_count=40,
+            is_reliable=True,
+        ),
+        category_context=None,
+        status=IEStatus(status),
+        timings=[ComponentTiming(component="scoring_engine", duration_ms=1.5, success=True)],
+        total_duration_ms=3.2,
+        pipeline_version="ie-test",
+        warnings=["Context injection failed; scoring without historical context"],
+        ie_enabled=True,
+    )
 
 
 # ── Column mock for comparison operators ──
@@ -469,10 +519,16 @@ class TestCreateRuleBasedRecommendation:
     def _configure_service(self, svc, new_price=Decimal("110.00"), confidence=0.8):
         """Configure sub-service mocks for a standard recommendation flow."""
         svc.signal_processor.calculate_price_impact = MagicMock(return_value={"impact": 0.1})
-        svc.confidence_calculator.calculate = MagicMock(return_value=confidence)
-        svc.confidence_calculator.get_confidence_breakdown = MagicMock(return_value={"breakdown": True})
+        # ConfidenceCalculator.calculate / get_confidence_breakdown are coroutines since BUG-197
+        svc.confidence_calculator.calculate = AsyncMock(return_value=confidence)
+        svc.confidence_calculator.get_confidence_breakdown = AsyncMock(return_value={"breakdown": True})
         svc.settings_service.get_or_create = AsyncMock(return_value=make_mock_settings())
         svc.settings_service.check_requires_approval = MagicMock(return_value=False)
+        # These tests cover the rule-based path. The Intelligence Environment layer and the
+        # post-commit auto-apply are separate collaborators (TestIntelligenceEnvironment, TestAutoApply);
+        # left unmocked they would run the real IE orchestrator / ApprovalService against the mock session.
+        svc._try_ie_recommendation = AsyncMock(return_value=None)
+        svc._try_auto_apply = AsyncMock()
         return svc
 
     @pytest.mark.asyncio
@@ -542,7 +598,32 @@ class TestCreateRuleBasedRecommendation:
         MockReason.generate.return_value = "Test"
 
         await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, signals)
-        svc.confidence_calculator.calculate.assert_called_once()
+        # The coroutine is awaited and its result (not the coroutine object) is stored
+        svc.confidence_calculator.calculate.assert_awaited_once_with(signals, {"impact": 0.1}, "sentiment")
+        assert MockRec.call_args.kwargs["confidence_score"] == 0.85
+
+    @pytest.mark.asyncio
+    @patch(f"{SERVICE_PATH}.ReasoningGenerator")
+    @patch(f"{SERVICE_PATH}.BoundaryEnforcer")
+    @patch(f"{SERVICE_PATH}.PriceCalculator")
+    @patch(f"{SERVICE_PATH}.PriceRecommendation")
+    async def test_stores_confidence_breakdown(self, MockRec, MockCalc, MockBound, MockReason):
+        svc, _db = self._build_service()
+        svc = self._configure_service(svc)
+        product = make_mock_product()
+        rule = make_mock_rule()
+        signals = {"sentiment": 0.5}
+
+        MockCalc.calculate_new_price.return_value = Decimal("110.00")
+        MockBound.apply_boundaries.return_value = Decimal("110.00")
+        MockBound.calculate_change_percent.return_value = Decimal("10.0")
+        MockReason.generate.return_value = "Test"
+
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, signals)
+        svc.confidence_calculator.get_confidence_breakdown.assert_awaited_once_with(
+            signals, {"impact": 0.1}, "sentiment"
+        )
+        assert MockRec.call_args.kwargs["factors"]["confidence_breakdown"] == {"breakdown": True}
 
     @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.ReasoningGenerator")
@@ -704,8 +785,9 @@ class TestAutoApply:
         MockReason.generate.return_value = "Test"
 
         svc.signal_processor.calculate_price_impact = MagicMock(return_value={})
-        svc.confidence_calculator.calculate = MagicMock(return_value=0.8)
-        svc.confidence_calculator.get_confidence_breakdown = MagicMock(return_value={})
+        svc.confidence_calculator.calculate = AsyncMock(return_value=0.8)
+        svc.confidence_calculator.get_confidence_breakdown = AsyncMock(return_value={})
+        svc._try_ie_recommendation = AsyncMock(return_value=None)
         svc.settings_service.get_or_create = AsyncMock(return_value=make_mock_settings(auto_approve_enabled=True))
         svc.settings_service.check_requires_approval = MagicMock(return_value=False)
 
@@ -731,8 +813,9 @@ class TestAutoApply:
         MockReason.generate.return_value = "Test"
 
         svc.signal_processor.calculate_price_impact = MagicMock(return_value={})
-        svc.confidence_calculator.calculate = MagicMock(return_value=0.8)
-        svc.confidence_calculator.get_confidence_breakdown = MagicMock(return_value={})
+        svc.confidence_calculator.calculate = AsyncMock(return_value=0.8)
+        svc.confidence_calculator.get_confidence_breakdown = AsyncMock(return_value={})
+        svc._try_ie_recommendation = AsyncMock(return_value=None)
         svc.settings_service.get_or_create = AsyncMock(return_value=make_mock_settings(auto_approve_enabled=True))
         svc.settings_service.check_requires_approval = MagicMock(return_value=True)
 
@@ -758,8 +841,9 @@ class TestAutoApply:
         MockReason.generate.return_value = "Test"
 
         svc.signal_processor.calculate_price_impact = MagicMock(return_value={})
-        svc.confidence_calculator.calculate = MagicMock(return_value=0.8)
-        svc.confidence_calculator.get_confidence_breakdown = MagicMock(return_value={})
+        svc.confidence_calculator.calculate = AsyncMock(return_value=0.8)
+        svc.confidence_calculator.get_confidence_breakdown = AsyncMock(return_value={})
+        svc._try_ie_recommendation = AsyncMock(return_value=None)
         svc.settings_service.get_or_create = AsyncMock(return_value=make_mock_settings(auto_approve_enabled=False))
         svc.settings_service.check_requires_approval = MagicMock(return_value=False)
 
@@ -937,7 +1021,8 @@ class TestExpireOldRecommendations:
         svc, db = self._build_service()
         mock_select.return_value.where.return_value.where.return_value = MagicMock()
 
-        from models.price_recommendation import RecommendationStatus
+        # The status enum exactly as the service module sees it (models.* may be stubbed)
+        from services.pricing.recommendation_service import RecommendationStatus
 
         rec = make_mock_recommendation()
 
@@ -946,7 +1031,7 @@ class TestExpireOldRecommendations:
         db.execute.return_value = mock_result
 
         await svc.expire_old_recommendations()
-        rec.status = RecommendationStatus.EXPIRED
+        assert rec.status == RecommendationStatus.EXPIRED
 
     @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.select")
@@ -1030,3 +1115,218 @@ class TestEdgeCases:
 
         result = await svc.generate_recommendation(product, USER_ID)
         assert result is fallback_rec
+
+
+# ============================================================
+# 9. Intelligence Environment layer (Phase 5)
+# ============================================================
+
+
+class TestIntelligenceEnvironment:
+    """IE result overrides the rule-based price + confidence; merchant boundaries still apply."""
+
+    def _build_service(self):
+        db = make_mock_db()
+        with (
+            patch(f"{SERVICE_PATH}.RuleEvaluator"),
+            patch(f"{SERVICE_PATH}.SignalProcessor"),
+            patch(f"{SERVICE_PATH}.ConfidenceCalculator"),
+            patch(f"{SERVICE_PATH}.PriceSyncService"),
+            patch(f"{SERVICE_PATH}.SettingsService"),
+            patch(f"{SERVICE_PATH}.CompetitorFallbackService"),
+        ):
+            from services.pricing.recommendation_service import RecommendationService
+
+            svc = RecommendationService(db)
+        return svc, db
+
+    def _configure_service(self, svc, ie_result, confidence=0.8):
+        """Rule-based flow mocks, with the IE layer returning `ie_result`."""
+        svc.signal_processor.calculate_price_impact = MagicMock(return_value={"impact": 0.1})
+        svc.confidence_calculator.calculate = AsyncMock(return_value=confidence)
+        svc.confidence_calculator.get_confidence_breakdown = AsyncMock(return_value={"breakdown": True})
+        svc.settings_service.get_or_create = AsyncMock(return_value=make_mock_settings())
+        svc.settings_service.check_requires_approval = MagicMock(return_value=False)
+        svc._try_ie_recommendation = AsyncMock(return_value=ie_result)
+        svc._try_auto_apply = AsyncMock()
+        return svc
+
+    # ── _create_rule_based_recommendation: consuming the IE result ──
+
+    @pytest.mark.asyncio
+    @patch(f"{SERVICE_PATH}.ReasoningGenerator")
+    @patch(f"{SERVICE_PATH}.BoundaryEnforcer")
+    @patch(f"{SERVICE_PATH}.PriceCalculator")
+    @patch(f"{SERVICE_PATH}.PriceRecommendation")
+    async def test_rule_based_values_kept_when_ie_unavailable(self, MockRec, MockCalc, MockBound, MockReason):
+        """IE disabled/failed (None) → the rule price and calculated confidence are used unchanged."""
+        svc, _db = self._build_service()
+        svc = self._configure_service(svc, ie_result=None, confidence=0.8)
+        product = make_mock_product()
+        rule = make_mock_rule()
+        signals = {"sentiment": 0.5}
+
+        MockCalc.calculate_new_price.return_value = Decimal("110.00")
+        MockBound.apply_boundaries.return_value = Decimal("108.00")
+        MockBound.calculate_change_percent.return_value = Decimal("8.0")
+        MockReason.generate.return_value = "Test"
+
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, signals)
+
+        svc._try_ie_recommendation.assert_awaited_once_with(product, signals, rule)
+        MockBound.apply_boundaries.assert_called_once_with(Decimal("110.00"), product, rule)
+        kwargs = MockRec.call_args.kwargs
+        assert kwargs["recommended_price"] == Decimal("108.00")
+        assert kwargs["change_percent"] == Decimal("8.0")
+        assert kwargs["confidence_score"] == 0.8
+        assert not [key for key in kwargs["factors"] if key.startswith("ie_")]
+
+    @pytest.mark.asyncio
+    @patch(f"{SERVICE_PATH}.ReasoningGenerator")
+    @patch(f"{SERVICE_PATH}.BoundaryEnforcer")
+    @patch(f"{SERVICE_PATH}.PriceCalculator")
+    @patch(f"{SERVICE_PATH}.PriceRecommendation")
+    async def test_ie_result_overrides_price_and_confidence(self, MockRec, MockCalc, MockBound, MockReason):
+        svc, _db = self._build_service()
+        ie_result = make_ie_result(suggested_price=120.0, calibrated_confidence=0.91)
+        svc = self._configure_service(svc, ie_result=ie_result, confidence=0.8)
+        settings = svc.settings_service.get_or_create.return_value
+        product = make_mock_product(current_price=Decimal("100.00"))
+        rule = make_mock_rule()
+
+        MockCalc.calculate_new_price.return_value = Decimal("110.00")
+        # Boundary enforcement answers per input price: rule price 110 → 110.00, IE price 120 → 118.00
+        bounded = {Decimal("110.00"): Decimal("110.00"), Decimal("120.0"): Decimal("118.00")}
+        MockBound.apply_boundaries.side_effect = lambda price, _product, _rule: bounded[price]
+        MockBound.calculate_change_percent.side_effect = lambda current, new: (new - current) / current * 100
+        MockReason.generate.return_value = "Test"
+
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+
+        # The IE price goes through the same boundary enforcement as the rule price
+        assert MockBound.apply_boundaries.call_args_list == [
+            call(Decimal("110.00"), product, rule),
+            call(Decimal("120.0"), product, rule),
+        ]
+        kwargs = MockRec.call_args.kwargs
+        assert kwargs["recommended_price"] == Decimal("118.00")
+        assert kwargs["change_percent"] == Decimal("18.00")
+        assert kwargs["confidence_score"] == 0.91
+        # Approval is decided on the values that are actually recommended
+        svc.settings_service.check_requires_approval.assert_called_once_with(product, Decimal("18.00"), 0.91, settings)
+
+    @pytest.mark.asyncio
+    @patch(f"{SERVICE_PATH}.ReasoningGenerator")
+    @patch(f"{SERVICE_PATH}.BoundaryEnforcer")
+    @patch(f"{SERVICE_PATH}.PriceCalculator")
+    @patch(f"{SERVICE_PATH}.PriceRecommendation")
+    async def test_ie_metadata_stored_in_factors(self, MockRec, MockCalc, MockBound, MockReason):
+        """The context snapshot records which IE run produced the recommendation."""
+        svc, _db = self._build_service()
+        svc = self._configure_service(svc, ie_result=make_ie_result(calibrated_confidence=0.91))
+        product = make_mock_product()
+        rule = make_mock_rule()
+
+        MockCalc.calculate_new_price.return_value = Decimal("110.00")
+        MockBound.apply_boundaries.return_value = Decimal("120.00")
+        MockBound.calculate_change_percent.return_value = Decimal("20.0")
+        MockReason.generate.return_value = "Test"
+
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+
+        factors = MockRec.call_args.kwargs["factors"]
+        assert factors["ie_status"] == "success"
+        assert factors["ie_pipeline_version"] == "ie-test"
+        assert factors["ie_calibrated_confidence"] == 0.91
+        assert factors["ie_raw_confidence"] == 0.75
+        assert factors["ie_total_duration_ms"] == 3.2
+        assert factors["ie_experiment"] == {"strategy_name": "aggressive", "arm_index": 2, "is_exploration": True}
+        assert factors["ie_calibration"] == {"method": "isotonic", "sample_count": 40, "is_reliable": True}
+        assert factors["ie_warnings"] == ["Context injection failed; scoring without historical context"]
+        assert factors["ie_timings"] == {"scoring_engine": {"duration_ms": 1.5, "success": True, "error": None}}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("ie_price", "expected_price", "expected_change"),
+        [
+            (150.0, Decimal("115.00"), Decimal("15.00")),  # above the merchant's max_price
+            (60.0, Decimal("90.00"), Decimal("-10.00")),  # below the merchant's min_price
+        ],
+    )
+    @patch(f"{SERVICE_PATH}.ReasoningGenerator")
+    @patch(f"{SERVICE_PATH}.PriceCalculator")
+    @patch(f"{SERVICE_PATH}.PriceRecommendation")
+    async def test_ie_price_is_clamped_to_merchant_price_bounds(
+        self, MockRec, MockCalc, MockReason, ie_price, expected_price, expected_change
+    ):
+        """Guardrail (real BoundaryEnforcer): an IE price outside min_price/max_price is never recommended."""
+        svc, _db = self._build_service()
+        svc = self._configure_service(svc, ie_result=make_ie_result(suggested_price=ie_price))
+        product = make_mock_product(
+            current_price=Decimal("100.00"), min_price=Decimal("90.00"), max_price=Decimal("115.00")
+        )
+        rule = make_mock_rule()
+        rule.min_price = None
+        rule.max_price = None
+        rule.max_change_percent = Decimal("50")
+
+        MockCalc.calculate_new_price.return_value = Decimal("110.00")
+        MockReason.generate.return_value = "Test"
+
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+
+        kwargs = MockRec.call_args.kwargs
+        assert kwargs["recommended_price"] == expected_price
+        assert kwargs["change_percent"] == expected_change
+
+    # ── _try_ie_recommendation: orchestrator call + graceful degradation ──
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["success", "partial"])
+    async def test_try_ie_returns_usable_result(self, status):
+        from services.pricing.rule_evaluator import MarketSignals
+
+        svc, _db = self._build_service()
+        ie_result = make_ie_result(status=status)
+
+        with patch(f"{SERVICE_PATH}.create_ie_orchestrator") as mock_factory:
+            orchestrator = mock_factory.return_value
+            orchestrator.generate_recommendation.return_value = ie_result
+
+            result = await svc._try_ie_recommendation(make_mock_product(), MarketSignals(), make_mock_rule())
+
+        assert result is ie_result
+        orchestrator.generate_recommendation.assert_called_once()
+        product_context = orchestrator.generate_recommendation.call_args.args[0]
+        assert product_context["product_id"] == str(PRODUCT_ID)
+        assert product_context["current_price"] == 100.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["fallback", "error"])
+    async def test_try_ie_ignores_unusable_result(self, status):
+        """FALLBACK / ERROR results are not applied — the caller keeps the rule-based flow."""
+        from services.pricing.rule_evaluator import MarketSignals
+
+        svc, _db = self._build_service()
+
+        with patch(f"{SERVICE_PATH}.create_ie_orchestrator") as mock_factory:
+            mock_factory.return_value.generate_recommendation.return_value = make_ie_result(status=status)
+
+            result = await svc._try_ie_recommendation(make_mock_product(), MarketSignals(), make_mock_rule())
+
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_try_ie_returns_none_when_orchestrator_fails(self):
+        """An IE failure must never block the recommendation."""
+        from services.pricing.rule_evaluator import MarketSignals
+
+        svc, _db = self._build_service()
+
+        with patch(f"{SERVICE_PATH}.create_ie_orchestrator") as mock_factory:
+            mock_factory.return_value.generate_recommendation.side_effect = RuntimeError("scoring engine down")
+
+            result = await svc._try_ie_recommendation(make_mock_product(), MarketSignals(), make_mock_rule())
+
+        assert result is None
+        mock_factory.return_value.generate_recommendation.assert_called_once()

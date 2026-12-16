@@ -24,12 +24,13 @@ Place at: backend/services/scoring/experimentation/experiment_manager.py
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .bandit import (
         ThompsonSamplingBandit,
     )
@@ -98,9 +99,10 @@ class ExperimentConfig:
 @dataclass
 class ExperimentAssignment:
     """
-    Persisted record of a strategy assignment for one recommendation.
+    Record of a strategy assignment for one recommendation.
 
-    Stored alongside the recommendation for outcome tracking.
+    Kept by ExperimentManager for outcome tracking (in memory; see
+    record_assignment for what reaches the database).
     When the outcome is measured, this tells us which arm to credit.
     """
 
@@ -319,12 +321,19 @@ class ExperimentManager:
         """
         Record which strategy was assigned to a recommendation.
 
-        Called AFTER the recommendation is served. The assignment is
-        persisted so that when the outcome arrives (days later),
-        we know which bandit arm to credit.
+        Called AFTER the recommendation is served, so that when the outcome
+        arrives (days later), we know which bandit arm to credit.
 
-        In production, this writes to the pricing_outcomes table
-        (strategy_arm and is_exploration columns from Phase 1 schema).
+        The assignment is kept in this manager's memory (_assignments) and
+        handed to assignment_persister when one is configured; nothing
+        configures one, and no table holds assignments (until 2026-12-11 this
+        said pricing_outcomes, a table no migration creates; migration
+        eb1b1cb111ad dropped experiment_assignments and the strategy_arm /
+        is_exploration columns of recommendation_outcomes). The arm the IE used
+        reaches the database only through the recommendation's
+        factors["ie_experiment"], which recommendation_service writes when it
+        uses the IE's price and the bandit tasks read
+        (experiment_tasks.attributed_outcomes_query).
         """
         assignment = ExperimentAssignment(
             recommendation_id=recommendation_id,
@@ -365,8 +374,11 @@ class ExperimentManager:
         """
         Process a measured outcome and update the bandit.
 
-        Called by experiment_tasks.py when Phase 1 measurement jobs
-        have computed the revenue impact for a recommendation.
+        Called by experiment_tasks.ExperimentTaskRunner.run_daily_update for
+        each observed outcome credited to an arm: an applied price whose 7-day
+        revenue change was measured, or a rejected or expired recommendation
+        (a failure). The bandit tasks rebuild the posterior from all of them
+        on every run.
 
         Args:
             recommendation_id: Which recommendation this outcome is for.
@@ -409,8 +421,8 @@ class ExperimentManager:
         self._total_outcomes_processed += 1
 
         # ── Clean up assignment (optional: keep for audit) ──
-        # In production, assignments live in the DB permanently.
-        # Here we remove from in-memory store to prevent unbounded growth.
+        # No table holds assignments (see record_assignment); remove it
+        # from the in-memory store to prevent unbounded growth.
         self._assignments.pop(recommendation_id, None)
 
         return OutcomeProcessingResult(

@@ -11,6 +11,29 @@ These tasks run on a schedule to:
 IMPORTANT: Each task creates its own database session to avoid event loop
 conflicts when running in Celery's forked worker processes.
 
+CHANGED (2026-12-10): tasks run on the worker process's persistent event loop
+(workers/event_loop.run_async, shared by every task module). This module used to run
+each task on a new loop, made current and closed afterwards, which left a closed loop
+current for the ingestion and sync tasks that share the process (BUG-388).
+
+FIXED (2026-12-10): the batch loops read no attribute of an ORM instance once a price
+apply may have failed: a failed push rolls the session back, which expires every
+instance loaded in it, and reading an expired attribute outside the session's own calls
+raises MissingGreenlet. That error, raised again inside the except branch, aborted the
+whole batch at the first failed push.
+
+FIXED (2026-12-11, round 2b, pricing-r3-7): apply_stuck_recommendations applies through
+ApprovalService.apply_price(..., automatic=True), with the checks of every automatic apply
+(it took the merchant's path, without them), first gives back the claims of applies that
+never finished (ApprovalService.recover_expired_claims), reports each failure by its error
+code or the exception's type (not its text), and is scheduled (every 15 minutes, see
+workers/celery_app.py).
+
+FIXED (2026-12-11, round 2b fix pass): the daily limit of price changes holds its applies
+back too (DAILY_LIMIT_REACHED: skipped, back to the merchant), and a recommendation refused
+before its claim for another reason (OUT_OF_BOUNDS) goes back to the merchant instead of
+failing again every run.
+
 Structure:
 - Helpers: Session management and async utilities
 - Async Implementations: Core business logic (prefixed with _)
@@ -21,7 +44,6 @@ Structure:
 # IMPORTS
 # ==============================================================================
 
-import asyncio
 import re
 from uuid import UUID
 
@@ -36,11 +58,25 @@ from models.competitor_product import CompetitorProduct
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.pricing_rule import PricingRule
 from models.product import Product
-from services.pricing.approval_service import ApprovalService
+from services.pricing.approval_service import ApprovalError, ApprovalService
 from services.pricing.recommendation_service import RecommendationService
 from workers.celery_app import celery_app
+from workers.event_loop import run_async
 
 logger = get_logger(__name__)
+
+# How many AUTO_APPROVED recommendations one run of apply_stuck_recommendations applies at
+# most, oldest first: each is a push to the merchant's stores, under Celery's soft time limit
+# (an apply the limit stops keeps its claim if a store may have the price; a later run's
+# recovery hands it to the merchant once the claim's lease is over). The rest wait for the
+# next run, 15 minutes later.
+_STUCK_BATCH_LIMIT = 25
+
+# What apply_stuck_recommendations counts as skipped, not failed: the automatic checks or the
+# daily limit of price changes left the recommendation for the merchant (back to PENDING),
+# another apply holds it, or it is no longer applicable as it was read (applied, or a claim
+# that expired: the recovery's).
+_LEFT_ALONE = ("REQUIRES_REVIEW", "DAILY_LIMIT_REACHED", "APPLY_IN_PROGRESS", "INVALID_STATUS")
 
 
 # ==============================================================================
@@ -83,28 +119,17 @@ def get_task_session_maker():
     )
 
 
-def run_async(coro):
+async def _reset_session(db: AsyncSession) -> None:
     """
-    Run async code in sync Celery task.
-
-    Creates a fresh event loop for each task execution to avoid
-    conflicts with asyncpg connections from other workers.
+    Roll back whatever a failed item of a batch left in the session, so that the next
+    item starts clean: a failed flush or commit leaves the session refusing every further
+    call (PendingRollbackError) until rollback() is called. Each item commits its own
+    work, so this discards only the failed item's. Never raises.
     """
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
     try:
-        return loop.run_until_complete(coro)
-    finally:
-        try:
-            pending = asyncio.all_tasks(loop)
-            for task in pending:
-                task.cancel()
-            if pending:
-                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-        except Exception:
-            pass
-        finally:
-            loop.close()
+        await db.rollback()
+    except Exception as e:
+        logger.warning(f"Rollback after a failed item failed: {e}")
 
 
 # ==============================================================================
@@ -165,20 +190,28 @@ async def _generate_all_recommendations():
         recommendations_created = 0
         errors = 0
 
-        for product in products_to_check:
+        # Plain values, read now: generate_recommendation may auto-apply, and a failed push
+        # rolls the session back, which expires every instance loaded above (the products,
+        # the rules, the recommendation it returns). Each product is loaded again by id
+        # (session.get reloads an expired instance), and nothing read afterwards comes from
+        # an instance: the prices are in RecommendationService's own log line.
+        candidates = [(product.id, product.user_id, product.name) for product in products_to_check]
+
+        for product_id, owner_id, product_name in candidates:
             try:
+                product = await db.get(Product, product_id)
+                if product is None:  # deleted since it was read
+                    continue
                 service = RecommendationService(db)
-                recommendation = await service.generate_recommendation(product=product, user_id=product.user_id)
+                recommendation = await service.generate_recommendation(product=product, user_id=owner_id)
 
                 if recommendation:
                     recommendations_created += 1
-                    logger.info(
-                        f"Created recommendation for {product.name}: "
-                        f"${product.current_price} -> ${recommendation.recommended_price}"
-                    )
+                    logger.info(f"Created recommendation for {product_name} ({product_id})")
             except Exception as e:
                 errors += 1
-                logger.error(f"Error generating recommendation for product {product.id}: {e}")
+                logger.error(f"Error generating recommendation for product {product_id}: {e}")
+                await _reset_session(db)
 
         # Step 5: Process auto-approvals (push prices to e-commerce platforms)
         auto_applied = 0
@@ -191,6 +224,7 @@ async def _generate_all_recommendations():
                     logger.info(f"Auto-applied {len(applied)} recommendations for user {user_id}")
             except Exception as e:
                 logger.error(f"Error processing auto-approvals for user {user_id}: {e}")
+                await _reset_session(db)
 
         # Step 6: Expire old recommendations
         service = RecommendationService(db)
@@ -237,6 +271,11 @@ async def _generate_recommendation_for_product(product_id: str, user_id: str):
             recommendation = await service.generate_recommendation(product=product, user_id=UUID(user_id))
 
             if recommendation:
+                # Read again: a failed auto-apply inside generate_recommendation rolls the
+                # session back, which expires both instances (reading them as they are
+                # would raise MissingGreenlet).
+                await db.refresh(product)
+                await db.refresh(recommendation)
                 logger.info(
                     f"Created recommendation for {product.name}: "
                     f"${product.current_price} -> ${recommendation.recommended_price}"
@@ -330,44 +369,87 @@ async def _expire_recommendations():
 
 async def _apply_stuck_recommendations():
     """
-    Apply recommendations stuck in AUTO_APPROVED status.
+    Recover and apply the recommendations an automatic apply left behind.
 
-    These are recommendations that passed auto-approval criteria but
-    failed to push to the e-commerce platform for some reason.
+    1. The claims of applies that never finished, older than APPLY_CLAIM_LEASE, are given
+       back (ApprovalService.recover_expired_claims): the recommendation goes back to
+       PENDING with a note, for the merchant, since the store may have the price already.
+       Such a recommendation is never applied again automatically.
+    2. The AUTO_APPROVED recommendations never claimed (approved for an automatic apply that
+       did not happen) are applied as an automatic apply does it:
+       apply_price(..., automatic=True) runs the automatic checks first (Auto-Pricing
+       opt-in, the price unchanged, the approval settings, price volatility), then the daily
+       limit of price changes and the min/max bounds. Those refused there, and those whose
+       push fails, go back to PENDING, for the merchant: no later run tries them again. At
+       most _STUCK_BATCH_LIMIT per run, oldest first.
+
+    Until 2026-12-11 (pricing-r3-7) step 2 went through apply_price(id, owner): the
+    merchant's path, without the automatic checks; step 1 did not exist; each failure was
+    reported by the exception's text; and nothing scheduled the task. Until the round 2b fix
+    pass it applied past the daily limit, and a recommendation refused for its bounds stayed
+    AUTO_APPROVED and failed every run.
+
+    Returns the counts (found, applied, skipped, failed, recovered) and up to 10 errors,
+    each {"id", "error"}: the ApprovalError's code, or "Unexpected error (<type>)".
     """
     session_maker = get_task_session_maker()
 
     async with session_maker() as db:
-        # Find stuck recommendations
+        recovered = 0
+        try:
+            recovered = await ApprovalService(db).recover_expired_claims()
+        except Exception:
+            logger.exception("Could not give back the expired apply claims")
+            await _reset_session(db)
+
+        # Plain ids, read now: a failed push makes apply_price roll the session back, which
+        # expires every instance loaded in the session.
         stmt = (
-            select(PriceRecommendation)
+            select(PriceRecommendation.id, PriceRecommendation.user_id)
             .where(PriceRecommendation.status == RecommendationStatus.AUTO_APPROVED)
             .where(PriceRecommendation.applied_at.is_(None))
+            .order_by(PriceRecommendation.created_at)
+            .limit(_STUCK_BATCH_LIMIT)
         )
-        result = await db.execute(stmt)
-        stuck = list(result.scalars().all())
+        to_apply = list((await db.execute(stmt)).all())
 
-        logger.info(f"Found {len(stuck)} stuck AUTO_APPROVED recommendations")
+        logger.info(
+            f"Found {len(to_apply)} stuck AUTO_APPROVED recommendations ({recovered} expired claims given back)"
+        )
 
         applied = 0
+        skipped = 0
         failed = 0
         errors_detail = []
 
-        for rec in stuck:
+        for rec_id, owner_id in to_apply:
             try:
                 approval_service = ApprovalService(db)
-                await approval_service.apply_price(rec.id, rec.user_id)
+                await approval_service.apply_price(rec_id, owner_id, automatic=True)
                 applied += 1
-                logger.info(f"Applied stuck recommendation {rec.id}")
+                logger.info(f"Applied stuck recommendation {rec_id}")
+            except ApprovalError as e:
+                if e.error_code in _LEFT_ALONE:
+                    skipped += 1
+                    logger.info(f"Stuck recommendation {rec_id} not applied: [{e.error_code}] {e.message}")
+                else:
+                    failed += 1
+                    errors_detail.append({"id": str(rec_id), "error": e.error_code})
+                    logger.warning(f"Failed to apply {rec_id}: [{e.error_code}] {e.message}")
+                await _reset_session(db)
             except Exception as e:
+                # The exception's text can carry SQL and its parameters: logged, not returned.
                 failed += 1
-                errors_detail.append({"id": str(rec.id), "error": str(e)})
-                logger.error(f"Failed to apply {rec.id}: {e}")
+                errors_detail.append({"id": str(rec_id), "error": f"Unexpected error ({type(e).__name__})"})
+                logger.exception(f"Unexpected error applying stuck recommendation {rec_id}")
+                await _reset_session(db)
 
         return {
-            "found": len(stuck),
+            "found": len(to_apply),
             "applied": applied,
+            "skipped": skipped,
             "failed": failed,
+            "recovered": recovered,
             "errors": errors_detail[:10],  # Limit error details
         }
 
@@ -420,8 +502,9 @@ def expire_recommendations():
 @celery_app.task(name="workers.tasks.pricing_tasks.apply_stuck_recommendations")
 def apply_stuck_recommendations():
     """
-    Apply recommendations stuck in AUTO_APPROVED status.
+    Give back the claims of applies that never finished, then apply the recommendations
+    stuck in AUTO_APPROVED status, as an automatic apply (see _apply_stuck_recommendations).
 
-    Use: Manual trigger or scheduled as recovery task
+    Scheduled: every 15 minutes (since 2026-12-11)
     """
     return run_async(_apply_stuck_recommendations())

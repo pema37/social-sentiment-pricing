@@ -43,11 +43,9 @@ class OutcomeWithDataQuality:
     Outcome record enriched with data quality signals at recommendation time.
 
     These signals capture what the Scout knew (or didn't) when the
-    recommendation was generated. They come from the recommendation
-    metadata stored in pricing_recommendations.
-
-    The Celery task joins pricing_recommendations + pricing_outcomes +
-    pricing_impacts + recommendation metadata to build these.
+    recommendation was generated. They come from recommendation_outcomes
+    (competitor_count, sentiment_score, confidence_data_quality and the
+    scrape times in scout_evidence): outcome_records.to_data_quality_record().
     """
 
     recommendation_id: str

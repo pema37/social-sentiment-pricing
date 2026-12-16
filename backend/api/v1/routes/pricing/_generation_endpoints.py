@@ -5,11 +5,15 @@ Recommendation generation and diagnostic endpoints.
 FIX (2026-01-27): generate-all now includes products with competitor links,
 not just products with active rules. This enables WooCommerce products to
 get competitor-based recommendations even without explicit pricing rules.
+
+FIX (2026-12-11, round 2b, pricing-r3-9): generate-all and diagnose answer with fixed
+texts where they answered with an exception's text (str(e): for a database error, the
+SQL and its parameters); the exception is logged.
 """
 
+import contextlib
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -31,6 +35,10 @@ from services.pricing.signal_processor import SignalProcessor
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+# What the answers say when a step failed: the exception itself is logged, never returned.
+_SIGNALS_FAILED = "Could not gather the market signals."
+_GENERATION_FAILED = "Could not generate a recommendation for this product."
 
 
 @router.get("/recommendations/diagnose/{product_id}")
@@ -178,9 +186,10 @@ async def diagnose_product_recommendations(
                 "Check that CompetitorProduct records have current_price set."
             )
 
-    except Exception as e:
-        diagnosis["signals"] = {"error": str(e)}
-        diagnosis["issues"].append(f"SIGNAL_ERROR: {e!s}")
+    except Exception:
+        logger.exception(f"Diagnose: gathering the signals of product {product_id} failed")
+        diagnosis["signals"] = {"error": _SIGNALS_FAILED}
+        diagnosis["issues"].append("SIGNAL_ERROR: Could not gather the market signals for this product.")
 
     # Try to generate recommendation and capture why it fails
     try:
@@ -209,8 +218,9 @@ async def diagnose_product_recommendations(
                 "This means no rule matched, no competitor fallback was possible, "
                 "or the calculated price equals current price."
             )
-    except Exception as e:
-        diagnosis["issues"].append(f"GENERATION_ERROR: {e!s}")
+    except Exception:
+        logger.exception(f"Diagnose: generating a recommendation for product {product_id} failed")
+        diagnosis["issues"].append(f"GENERATION_ERROR: {_GENERATION_FAILED}")
 
     # Summary
     diagnosis["summary"] = {
@@ -224,7 +234,7 @@ async def diagnose_product_recommendations(
     return diagnosis
 
 
-@router.post("/recommendations/generate/{product_id}", response_model=Optional[PriceRecommendationResponse])
+@router.post("/recommendations/generate/{product_id}", response_model=PriceRecommendationResponse | None)
 @limiter.limit(ANALYSIS_RATE_LIMIT)
 async def generate_recommendation(
     request: Request,
@@ -266,7 +276,16 @@ async def generate_all_recommendations(
 
     Previous behavior: Only products with active pricing rules were processed,
     which excluded WooCommerce products that had competitors linked but no rules.
+
+    FIX (2026-12-10): a failed auto-apply inside generate_recommendation rolls the
+    session back, which expires every instance loaded in it: current_user and all the
+    products below. Reading them afterwards raised MissingGreenlet (product.id in the
+    except branch), and the route answered 500. The user id and each product's id and
+    name are now read first; generate_recommendation reloads the product it is given,
+    and after an error the session is rolled back so that the next product can go on.
     """
+    user_id = current_user.id
+
     # ═══════════════════════════════════════════════════════════════════════
     # FIX (2026-01-27): Include products with EITHER active rules OR competitor products
     # Previously: Only products with active rules (inner join excluded products without rules)
@@ -274,11 +293,7 @@ async def generate_all_recommendations(
     # ═══════════════════════════════════════════════════════════════════════
 
     # Subquery: products with active pricing rules
-    has_active_rules = (
-        select(PricingRule.product_id)
-        .where(PricingRule.is_active)
-        .where(PricingRule.user_id == current_user.id)
-    )
+    has_active_rules = select(PricingRule.product_id).where(PricingRule.is_active).where(PricingRule.user_id == user_id)
 
     # Subquery: products with active competitor products that have prices
     has_competitor_products = (
@@ -290,13 +305,13 @@ async def generate_all_recommendations(
     # Get products that match EITHER condition
     stmt = (
         select(Product)
-        .where(Product.user_id == current_user.id)
+        .where(Product.user_id == user_id)
         .where(Product.is_active)
         .where(or_(Product.id.in_(has_active_rules), Product.id.in_(has_competitor_products)))
     )
 
     result = await db.execute(stmt)
-    products = list(result.scalars().all())
+    products = [(product, product.id, product.name) for product in result.scalars().all()]
 
     if not products:
         return {
@@ -314,9 +329,9 @@ async def generate_all_recommendations(
 
     service = RecommendationService(db)
 
-    for product in products:
+    for product, product_id, product_name in products:
         try:
-            recommendation = await service.generate_recommendation(product, current_user.id)
+            recommendation = await service.generate_recommendation(product, user_id)
 
             if recommendation:
                 recommendations_created += 1
@@ -332,8 +347,8 @@ async def generate_all_recommendations(
 
                 results.append(
                     {
-                        "product_id": str(product.id),
-                        "product_name": product.name,
+                        "product_id": str(product_id),
+                        "product_name": product_name,
                         "success": True,
                         "recommendation_id": str(recommendation.id),
                         "current_price": str(product.current_price),
@@ -347,17 +362,27 @@ async def generate_all_recommendations(
             else:
                 results.append(
                     {
-                        "product_id": str(product.id),
-                        "product_name": product.name,
+                        "product_id": str(product_id),
+                        "product_name": product_name,
                         "success": True,
                         "recommendation_id": None,
                         "message": "No rule matched and no competitor fallback applicable, or price unchanged",
                     }
                 )
-        except Exception as e:
-            logger.error(f"Error generating recommendation for product {product.id}: {e}")
+        except Exception:
+            # The exception's text can carry SQL and its parameters: logged, not returned.
+            logger.exception(f"Error generating recommendation for product {product_id}")
+            # Whatever failed may have left the transaction to be rolled back; without this
+            # every later product failed too.
+            with contextlib.suppress(Exception):
+                await db.rollback()
             results.append(
-                {"product_id": str(product.id), "product_name": product.name, "success": False, "error": str(e)}
+                {
+                    "product_id": str(product_id),
+                    "product_name": product_name,
+                    "success": False,
+                    "error": _GENERATION_FAILED,
+                }
             )
 
     return {

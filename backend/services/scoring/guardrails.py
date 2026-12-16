@@ -181,7 +181,6 @@ class GuardrailEnforcer:
                         else:
                             price = product.current_price * (1.0 - remaining)
 
-
                     clamped_pct = (
                         f"{((price - product.current_price) / product.current_price):+.2%}"
                         if product.current_price > 0

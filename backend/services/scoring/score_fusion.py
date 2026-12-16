@@ -308,14 +308,13 @@ class ScoreFusion:
         hold_votes = votes.count("hold")
 
         # ── Protocol 1: Elasticity INCREASE + urgency HOLD ──
-        if elast_dir == "increase" and urg_dir == "hold":
-            if elasticity.confidence > 0.7 and urgency.score < 0.5:
-                conflicts.append(ConflictType.ELASTICITY_VS_URGENCY)
-                resolutions.append(
-                    "Elasticity suggests increase but urgency is low. Proceeding with increase at 50% magnitude."
-                )
-                steps.append("Conflict: elasticity↑ vs urgency→ | Resolution: magnitude × 50%")
-                damping = 0.5
+        if elast_dir == "increase" and urg_dir == "hold" and elasticity.confidence > 0.7 and urgency.score < 0.5:
+            conflicts.append(ConflictType.ELASTICITY_VS_URGENCY)
+            resolutions.append(
+                "Elasticity suggests increase but urgency is low. Proceeding with increase at 50% magnitude."
+            )
+            steps.append("Conflict: elasticity↑ vs urgency→ | Resolution: magnitude × 50%")
+            damping = 0.5
 
         # ── Protocol 2: Position cheapest + sentiment negative ──
         if position.market_pressure == "underpriced" and sentiment_score is not None and sentiment_score < -0.3:

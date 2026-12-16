@@ -23,8 +23,8 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import func as sa_func
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from models.recommendation_outcome import (
@@ -204,13 +204,10 @@ class OutcomeMeasurementService:
     async def get_measurement_stats(self) -> dict:
         """Get counts by measurement status. Useful for monitoring dashboards."""
 
-        stmt = (
-            select(
-                RecommendationOutcome.measurement_status,
-                sa_func.count().label("cnt"),
-            )
-            .group_by(RecommendationOutcome.measurement_status)
-        )
+        stmt = select(
+            RecommendationOutcome.measurement_status,
+            sa_func.count().label("cnt"),
+        ).group_by(RecommendationOutcome.measurement_status)
         result = await self.db.execute(stmt)
         rows = result.all()
 

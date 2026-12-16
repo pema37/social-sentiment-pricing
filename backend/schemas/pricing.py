@@ -337,7 +337,16 @@ class OutcomeRecordRequest(BaseModel):
 
 
 class OutcomeResponse(BaseModel):
-    """Response for a recorded outcome."""
+    """
+    Response for a recorded outcome: every column of models/recommendation_outcome.py.
+
+    FIXED (2026-12-11, BUG-478 backend half): the frontend's RecommendationOutcome type
+    (frontend/types/outcome.ts) reads the measurement windows, the confidence decomposition,
+    the analyst snapshot, the merchant decision, the margins, the agents' evidence and the
+    measurement status, which this response did not send. The fields added have the model's
+    defaults, so a response built from the earlier fields only stays valid. The text fields
+    are plain strings, as the model stores them.
+    """
 
     model_config = ConfigDict(from_attributes=True)
     id: UUID
@@ -346,6 +355,7 @@ class OutcomeResponse(BaseModel):
     product_id: UUID
     rule_id: UUID | None
     rule_type: str | None
+    recommendation_source: str = "rule_based"
 
     price_before: Decimal
     price_after: Decimal
@@ -354,10 +364,12 @@ class OutcomeResponse(BaseModel):
     sales_count_before: int
     units_sold_before: int
     revenue_before: Decimal
+    avg_daily_sales_before: Decimal = Decimal("0")
 
     sales_count_after: int
     units_sold_after: int
     revenue_after: Decimal
+    avg_daily_sales_after: Decimal = Decimal("0")
 
     revenue_change: Decimal
     revenue_change_percent: Decimal | None
@@ -367,6 +379,52 @@ class OutcomeResponse(BaseModel):
     outcome_score: Decimal
     outcome_label: OutcomeLabel
     original_confidence: Decimal
+
+    # Confidence decomposition
+    confidence_elasticity: float | None = None
+    confidence_position: float | None = None
+    confidence_urgency: float | None = None
+    confidence_data_quality: float | None = None
+
+    # Analyst scoring snapshot
+    elasticity_estimate: float | None = None
+    urgency_score: float | None = None
+    sentiment_score: float | None = None
+    competitive_position_index: float | None = None
+    competitor_count: int | None = None
+    data_completeness: float | None = None
+
+    # Merchant decision
+    merchant_decision: str = "accepted"
+    actual_price_set: Decimal | None = None
+    merchant_modification_percent: float | None = None
+    decided_at: datetime | None = None
+
+    # Measurement windows
+    revenue_7d_after: Decimal | None = None
+    revenue_14d_after: Decimal | None = None
+    revenue_30d_after: Decimal | None = None
+    units_7d_after: int | None = None
+    units_14d_after: int | None = None
+    units_30d_after: int | None = None
+    revenue_lift_7d: float | None = None
+    revenue_lift_14d: float | None = None
+    revenue_lift_30d: float | None = None
+
+    # Margins
+    margin_before: Decimal | None = None
+    margin_7d_after: Decimal | None = None
+    margin_30d_after: Decimal | None = None
+    margin_delta: float | None = None
+
+    # The agents' evidence (JSONB)
+    scout_evidence: dict | None = None
+    analyst_evidence: dict | None = None
+    strategist_evidence: dict | None = None
+
+    product_category: str | None = None
+    store_platform: str | None = None
+    measurement_status: str = "awaiting_decision"
 
     price_applied_at: datetime
     measurement_window_hours: int

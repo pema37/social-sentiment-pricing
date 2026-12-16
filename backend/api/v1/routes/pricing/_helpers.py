@@ -6,6 +6,15 @@ FIX (2026-01-28) Priority 3: Added specific HTTP status codes for different
 error types. Previously all errors returned 400, causing frontend to show
 generic "Invalid request" message.
 
+FIX (2026-12-11, round 2b): a code with a mapped message always answers with it
+(pricing-r3-12: the service's raw message replaced it whenever it was longer, so the
+store's own error text replaced "Reconnect your store"), except OUT_OF_BOUNDS, whose
+message names the price and the bounds. The daily-limit texts name no plan (the limit
+is the merchant's own setting). The codes of a price push answer as such:
+VARIANT_PRICES_DIFFER 409 with the push service's text, ALL_PLATFORMS_FAILED /
+METADATA_FLUSH_FAILED / EXCEPTION 502 (until now 400 with the store's text), and
+APPLY_CONFLICT (the recommendation changed during its apply) 409.
+
 This file provides:
 1. RecommendationError class hierarchy for route-level validation
 2. approval_error_to_http() for converting service-layer ApprovalErrors
@@ -22,6 +31,7 @@ from sqlmodel import select
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.product import Product
 from services.pricing.approval_service import ApprovalError
+from services.pricing.ecommerce_push_service import VARIANT_PRICES_DIFFER, VARIANT_PRICES_DIFFER_MESSAGE
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # EXCEPTION CLASSES (for route-level validation)
@@ -137,8 +147,9 @@ class DailyLimitReachedError(RecommendationError):
     """Raised when user has hit their daily approval limit."""
 
     def __init__(self, limit: int = 0):
+        # The limit is the merchant's own max_auto_changes_per_day setting, not a plan's.
         super().__init__(
-            message=f"You've reached your daily limit of {limit} price changes. Upgrade your plan for more.",
+            message=f"You've reached today's limit of {limit} price changes. Try again tomorrow.",
             status_code=429,
             error_code="DAILY_LIMIT_REACHED",
         )
@@ -161,6 +172,9 @@ ERROR_CODE_TO_STATUS = {
     "ALREADY_APPLIED": 409,
     "ALREADY_APPROVED": 409,
     "ALREADY_REJECTED": 409,
+    "APPLY_IN_PROGRESS": 409,
+    "APPLY_CONFLICT": 409,
+    VARIANT_PRICES_DIFFER: 409,
     # Expired -> 410
     "RECOMMENDATION_EXPIRED": 410,
     "EXPIRED": 410,
@@ -169,6 +183,7 @@ ERROR_CODE_TO_STATUS = {
     "PRODUCT_NOT_LINKED": 422,
     "INTEGRATION_NOT_FOUND": 422,
     "INTEGRATION_NOT_ACTIVE": 422,
+    "OUT_OF_BOUNDS": 422,
     # Rate limits -> 429
     "DAILY_LIMIT_REACHED": 429,
     "RATE_LIMIT": 429,
@@ -176,6 +191,10 @@ ERROR_CODE_TO_STATUS = {
     "PLATFORM_PUSH_FAILED": 502,
     "PRICE_PUSH_FAILED": 502,
     "STORE_ERROR": 502,
+    "CREDENTIALS_INVALID_RECONNECT_REQUIRED": 502,
+    "ALL_PLATFORMS_FAILED": 502,
+    "METADATA_FLUSH_FAILED": 502,
+    "EXCEPTION": 502,
     # Auth errors -> 403
     "UNAUTHORIZED": 403,
     "NOT_OWNER": 403,
@@ -191,20 +210,41 @@ ERROR_CODE_TO_MESSAGE = {
     "ALREADY_APPLIED": "This recommendation has already been applied",
     "ALREADY_APPROVED": "This recommendation has already been approved",
     "ALREADY_REJECTED": "This recommendation has already been rejected",
+    "APPLY_IN_PROGRESS": "This recommendation is already being applied. Refresh in a moment to see the result.",
+    "APPLY_CONFLICT": (
+        "Your store has the new price, but this recommendation was changed while it was being applied. "
+        "Refresh to see where it stands."
+    ),
+    VARIANT_PRICES_DIFFER: VARIANT_PRICES_DIFFER_MESSAGE,
     "RECOMMENDATION_EXPIRED": "This recommendation has expired. Please generate a new one.",
     "EXPIRED": "This recommendation has expired. Please generate a new one.",
     "NO_ACTIVE_INTEGRATION_LINK": "Product is not linked to your store. Go to Products → Edit → Link to Store.",
     "PRODUCT_NOT_LINKED": "Product is not linked to your store. Go to Products → Edit → Link to Store.",
     "INTEGRATION_NOT_FOUND": "No store connected. Go to Settings → Integrations to connect your store.",
     "INTEGRATION_NOT_ACTIVE": "Your store connection is inactive. Please reconnect in Settings → Integrations.",
-    "DAILY_LIMIT_REACHED": "You've reached your daily limit for price changes. Upgrade your plan for more.",
+    "OUT_OF_BOUNDS": (
+        "The recommended price is outside this product's current min/max price bounds. "
+        "Generate a new recommendation or adjust the bounds."
+    ),
+    # The limit is the merchant's own max_auto_changes_per_day setting, not a plan's.
+    "DAILY_LIMIT_REACHED": "You've reached today's limit of price changes. Try again tomorrow.",
     "RATE_LIMIT": "Too many requests. Please wait a moment.",
     "PLATFORM_PUSH_FAILED": "Failed to update price in your store. Please try again.",
     "PRICE_PUSH_FAILED": "Failed to update price in your store. Please try again.",
+    "ALL_PLATFORMS_FAILED": "Failed to update price in your store. Please try again.",
+    "EXCEPTION": "Failed to update price in your store. Please try again.",
+    "METADATA_FLUSH_FAILED": "The store took the new price, but ActualPrice could not record the push. Try again.",
     "STORE_ERROR": "Your store returned an error. Please check your store connection.",
+    "CREDENTIALS_INVALID_RECONNECT_REQUIRED": (
+        "Your store refused ActualPrice's credentials. Reconnect your store in Settings → Integrations."
+    ),
     "UNAUTHORIZED": "You don't have permission to access this recommendation",
     "NOT_OWNER": "You don't have permission to access this recommendation",
 }
+
+# The codes whose service message is shown as it is: ApprovalService writes it from fixed text
+# and the recommendation's own figures (the price, the bounds), with nothing from a store.
+_SERVICE_MESSAGE_CODES = frozenset({"OUT_OF_BOUNDS"})
 
 
 def approval_error_to_http(error: ApprovalError) -> HTTPException:
@@ -213,6 +253,11 @@ def approval_error_to_http(error: ApprovalError) -> HTTPException:
 
     Maps error codes to appropriate HTTP status codes and provides
     user-friendly messages with structured detail for frontend parsing.
+
+    A code with a mapped message answers with it (2026-12-11, pricing-r3-12: until then the
+    service's raw message won whenever it was longer, and for a push that carried the
+    store's own error text); the routes log the raw message. The codes in
+    _SERVICE_MESSAGE_CODES answer with the service's message, and an unmapped code too.
 
     Args:
         error: ApprovalError from ApprovalService
@@ -226,13 +271,10 @@ def approval_error_to_http(error: ApprovalError) -> HTTPException:
     # Get HTTP status code (default to 400)
     status_code = ERROR_CODE_TO_STATUS.get(error_code, 400)
 
-    # Get user-friendly message, fall back to original if not mapped
-    message = ERROR_CODE_TO_MESSAGE.get(error_code, original_message)
-
-    # If original message has more specific info (like product name), use it
-    # but only if it's not a generic "Error" message
-    if original_message and len(original_message) > len(message) and "Error" not in original_message[:10]:
+    if error_code in _SERVICE_MESSAGE_CODES and original_message:
         message = original_message
+    else:
+        message = ERROR_CODE_TO_MESSAGE.get(error_code, original_message)
 
     return HTTPException(status_code=status_code, detail={"message": message, "error_code": error_code})
 

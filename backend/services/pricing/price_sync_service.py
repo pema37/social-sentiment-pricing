@@ -6,6 +6,16 @@ FIX (2026-01-28) Priority 1: Ensures recommendations show actual store price,
 not stale DB data.
 FIX (2026-02-19) Priority 1: Fixed broken import - models.product_link does not
 exist. ProductIntegrationLink lives in models.integration.
+FIX (2026-12-10): sync_product_price sends a price_update event once the price
+read from the store is committed (services/pricing/price_events.py).
+FIX (2026-12-11, BUG-338): the price read from the store is committed with its
+PriceHistory row, reason SYNC (services/pricing/price_audit.py); it left no audit
+record.
+FIX (2026-12-11, audit-r2-2): _get_active_link took the first row of a query without
+ORDER BY. For a product with several active links at different store prices (variants,
+or stores) the row order could change between syncs, so current_price flipped between
+the prices and each flip wrote a SYNC row. The link is the oldest now (created_at, then
+id): the one whose price the store sync gave the product when it created it.
 """
 
 import logging
@@ -15,7 +25,10 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from models.price_history import ChangeReason
 from models.product import Product
+from services.pricing.price_audit import record_price_change
+from services.pricing.price_events import emit_price_changed
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +62,8 @@ class PriceSyncService:
 
     async def sync_product_price(self, product: Product, user_id: UUID) -> bool:
         """
-        Sync product price from store to DB if different.
+        Sync product price from store to DB if different, with the PriceHistory row of
+        the change (reason SYNC) in the same commit.
 
         Returns:
             True if price was updated, False otherwise
@@ -64,16 +78,33 @@ class PriceSyncService:
                 f"Product {product.id} ({product.name}) price mismatch: "
                 f"DB=${product.current_price}, Store=${live_price}. Updating."
             )
+            product_id, owner_id, old_price = product.id, product.user_id, product.current_price
             product.current_price = live_price
             self.db.add(product)
+            # Nothing is recorded when the prices differ beyond the cent only.
+            record_price_change(
+                self.db,
+                product_id=product_id,
+                user_id=owner_id,
+                old_price=old_price,
+                new_price=live_price,
+                reason=ChangeReason.SYNC,
+            )
             await self.db.commit()
             await self.db.refresh(product)
+            await emit_price_changed(product_id, user_id, old_price, live_price)
             return True
 
         return False
 
     async def _get_active_link(self, product_id: UUID, user_id: UUID) -> tuple:
-        """Get active product link and integration."""
+        """
+        Get the product's active link and its integration.
+
+        audit-r2-2: always the same link when there are several: the oldest (created_at, then
+        id). The store sync (ProductSyncHandler._create_or_link) gives a new product the price
+        of the variant whose link it creates first, so this is the variant the price came from.
+        """
         from models.integration import Integration, ProductIntegrationLink
 
         stmt = (
@@ -83,6 +114,7 @@ class PriceSyncService:
             .where(Integration.user_id == user_id)
             .where(Integration.status == "active")
             .where(ProductIntegrationLink.sync_enabled)
+            .order_by(ProductIntegrationLink.created_at.asc(), ProductIntegrationLink.id.asc())
         )
         result = await self.db.execute(stmt)
         row = result.first()
@@ -107,9 +139,10 @@ class PriceSyncService:
         """Fetch price from Shopify."""
         from core.encryption import decrypt_token
         from services.integration.shopify_service import ShopifyService
+        from services.integration.token_manager import get_access_token
 
         service = ShopifyService()
-        access_token = decrypt_token(integration.access_token_encrypted)
+        access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
         product = await service.fetch_single_product(
             store_url=integration.store_url,
             access_token=access_token,

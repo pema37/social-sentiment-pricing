@@ -69,7 +69,7 @@ async def record_outcome(
             measurement_window_hours=data.measurement_window_hours,
         )
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @router.get("/", response_model=PaginatedResponse[OutcomeResponse])
@@ -96,7 +96,10 @@ async def list_outcomes(
     if product_id:
         query = query.where(PriceRecommendation.product_id == product_id)
     if rule_id:
-        query = query.where(PriceRecommendation.rule_id == rule_id)
+        # The outcome's own rule: OutcomeService copies the recommendation's triggered_rule_id
+        # into it. (Until 2026-12-11 this read PriceRecommendation.rule_id, which does not
+        # exist: every request with rule_id answered 500.)
+        query = query.where(RecommendationOutcome.rule_id == rule_id)
     if outcome_label:
         query = query.where(RecommendationOutcome.outcome_label == outcome_label)
 
@@ -155,7 +158,7 @@ async def get_rule_performance(
     try:
         return await service.get_rule_performance(rule_id, current_user.id, days)
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        raise HTTPException(status_code=404, detail=str(e)) from e
 
 
 # ═══════════════════════════════════════════════════════════════

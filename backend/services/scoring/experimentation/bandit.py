@@ -307,7 +307,8 @@ class ThompsonSamplingBandit:
         Batch update with aggregated outcomes.
 
         More efficient than calling update() in a loop.
-        Used by experiment_tasks.py daily batch.
+        Not called by the bandit tasks: experiment_tasks.py feeds each
+        outcome through ExperimentManager.process_outcome().
         """
         arms = self._ensure_category(category)
         if arm_name not in arms:

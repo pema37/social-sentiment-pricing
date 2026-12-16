@@ -5,8 +5,12 @@ Covers: ApprovalError, approve, reject, apply_price, auto_approve_and_apply,
 
 Place at: backend/tests/test_approval_service.py
 Run: pytest backend/tests/test_approval_service.py -v
+
+PATCHED (2026-12-11): the apply tests stub the steps that now run SQL of their own
+(stub_apply_checks): the automatic checks, the min/max bounds check and the claim.
 """
 
+import importlib
 import sys
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,15 +18,62 @@ from uuid import uuid4
 
 import pytest
 
-# ── Import isolation: force fresh mocks to prevent cross-test pollution ──
-sys.modules["db.session"] = MagicMock()
-sys.modules.pop("services.pricing.approval_service", None)
-
 # Ensure models.integration is loaded so SQLAlchemy can resolve
 # Product -> ProductIntegrationLink relationships
 import models.integration  # noqa: F401
 from models.price_recommendation import RecommendationStatus
 from services.pricing.approval_service import ApprovalError, ApprovalService
+
+# =====================================================================
+# Module state
+# =====================================================================
+
+# ApprovalService imports two collaborators inside its methods rather than at
+# module level, so they are only loaded when one of those methods runs:
+#   apply_price(), auto_approve_and_apply()  ->  EcommercePushService
+#   _record_decision()                       ->  OutcomeService
+LAZY_COLLABORATORS = (
+    "services.pricing.ecommerce_push_service",
+    "services.pricing.outcome_service",
+)
+
+
+@pytest.fixture
+def lazy_collaborators(mock_core_config):
+    """Import, for real, the modules whose classes the apply tests replace.
+
+    patch("services.pricing.ecommerce_push_service.EcommercePushService") would
+    import the module on demand too, but when that import is broken it only says
+    "module 'services.pricing' has no attribute 'ecommerce_push_service'".
+    Importing it here makes the actual ImportError the failure.
+
+    mock_core_config is requested because the import must run under conftest's
+    mocked settings: core.encryption validates ENCRYPTION_KEY when it is imported.
+    """
+    for name in LAZY_COLLABORATORS:
+        importlib.import_module(name)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def unload_modules_imported_by_tests():
+    """Once this file has run, unload the core/services modules its tests imported.
+
+    They were imported while conftest's mocked core.config was installed, so
+    core.encryption and the Shopify client hold a MagicMock settings object. Left
+    in sys.modules, those copies would be handed to the next test file that
+    imports them. models.* stay loaded: they read no settings, and importing a
+    SQLModel table module twice redefines its table.
+    """
+    loaded_before = set(sys.modules)
+    yield
+    for name in set(sys.modules) - loaded_before:
+        if name.partition(".")[0] not in ("core", "services"):
+            continue
+        module = sys.modules.pop(name)
+        parent_name, _, attribute = name.rpartition(".")
+        if getattr(sys.modules.get(parent_name), attribute, None) is module:
+            delattr(sys.modules[parent_name], attribute)  # set by the import, on the package
+
 
 # =====================================================================
 # Helpers
@@ -81,6 +132,44 @@ def make_db():
     db.refresh = AsyncMock()
     db.rollback = AsyncMock()
     return db
+
+
+CLAIMED_AT = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+
+
+def mark_applied_in_memory(recommendation, claimed_at, platform, *, reviewed=False, reviewed_by=None):
+    """What ApprovalService._mark_applied's conditional UPDATE writes, written on the mock
+    recommendation instead (a mock session runs no UPDATE)."""
+    now = datetime.now(UTC)
+    recommendation.status = RecommendationStatus.APPLIED
+    recommendation.applied_at = now
+    recommendation.applied_to_platform = platform[:50] if platform else None
+    recommendation.rejection_reason = None
+    if reviewed:
+        recommendation.reviewed_at = now
+    if reviewed_by is not None:
+        recommendation.reviewed_by = reviewed_by
+    return True
+
+
+def stub_apply_checks(service):
+    """Stub the steps of an apply that run SQL of their own (2026-12-11): the automatic
+    checks, the min/max bounds check, the claim and (round 2b) the conditional APPLIED write.
+    A mock session cannot answer them; they run on a real database in
+    tests/test_price_apply_guards.py, tests/integration/test_price_apply_idempotency.py and
+    tests/test_r2b_apply_claims.py."""
+    service._automatic_apply_refusal = AsyncMock(return_value=None)
+    service._check_bounds = AsyncMock()
+    service._claim = AsyncMock(return_value=CLAIMED_AT)
+    service._mark_applied = AsyncMock(side_effect=mark_applied_in_memory)
+    return service
+
+
+def rejected_with(db):
+    """The values reject()'s conditional UPDATE wrote (2026-12-11, round 2b): the rejection
+    is no longer written on the loaded instance, but by an UPDATE on a PENDING row."""
+    statement = db.execute.await_args.args[0]
+    return statement.compile().params
 
 
 # =====================================================================
@@ -179,6 +268,8 @@ class TestApprove:
 
 
 class TestReject:
+    # Round 2b (2026-12-11): reject() writes with a conditional UPDATE (the recommendation
+    # still PENDING), checked by its row count; these tests read what the UPDATE wrote.
     @pytest.mark.asyncio
     async def test_reject_pending_recommendation(self):
         user_id = uuid4()
@@ -186,12 +277,17 @@ class TestReject:
         rec.status = RecommendationStatus.PENDING
 
         db = make_db()
+        db.execute = AsyncMock(return_value=MagicMock(rowcount=1))
         service = ApprovalService(db)
         service._get_recommendation = AsyncMock(return_value=rec)
 
         result = await service.reject(rec.id, user_id, reason="Price too high")
-        assert result.rejection_reason == "Price too high"
-        assert result.reviewed_by == user_id
+        assert result is rec
+        written = rejected_with(db)
+        assert written["status"] == RecommendationStatus.REJECTED
+        assert written["rejection_reason"] == "Price too high"
+        assert written["reviewed_by"] == user_id
+        assert written["reviewed_at"] is not None
         db.commit.assert_awaited()
 
     @pytest.mark.asyncio
@@ -201,12 +297,34 @@ class TestReject:
         rec.status = RecommendationStatus.PENDING
 
         db = make_db()
+        db.execute = AsyncMock(return_value=MagicMock(rowcount=1))
         service = ApprovalService(db)
         service._get_recommendation = AsyncMock(return_value=rec)
 
-        result = await service.reject(rec.id, user_id)
-        assert result.rejection_reason is None
+        await service.reject(rec.id, user_id)
+        assert rejected_with(db)["rejection_reason"] is None
         db.commit.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_reject_refused_when_the_recommendation_is_no_longer_pending(self):
+        # Claimed by an apply between the read and the write: the UPDATE matches no row.
+        user_id = uuid4()
+        rec = make_recommendation(user_id=user_id)
+        rec.status = RecommendationStatus.PENDING
+        claimed = make_recommendation(user_id=user_id)
+        claimed.status = RecommendationStatus.APPROVED
+        claimed.applied_at = datetime.now(UTC)
+
+        db = make_db()
+        db.execute = AsyncMock(return_value=MagicMock(rowcount=0))
+        db.get = AsyncMock(return_value=claimed)
+        service = ApprovalService(db)
+        service._get_recommendation = AsyncMock(return_value=rec)
+
+        with pytest.raises(ApprovalError) as exc_info:
+            await service.reject(rec.id, user_id, reason="Price too high")
+        assert exc_info.value.error_code == "APPLY_IN_PROGRESS"
+        db.commit.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_reject_non_pending_raises(self):
@@ -228,6 +346,7 @@ class TestReject:
 # =====================================================================
 
 
+@pytest.mark.usefixtures("lazy_collaborators")
 class TestApplyPrice:
     @pytest.mark.asyncio
     @patch("services.pricing.ecommerce_push_service.EcommercePushService")
@@ -248,6 +367,7 @@ class TestApplyPrice:
 
         service = ApprovalService(db)
         service._get_recommendation = AsyncMock(return_value=rec)
+        stub_apply_checks(service)
 
         result = await service.apply_price(rec.id, user_id)
         assert result.applied_to_platform == "shopify"
@@ -307,6 +427,7 @@ class TestApplyPrice:
         db.get = AsyncMock(return_value=product)
 
         service = ApprovalService(db)
+        stub_apply_checks(service)
         service._get_recommendation = AsyncMock(return_value=rec)
 
         with pytest.raises(ApprovalError) as exc_info:
@@ -321,6 +442,7 @@ class TestApplyPrice:
 # =====================================================================
 
 
+@pytest.mark.usefixtures("lazy_collaborators")
 class TestAutoApproveAndApply:
     @pytest.mark.asyncio
     @patch("services.pricing.ecommerce_push_service.EcommercePushService")
@@ -345,6 +467,7 @@ class TestAutoApproveAndApply:
 
         service = ApprovalService(db)
         service._get_recommendation = AsyncMock(return_value=rec)
+        stub_apply_checks(service)
         service._check_daily_limit = AsyncMock(return_value=(True, "OK"))
 
         result = await service.auto_approve_and_apply(rec.id, user_id)
@@ -390,6 +513,7 @@ class TestAutoApproveAndApply:
 
         service = ApprovalService(db)
         service._get_recommendation = AsyncMock(return_value=rec)
+        stub_apply_checks(service)
         service._check_daily_limit = AsyncMock(return_value=(True, "OK"))
 
         with pytest.raises(ApprovalError) as exc_info:

@@ -5,12 +5,21 @@ Recommendation Helpers - Price calculation, boundaries, and reasoning generation
 Pure functions for price calculation logic, separated from orchestration.
 """
 
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 
 from models.pricing_rule import PricingRule, RuleAction
 from models.product import Product
 
 from .rule_evaluator import MarketSignals
+
+_CENT = Decimal("0.01")
+
+
+def _whole_cents(bound, rounding: str) -> Decimal:
+    """A price bound to the cent, rounded the way given (ROUND_CEILING for a minimum, ROUND_FLOOR
+    for a maximum, so the cent stays inside the bound)."""
+    value = bound if isinstance(bound, Decimal) else Decimal(str(bound))
+    return value.quantize(_CENT, rounding=rounding)
 
 
 class PriceCalculator:
@@ -56,22 +65,42 @@ class BoundaryEnforcer:
 
     @staticmethod
     def apply_boundaries(price: Decimal, product: Product, rule: PricingRule) -> Decimal:
-        """Apply min/max boundaries and max change limits."""
+        """
+        Apply the max change limit, then the min/max boundaries.
+
+        FIXED (2026-12-11, pricing-r3-6): the cap was applied after the min/max clamp and could
+        move the price back out of the bounds (30.00 with a new minimum of 40.00 and a 10 % cap
+        gave 33.00, which every apply refuses). The bounds come last now, so they win over the
+        cap: never below min_price or above max_price (CLAUDE.md).
+
+        FIXED (2026-12-11): the price was rounded to the cent after the clamp, which could take
+        it past a bound with a fraction of a cent (a rule's min_price/max_price column is a plain
+        NUMERIC: a maximum of 40.005 gave 40.01). The price is rounded first and then held
+        between the minimum rounded up to the cent and the maximum rounded down: a whole cent
+        inside the bounds as stored, which ApprovalService._check_bounds compares with. For
+        bounds in whole cents (a product's are NUMERIC(10, 2)) the result is the same as before.
+        """
         # Rule boundaries override product boundaries
         min_price = rule.min_price or product.min_price
         max_price = rule.max_price or product.max_price
-
-        # Apply min/max
-        if min_price and price < min_price:
-            price = min_price
-        if max_price and price > max_price:
-            price = max_price
 
         # Apply max change percent
         price = BoundaryEnforcer._apply_max_change(price, product, rule)
 
         # Round to 2 decimal places
-        return price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        price = price.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+        # Apply min/max, each to the cent inside it. When no cent lies between them (or they
+        # cross), the maximum wins, as before.
+        if min_price:
+            lowest = _whole_cents(min_price, ROUND_CEILING)
+            if price < lowest:
+                price = lowest
+        if max_price:
+            highest = _whole_cents(max_price, ROUND_FLOOR)
+            if price > highest:
+                price = highest
+        return price
 
     @staticmethod
     def _apply_max_change(price: Decimal, product: Product, rule: PricingRule) -> Decimal:

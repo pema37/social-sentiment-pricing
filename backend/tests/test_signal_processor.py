@@ -17,12 +17,14 @@ Tests cover:
 - _calculate_velocity (acceleration)
 - _determine_trend (direction + strength)
 - calculate_price_impact (all impact types)
+- _get_platform_prices (store price per connected platform)
 
 Total: ~85 tests
 """
 
 import sys
 from decimal import Decimal
+from enum import Enum
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -111,6 +113,13 @@ def make_signals(**kwargs):
     return MarketSignals(**kwargs)
 
 
+class _Platform(Enum):
+    """Stand-in for models.integration.EcommercePlatform (members expose the platform name as .value)."""
+
+    SHOPIFY = "shopify"
+    WOOCOMMERCE = "woocommerce"
+
+
 # ============================================================
 # 1. Initialization
 # ============================================================
@@ -142,6 +151,7 @@ class TestGatherSignals:
         sp._get_volume_signals = AsyncMock(return_value=(50, 30))
         sp._get_viral_signals = AsyncMock(return_value=(False, 0, 0, None))
         sp._get_competitor_prices = AsyncMock(return_value={})
+        sp._get_platform_prices = AsyncMock(return_value={})
         sp._get_trend_signals = AsyncMock(
             return_value={
                 "direction": "stable",
@@ -165,6 +175,7 @@ class TestGatherSignals:
         sp._get_volume_signals = AsyncMock(return_value=(0, 0))
         sp._get_viral_signals = AsyncMock(return_value=(False, 0, 0, None))
         sp._get_competitor_prices = AsyncMock(return_value={})
+        sp._get_platform_prices = AsyncMock(return_value={})
         sp._get_trend_signals = AsyncMock(
             return_value={
                 "direction": "stable",
@@ -189,6 +200,7 @@ class TestGatherSignals:
         sp._get_volume_signals = AsyncMock(return_value=(150, 50))
         sp._get_viral_signals = AsyncMock(return_value=(False, 0, 0, None))
         sp._get_competitor_prices = AsyncMock(return_value={})
+        sp._get_platform_prices = AsyncMock(return_value={})
         sp._get_trend_signals = AsyncMock(
             return_value={
                 "direction": "stable",
@@ -213,6 +225,7 @@ class TestGatherSignals:
         sp._get_volume_signals = AsyncMock(return_value=(0, 0))
         sp._get_viral_signals = AsyncMock(return_value=(True, 50000, 5000, Decimal("0.8")))
         sp._get_competitor_prices = AsyncMock(return_value={})
+        sp._get_platform_prices = AsyncMock(return_value={})
         sp._get_trend_signals = AsyncMock(
             return_value={
                 "direction": "stable",
@@ -240,6 +253,7 @@ class TestGatherSignals:
         sp._get_volume_signals = AsyncMock(return_value=(0, 0))
         sp._get_viral_signals = AsyncMock(return_value=(False, 0, 0, None))
         sp._get_competitor_prices = AsyncMock(return_value=prices)
+        sp._get_platform_prices = AsyncMock(return_value={})
         sp._get_trend_signals = AsyncMock(
             return_value={
                 "direction": "stable",
@@ -263,6 +277,7 @@ class TestGatherSignals:
         sp._get_volume_signals = AsyncMock(return_value=(0, 0))
         sp._get_viral_signals = AsyncMock(return_value=(False, 0, 0, None))
         sp._get_competitor_prices = AsyncMock(return_value={})
+        sp._get_platform_prices = AsyncMock(return_value={})
         sp._get_trend_signals = AsyncMock(
             return_value={
                 "direction": "up",
@@ -278,6 +293,34 @@ class TestGatherSignals:
         assert result.trend_direction == "up"
         assert result.trend_strength == Decimal("0.7")
         assert result.is_trending is True
+
+    @pytest.mark.asyncio
+    async def test_populates_platform_prices(self):
+        """Cross-platform store prices (BUG-121) are fetched for the product and passed through."""
+        db = make_mock_db()
+        sp = SignalProcessor(db)
+
+        platform_prices = {"shopify": Decimal("29.99"), "woocommerce": Decimal("19.99")}
+        sp._get_sentiment_signals = AsyncMock(return_value=(None, None))
+        sp._get_volume_signals = AsyncMock(return_value=(0, 0))
+        sp._get_viral_signals = AsyncMock(return_value=(False, 0, 0, None))
+        sp._get_competitor_prices = AsyncMock(return_value={})
+        sp._get_platform_prices = AsyncMock(return_value=platform_prices)
+        sp._get_trend_signals = AsyncMock(
+            return_value={
+                "direction": "stable",
+                "strength": Decimal("0"),
+                "velocity": Decimal("0"),
+                "mention_growth_rate": Decimal("0"),
+                "sentiment_momentum": Decimal("0"),
+                "is_trending": False,
+            }
+        )
+
+        product = make_product()
+        result = await sp.gather_signals(product)
+        sp._get_platform_prices.assert_awaited_once_with(product.id)
+        assert result.platform_prices == platform_prices
 
 
 # ============================================================
@@ -848,3 +891,65 @@ class TestGetTrendSignals:
 
         result = await sp._get_trend_signals(PRODUCT_ID)
         assert result["is_trending"] is False
+
+
+# ============================================================
+# 13. _get_platform_prices (cross-platform store prices)
+# ============================================================
+
+
+@patch(f"{SERVICE_PATH}.ProductIntegrationLink")
+@patch(f"{SERVICE_PATH}.Integration")
+@patch(f"{SERVICE_PATH}.select")
+class TestGetPlatformPrices:
+    """Store price per connected platform — feeds the cross-platform consistency check (BUG-121)."""
+
+    @staticmethod
+    def _stub_query(mock_select, db, rows):
+        """select(...).join(...).where(...) builds the statement; executing it yields `rows`."""
+        stmt = mock_select.return_value.join.return_value.where.return_value
+        result_mock = MagicMock()
+        result_mock.all.return_value = rows
+        db.execute.return_value = result_mock
+        return stmt
+
+    @pytest.mark.asyncio
+    async def test_returns_price_per_platform(self, mock_select, MockIntegration, MockLink):
+        db = make_mock_db()
+        self._stub_query(mock_select, db, [(_Platform.SHOPIFY, 29.99), (_Platform.WOOCOMMERCE, 19.99)])
+
+        sp = SignalProcessor(db)
+        prices = await sp._get_platform_prices(PRODUCT_ID)
+        # Keyed by platform name; the float column values become exact Decimals
+        assert prices == {"shopify": Decimal("29.99"), "woocommerce": Decimal("19.99")}
+
+    @pytest.mark.asyncio
+    async def test_accepts_plain_string_platform(self, mock_select, MockIntegration, MockLink):
+        db = make_mock_db()
+        self._stub_query(mock_select, db, [("shopify", 49.5)])
+
+        sp = SignalProcessor(db)
+        prices = await sp._get_platform_prices(PRODUCT_ID)
+        assert prices == {"shopify": Decimal("49.5")}
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_when_product_not_linked(self, mock_select, MockIntegration, MockLink):
+        db = make_mock_db()
+        self._stub_query(mock_select, db, [])
+
+        sp = SignalProcessor(db)
+        prices = await sp._get_platform_prices(PRODUCT_ID)
+        assert prices == {}
+
+    @pytest.mark.asyncio
+    async def test_queries_sync_enabled_links_with_a_price(self, mock_select, MockIntegration, MockLink):
+        db = make_mock_db()
+        stmt = self._stub_query(mock_select, db, [])
+
+        sp = SignalProcessor(db)
+        await sp._get_platform_prices(PRODUCT_ID)
+
+        mock_select.assert_called_once_with(MockIntegration.platform, MockLink.external_price)
+        MockLink.sync_enabled.is_.assert_called_once_with(True)
+        MockLink.external_price.isnot.assert_called_once_with(None)
+        db.execute.assert_awaited_once_with(stmt)

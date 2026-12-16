@@ -21,8 +21,10 @@ Total: ~90 tests
 
 import sys
 from decimal import Decimal
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
+
+import pytest
 
 # === Import isolation ===
 for mod in [
@@ -74,6 +76,15 @@ COMP_C = uuid4()
 
 def make_signals(**kwargs):
     return MarketSignals(**kwargs)
+
+
+def make_async_db(rows):
+    """AsyncSession stand-in: `(await db.execute(stmt)).scalars().all()` returns `rows`."""
+    result = MagicMock()
+    result.scalars.return_value.all.return_value = rows
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=result)
+    return db
 
 
 def make_impacts_all_positive():
@@ -395,31 +406,37 @@ class TestScoreRuleConfidence:
 
 
 class TestScoreHistoricalAccuracy:
-    def test_no_db_returns_default(self):
+    @pytest.mark.asyncio
+    async def test_no_db_returns_default(self):
         calc = ConfidenceCalculator(db=None)
-        score = calc._score_historical_accuracy("sentiment_threshold", USER_ID)
+        score = await calc._score_historical_accuracy("sentiment_threshold", USER_ID)
         assert score == Decimal("0.5")
 
-    def test_no_rule_type_returns_default(self):
+    @pytest.mark.asyncio
+    async def test_no_rule_type_returns_default(self):
         calc = ConfidenceCalculator(db=MagicMock())
-        score = calc._score_historical_accuracy(None, USER_ID)
+        score = await calc._score_historical_accuracy(None, USER_ID)
         assert score == Decimal("0.5")
 
-    def test_no_user_id_returns_default(self):
+    @pytest.mark.asyncio
+    async def test_no_user_id_returns_default(self):
         calc = ConfidenceCalculator(db=MagicMock())
-        score = calc._score_historical_accuracy("sentiment_threshold", None)
+        score = await calc._score_historical_accuracy("sentiment_threshold", None)
         assert score == Decimal("0.5")
 
+    @pytest.mark.asyncio
     @patch("services.pricing.outcome_service.OutcomeService")
-    def test_delegates_to_outcome_service(self, MockOS):
+    async def test_delegates_to_outcome_service(self, MockOS):
         mock_instance = MagicMock()
-        mock_instance.get_historical_accuracy_for_rule_type.return_value = Decimal("0.85")
+        mock_instance.get_historical_accuracy_for_rule_type = AsyncMock(return_value=Decimal("0.85"))
         MockOS.return_value = mock_instance
 
         db = MagicMock()
         calc = ConfidenceCalculator(db=db)
-        score = calc._score_historical_accuracy("sentiment_threshold", USER_ID)
+        score = await calc._score_historical_accuracy("sentiment_threshold", USER_ID)
         assert score == Decimal("0.85")
+        MockOS.assert_called_once_with(db)
+        mock_instance.get_historical_accuracy_for_rule_type.assert_awaited_once_with(USER_ID, "sentiment_threshold")
 
 
 # ============================================================
@@ -428,55 +445,62 @@ class TestScoreHistoricalAccuracy:
 
 
 class TestScoreMarketStability:
-    def test_no_db_returns_default(self):
+    @pytest.mark.asyncio
+    async def test_no_db_returns_default(self):
         calc = ConfidenceCalculator(db=None)
-        score = calc._score_market_stability(PRODUCT_ID)
+        score = await calc._score_market_stability(PRODUCT_ID)
         assert score == Decimal("0.5")
 
-    def test_no_product_id_returns_default(self):
+    @pytest.mark.asyncio
+    async def test_no_product_id_returns_default(self):
         calc = ConfidenceCalculator(db=MagicMock())
-        score = calc._score_market_stability(None)
+        score = await calc._score_market_stability(None)
         assert score == Decimal("0.5")
 
-    def test_low_volatility_high_stability(self):
+    @pytest.mark.asyncio
+    async def test_low_volatility_high_stability(self):
         calc = ConfidenceCalculator(db=MagicMock())
-        calc._calculate_price_volatility = MagicMock(return_value=Decimal("0.02"))
-        calc._calculate_sentiment_volatility = MagicMock(return_value=Decimal("0.01"))
-        score = calc._score_market_stability(PRODUCT_ID)
+        calc._calculate_price_volatility = AsyncMock(return_value=Decimal("0.02"))
+        calc._calculate_sentiment_volatility = AsyncMock(return_value=Decimal("0.01"))
+        score = await calc._score_market_stability(PRODUCT_ID)
         # combined = 0.02*0.6 + 0.01*0.4 = 0.016 < 0.05 → 1.0
         assert score == Decimal("1.0")
 
-    def test_high_volatility_low_stability(self):
+    @pytest.mark.asyncio
+    async def test_high_volatility_low_stability(self):
         calc = ConfidenceCalculator(db=MagicMock())
-        calc._calculate_price_volatility = MagicMock(return_value=Decimal("0.20"))
-        calc._calculate_sentiment_volatility = MagicMock(return_value=Decimal("0.15"))
-        score = calc._score_market_stability(PRODUCT_ID)
+        calc._calculate_price_volatility = AsyncMock(return_value=Decimal("0.20"))
+        calc._calculate_sentiment_volatility = AsyncMock(return_value=Decimal("0.15"))
+        score = await calc._score_market_stability(PRODUCT_ID)
         # combined = 0.20*0.6 + 0.15*0.4 = 0.12+0.06 = 0.18 > 0.15 → 0.3
         assert score == Decimal("0.3")
 
-    def test_mid_volatility_interpolated(self):
+    @pytest.mark.asyncio
+    async def test_mid_volatility_interpolated(self):
         calc = ConfidenceCalculator(db=MagicMock())
-        calc._calculate_price_volatility = MagicMock(return_value=Decimal("0.10"))
-        calc._calculate_sentiment_volatility = MagicMock(return_value=Decimal("0.05"))
-        score = calc._score_market_stability(PRODUCT_ID)
+        calc._calculate_price_volatility = AsyncMock(return_value=Decimal("0.10"))
+        calc._calculate_sentiment_volatility = AsyncMock(return_value=Decimal("0.05"))
+        score = await calc._score_market_stability(PRODUCT_ID)
         # combined = 0.10*0.6 + 0.05*0.4 = 0.06+0.02 = 0.08
         # in range [0.05, 0.15], position = (0.08-0.05)/0.10 = 0.3
         # score = 1.0 - 0.3*0.7 = 1.0 - 0.21 = 0.79
         assert Decimal("0.3") < score < Decimal("1.0")
 
-    def test_exactly_at_low_threshold(self):
+    @pytest.mark.asyncio
+    async def test_exactly_at_low_threshold(self):
         calc = ConfidenceCalculator(db=MagicMock())
-        calc._calculate_price_volatility = MagicMock(return_value=Decimal("0.05"))
-        calc._calculate_sentiment_volatility = MagicMock(return_value=Decimal("0.05"))
-        score = calc._score_market_stability(PRODUCT_ID)
+        calc._calculate_price_volatility = AsyncMock(return_value=Decimal("0.05"))
+        calc._calculate_sentiment_volatility = AsyncMock(return_value=Decimal("0.05"))
+        score = await calc._score_market_stability(PRODUCT_ID)
         # combined = 0.05*0.6 + 0.05*0.4 = 0.05 → exactly at low → 1.0
         assert score == Decimal("1.0")
 
-    def test_exactly_at_high_threshold(self):
+    @pytest.mark.asyncio
+    async def test_exactly_at_high_threshold(self):
         calc = ConfidenceCalculator(db=MagicMock())
-        calc._calculate_price_volatility = MagicMock(return_value=Decimal("0.15"))
-        calc._calculate_sentiment_volatility = MagicMock(return_value=Decimal("0.15"))
-        score = calc._score_market_stability(PRODUCT_ID)
+        calc._calculate_price_volatility = AsyncMock(return_value=Decimal("0.15"))
+        calc._calculate_sentiment_volatility = AsyncMock(return_value=Decimal("0.15"))
+        score = await calc._score_market_stability(PRODUCT_ID)
         # combined = 0.15*0.6 + 0.15*0.4 = 0.15 → exactly at high → 0.3
         assert score == Decimal("0.3")
 
@@ -487,55 +511,55 @@ class TestScoreMarketStability:
 
 
 class TestCalculatePriceVolatility:
+    @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.select")
-    def test_insufficient_data_returns_stable(self, mock_select):
+    async def test_insufficient_data_returns_stable(self, mock_select):
         mock_select.return_value.where.return_value.order_by.return_value = MagicMock()
-        db = MagicMock()
-        db.exec.return_value.all.return_value = [MagicMock(), MagicMock()]  # Only 2 < 3
+        db = make_async_db([MagicMock(), MagicMock()])  # Only 2 < 3
         calc = ConfidenceCalculator(db=db)
-        result = calc._calculate_price_volatility(PRODUCT_ID)
+        result = await calc._calculate_price_volatility(PRODUCT_ID)
         assert result == Decimal("0.05")
 
+    @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.select")
-    def test_zero_mean_returns_stable(self, mock_select):
+    async def test_zero_mean_returns_stable(self, mock_select):
         mock_select.return_value.where.return_value.order_by.return_value = MagicMock()
-        db = MagicMock()
         history = [MagicMock(new_price=Decimal("0")) for _ in range(5)]
-        db.exec.return_value.all.return_value = history
+        db = make_async_db(history)
         calc = ConfidenceCalculator(db=db)
-        result = calc._calculate_price_volatility(PRODUCT_ID)
+        result = await calc._calculate_price_volatility(PRODUCT_ID)
         assert result == Decimal("0.05")
 
+    @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.select")
-    def test_stable_prices_low_volatility(self, mock_select):
+    async def test_stable_prices_low_volatility(self, mock_select):
         mock_select.return_value.where.return_value.order_by.return_value = MagicMock()
-        db = MagicMock()
         history = [MagicMock(new_price=Decimal("100.00")) for _ in range(10)]
-        db.exec.return_value.all.return_value = history
+        db = make_async_db(history)
         calc = ConfidenceCalculator(db=db)
-        result = calc._calculate_price_volatility(PRODUCT_ID)
+        result = await calc._calculate_price_volatility(PRODUCT_ID)
         assert result == Decimal("0.00")
 
+    @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.select")
-    def test_volatile_prices_high_volatility(self, mock_select):
+    async def test_volatile_prices_high_volatility(self, mock_select):
         mock_select.return_value.where.return_value.order_by.return_value = MagicMock()
-        db = MagicMock()
         prices = [Decimal("50"), Decimal("150"), Decimal("50"), Decimal("150"), Decimal("50")]
         history = [MagicMock(new_price=p) for p in prices]
-        db.exec.return_value.all.return_value = history
+        db = make_async_db(history)
         calc = ConfidenceCalculator(db=db)
-        result = calc._calculate_price_volatility(PRODUCT_ID)
+        result = await calc._calculate_price_volatility(PRODUCT_ID)
         assert result > Decimal("0.10")
 
+    @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.select")
-    def test_capped_at_050(self, mock_select):
+    async def test_capped_at_050(self, mock_select):
         mock_select.return_value.where.return_value.order_by.return_value = MagicMock()
-        db = MagicMock()
         prices = [Decimal("1"), Decimal("1000"), Decimal("1"), Decimal("1000"), Decimal("1")]
         history = [MagicMock(new_price=p) for p in prices]
-        db.exec.return_value.all.return_value = history
+        db = make_async_db(history)
         calc = ConfidenceCalculator(db=db)
-        result = calc._calculate_price_volatility(PRODUCT_ID)
+        result = await calc._calculate_price_volatility(PRODUCT_ID)
         assert result <= Decimal("0.50")
 
 
@@ -545,45 +569,45 @@ class TestCalculatePriceVolatility:
 
 
 class TestCalculateSentimentVolatility:
+    @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.select")
-    def test_insufficient_data_returns_stable(self, mock_select):
+    async def test_insufficient_data_returns_stable(self, mock_select):
         mock_select.return_value.where.return_value.order_by.return_value.limit.return_value = MagicMock()
-        db = MagicMock()
-        db.exec.return_value.all.return_value = [MagicMock() for _ in range(3)]  # Only 3 < 5
+        db = make_async_db([MagicMock() for _ in range(3)])  # Only 3 < 5
         calc = ConfidenceCalculator(db=db)
-        result = calc._calculate_sentiment_volatility(PRODUCT_ID)
+        result = await calc._calculate_sentiment_volatility(PRODUCT_ID)
         assert result == Decimal("0.05")
 
+    @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.select")
-    def test_stable_sentiment_low_volatility(self, mock_select):
+    async def test_stable_sentiment_low_volatility(self, mock_select):
         mock_select.return_value.where.return_value.order_by.return_value.limit.return_value = MagicMock()
-        db = MagicMock()
         sentiments = [MagicMock(compound_score=Decimal("0.5")) for _ in range(10)]
-        db.exec.return_value.all.return_value = sentiments
+        db = make_async_db(sentiments)
         calc = ConfidenceCalculator(db=db)
-        result = calc._calculate_sentiment_volatility(PRODUCT_ID)
+        result = await calc._calculate_sentiment_volatility(PRODUCT_ID)
         assert result == Decimal("0.00")
 
+    @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.select")
-    def test_volatile_sentiment_high_volatility(self, mock_select):
+    async def test_volatile_sentiment_high_volatility(self, mock_select):
         mock_select.return_value.where.return_value.order_by.return_value.limit.return_value = MagicMock()
-        db = MagicMock()
         scores = [Decimal("-1"), Decimal("1"), Decimal("-1"), Decimal("1"), Decimal("-1")]
         sentiments = [MagicMock(compound_score=s) for s in scores]
-        db.exec.return_value.all.return_value = sentiments
+        db = make_async_db(sentiments)
         calc = ConfidenceCalculator(db=db)
-        result = calc._calculate_sentiment_volatility(PRODUCT_ID)
+        result = await calc._calculate_sentiment_volatility(PRODUCT_ID)
         assert result > Decimal("0.10")
 
+    @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.select")
-    def test_capped_at_050(self, mock_select):
+    async def test_capped_at_050(self, mock_select):
         mock_select.return_value.where.return_value.order_by.return_value.limit.return_value = MagicMock()
-        db = MagicMock()
         scores = [Decimal("-1"), Decimal("1"), Decimal("-1"), Decimal("1"), Decimal("-1"), Decimal("1")]
         sentiments = [MagicMock(compound_score=s) for s in scores]
-        db.exec.return_value.all.return_value = sentiments
+        db = make_async_db(sentiments)
         calc = ConfidenceCalculator(db=db)
-        result = calc._calculate_sentiment_volatility(PRODUCT_ID)
+        result = await calc._calculate_sentiment_volatility(PRODUCT_ID)
         assert result <= Decimal("0.50")
 
 
@@ -593,25 +617,29 @@ class TestCalculateSentimentVolatility:
 
 
 class TestCalculateOverall:
-    def test_returns_decimal(self):
+    @pytest.mark.asyncio
+    async def test_returns_decimal(self):
         calc = ConfidenceCalculator()
         signals = make_signals()
-        result = calc.calculate(signals, {})
+        result = await calc.calculate(signals, {})
         assert isinstance(result, Decimal)
 
-    def test_rounded_to_two_decimals(self):
+    @pytest.mark.asyncio
+    async def test_rounded_to_two_decimals(self):
         calc = ConfidenceCalculator()
         signals = make_signals()
-        result = calc.calculate(signals, {})
+        result = await calc.calculate(signals, {})
         assert result == result.quantize(Decimal("0.01"))
 
-    def test_clamped_between_0_and_1(self):
+    @pytest.mark.asyncio
+    async def test_clamped_between_0_and_1(self):
         calc = ConfidenceCalculator()
         signals = make_signals()
-        result = calc.calculate(signals, {})
+        result = await calc.calculate(signals, {})
         assert Decimal("0.0") <= result <= Decimal("1.0")
 
-    def test_high_data_high_confidence(self):
+    @pytest.mark.asyncio
+    async def test_high_data_high_confidence(self):
         calc = ConfidenceCalculator()
         signals = make_signals(
             mention_count_24h=200,
@@ -620,25 +648,27 @@ class TestCalculateOverall:
             competitor_prices={COMP_A: Decimal("99"), COMP_B: Decimal("95"), COMP_C: Decimal("105")},
         )
         impacts = make_impacts_all_positive()
-        result = calc.calculate(signals, impacts, "sentiment_threshold")
+        result = await calc.calculate(signals, impacts, "sentiment_threshold")
         assert result > Decimal("0.5")
 
-    def test_no_data_low_confidence(self):
+    @pytest.mark.asyncio
+    async def test_no_data_low_confidence(self):
         calc = ConfidenceCalculator()
         signals = make_signals()
-        result = calc.calculate(signals, {})
+        result = await calc.calculate(signals, {})
         assert result <= Decimal("0.5")
 
-    def test_weighted_formula(self):
+    @pytest.mark.asyncio
+    async def test_weighted_formula(self):
         """Verify the 5-factor weighted average."""
         calc = ConfidenceCalculator()
         calc._score_data_quality = MagicMock(return_value=Decimal("1.0"))
         calc._score_signal_agreement = MagicMock(return_value=Decimal("1.0"))
         calc._score_rule_confidence = MagicMock(return_value=Decimal("1.0"))
-        calc._score_historical_accuracy = MagicMock(return_value=Decimal("1.0"))
-        calc._score_market_stability = MagicMock(return_value=Decimal("1.0"))
+        calc._score_historical_accuracy = AsyncMock(return_value=Decimal("1.0"))
+        calc._score_market_stability = AsyncMock(return_value=Decimal("1.0"))
 
-        result = calc.calculate(make_signals(), {})
+        result = await calc.calculate(make_signals(), {})
         # All 1.0 × weights sum = 1.0
         assert result == Decimal("1.00")
 
@@ -647,15 +677,16 @@ class TestCalculateOverall:
         total = Decimal("0.25") + Decimal("0.25") + Decimal("0.15") + Decimal("0.15") + Decimal("0.20")
         assert total == Decimal("1.00")
 
-    def test_all_zeros_gives_zero(self):
+    @pytest.mark.asyncio
+    async def test_all_zeros_gives_zero(self):
         calc = ConfidenceCalculator()
         calc._score_data_quality = MagicMock(return_value=Decimal("0.0"))
         calc._score_signal_agreement = MagicMock(return_value=Decimal("0.0"))
         calc._score_rule_confidence = MagicMock(return_value=Decimal("0.0"))
-        calc._score_historical_accuracy = MagicMock(return_value=Decimal("0.0"))
-        calc._score_market_stability = MagicMock(return_value=Decimal("0.0"))
+        calc._score_historical_accuracy = AsyncMock(return_value=Decimal("0.0"))
+        calc._score_market_stability = AsyncMock(return_value=Decimal("0.0"))
 
-        result = calc.calculate(make_signals(), {})
+        result = await calc.calculate(make_signals(), {})
         assert result == Decimal("0.00")
 
 
@@ -665,25 +696,29 @@ class TestCalculateOverall:
 
 
 class TestGetConfidenceBreakdown:
-    def test_returns_dict(self):
+    @pytest.mark.asyncio
+    async def test_returns_dict(self):
         calc = ConfidenceCalculator()
         signals = make_signals()
-        result = calc.get_confidence_breakdown(signals, {})
+        result = await calc.get_confidence_breakdown(signals, {})
         assert isinstance(result, dict)
 
-    def test_has_overall_key(self):
+    @pytest.mark.asyncio
+    async def test_has_overall_key(self):
         calc = ConfidenceCalculator()
-        result = calc.get_confidence_breakdown(make_signals(), {})
+        result = await calc.get_confidence_breakdown(make_signals(), {})
         assert "overall" in result
 
-    def test_has_components_key(self):
+    @pytest.mark.asyncio
+    async def test_has_components_key(self):
         calc = ConfidenceCalculator()
-        result = calc.get_confidence_breakdown(make_signals(), {})
+        result = await calc.get_confidence_breakdown(make_signals(), {})
         assert "components" in result
 
-    def test_components_has_all_five_factors(self):
+    @pytest.mark.asyncio
+    async def test_components_has_all_five_factors(self):
         calc = ConfidenceCalculator()
-        result = calc.get_confidence_breakdown(make_signals(), {})
+        result = await calc.get_confidence_breakdown(make_signals(), {})
         components = result["components"]
         expected = {
             "data_quality",
@@ -694,51 +729,57 @@ class TestGetConfidenceBreakdown:
         }
         assert set(components.keys()) == expected
 
-    def test_each_component_has_score_and_weight(self):
+    @pytest.mark.asyncio
+    async def test_each_component_has_score_and_weight(self):
         calc = ConfidenceCalculator()
-        result = calc.get_confidence_breakdown(make_signals(), {})
+        result = await calc.get_confidence_breakdown(make_signals(), {})
         for key, comp in result["components"].items():
             assert "score" in comp
             assert "weight" in comp
 
-    def test_data_quality_has_factors(self):
+    @pytest.mark.asyncio
+    async def test_data_quality_has_factors(self):
         calc = ConfidenceCalculator()
         signals = make_signals(
             mention_count_24h=50,
             sentiment_score=Decimal("0.5"),
             competitor_prices={COMP_A: Decimal("99")},
         )
-        result = calc.get_confidence_breakdown(signals, {})
+        result = await calc.get_confidence_breakdown(signals, {})
         factors = result["components"]["data_quality"]["factors"]
         assert factors["mention_count_24h"] == 50
         assert factors["has_sentiment"] is True
         assert factors["competitor_count"] == 1
 
-    def test_rule_confidence_includes_rule_type(self):
+    @pytest.mark.asyncio
+    async def test_rule_confidence_includes_rule_type(self):
         calc = ConfidenceCalculator()
-        result = calc.get_confidence_breakdown(make_signals(), {}, triggered_rule_type="sentiment_threshold")
+        result = await calc.get_confidence_breakdown(make_signals(), {}, triggered_rule_type="sentiment_threshold")
         assert result["components"]["rule_confidence"]["rule_type"] == "sentiment_threshold"
 
-    def test_volatility_none_without_db(self):
+    @pytest.mark.asyncio
+    async def test_volatility_none_without_db(self):
         calc = ConfidenceCalculator(db=None)
-        result = calc.get_confidence_breakdown(make_signals(), {}, product_id=PRODUCT_ID)
+        result = await calc.get_confidence_breakdown(make_signals(), {}, product_id=PRODUCT_ID)
         assert result["components"]["market_stability"]["price_volatility"] is None
         assert result["components"]["market_stability"]["sentiment_volatility"] is None
 
-    def test_volatility_present_with_db(self):
+    @pytest.mark.asyncio
+    async def test_volatility_present_with_db(self):
         db = MagicMock()
         calc = ConfidenceCalculator(db=db)
-        calc._calculate_price_volatility = MagicMock(return_value=Decimal("0.08"))
-        calc._calculate_sentiment_volatility = MagicMock(return_value=Decimal("0.04"))
+        calc._calculate_price_volatility = AsyncMock(return_value=Decimal("0.08"))
+        calc._calculate_sentiment_volatility = AsyncMock(return_value=Decimal("0.04"))
 
-        result = calc.get_confidence_breakdown(make_signals(), {}, product_id=PRODUCT_ID)
+        result = await calc.get_confidence_breakdown(make_signals(), {}, product_id=PRODUCT_ID)
         assert result["components"]["market_stability"]["price_volatility"] == 0.08
         assert result["components"]["market_stability"]["sentiment_volatility"] == 0.04
 
-    def test_overall_matches_calculate(self):
+    @pytest.mark.asyncio
+    async def test_overall_matches_calculate(self):
         calc = ConfidenceCalculator()
         signals = make_signals(mention_count_24h=50, sentiment_score=Decimal("0.5"))
         impacts = make_impacts_all_positive()
-        breakdown = calc.get_confidence_breakdown(signals, impacts)
-        direct = calc.calculate(signals, impacts)
+        breakdown = await calc.get_confidence_breakdown(signals, impacts)
+        direct = await calc.calculate(signals, impacts)
         assert abs(breakdown["overall"] - float(direct)) < 0.01

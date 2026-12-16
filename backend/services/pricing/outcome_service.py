@@ -33,6 +33,15 @@ from models.recommendation_outcome import (
 
 logger = logging.getLogger(__name__)
 
+# The merchant decisions after which the recommendation's price (or the merchant's own) was
+# applied to the store: the outcomes whose sales are measured and that the feedback loop
+# learns from.
+APPLIED_DECISIONS = (
+    MerchantDecision.ACCEPTED.value,
+    MerchantDecision.MODIFIED.value,
+    MerchantDecision.AUTO_APPLIED.value,
+)
+
 
 class OutcomeService:
     # Thresholds for outcome classification
@@ -248,6 +257,59 @@ class OutcomeService:
         else:
             label = OutcomeLabel.NEUTRAL
 
+        return score, label
+
+    # ──────────────────────────────────────────────
+    # MEASUREMENT WINDOWS (baseline + label)
+    # ──────────────────────────────────────────────
+
+    @staticmethod
+    def record_baseline(outcome: RecommendationOutcome, revenue: Decimal, units: int, hours: int) -> None:
+        """Set the outcome's baseline: the product's sales over the `hours` before the price change.
+
+        record_merchant_decision writes none (revenue_before 0, measurement_window_hours 0);
+        the measurement task fetches it before the first window it measures. Not committed:
+        the caller commits it with the window.
+        """
+        outcome.revenue_before = Decimal(revenue)
+        outcome.units_sold_before = int(units)
+        outcome.measurement_window_hours = hours
+        outcome.avg_daily_sales_before = Decimal(str(int(units) / max(hours / 24, 1))).quantize(Decimal("0.01"))
+
+    def label_window(
+        self,
+        outcome: RecommendationOutcome,
+        window_days: int,
+        revenue: Decimal,
+        units: int,
+    ) -> tuple[Decimal, OutcomeLabel]:
+        """Score and label the outcome from a completed measurement window, and set them on it.
+
+        Fixed 2026-12-11: nothing wrote outcome_label after a window was measured, so every
+        outcome stayed INCONCLUSIVE. The rule is record_outcome's (_calculate_outcome) on
+        periods of equal length: the baseline (revenue_before and units_sold_before over
+        measurement_window_hours) is scaled to the window, as
+        OutcomeMeasurementService._calculate_lift scales it for revenue_lift_*, so the score's
+        revenue part is that window's lift / 100. Without a baseline (measurement_window_hours
+        0), or with a baseline that sold nothing (revenue_before 0, where _calculate_lift gives
+        no lift either), the outcome stays INCONCLUSIVE with score 0: against nothing, every
+        sale would read as growth (the rule scores 3 units sold after 0 before 1.00, POSITIVE).
+        Which window labels an outcome is the caller's choice: the measurement task labels from
+        the 7-day window only. Not committed: the caller commits it with the window.
+        """
+        if outcome.measurement_window_hours <= 0 or not outcome.revenue_before or outcome.revenue_before <= 0:
+            score, label = Decimal("0"), OutcomeLabel.INCONCLUSIVE
+        else:
+            scale = Decimal(window_days * 24) / Decimal(outcome.measurement_window_hours)
+            score, label = self._calculate_outcome(
+                Decimal(outcome.revenue_before) * scale,
+                Decimal(revenue),
+                Decimal(outcome.units_sold_before) * scale,
+                int(units),
+                outcome.price_change_percent,
+            )
+        outcome.outcome_score = score
+        outcome.outcome_label = label
         return score, label
 
     # ──────────────────────────────────────────────
@@ -711,7 +773,7 @@ class OutcomeService:
                 by_rule_type[rt]["positive"] += 1
             by_rule_type[rt]["revenue_impact"] += o.revenue_change
 
-        for rt, stats in by_rule_type.items():
+        for stats in by_rule_type.values():
             stats["success_rate"] = float(
                 Decimal(str(stats["positive"] / stats["count"] * 100)).quantize(Decimal("0.01"))
             )
@@ -728,9 +790,7 @@ class OutcomeService:
         rule_ids = list(rule_scores.keys())
         rule_name_map: dict = {}
         if rule_ids:
-            result = await self.db.execute(
-                select(PricingRule.id, PricingRule.name).where(PricingRule.id.in_(rule_ids))
-            )
+            result = await self.db.execute(select(PricingRule.id, PricingRule.name).where(PricingRule.id.in_(rule_ids)))
             rule_name_map = {row[0]: row[1] for row in result.all()}
 
         rule_averages: list[dict] = []

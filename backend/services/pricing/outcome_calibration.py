@@ -32,12 +32,50 @@ from models.recommendation_outcome import (
     OutcomeLabel,
     RecommendationOutcome,
 )
-from services.pricing.outcome_service import pearson_r
+from services.pricing.outcome_service import APPLIED_DECISIONS, pearson_r
+
+# How many outcomes a calibration report is computed from at most (the newest).
+CALIBRATION_SAMPLE_LIMIT = 500
 
 
 class OutcomeCalibrationService:
     def __init__(self, db: AsyncSession):
         self.db = db
+
+    # ──────────────────────────────────────────────
+    # 0. CALIBRATION SAMPLES (Intelligence page calibration chart)
+    # ──────────────────────────────────────────────
+
+    async def get_calibration_samples(
+        self,
+        user_id: UUID,
+        product_category: str | None = None,
+        since: datetime | None = None,
+        limit: int = CALIBRATION_SAMPLE_LIMIT,
+    ) -> list[tuple[float, float]]:
+        """(confidence, 7-day revenue lift %) of the user's newest applied, measured outcomes.
+
+        Read from recommendation_outcomes (fixed 2026-12-11: GET /intelligence/calibration read
+        pricing_outcomes, pricing_recommendations and pricing_impacts, tables no migration
+        creates). Applied: merchant_decision accepted, modified or auto_applied. Measured:
+        revenue_lift_7d is set. The confidence is original_confidence (0-1). With
+        product_category, that category only (products.category when the decision was
+        recorded); with `since`, outcomes created at or after it (created_at is a timestamptz,
+        and the cutoff is bound as one). Newest first, at most `limit`.
+        """
+        stmt = select(RecommendationOutcome.original_confidence, RecommendationOutcome.revenue_lift_7d).where(
+            RecommendationOutcome.user_id == user_id,
+            RecommendationOutcome.merchant_decision.in_(APPLIED_DECISIONS),
+            RecommendationOutcome.revenue_lift_7d.is_not(None),
+        )
+        if product_category:
+            stmt = stmt.where(RecommendationOutcome.product_category == product_category)
+        if since is not None:
+            stmt = stmt.where(RecommendationOutcome.created_at >= since)
+        stmt = stmt.order_by(RecommendationOutcome.created_at.desc()).limit(limit)
+
+        result = await self.db.execute(stmt)
+        return [(float(confidence), float(lift)) for confidence, lift in result.all()]
 
     # ──────────────────────────────────────────────
     # 1. CONFIDENCE CALIBRATION (Metric 3)

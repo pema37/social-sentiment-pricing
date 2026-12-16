@@ -51,12 +51,23 @@ class _FakeOutcome:
             setattr(self, k, v)
 
 
-# Patch RecommendationOutcome at the SERVICE level so the service
-# constructs _FakeOutcome instead of the real SQLModel class
-_outcome_patch = patch(f"{SERVICE_PATH}.RecommendationOutcome", _FakeOutcome)
-_outcome_patch.start()
-
 from services.pricing.outcome_service import OutcomeService
+
+
+@pytest.fixture(autouse=True)
+def _fake_outcome_model():
+    """
+    Make the service construct _FakeOutcome instead of the real SQLModel class,
+    for the tests in this file only.
+
+    This used to be a module-level patch(...).start() that was never stopped, which
+    left the fake class on the shared service module for every test file that ran
+    afterwards (their real queries then failed with "Column expression ... expected,
+    got _FakeOutcome" unless something else happened to have mocked select()).
+    """
+    with patch(f"{SERVICE_PATH}.RecommendationOutcome", _FakeOutcome):
+        yield
+
 
 # ============================================================
 # Helpers

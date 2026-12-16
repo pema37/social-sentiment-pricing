@@ -24,8 +24,8 @@ Place at: backend/tests/integration/test_e2e_feedback_loop.py
 Run: pytest backend/tests/integration/test_e2e_feedback_loop.py -v
 """
 
+import importlib
 import sys
-import types
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -33,37 +33,84 @@ from uuid import uuid4
 
 import pytest
 
-# ══════════════════════════════════════════════════════════════════
-# sys.modules ISOLATION
-# ══════════════════════════════════════════════════════════════════
-
-_saved = {}
-for _key in ["db.session", "core.db.session"]:
-    if _key in sys.modules:
-        _saved[_key] = sys.modules[_key]
-
-_mock_db = types.ModuleType("db.session")
-_mock_db.get_session = MagicMock()
-_mock_db.run_async = MagicMock()
-_mock_db.get_session_context = MagicMock()
-sys.modules.setdefault("db.session", _mock_db)
-
-_mock_core_db = types.ModuleType("core.db.session")
-_mock_core_db.get_session = MagicMock()
-sys.modules.setdefault("core.db.session", _mock_core_db)
-
-# Import after isolation
+from models.price_recommendation import RecommendationStatus
+from models.recommendation_outcome import MeasurementStatus, MerchantDecision, OutcomeLabel
 from services.pricing.pipeline_adapter import PipelineAdapter
 
-# Pull enums from already-loaded modules
-_outcome_mod = sys.modules["models.recommendation_outcome"]
-OutcomeLabel = _outcome_mod.OutcomeLabel
-MeasurementStatus = _outcome_mod.MeasurementStatus
-MerchantDecision = _outcome_mod.MerchantDecision
-RecommendationSource = _outcome_mod.RecommendationSource
+# ══════════════════════════════════════════════════════════════════
+# MODULE STATE
+# ══════════════════════════════════════════════════════════════════
 
-_rec_mod = sys.modules["models.price_recommendation"]
-RecommendationStatus = _rec_mod.RecommendationStatus
+
+def _import_privately(name):
+    """Import a fresh copy of module `name` and leave sys.modules as it was."""
+    package_name, _, attribute = name.rpartition(".")
+    package = importlib.import_module(package_name)
+    displaced = sys.modules.pop(name, None)
+    try:
+        return importlib.import_module(name)
+    finally:
+        sys.modules.pop(name, None)
+        if displaced is not None:
+            sys.modules[name] = displaced
+            setattr(package, attribute, displaced)
+        elif hasattr(package, attribute):
+            delattr(package, attribute)
+
+
+# Phases 3 and 5 run the real OutcomeService, so this file keeps a copy of the
+# module to itself: imported here, while this file is being collected, and never
+# left in sys.modules. The shared copy cannot be trusted for that. When
+# tests/test_outcome_service.py is collected it swaps that copy's
+# RecommendationOutcome for a fake class and never undoes it, and other test files
+# replace sqlmodel.select and model classes, which any later import picks up.
+OutcomeService = _import_privately("services.pricing.outcome_service").OutcomeService
+
+# ApprovalService imports two collaborators inside its methods rather than at
+# module level, so they are only loaded when one of those methods runs:
+#   apply_price(), auto_approve_and_apply()  ->  EcommercePushService
+#   _record_decision()                       ->  OutcomeService
+LAZY_COLLABORATORS = (
+    "services.pricing.ecommerce_push_service",
+    "services.pricing.outcome_service",
+)
+
+
+@pytest.fixture
+def lazy_collaborators(mock_core_config):
+    """Import, for real, the modules whose classes the apply test replaces.
+
+    patch("services.pricing.ecommerce_push_service.EcommercePushService") would
+    import the module on demand too, but when that import is broken it only says
+    "module 'services.pricing' has no attribute 'ecommerce_push_service'".
+    Importing it here makes the actual ImportError the failure.
+
+    mock_core_config is requested because the import must run under conftest's
+    mocked settings: core.encryption validates ENCRYPTION_KEY when it is imported.
+    """
+    for name in LAZY_COLLABORATORS:
+        importlib.import_module(name)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def unload_modules_imported_by_tests():
+    """Once this file has run, unload the core/services modules its tests imported.
+
+    They were imported while conftest's mocked core.config was installed, so
+    core.encryption and the Shopify client hold a MagicMock settings object. Left
+    in sys.modules, those copies would be handed to the next test file that
+    imports them. models.* stay loaded: they read no settings, and importing a
+    SQLModel table module twice redefines its table.
+    """
+    loaded_before = set(sys.modules)
+    yield
+    for name in set(sys.modules) - loaded_before:
+        if name.partition(".")[0] not in ("core", "services"):
+            continue
+        module = sys.modules.pop(name)
+        parent_name, _, attribute = name.rpartition(".")
+        if getattr(sys.modules.get(parent_name), attribute, None) is module:
+            delattr(sys.modules[parent_name], attribute)  # set by the import, on the package
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -342,6 +389,7 @@ class TestPhase1TypedEvidence:
 # ══════════════════════════════════════════════════════════════════
 
 
+@pytest.mark.usefixtures("lazy_collaborators")
 class TestPhase2ApplyRecordsOutcome:
     """
     Verify apply_price() triggers _record_decision() which calls
@@ -392,7 +440,11 @@ class TestPhase2ApplyRecordsOutcome:
 
         # Mock DB
         db = AsyncMock()
-        db.get = AsyncMock(side_effect=lambda cls, pk: rec if pk == rec_id else product)
+        # The product is loaded with populate_existing=True, and the triggering rule too (its
+        # min/max bounds are checked again before the push, 2026-12-11).
+        db.get = AsyncMock(
+            side_effect=lambda cls, pk, **kw: rec if pk == rec_id else (rule if pk == rule.id else product)
+        )
         db.add = MagicMock()
         db.commit = AsyncMock()
         db.refresh = AsyncMock()
@@ -402,6 +454,7 @@ class TestPhase2ApplyRecordsOutcome:
         mock_scalars = MagicMock()
         mock_scalars.first.return_value = None
         mock_result.scalars.return_value = mock_scalars
+        mock_result.rowcount = 1  # the UPDATE that claims the recommendation (2026-12-11)
         db.execute = AsyncMock(return_value=mock_result)
 
         # Mock push service
@@ -507,8 +560,6 @@ class TestPhase3OutcomeExtractsEvidence:
         mock_result.scalars.return_value = mock_scalars
         db.execute = AsyncMock(return_value=mock_result)
 
-        from services.pricing.outcome_service import OutcomeService
-
         svc = OutcomeService(db)
         await svc.record_merchant_decision(
             recommendation_id=rec_id,
@@ -567,8 +618,6 @@ class TestPhase3OutcomeExtractsEvidence:
         mock_result.scalars.return_value = mock_scalars
         db.execute = AsyncMock(return_value=mock_result)
 
-        from services.pricing.outcome_service import OutcomeService
-
         svc = OutcomeService(db)
         await svc.record_merchant_decision(
             recommendation_id=rec_id,
@@ -603,8 +652,6 @@ class TestPhase3OutcomeExtractsEvidence:
         mock_scalars.first.return_value = None
         mock_result.scalars.return_value = mock_scalars
         db.execute = AsyncMock(return_value=mock_result)
-
-        from services.pricing.outcome_service import OutcomeService
 
         svc = OutcomeService(db)
         await svc.record_merchant_decision(
@@ -752,8 +799,6 @@ class TestPhase5FullChain:
         mock_result.scalars.return_value = mock_scalars
         db.execute = AsyncMock(return_value=mock_result)
 
-        from services.pricing.outcome_service import OutcomeService
-
         svc = OutcomeService(db)
         await svc.record_merchant_decision(
             recommendation_id=rec_id,
@@ -787,11 +832,3 @@ class TestPhase5FullChain:
 
         # No modification (exact price match)
         assert outcome.merchant_modification_percent is None or abs(outcome.merchant_modification_percent) <= 1.0
-
-
-# ══════════════════════════════════════════════════════════════════
-# RESTORE sys.modules
-# ══════════════════════════════════════════════════════════════════
-
-for _key, _orig in _saved.items():
-    sys.modules[_key] = _orig

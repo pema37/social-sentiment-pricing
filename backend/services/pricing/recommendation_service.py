@@ -114,6 +114,7 @@ class RecommendationService:
                 e,
             )
             from .rule_evaluator import MarketSignals
+
             signals = MarketSignals()
 
         # Step 5: Find matching rule
@@ -433,15 +434,35 @@ class RecommendationService:
         return recommendation
 
     async def _try_auto_apply(self, recommendation: PriceRecommendation, user_id: UUID) -> None:
-        """Attempt to auto-approve and apply recommendation."""
-        try:
-            from services.pricing.approval_service import ApprovalService
+        """
+        Attempt to auto-approve and apply recommendation.
 
+        A failed apply rolls the session back (a failed push does), which expires every
+        instance loaded in it. Until 2026-12-10 the except branch then read recommendation.id,
+        which raised MissingGreenlet out of generate_recommendation, and the callers that
+        read the recommendation or the product afterwards raised too (generate-all
+        answered 500). The ids are now read first, and after a failure both are loaded again.
+
+        auto_approve_and_apply() checks again, on the product and the settings as stored at
+        that moment (2026-12-11): a recommendation it leaves for the merchant
+        (REQUIRES_REVIEW) stays PENDING, and nothing was rolled back.
+        """
+        from services.pricing.approval_service import ApprovalError, ApprovalService, reload_after_failed_apply
+
+        recommendation_id, product_id = recommendation.id, recommendation.product_id
+        try:
             approval_service = ApprovalService(self.db)
-            await approval_service.auto_approve_and_apply(recommendation.id, user_id)
-            logger.info(f"Auto-applied recommendation {recommendation.id}")
+            await approval_service.auto_approve_and_apply(recommendation_id, user_id)
+            logger.info(f"Auto-applied recommendation {recommendation_id}")
+        except ApprovalError as e:
+            if e.error_code == "REQUIRES_REVIEW":
+                logger.info(f"Recommendation {recommendation_id} left for review: {e.message}")
+                return
+            logger.warning(f"Auto-apply failed for recommendation {recommendation_id}: [{e.error_code}] {e.message}")
+            await reload_after_failed_apply(self.db, recommendation_id, product_id)
         except Exception as e:
-            logger.warning(f"Auto-apply failed for recommendation {recommendation.id}: {e}")
+            logger.warning(f"Auto-apply failed for recommendation {recommendation_id}: {e}")
+            await reload_after_failed_apply(self.db, recommendation_id, product_id)
 
     # =========================================================================
     # Query Methods

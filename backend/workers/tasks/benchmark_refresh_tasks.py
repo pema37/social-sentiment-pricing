@@ -16,7 +16,6 @@ Place at: backend/workers/tasks/benchmark_refresh_tasks.py
 Then add to celery_app.py include list and beat_schedule.
 """
 
-import asyncio
 import re
 
 from sqlalchemy import text
@@ -27,6 +26,7 @@ from sqlalchemy.pool import NullPool
 from core.config import settings
 from core.logging import get_logger
 from workers.celery_app import celery_app
+from workers.event_loop import run_async
 
 logger = get_logger(__name__)
 
@@ -61,25 +61,6 @@ def get_task_session_maker():
         class_=AsyncSession,
         expire_on_commit=False,
     )
-
-
-def run_async(coro):
-    """Run async code in sync Celery task."""
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        try:
-            pending = asyncio.all_tasks(loop)
-            for task in pending:
-                task.cancel()
-            if pending:
-                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-        except Exception:
-            pass
-        finally:
-            loop.close()
 
 
 # ──────────────────────────────────────────────

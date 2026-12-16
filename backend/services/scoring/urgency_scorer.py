@@ -444,10 +444,13 @@ class UrgencyScorer:
             score = min(1.0, trend_magnitude / 1.0)  # 100% change → 1.0
 
         # Absolute level: amplifies trend
-        if signals.search_volume_index is not None:
-            # High absolute search + positive trend = very urgent
-            if signals.search_volume_trend is not None and signals.search_volume_trend > 0:
-                score = min(1.0, score + signals.search_volume_index * 0.2)
+        # High absolute search + positive trend = very urgent
+        if (
+            signals.search_volume_index is not None
+            and signals.search_volume_trend is not None
+            and signals.search_volume_trend > 0
+        ):
+            score = min(1.0, score + signals.search_volume_index * 0.2)
 
         return min(1.0, score)
 
@@ -550,11 +553,10 @@ class UrgencyScorer:
         quality_boost = 0.0
 
         # Sentiment quality: more mentions = better signal
-        if signals.sentiment_score is not None:
-            # We don't have direct access to mention_count here,
-            # but mention_growth_rate being available suggests data richness
-            if signals.mention_growth_rate is not None:
-                quality_boost += 0.05
+        # We don't have direct access to mention_count here,
+        # but mention_growth_rate being available suggests data richness
+        if signals.sentiment_score is not None and signals.mention_growth_rate is not None:
+            quality_boost += 0.05
 
         # Competitor quality: more competitors = better signal
         if signals.competitor_count >= 5:

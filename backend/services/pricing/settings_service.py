@@ -165,13 +165,12 @@ class SettingsService:
             return True
 
         # High-value product check
-        if settings.require_approval_above_price:
-            if product.current_price > settings.require_approval_above_price:
-                logger.debug(
-                    f"Requires approval: price ${product.current_price} > "
-                    f"threshold ${settings.require_approval_above_price}"
-                )
-                return True
+        if settings.require_approval_above_price and product.current_price > settings.require_approval_above_price:
+            logger.debug(
+                f"Requires approval: price ${product.current_price} > "
+                f"threshold ${settings.require_approval_above_price}"
+            )
+            return True
 
         # Blackout hours check
         if self._is_blackout_period(settings):

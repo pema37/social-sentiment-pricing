@@ -1,7 +1,7 @@
 """
 Feature Engineer — Computes per-category features from outcome data.
 
-Takes raw outcome records (from pricing_outcomes + pricing_impacts joined)
+Takes raw outcome records (recommendation_outcomes rows, built by outcome_records.py)
 and produces CategoryFeatures that drive the Tier 2 learning loop:
 
   1. Observed elasticity (price change → unit change regression)
@@ -40,10 +40,8 @@ class OutcomeRecord:
     """
     One measured recommendation outcome.
 
-    Corresponds to a JOIN of:
-      pricing_recommendations × pricing_outcomes × pricing_impacts
-
-    The Celery task constructs these from DB rows.
+    Built from a recommendation_outcomes row (with its recommendation's
+    recommended price) by outcome_records.to_outcome_record().
     """
 
     # Recommendation metadata
@@ -287,7 +285,7 @@ class FeatureEngineer:
             lifts = [r.revenue_delta_pct for r in with_impact]
             mean_lift = statistics.mean(lifts)
             median_lift = statistics.median(lifts)
-            positive_rate = sum(1 for l in lifts if l > 0) / len(lifts)
+            positive_rate = sum(1 for lift in lifts if lift > 0) / len(lifts)
         else:
             mean_lift = None
             median_lift = None
@@ -494,9 +492,9 @@ class FeatureEngineer:
         mean_c = sum(confs) / n
         mean_l = sum(lifts) / n
 
-        cov = sum((c - mean_c) * (l - mean_l) for c, l in zip(confs, lifts)) / n
+        cov = sum((c - mean_c) * (lift - mean_l) for c, lift in zip(confs, lifts)) / n
         std_c = math.sqrt(sum((c - mean_c) ** 2 for c in confs) / n)
-        std_l = math.sqrt(sum((l - mean_l) ** 2 for l in lifts) / n)
+        std_l = math.sqrt(sum((lift - mean_l) ** 2 for lift in lifts) / n)
 
         if std_c < 1e-10 or std_l < 1e-10:
             return 0.0  # No variance in one or both

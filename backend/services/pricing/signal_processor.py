@@ -192,9 +192,7 @@ class SignalProcessor:
     async def _get_competitor_prices(self, product_id: UUID) -> dict[UUID, Decimal]:
         """Get current competitor prices for the product."""
 
-        stmt = select(CompetitorProduct).where(
-            CompetitorProduct.product_id == product_id, CompetitorProduct.is_active
-        )
+        stmt = select(CompetitorProduct).where(CompetitorProduct.product_id == product_id, CompetitorProduct.is_active)
 
         result = await self.db.execute(stmt)
         competitor_products = result.scalars().all()

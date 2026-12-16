@@ -297,15 +297,35 @@ class CompetitorFallbackService:
     async def _try_auto_apply(
         self, recommendation: PriceRecommendation, user_id: UUID, settings: PricingSettings
     ) -> None:
-        """Attempt to auto-apply if settings allow."""
+        """
+        Attempt to auto-apply if settings allow.
+
+        A failed apply rolls the session back, which expires the recommendation and the
+        product (see RecommendationService._try_auto_apply): the ids are read first, and
+        after a failure both are loaded again for the callers.
+
+        auto_approve_and_apply() checks again, on the product and the settings as stored at
+        that moment (2026-12-11): a recommendation it leaves for the merchant
+        (REQUIRES_REVIEW) stays PENDING, and nothing was rolled back.
+        """
         if recommendation.requires_approval or not settings.auto_approve_enabled:
             return
 
-        try:
-            from services.pricing.approval_service import ApprovalService
+        from services.pricing.approval_service import ApprovalError, ApprovalService, reload_after_failed_apply
 
+        recommendation_id, product_id = recommendation.id, recommendation.product_id
+        try:
             approval_service = ApprovalService(self.db)
-            await approval_service.auto_approve_and_apply(recommendation.id, user_id)
-            logger.info(f"Auto-applied competitor fallback {recommendation.id}")
+            await approval_service.auto_approve_and_apply(recommendation_id, user_id)
+            logger.info(f"Auto-applied competitor fallback {recommendation_id}")
+        except ApprovalError as e:
+            if e.error_code == "REQUIRES_REVIEW":
+                logger.info(f"Competitor fallback {recommendation_id} left for review: {e.message}")
+                return
+            logger.warning(
+                f"Auto-apply failed for competitor fallback {recommendation_id}: [{e.error_code}] {e.message}"
+            )
+            await reload_after_failed_apply(self.db, recommendation_id, product_id)
         except Exception as e:
-            logger.warning(f"Auto-apply failed for competitor fallback {recommendation.id}: {e}")
+            logger.warning(f"Auto-apply failed for competitor fallback {recommendation_id}: {e}")
+            await reload_after_failed_apply(self.db, recommendation_id, product_id)
