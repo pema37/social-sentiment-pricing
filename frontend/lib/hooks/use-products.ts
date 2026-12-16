@@ -203,11 +203,18 @@ export function useApplyPriceSuggestion() {
       queryClient.invalidateQueries({ queryKey: productKeys.detail(variables.id) });
       queryClient.invalidateQueries({ queryKey: productKeys.priceSuggestion(variables.id) });
       queryClient.invalidateQueries({ queryKey: productKeys.lists() });
+      // FIXED (2026-12-11, audit-v-1): the applied price is a new row of the price history.
+      // By prefix: productKeys.priceHistory(id) ends in `undefined` (no params), which does not
+      // match the Price History card's key (params { limit: 10 }).
+      queryClient.invalidateQueries({ queryKey: productKeys.priceHistory(variables.id).slice(0, -1) });
       toast.success({ 
         title: 'Price updated', 
         message: `Price has been updated to $${(variables.price ?? 0).toFixed(2)}` 
       });
     },
+    // The backend's message (lib/api/client.ts), e.g. the 409 for a product whose price comes
+    // from its store: "This product's price comes from your store. Change the price in your
+    // store; ...".
     onError: (error: Error) => {
       toast.error({ title: 'Failed to apply price', message: error.message });
     },

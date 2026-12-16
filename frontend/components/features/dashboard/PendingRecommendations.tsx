@@ -3,7 +3,7 @@
 
 import Link from 'next/link';
 import { DollarSign, ArrowRight, Clock } from 'lucide-react';
-import { formatDistanceToNow } from 'date-fns';
+import { formatTimeAgo } from '@/lib/domain/dates';
 import type { PriceRecommendation } from '@/types/pricing';
 
 interface PendingRecommendationsProps {
@@ -65,7 +65,8 @@ function RecommendationRow({ recommendation }: { recommendation: PriceRecommenda
         </p>
         <p className="text-xs text-gray-400 flex items-center gap-1 justify-end">
           <Clock className="w-3 h-3" />
-          {formatDistanceToNow(new Date(recommendation.created_at), { addSuffix: true })}
+          {/* A bad created_at must not throw and take the dashboard down (BUG-481). */}
+          {formatTimeAgo(recommendation.created_at, 'Date unknown')}
         </p>
       </div>
     </Link>

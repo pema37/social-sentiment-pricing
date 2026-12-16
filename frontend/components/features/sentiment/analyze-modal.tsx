@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useCallback, useEffect } from 'react';
+import { useState, useCallback } from 'react';
 import { Button, Input, Card } from '@/components/ui';
 import { AIBadge } from '@/components/ui/ai-badge';
 import { useAnalyzeSentiment } from '@/lib/hooks';
@@ -25,14 +25,50 @@ const SOURCES: { value: SentimentSource; label: string }[] = [
 ];
 
 export function AnalyzeModal({ isOpen, onClose, defaultProductId }: AnalyzeModalProps) {
-  const [productId, setProductId] = useState(defaultProductId || '');
   const [content, setContent] = useState('');
   const [source, setSource] = useState<SentimentSource>('manual');
   const [author, setAuthor] = useState('');
   const [url, setUrl] = useState('');
   const [useAI, setUseAI] = useState(true); // NEW: AI enabled by default
 
+  // Sync productId when the modal opens or defaultProductId changes (React's
+  // "adjust state when a prop changes" pattern). The previous-props guard
+  // makes it run once per change, so a manual selection made while the modal
+  // is open is left alone (the unguarded render-time setState of BUG-116
+  // overwrote it). An effect would commit a frame with the stale selection
+  // first and trips react-hooks/set-state-in-effect.
+  //
+  // The selection and the props it was synced against live in ONE state value
+  // on purpose. As separate hooks they could come apart: a pending no-op
+  // selection update made React keep the "previous props" but drop the synced
+  // selection, so the select fell back to the old product.
+  const [selection, setSelection] = useState({
+    productId: defaultProductId || '',
+    isOpen,
+    defaultProductId,
+  });
+  if (isOpen !== selection.isOpen || defaultProductId !== selection.defaultProductId) {
+    setSelection({
+      productId: isOpen && defaultProductId ? defaultProductId : selection.productId,
+      isOpen,
+      defaultProductId,
+    });
+  }
+  const productId = selection.productId;
+  const setProductId = (id: string) => setSelection((prev) => ({ ...prev, productId: id }));
+
   const { data: productsData, isLoading: productsLoading } = useProducts({ page: 1, page_size: 100 });
+  // The products answer's items, or none. `productsData?.items.map(...)` covered a missing
+  // answer only: an answer with `items: null` (or no `items`) threw when the modal opened (BUG-480).
+  const products = productsData?.items ?? [];
+  // The selected product, if the select lists it (BUG-494). The selection can name a product the
+  // select has no option for: while the list loads, after a refetch brings `items: null` or [],
+  // or for a product not among those listed; the select then shows "Select a product". Analyze
+  // was enabled all the same, and while the list loads the select is disabled, which skips its
+  // `required` check, so Analyze sent the page's product. Analyze is now enabled, and a submit
+  // goes ahead, only for a listed product. The selection is kept: the product is picked once the
+  // list shows it.
+  const selectedProduct = products.find((product) => product.id === productId);
   const analyzeMutation = useAnalyzeSentiment();
 
   const resetForm = useCallback(() => {
@@ -50,11 +86,11 @@ export function AnalyzeModal({ isOpen, onClose, defaultProductId }: AnalyzeModal
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (!productId || !content.trim()) return;
+    if (!selectedProduct || !content.trim()) return;
 
     try {
       await analyzeMutation.mutateAsync({
-        product_id: productId,
+        product_id: selectedProduct.id,
         content: content.trim(),
         source,
         author: author.trim() || undefined,
@@ -68,13 +104,6 @@ export function AnalyzeModal({ isOpen, onClose, defaultProductId }: AnalyzeModal
       console.error('Analysis failed:', error);
     }
   };
-
-  // Sync productId when defaultProductId changes and modal opens
-  useEffect(() => {
-    if (isOpen && defaultProductId && defaultProductId !== productId) {
-      setProductId(defaultProductId);
-    }
-  }, [isOpen, defaultProductId]);
 
   if (!isOpen) return null;
 
@@ -156,7 +185,7 @@ export function AnalyzeModal({ isOpen, onClose, defaultProductId }: AnalyzeModal
                   disabled={productsLoading}
                 >
                   <option value="">Select a product</option>
-                  {productsData?.items.map((product) => (
+                  {products.map((product) => (
                     <option key={product.id} value={product.id}>
                       {product.name}
                     </option>
@@ -293,7 +322,7 @@ export function AnalyzeModal({ isOpen, onClose, defaultProductId }: AnalyzeModal
             </Button>
             <Button
               type="submit"
-              disabled={!productId || !content.trim() || analyzeMutation.isPending}
+              disabled={!selectedProduct || !content.trim() || analyzeMutation.isPending}
             >
               {analyzeMutation.isPending ? 'Analyzing...' : useAI ? 'Analyze with AI' : 'Analyze'}
             </Button>

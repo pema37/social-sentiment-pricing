@@ -25,14 +25,20 @@ export type SentimentTrendDirection = 'up' | 'down' | 'stable';
 /**
  * Source platforms for social mentions
  */
-export type SentimentSource = 
-  | 'twitter' 
-  | 'reddit' 
-  | 'manual' 
-  | 'news' 
-  | 'instagram' 
-  | 'facebook' 
+export type SentimentSource =
+  | 'twitter'
+  | 'reddit'
+  | 'manual'
+  | 'news'
+  | 'instagram'
+  | 'facebook'
   | 'youtube';
+
+/**
+ * The analyzer that scored a text (analyzed_by): VADER, or the AI model that ran.
+ * The hybrid analyzer tries Gemini first and falls back to OpenAI, so 'openai' occurs too.
+ */
+export type SentimentAnalyzer = 'vader' | 'gemini' | 'openai' | 'hybrid';
 
 // ============================================
 // SOCIAL MENTION TYPES
@@ -68,7 +74,7 @@ export interface PaginatedMentions {
   total: number;
   page: number;
   page_size: number;
-  pages: number;
+  total_pages: number;
 }
 
 // ============================================
@@ -110,7 +116,7 @@ export interface AnalyzeResponse {
   topics?: string[];
   is_sarcastic?: boolean;
   ai_powered?: boolean;
-  analyzed_by?: 'vader' | 'gemini' | 'hybrid';
+  analyzed_by?: SentimentAnalyzer;
   created_at?: string;
 }
 

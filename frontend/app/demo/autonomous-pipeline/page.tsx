@@ -1,29 +1,8 @@
 "use client";
 
-import { useState, useRef, useCallback, useEffect } from "react";
-
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
-
-interface AgentEvent {
-  agent: string;
-  phase: string;
-  content: string;
-  timestamp: string;
-  is_complete: boolean;
-  data?: Record<string, unknown>;
-}
-
-interface PipelineConfig {
-  product_id: string;
-  current_price: number;
-  product_category: string;
-  cost_basis: number;
-  margin_floor_pct: number;
-}
-
-type PipelineStatus = "idle" | "running" | "complete" | "error";
+import { useState, useRef, useEffect } from "react";
+import { useAutonomousPipeline } from "@/lib/hooks/use-autonomous-pipeline";
+import type { AutonomousAgentEvent as AgentEvent, AutonomousPipelineConfig as PipelineConfig } from "@/types";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -93,8 +72,6 @@ const DEFAULT_CONFIG: PipelineConfig = {
   cost_basis: 45.0,
   margin_floor_pct: 20.0,
 };
-
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api/v1";
 
 // ---------------------------------------------------------------------------
 // Agent Event Card Component
@@ -169,85 +146,14 @@ function PulsingDot({ active }: { active: boolean }) {
 
 export default function AutonomousPipelinePage() {
   const [config, setConfig] = useState<PipelineConfig>(DEFAULT_CONFIG);
-  const [events, setEvents] = useState<AgentEvent[]>([]);
-  const [status, setStatus] = useState<PipelineStatus>("idle");
-  const [elapsed, setElapsed] = useState(0);
+  // The stream authenticates like apiClient (cookie, embedded bearer, refresh on 401).
+  const { events, status, elapsed, run, stop } = useAutonomousPipeline();
   const eventsEndRef = useRef<HTMLDivElement>(null);
-  const eventSourceRef = useRef<EventSource | null>(null);
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Auto-scroll to latest event
   useEffect(() => {
     eventsEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [events]);
-
-  // Timer
-  useEffect(() => {
-    if (status === "running") {
-      const start = Date.now();
-      timerRef.current = setInterval(() => {
-        setElapsed(Date.now() - start);
-      }, 100);
-    } else if (timerRef.current) {
-      clearInterval(timerRef.current);
-    }
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-    };
-  }, [status]);
-
-  const runPipeline = useCallback(() => {
-    // Reset state
-    setEvents([]);
-    setStatus("running");
-    setElapsed(0);
-
-    // Close existing connection
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-    }
-
-    const params = new URLSearchParams({
-      current_price: config.current_price.toString(),
-      product_category: config.product_category,
-      cost_basis: config.cost_basis.toString(),
-      margin_floor_pct: config.margin_floor_pct.toString(),
-    });
-
-    const url = `${API_BASE}/autonomous/stream/${config.product_id}?${params}`;
-    const es = new EventSource(url);
-    eventSourceRef.current = es;
-
-    es.onmessage = (e) => {
-      try {
-        const event: AgentEvent = JSON.parse(e.data);
-        setEvents((prev) => [...prev, event]);
-
-        if (event.agent === "pipeline" && event.is_complete) {
-          setStatus("complete");
-          es.close();
-        }
-        if (event.agent === "error") {
-          setStatus("error");
-          es.close();
-        }
-      } catch {
-        // Ignore malformed events
-      }
-    };
-
-    es.onerror = () => {
-      setStatus("error");
-      es.close();
-    };
-  }, [config]);
-
-  const stopPipeline = useCallback(() => {
-    if (eventSourceRef.current) {
-      eventSourceRef.current.close();
-    }
-    setStatus("idle");
-  }, []);
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
@@ -364,14 +270,14 @@ export default function AutonomousPipelinePage() {
               <div className="mt-5 space-y-2">
                 {status !== "running" ? (
                   <button
-                    onClick={runPipeline}
+                    onClick={() => run(config)}
                     className="w-full bg-green-600 hover:bg-green-500 text-white font-semibold py-3 px-4 rounded-lg transition-colors flex items-center justify-center gap-2"
                   >
                     <span>🚀</span> Run Autonomous Pipeline
                   </button>
                 ) : (
                   <button
-                    onClick={stopPipeline}
+                    onClick={stop}
                     className="w-full bg-red-600 hover:bg-red-500 text-white font-semibold py-3 px-4 rounded-lg transition-colors flex items-center justify-center gap-2"
                   >
                     <span>⏹️</span> Stop Pipeline

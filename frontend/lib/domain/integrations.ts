@@ -3,13 +3,15 @@
 // Single place to fix when API changes - components don't know API details
 
 import { z } from 'zod';
-import type { 
+import { PLATFORM_CONFIGS } from '@/types/integration';
+import type {
   Integration,
   IntegrationUpdate,
   WooCommerceConnectRequest,
   OAuthInitRequest,
   ProductLinkCreate,
   EcommercePlatform,
+  PlatformConfig,
 } from '@/types/integration';
 
 // ============================================
@@ -310,6 +312,29 @@ export function getSyncStatusLabel(status: string): string {
     error: 'Sync Failed',
   };
   return labels[status] ?? status;
+}
+
+/**
+ * Shown in place of the platform name when PLATFORM_CONFIGS has no entry for the platform.
+ */
+export const UNKNOWN_PLATFORM_NAME = 'Unknown platform';
+
+/**
+ * True only for a platform PLATFORM_CONFIGS has an own entry for. The own-key check keeps out
+ * inherited keys such as 'constructor', 'toString' and '__proto__'; the string check keeps out
+ * values a property lookup would turn into a known key, such as ['shopify'].
+ */
+function hasPlatformConfig(platform: unknown): platform is EcommercePlatform {
+  return typeof platform === 'string' && Object.prototype.hasOwnProperty.call(PLATFORM_CONFIGS, platform);
+}
+
+/**
+ * The PLATFORM_CONFIGS entry (name, logo, ...) for an integration's platform, or null when there
+ * is none. The API can send a platform the frontend does not know yet (or a bad stored value), so
+ * callers show a generic icon and UNKNOWN_PLATFORM_NAME for null (BUG-099, BUG-476).
+ */
+export function getPlatformConfig(platform: unknown): PlatformConfig | null {
+  return hasPlatformConfig(platform) ? PLATFORM_CONFIGS[platform] : null;
 }
 
 

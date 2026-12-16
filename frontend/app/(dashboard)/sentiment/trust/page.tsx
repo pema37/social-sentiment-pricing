@@ -26,9 +26,6 @@ import {
   useClearTrustCache,
 } from '@/lib/hooks/use-trust-scoring';
 import {
-  TrustLevelBadge,
-  TrustScoreGauge,
-  RiskFlagList,
   AuthorTrustCard,
   ContentAnalysisCard,
   SpamCheckResult,
@@ -38,7 +35,7 @@ import type { AuthorScoreResponse, ContentAnalysisResponse } from '@/types/trust
 export default function TrustScoringPage() {
   const [activeTab, setActiveTab] = useState<'author' | 'content' | 'spam'>('author');
   
-  const { data: stats, isLoading: statsLoading } = useTrustScoringStats();
+  const { data: stats } = useTrustScoringStats();
   const clearCache = useClearTrustCache();
 
   return (

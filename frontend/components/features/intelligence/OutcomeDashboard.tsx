@@ -3,7 +3,9 @@
 
 import { Card, CardTitle } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
+import { Button } from '@/components/ui/Button';
 import {
+  AlertTriangle,
   ArrowRight,
   DollarSign,
   TrendingUp,
@@ -13,9 +15,10 @@ import {
   MinusCircle,
   HelpCircle,
   Clock,
+  RefreshCw,
 } from 'lucide-react';
-import { useOutcomeCards, useAccuracyStats } from '@/lib/hooks/use-outcomes';
-import type { OutcomeCardData, OutcomeLabel, MerchantDecision } from '@/types/outcome';
+import { useOutcomeCardPage, useAccuracyStats } from '@/lib/hooks/use-outcomes';
+import type { OutcomeCardData, OutcomeCardPage, OutcomeLabel, MerchantDecision } from '@/types/outcome';
 
 // ── Helpers ──
 
@@ -37,6 +40,16 @@ const decisionLabel: Record<MerchantDecision, string> = {
 
 function formatCurrency(val: number): string {
   return `$${val.toFixed(2)}`;
+}
+
+/**
+ * "Latest 20 of 134 outcomes", or "3 outcomes" when the page holds them all. Not "measured": the list
+ * counts every outcome recorded or measured in the window, including those still being measured.
+ */
+function outcomeCountLabel({ cards, total }: OutcomeCardPage): string {
+  const count = (n: number) => n.toLocaleString('en-US');
+  if (total > cards.length) return `Latest ${count(cards.length)} of ${count(total)} outcomes`;
+  return `${count(cards.length)} ${cards.length === 1 ? 'outcome' : 'outcomes'}`;
 }
 
 function formatLiftBadge(lift: number | null) {
@@ -123,6 +136,22 @@ function AccuracySummary({ days }: { days: number }) {
 
 // ── Single Outcome Row ──
 
+/**
+ * The Decision cell. A decision the outcome does not record (a backend without the BUG-478 backend
+ * half leaves it out) is a dash, read out as "Decision not recorded", not an empty cell.
+ */
+function DecisionCell({ decision }: { decision: MerchantDecision | null }) {
+  if (decision == null) {
+    return (
+      <span className="text-xs text-gray-400">
+        <span aria-hidden="true" title="Not recorded">—</span>
+        <span className="sr-only">Decision not recorded</span>
+      </span>
+    );
+  }
+  return <span className="text-xs text-gray-500">{decisionLabel[decision]}</span>;
+}
+
 function OutcomeRow({ outcome }: { outcome: OutcomeCardData }) {
   const config = labelConfig[outcome.outcomeLabel];
   const LabelIcon = config.icon;
@@ -161,9 +190,7 @@ function OutcomeRow({ outcome }: { outcome: OutcomeCardData }) {
 
       {/* Merchant decision */}
       <div className="w-24 shrink-0">
-        <span className="text-xs text-gray-500">
-          {decisionLabel[outcome.merchantDecision]}
-        </span>
+        <DecisionCell decision={outcome.merchantDecision} />
       </div>
 
       {/* Confidence */}
@@ -216,6 +243,101 @@ function OutcomeRow({ outcome }: { outcome: OutcomeCardData }) {
   );
 }
 
+// ── Outcome List States ──
+
+function OutcomeListLoading() {
+  return (
+    <div className="space-y-2" role="status" aria-label="Loading outcomes">
+      {[1, 2, 3, 4, 5].map((i) => (
+        <div key={i} className="h-14 bg-gray-100 rounded-lg animate-pulse" />
+      ))}
+    </div>
+  );
+}
+
+/** The list request failed and nothing is loaded: that says nothing about whether outcomes exist. */
+function OutcomeListError({ onRetry }: { onRetry: () => void }) {
+  return (
+    <div className="text-center py-8 text-sm">
+      <AlertTriangle className="w-8 h-8 mx-auto mb-2 text-red-400" aria-hidden="true" />
+      <div role="alert">
+        <p className="font-medium text-gray-900">Couldn&apos;t load your outcomes</p>
+        <p className="mt-1 text-gray-500">Something went wrong while loading the outcome list.</p>
+      </div>
+      <Button type="button" variant="secondary" size="sm" className="mt-4" onClick={onRetry}>
+        <RefreshCw className="w-3.5 h-3.5 mr-1.5" aria-hidden="true" />
+        Try again
+      </Button>
+    </div>
+  );
+}
+
+/** A refresh failed after a page loaded: the outcomes shown are the ones loaded earlier. */
+function OutcomeRefreshFailed({ onRetry, isRetrying }: { onRetry: () => void; isRetrying: boolean }) {
+  return (
+    <div className="flex items-center justify-between gap-3 mb-3 px-3 py-2 rounded-lg border border-amber-200 bg-amber-50">
+      <p role="status" className="text-xs text-amber-800">
+        Couldn&apos;t refresh the outcome list. Showing the outcomes loaded earlier.
+      </p>
+      <Button type="button" variant="ghost" size="sm" className="shrink-0" onClick={onRetry} isLoading={isRetrying}>
+        Try again
+      </Button>
+    </div>
+  );
+}
+
+function OutcomeListEmpty() {
+  return (
+    <div className="text-center py-8 text-sm text-gray-400">
+      <DollarSign className="w-8 h-8 mx-auto mb-2 text-gray-300" />
+      No measured outcomes yet. Outcomes appear after recommendations are accepted and measured at 7/14/30 day windows.
+    </div>
+  );
+}
+
+function OutcomeRows({ cards }: { cards: OutcomeCardData[] }) {
+  return (
+    <div>
+      {/* Column headers */}
+      <div className="flex items-center gap-4 py-2 px-1 text-[10px] uppercase tracking-wide text-gray-400 font-medium border-b border-gray-100">
+        <span className="w-24 shrink-0">Result</span>
+        <span className="w-44 shrink-0">Price Change</span>
+        <span className="w-24 shrink-0">Decision</span>
+        <span className="w-20 shrink-0 text-right">Confidence</span>
+        <span className="w-20 shrink-0 text-right">Lift</span>
+        <span className="flex-1">Measurement</span>
+      </div>
+
+      {cards.map((outcome) => (
+        <OutcomeRow key={outcome.id} outcome={outcome} />
+      ))}
+    </div>
+  );
+}
+
+interface OutcomeListProps {
+  page: OutcomeCardPage | undefined;
+  isError: boolean;
+  isRefreshing: boolean;
+  onRetry: () => void;
+}
+
+/**
+ * The outcome list: loading, error, empty or the rows (BUG-491). A failed request with nothing
+ * loaded is an error with a retry, never the empty state. A failed refresh keeps the rows already
+ * loaded and says so.
+ */
+function OutcomeList({ page, isError, isRefreshing, onRetry }: OutcomeListProps) {
+  if (!page) return isError ? <OutcomeListError onRetry={onRetry} /> : <OutcomeListLoading />;
+
+  return (
+    <>
+      {isError && <OutcomeRefreshFailed onRetry={onRetry} isRetrying={isRefreshing} />}
+      {page.cards.length === 0 ? <OutcomeListEmpty /> : <OutcomeRows cards={page.cards} />}
+    </>
+  );
+}
+
 // ── Main Component ──
 
 interface OutcomeDashboardProps {
@@ -223,7 +345,7 @@ interface OutcomeDashboardProps {
 }
 
 export function OutcomeDashboard({ days = 30 }: OutcomeDashboardProps) {
-  const { data: outcomes, isLoading } = useOutcomeCards({ days, limit: 20 });
+  const { data: page, isError, isFetching, refetch } = useOutcomeCardPage({ days, limit: 20 });
 
   return (
     <Card>
@@ -232,8 +354,8 @@ export function OutcomeDashboard({ days = 30 }: OutcomeDashboardProps) {
           <DollarSign className="w-5 h-5 text-gray-400" />
           <CardTitle>Outcome Tracking</CardTitle>
         </div>
-        {outcomes && outcomes.length > 0 && (
-          <span className="text-xs text-gray-400">{outcomes.length} recent outcomes</span>
+        {page && page.cards.length > 0 && (
+          <span className="text-xs text-gray-400">{outcomeCountLabel(page)}</span>
         )}
       </div>
       <p className="text-sm text-gray-500 mb-4">
@@ -244,34 +366,7 @@ export function OutcomeDashboard({ days = 30 }: OutcomeDashboardProps) {
       <AccuracySummary days={days} />
 
       {/* Outcome list */}
-      {isLoading ? (
-        <div className="space-y-2">
-          {[1, 2, 3, 4, 5].map((i) => (
-            <div key={i} className="h-14 bg-gray-100 rounded-lg animate-pulse" />
-          ))}
-        </div>
-      ) : !outcomes || outcomes.length === 0 ? (
-        <div className="text-center py-8 text-sm text-gray-400">
-          <DollarSign className="w-8 h-8 mx-auto mb-2 text-gray-300" />
-          No measured outcomes yet. Outcomes appear after recommendations are accepted and measured at 7/14/30 day windows.
-        </div>
-      ) : (
-        <div>
-          {/* Column headers */}
-          <div className="flex items-center gap-4 py-2 px-1 text-[10px] uppercase tracking-wide text-gray-400 font-medium border-b border-gray-100">
-            <span className="w-24 shrink-0">Result</span>
-            <span className="w-44 shrink-0">Price Change</span>
-            <span className="w-24 shrink-0">Decision</span>
-            <span className="w-20 shrink-0 text-right">Confidence</span>
-            <span className="w-20 shrink-0 text-right">Lift</span>
-            <span className="flex-1">Measurement</span>
-          </div>
-
-          {outcomes.map((outcome) => (
-            <OutcomeRow key={outcome.id} outcome={outcome} />
-          ))}
-        </div>
-      )}
+      <OutcomeList page={page} isError={isError} isRefreshing={isFetching} onRetry={() => void refetch()} />
     </Card>
   );
 }

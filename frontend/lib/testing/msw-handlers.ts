@@ -33,6 +33,29 @@ export const fakeProduct = (overrides = {}) => ({
   ...overrides,
 });
 
+export const fakeAlert = (overrides = {}) => ({
+  id: 'alert-001',
+  user_id: 'user-001',
+  configuration_id: null,
+  alert_type: 'sentiment_drop',
+  severity: 'high',
+  title: 'Sentiment dropped',
+  message: 'Sentiment for Test Product fell 30% in 24 hours',
+  product_id: 'prod-001',
+  competitor_id: null,
+  recommendation_id: null,
+  data: {},
+  status: 'pending',
+  channels_sent: ['in_app'],
+  channels_failed: [],
+  created_at: '2026-01-01T00:00:00+00:00',
+  sent_at: null,
+  acknowledged_at: null,
+  acknowledged_by: null,
+  resolved_at: null,
+  ...overrides,
+});
+
 export const fakePricingRule = (overrides = {}) => ({
   id: 'rule-001',
   user_id: 'user-001',
@@ -73,6 +96,11 @@ export const handlers = [
     HttpResponse.json(fakeUser())
   ),
 
+  // The real endpoint clears the httpOnly session cookies (Set-Cookie); tests have none.
+  http.post(api('/auth/logout'), () =>
+    HttpResponse.json({ message: 'Logged out' })
+  ),
+
   // Products
   http.get(api('/products/'), ({ request }) => {
     const url = new URL(request.url);
@@ -81,8 +109,8 @@ export const handlers = [
       items: [fakeProduct(), fakeProduct({ id: 'prod-002', name: 'Product 2', sku: 'TEST-002' })],
       total: 2,
       page,
-      per_page: 20,
-      pages: 1,
+      page_size: 20,
+      total_pages: 1,
     });
   }),
 
@@ -90,11 +118,11 @@ export const handlers = [
     HttpResponse.json(fakeProduct({ id: params.id }))
   ),
 
-  // Pricing Rules
+  // Pricing Rules: the paginated object of backend PaginatedResponse[PricingRuleResponse]
+  // (pricing/rules.py), not a bare array.
   http.get(api('/pricing/rules'), () =>
-    HttpResponse.json([fakePricingRule()])
+    HttpResponse.json({ items: [fakePricingRule()], total: 1, page: 1, page_size: 20, total_pages: 1 })
   ),
-
 
   http.post(api('/pricing/rules'), async ({ request }) => {
     const body = (await request.json()) as Record<string, unknown>;
@@ -105,7 +133,7 @@ export const handlers = [
   }),
 
   http.get(api('/pricing/recommendations'), () =>
-    HttpResponse.json({ items: [], total: 0, page: 1, per_page: 20, pages: 0 })
+    HttpResponse.json({ items: [], total: 0, page: 1, page_size: 20, total_pages: 0 })
   ),
 
   // Pricing Settings
@@ -117,6 +145,27 @@ export const handlers = [
       max_auto_changes_per_day: 5,
       global_min_margin_percent: 10.0,
     })
+  ),
+
+  // Alerts: backend PaginatedResponse[AlertRead] (alerts/management.py), paged with
+  // page (from 1) and page_size.
+  http.get(api('/alerts/'), ({ request }) => {
+    const url = new URL(request.url);
+    return HttpResponse.json({
+      items: [],
+      total: 0,
+      page: Number(url.searchParams.get('page') ?? 1),
+      page_size: Number(url.searchParams.get('page_size') ?? 20),
+      total_pages: 0,
+    });
+  }),
+
+  http.get(api('/alerts/stats'), () =>
+    HttpResponse.json({ total_unread: 0, by_severity: {}, by_type: {}, recent_24h: 0 })
+  ),
+
+  http.get(api('/alerts/unread/count'), () =>
+    HttpResponse.json({ unread_count: 0 })
   ),
 ];
 

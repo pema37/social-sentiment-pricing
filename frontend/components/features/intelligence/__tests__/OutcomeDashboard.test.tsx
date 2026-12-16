@@ -1,15 +1,20 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import React, { type ReactNode } from 'react';
 
+// R5-A: the dashboard reads its list from useOutcomeCardPage (the cards with the total of the
+// list route) instead of useOutcomeCards (the cards only), so the mock answers that hook with a
+// page, { cards, total }. It also reads isError, isFetching and refetch now (BUG-491).
+
 // vi.hoisted runs BEFORE vi.mock hoisting — safe to reference in factories
 const mocks = vi.hoisted(() => ({
-  useOutcomeCards: vi.fn(),
+  useOutcomeCardPage: vi.fn(),
   useAccuracyStats: vi.fn(),
 }));
 
 vi.mock('lucide-react', () => ({
+  AlertTriangle: function I() { return <span />; },
   ArrowRight: function I() { return <span />; },
   DollarSign: function I() { return <span />; },
   TrendingUp: function I() { return <span />; },
@@ -19,10 +24,11 @@ vi.mock('lucide-react', () => ({
   MinusCircle: function I() { return <span />; },
   HelpCircle: function I() { return <span />; },
   Clock: function I() { return <span />; },
+  RefreshCw: function I() { return <span />; },
 }));
 
 vi.mock('@/lib/hooks/use-outcomes', () => ({
-  useOutcomeCards: (...a: unknown[]) => mocks.useOutcomeCards(...a),
+  useOutcomeCardPage: (...a: unknown[]) => mocks.useOutcomeCardPage(...a),
   useAccuracyStats: (...a: unknown[]) => mocks.useAccuracyStats(...a),
   useOutcomeDashboard: vi.fn().mockReturnValue({ accuracy: null, calibration: null, isLoading: false }),
   useOutcomes: vi.fn().mockReturnValue({ data: [], isLoading: false }),
@@ -99,7 +105,16 @@ const outcomes = [
 describe('OutcomeDashboard', () => {
   beforeEach(() => {
     mocks.useAccuracyStats.mockReturnValue({ data: accuracy, isLoading: false, isError: false });
-    mocks.useOutcomeCards.mockReturnValue({ data: outcomes, isLoading: false, isError: false });
+    mocks.useOutcomeCardPage.mockReturnValue({
+      data: { cards: outcomes, total: outcomes.length },
+      isLoading: false,
+      isError: false,
+    });
+  });
+
+  it('asks for the latest 20 outcomes of the selected window', () => {
+    render(<OutcomeDashboard days={60} />, { wrapper: Wrapper });
+    expect(mocks.useOutcomeCardPage).toHaveBeenCalledWith({ days: 60, limit: 20 });
   });
 
   it('renders accuracy summary', () => {
@@ -133,16 +148,84 @@ describe('OutcomeDashboard', () => {
 
   it('shows loading state', () => {
     mocks.useAccuracyStats.mockReturnValue({ data: undefined, isLoading: true, isError: false });
-    mocks.useOutcomeCards.mockReturnValue({ data: undefined, isLoading: true, isError: false });
+    mocks.useOutcomeCardPage.mockReturnValue({ data: undefined, isLoading: true, isError: false });
     const { container } = render(<OutcomeDashboard />, { wrapper: Wrapper });
     expect(container.querySelectorAll('[class*="animate-pulse"]').length).toBeGreaterThan(0);
+    expect(screen.getByRole('status', { name: 'Loading outcomes' })).toBeTruthy();
   });
 
   it('shows empty state', () => {
     mocks.useAccuracyStats.mockReturnValue({ data: { total_outcomes: 0, success_count: 0, success_rate: 0, revenue_impact: 0 }, isLoading: false, isError: false });
-    mocks.useOutcomeCards.mockReturnValue({ data: [], isLoading: false, isError: false });
+    mocks.useOutcomeCardPage.mockReturnValue({ data: { cards: [], total: 0 }, isLoading: false, isError: false });
     render(<OutcomeDashboard />, { wrapper: Wrapper });
     expect((document.body.textContent ?? '').toLowerCase()).toMatch(/no.*outcome|no data|get started/);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  // BUG-491: a failed list request has no data and isLoading false; it used to fall into the
+  // empty state ("No measured outcomes yet").
+  it('shows an error with a retry, not the empty state, when the list request failed', () => {
+    const refetch = vi.fn();
+    mocks.useOutcomeCardPage.mockReturnValue({ data: undefined, isLoading: false, isError: true, refetch });
+    render(<OutcomeDashboard />, { wrapper: Wrapper });
+
+    expect(screen.getByRole('alert').textContent).toMatch(/Couldn.t load your outcomes/);
+    expect(document.body.textContent).not.toMatch(/No measured outcomes yet/);
+    expect(screen.queryByRole('status', { name: 'Loading outcomes' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the outcomes it has after a failed refresh, says so, and offers a retry', () => {
+    const refetch = vi.fn();
+    mocks.useOutcomeCardPage.mockReturnValue({
+      data: { cards: outcomes, total: outcomes.length },
+      isLoading: false,
+      isError: true,
+      isFetching: false,
+      refetch,
+    });
+    render(<OutcomeDashboard />, { wrapper: Wrapper });
+
+    expect(document.body.textContent).toMatch(/Couldn.t refresh the outcome list/);
+    expect(document.body.textContent).toMatch(/49\.99/);
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('disables the retry while the refresh is running', () => {
+    mocks.useOutcomeCardPage.mockReturnValue({
+      data: { cards: outcomes, total: outcomes.length },
+      isLoading: false,
+      isError: true,
+      isFetching: true,
+      refetch: vi.fn(),
+    });
+    render(<OutcomeDashboard />, { wrapper: Wrapper });
+
+    expect(screen.getByRole('button', { name: 'Try again' }).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('counts every outcome of the window in the header, not only the 20 shown', () => {
+    mocks.useOutcomeCardPage.mockReturnValue({ data: { cards: outcomes, total: 134 }, isLoading: false, isError: false });
+    render(<OutcomeDashboard />, { wrapper: Wrapper });
+    expect(screen.getByText('Latest 3 of 134 outcomes')).toBeTruthy();
+  });
+
+  it('shows a dash read out as "Decision not recorded" for a card without a decision', () => {
+    const [first] = outcomes;
+    mocks.useOutcomeCardPage.mockReturnValue({
+      data: { cards: [{ ...first, merchantDecision: null, measurementStatus: null }], total: 1 },
+      isLoading: false,
+      isError: false,
+    });
+    render(<OutcomeDashboard />, { wrapper: Wrapper });
+
+    expect(screen.getByText('Decision not recorded')).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/undefined|NaN|null/);
   });
 });
 

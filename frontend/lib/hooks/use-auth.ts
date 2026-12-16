@@ -9,14 +9,17 @@
  * to enable silent session renewal and prevent "Not authenticated" errors.
  */
 
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useCallback, useEffect } from 'react';
+import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { authApi } from '@/lib/api';
 import { authKeys } from '@/lib/api/query-keys';
 import {
   setToken,
-  removeAllTokens,
   isAuthenticated
 } from '@/lib/auth/token';
+import { AFTER_RESET_PATH } from '@/lib/domain/password-reset';
+import { safeRedirectPath } from '@/lib/domain/redirects';
+import { onSignedInUserChange, useAuthStore } from '@/lib/stores/auth-store';
 import { useRouter } from 'next/navigation';
 
 // Get current user
@@ -44,25 +47,17 @@ export function useLogin() {
       setToken(data.access_token);
       
       queryClient.invalidateQueries({ queryKey: authKeys.user() });
-      
-      // Check for redirect path (set when session expired)
-      const redirectPath = typeof window !== 'undefined'
-        ? sessionStorage.getItem('redirectAfterLogin')
-        : null;
 
-      // Also check URL ?redirect param (set by middleware redirect)
+      // Where to go: the ?redirect= query parameter (set by the middleware, the dashboard
+      // gate and the Shopify OAuth callback). Anyone can put it into a link, so only a path
+      // on this site is followed; anything else goes to the dashboard.
+      // FIXED (2026-12-11, BUG-102): a path kept in sessionStorage ('redirectAfterLogin')
+      // came first. Any script on the page can write sessionStorage, and nothing in the app
+      // wrote that key any more.
       const urlRedirect = typeof window !== 'undefined'
         ? new URLSearchParams(window.location.search).get('redirect')
         : null;
-
-      if (redirectPath) {
-        sessionStorage.removeItem('redirectAfterLogin');
-        router.push(redirectPath);
-      } else if (urlRedirect && urlRedirect.startsWith('/')) {
-        router.push(urlRedirect);
-      } else {
-        router.push('/dashboard');
-      }
+      router.push(safeRedirectPath(urlRedirect));
     },
   });
 }
@@ -87,30 +82,64 @@ export function useRegister() {
   });
 }
 
-// Logout
-export function useLogout() {
-  const queryClient = useQueryClient();
+/**
+ * Ask for a password-reset link by e-mail (BUG-352). Stays on the page: the answer is the same
+ * whether or not the address has an account, and the page says so.
+ */
+export function useForgotPassword() {
+  return useMutation({
+    mutationFn: (email: string) => authApi.forgotPassword(email),
+  });
+}
+
+/**
+ * Set a new password with the token of a reset link (BUG-352). Once it is set, the login page
+ * replaces the reset page in the history: the reset page's URL held the token.
+ */
+export function useResetPassword() {
   const router = useRouter();
 
   return useMutation({
-    mutationFn: async () => {
-      // Clear httpOnly cookies on the backend
-      try {
-        await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'}/api/v1/auth/logout`, {
-          method: 'POST',
-          credentials: 'include',
-        });
-      } catch {
-        // Best-effort — cookies will expire anyway
-      }
-      // Clear the hint cookie
-      removeAllTokens();
-    },
+    mutationFn: ({ token, newPassword }: { token: string; newPassword: string }) =>
+      authApi.resetPassword(token, newPassword),
     onSuccess: () => {
-      queryClient.clear();
-      router.push('/login');
+      router.replace(AFTER_RESET_PATH);
     },
   });
 }
 
+/**
+ * Sign Out, for every Sign Out button (Topbar, the mobile header, the Sidebar).
+ *
+ * Leaves at once: forgets this account's cached data, signs out here (hint cookie, in-memory
+ * token, auth store) and goes to the login page. The server is told in the background:
+ * POST /auth/logout clears the httpOnly session cookies, and gives up after a timeout.
+ *
+ * FIXED (2026-12-10): the buttons waited for that request before clearing the cache and
+ * navigating, with no timeout. While it hung, the next account signed in on the tab was
+ * served the previous one's cached data, and the late answer then sent it back to /login.
+ * (This replaces useLogout, which nothing used: it called the API with a bare fetch and
+ * left the auth store signed in.)
+ */
+export function useSignOut(): () => void {
+  const queryClient = useQueryClient();
+  const router = useRouter();
+  const logout = useAuthStore((state) => state.logout);
 
+  return useCallback(() => {
+    queryClient.clear();
+    // Until the server has answered, the session cookies still work: forget again whatever
+    // a query still mounted fetched with them meanwhile. A sign-in waits for that answer.
+    void logout().finally(() => queryClient.clear());
+    router.push('/login');
+  }, [queryClient, logout, router]);
+}
+
+/**
+ * Forget the query cache when a different user signs in on this tab. A backstop for Sign
+ * Out, which clears it too: whatever ended the previous session, the next account is never
+ * served the previous one's cached data.
+ */
+export function useClearQueryCacheOnUserChange(queryClient: QueryClient): void {
+  useEffect(() => onSignedInUserChange(() => queryClient.clear()), [queryClient]);
+}

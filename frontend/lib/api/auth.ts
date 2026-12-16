@@ -6,8 +6,11 @@
  * PATCHED (2025-01-07): Updated LoginResponse to include refresh_token.
  */
 
-import { api } from './client';
+import { api, apiClient } from './client';
 import type { User, UpdateProfileRequest, ChangePasswordRequest } from '@/types';
+
+/** How long Sign Out lets POST /auth/logout take before giving up on it. */
+export const LOGOUT_TIMEOUT_MS = 5000;
 
 export interface LoginResponse {
   access_token: string;
@@ -18,6 +21,11 @@ export interface LoginResponse {
 export interface RegisterResponse {
   id: string;
   email: string;
+}
+
+/** The answer of the password-reset endpoints: a message only. */
+export interface MessageResponse {
+  message: string;
 }
 
 export const authApi = {
@@ -34,9 +42,26 @@ export const authApi = {
 
   me: () => api.get<User>('/api/v1/auth/me'),
 
+  // Clear the httpOnly session cookies: only the backend can (Set-Cookie on the answer).
+  // Bounded: a stalled request is aborted after LOGOUT_TIMEOUT_MS.
+  logout: () =>
+    apiClient<{ message: string }>('/api/v1/auth/logout', {
+      method: 'POST',
+      signal: AbortSignal.timeout(LOGOUT_TIMEOUT_MS),
+    }),
+
   // NEW: Refresh tokens
   refresh: (refreshToken: string) =>
     api.post<LoginResponse>('/api/v1/auth/refresh', { refresh_token: refreshToken }),
+
+  // Password reset (BUG-352). The backend answers the same for every address; it e-mails a
+  // link to /reset-password?token=... when the address has an active account.
+  forgotPassword: (email: string) =>
+    api.post<MessageResponse>('/api/v1/auth/forgot-password', { email }),
+
+  // The token goes in the body, never in a URL. Every refusal of the token is a 400.
+  resetPassword: (token: string, newPassword: string) =>
+    api.post<MessageResponse>('/api/v1/auth/reset-password', { token, new_password: newPassword }),
 
   // Profile management
   updateProfile: (data: UpdateProfileRequest) =>

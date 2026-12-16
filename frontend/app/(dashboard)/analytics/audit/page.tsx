@@ -7,18 +7,24 @@
  * exactly how much money they left on the table over the last 90 days.
  *
  * Route: (dashboard)/analytics/audit/page.tsx
+ *
+ * FIXED (2026-12-11): the Email button and its form showed for every user. E-mailing the
+ * audit is admin-only (BUG-366): they now show for an admin only (role "ADMIN"), and not while
+ * the user is loading. Export PDF stays available to everyone.
+ * BUG-482: the role is on the User type now; is_superuser, never sent, no longer counts.
  */
 
 import { useState } from 'react';
+import { useUser } from '@/lib/hooks/use-auth';
 import { useLatestAudit } from '@/lib/hooks/use-retrospective-audit';
-import { api } from '@/lib/api/client';
-import { getBearerToken } from '@/lib/auth/token';
+import { useEmailAuditPdf, useExportAuditPdf } from '@/lib/hooks/use-retrospective-audit-report';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { SectionHeader } from '@/components/ui/SectionHeader';
 import { Download, Loader2, Mail, X, Send, CheckCircle } from 'lucide-react';
 import type { SKUAuditResult } from '@/types/retrospective-audit';
+import { formatLocaleDate } from '@/lib/domain/dates';
 
 // ── Helpers ──────────────────────────────────────────────────
 
@@ -38,86 +44,9 @@ function formatPercent(value: string | number | null): string {
   return `${num >= 0 ? '+' : ''}${num.toFixed(1)}%`;
 }
 
+/** "Date unknown" for a value that is missing or does not parse, never "Invalid Date" (BUG-492). */
 function formatDate(iso: string): string {
-  return new Date(iso).toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-}
-
-// ── PDF Export Hook ──────────────────────────────────────────
-
-function useExportPdf() {
-  const [loading, setLoading] = useState(false);
-
-  async function exportPdf(lookbackDays: number) {
-    setLoading(true);
-    try {
-      const bearer = getBearerToken();
-      const baseUrl = process.env.NEXT_PUBLIC_API_URL || '';
-      const resp = await fetch(`${baseUrl}/api/v1/audit/retrospective/pdf`, {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(bearer && { Authorization: `Bearer ${bearer}` }),
-        },
-        body: JSON.stringify({ lookback_days: lookbackDays }),
-      });
-
-      if (!resp.ok) throw new Error(`Export failed: ${resp.status}`);
-
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `pricing-audit-${lookbackDays}d.pdf`;
-      a.click();
-      URL.revokeObjectURL(url);
-    } catch (err) {
-      console.error('PDF export failed:', err);
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  return { exportPdf, loading };
-}
-
-// ── Email Audit Hook ─────────────────────────────────────────
-
-function useEmailAudit() {
-  const [loading, setLoading] = useState(false);
-  const [sent, setSent] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  async function sendEmail(payload: {
-    to_email: string;
-    lookback_days: number;
-    store_name?: string;
-    personal_note?: string;
-  }) {
-    setLoading(true);
-    setError(null);
-    setSent(false);
-
-    try {
-      await api.post('/api/v1/audit/retrospective/email', payload);
-      setSent(true);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to send email');
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  function reset() {
-    setSent(false);
-    setError(null);
-  }
-
-  return { sendEmail, loading, sent, error, reset };
+  return formatLocaleDate(iso, 'Date unknown', 'en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
 // ── Email Modal ──────────────────────────────────────────────
@@ -132,7 +61,7 @@ function EmailAuditModal({
   const [toEmail, setToEmail] = useState('');
   const [storeName, setStoreName] = useState('');
   const [personalNote, setPersonalNote] = useState('');
-  const { sendEmail, loading, sent, error, reset } = useEmailAudit();
+  const { sendEmail, loading, sent, error, reset } = useEmailAuditPdf();
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -440,7 +369,11 @@ export default function RetrospectiveAuditPage() {
   const [lookbackDays, setLookbackDays] = useState(90);
   const [selectedSku, setSelectedSku] = useState<SKUAuditResult | null>(null);
   const [showEmailModal, setShowEmailModal] = useState(false);
-  const { exportPdf, loading: pdfLoading } = useExportPdf();
+  const { exportPdf, loading: pdfLoading } = useExportAuditPdf();
+  // Admins only: role "ADMIN", as the backend checks (core/deps.py require_admin). No user yet
+  // (loading, signed out) means no.
+  const { data: user } = useUser();
+  const canEmailAudit = user?.role === 'ADMIN';
 
   const { data: audit, isLoading, error } = useLatestAudit(lookbackDays);
 
@@ -511,15 +444,17 @@ export default function RetrospectiveAuditPage() {
             ))}
           </div>
 
-          {/* Share via Email */}
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => setShowEmailModal(true)}
-          >
-            <Mail className="w-4 h-4 mr-2" />
-            Email
-          </Button>
+          {/* Share via Email (admins only) */}
+          {canEmailAudit && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setShowEmailModal(true)}
+            >
+              <Mail className="w-4 h-4 mr-2" />
+              Email
+            </Button>
+          )}
 
           {/* Export PDF */}
           <Button
@@ -597,8 +532,8 @@ export default function RetrospectiveAuditPage() {
       {/* Methodology footer */}
       <p className="text-xs text-gray-400 leading-relaxed">{methodology}</p>
 
-      {/* Email Modal */}
-      {showEmailModal && (
+      {/* Email Modal (admins only) */}
+      {canEmailAudit && showEmailModal && (
         <EmailAuditModal
           lookbackDays={lookbackDays}
           onClose={() => setShowEmailModal(false)}

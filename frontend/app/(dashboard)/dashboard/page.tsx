@@ -100,7 +100,7 @@ export default function DashboardPage() {
   const { data: products, isLoading: productsLoading } = useProductSummaries(6);
 
   const { data: alertsData, isLoading: alertsLoading } = useAlerts({
-    limit: 5,
+    page_size: 5,
     status: 'pending',
   });
 

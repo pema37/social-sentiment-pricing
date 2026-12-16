@@ -3,18 +3,29 @@
 import { memo, useMemo } from 'react';
 import { Card } from '@/components/ui';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
+import { formatLocaleDate } from '@/lib/domain/dates';
 
 interface MentionVolumeChartProps {
   data: Array<{ timestamp: string; score: number; mention_count: number }>;
   className?: string;
 }
 
-function formatDate(timestamp: string): string {
-  return new Date(timestamp).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+/** "Dec 10", or null for a timestamp that is missing or does not parse (BUG-492). */
+function formatDate(timestamp: string): string | null {
+  return formatLocaleDate(timestamp, null, 'en-US', { month: 'short', day: 'numeric' });
 }
 
 export const MentionVolumeChart = memo(function MentionVolumeChart({ data, className }: MentionVolumeChartProps) {
-  const chartData = useMemo(() => data.map((point) => ({ date: formatDate(point.timestamp), mentions: point.mention_count })), [data]);
+  // A point whose timestamp is missing or does not parse is left out (BUG-492): its bar was
+  // labelled "Invalid Date", or "Dec 31" (the 1970 epoch) for null.
+  const chartData = useMemo(
+    () =>
+      data.flatMap((point) => {
+        const date = formatDate(point.timestamp);
+        return date === null ? [] : [{ date, mentions: point.mention_count }];
+      }),
+    [data]
+  );
 
   if (chartData.length === 0) return null;
 

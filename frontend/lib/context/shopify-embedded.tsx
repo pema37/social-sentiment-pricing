@@ -85,14 +85,39 @@ export function ShopifyEmbeddedProvider({ children }: Props) {
   const [sessionError, setSessionError] = useState<string | null>(null);
   const initAttempted = useRef(false);
 
+  // ── Stop on unmount (BUG-103) ──────────────────────────────────────
+  // Aborted when the provider unmounts: the App Bridge poll is cleared, and a token or error
+  // that arrives later is dropped instead of being stored or set on the unmounted provider.
+  const lifetime = useRef<AbortController | null>(null);
+
+  // Made on first use: a child's effect can ask for a token before this provider's effects run.
+  const lifetimeSignal = useCallback((): AbortSignal => {
+    if (lifetime.current === null) lifetime.current = new AbortController();
+    return lifetime.current.signal;
+  }, []);
+
+  // Must stay above the init effect, which reads the signal this effect renews.
+  useEffect(() => {
+    // React Strict Mode unmounts and remounts once in development: the remount needs a live one.
+    if (lifetime.current === null || lifetime.current.signal.aborted) {
+      lifetime.current = new AbortController();
+    }
+    const controller = lifetime.current;
+    return () => {
+      controller.abort();
+      initAttempted.current = false; // so a remount starts the embedded auth again
+    };
+  }, []);
+
   // ── Get session token from App Bridge ──────────────────────────────
 
-  const acquireSessionToken = useCallback(async (): Promise<string | null> => {
+  const acquireSessionToken = useCallback(async (signal: AbortSignal): Promise<string | null> => {
     // Not in embedded context — nothing to do
     if (!isEmbedded) return null;
 
     try {
-      const appBridge = await waitForAppBridge(10000);
+      const appBridge = await waitForAppBridge(10000, signal);
+      if (signal.aborted) return null; // unmounted meanwhile: nothing to report
 
       if (!appBridge) {
         throw new Error('App Bridge not available after 10s');
@@ -104,6 +129,7 @@ export function ShopifyEmbeddedProvider({ children }: Props) {
 
       // Get fresh session token
       const token = await appBridge.idToken();
+      if (signal.aborted) return null;
 
       if (!token) {
         throw new Error('App Bridge returned empty session token');
@@ -111,6 +137,7 @@ export function ShopifyEmbeddedProvider({ children }: Props) {
 
       return token;
     } catch (err) {
+      if (signal.aborted) return null;
       const message = err instanceof Error ? err.message : 'Session token acquisition failed';
       if (process.env.NODE_ENV !== 'production') {
         console.error('[ShopifyEmbedded] Token error:', message);
@@ -126,9 +153,12 @@ export function ShopifyEmbeddedProvider({ children }: Props) {
     // Only run once, only in embedded context
     if (!isEmbedded || initAttempted.current) return;
     initAttempted.current = true;
+    const signal = lifetimeSignal();
 
     async function initEmbeddedAuth() {
-      const token = await acquireSessionToken();
+      const token = await acquireSessionToken(signal);
+      // Unmounted meanwhile: store no token and set no state on the unmounted provider.
+      if (signal.aborted) return;
 
       if (token) {
         // Store the session token so the API client sends it as Bearer token.
@@ -137,6 +167,7 @@ export function ShopifyEmbeddedProvider({ children }: Props) {
 
         // Now verify the token with our backend (calls GET /auth/me)
         await checkAuth();
+        if (signal.aborted) return;
         setIsSessionReady(true);
       } else {
         setSessionError('Could not acquire Shopify session token');
@@ -145,7 +176,7 @@ export function ShopifyEmbeddedProvider({ children }: Props) {
     }
 
     initEmbeddedAuth();
-  }, [isEmbedded, acquireSessionToken, checkAuth]);
+  }, [isEmbedded, acquireSessionToken, checkAuth, lifetimeSignal]);
 
   // ── If not embedded, immediately mark ready ────────────────────────
 
@@ -158,12 +189,13 @@ export function ShopifyEmbeddedProvider({ children }: Props) {
   // ── Expose refresh function for child components ───────────────────
 
   const refreshSessionToken = useCallback(async (): Promise<string | null> => {
-    const token = await acquireSessionToken();
-    if (token) {
+    const signal = lifetimeSignal();
+    const token = await acquireSessionToken(signal);
+    if (token && !signal.aborted) {
       setTokens(token, token);
     }
     return token;
-  }, [acquireSessionToken]);
+  }, [acquireSessionToken, lifetimeSignal]);
 
   // ── Context value ──────────────────────────────────────────────────
 
@@ -199,9 +231,16 @@ declare global {
  * Polls for window.shopify (App Bridge global) with exponential backoff.
  * App Bridge CDN script loads async, so it may not be available immediately.
  * Starts polling at 50ms intervals, backs off to 500ms max.
+ * Resolves null after timeoutMs, or at once when `signal` aborts (the provider unmounted):
+ * the pending poll is cleared then, so no timer outlives the provider (BUG-103).
  */
-function waitForAppBridge(timeoutMs: number): Promise<ShopifyGlobal | null> {
+function waitForAppBridge(timeoutMs: number, signal: AbortSignal): Promise<ShopifyGlobal | null> {
   return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve(null);
+      return;
+    }
+
     if (typeof window !== 'undefined' && window.shopify) {
       resolve(window.shopify);
       return;
@@ -209,26 +248,38 @@ function waitForAppBridge(timeoutMs: number): Promise<ShopifyGlobal | null> {
 
     let interval = 50;
     let elapsed = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(null);
+    };
+
+    const settle = (appBridge: ShopifyGlobal | null) => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(appBridge);
+    };
 
     const poll = () => {
       elapsed += interval;
 
       if (typeof window !== 'undefined' && window.shopify) {
-        resolve(window.shopify);
+        settle(window.shopify);
         return;
       }
 
       if (elapsed >= timeoutMs) {
-        resolve(null);
+        settle(null);
         return;
       }
 
       // Exponential backoff: 50 → 100 → 200 → 400 → 500 (cap)
       interval = Math.min(interval * 2, 500);
-      setTimeout(poll, interval);
+      timer = setTimeout(poll, interval);
     };
 
-    setTimeout(poll, interval);
+    signal.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(poll, interval);
   });
 }
 

@@ -4,6 +4,7 @@ import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { AlertCircle, CheckCircle, AlertTriangle, RefreshCw, ChevronDown, ChevronUp } from "lucide-react";
 import { api } from "@/lib/api/client";
+import { getErrorMessage } from "@/lib/api/errors";
 
 // Types for diagnostic response
 interface IntegrationSummary {
@@ -67,6 +68,107 @@ function displayPlatform(platform: string): string {
   return names[platform] || platform.charAt(0).toUpperCase() + platform.slice(1);
 }
 
+function storeHost(storeUrl: string): string {
+  return storeUrl.replace(/^https?:\/\//, "").split("/")[0];
+}
+
+// POST /api/v1/product-sync/sync/bulk (backend/api/v1/routes/product_sync.py): a full sync of
+// one store, queued in the sync worker, that relinks its products: it links each item of the
+// store to the merchant's product with the same SKU, products the merchant unlinked included.
+const STORE_SYNC_ENDPOINT = "/api/v1/product-sync/sync/bulk";
+
+/** What that sync links and what it leaves unlinked, said before it is started. */
+const WHAT_THE_SYNC_LINKS =
+  "The sync links each item of the store to your product with the same SKU, including products you unlinked. " +
+  "Products whose SKU no item of the store has stay unlinked.";
+
+/** What POST /product-sync/sync/bulk answers when the store's sync is queued. */
+interface StoreSyncQueued {
+  queued: boolean;
+  integration_id: string;
+  platform: string;
+  sync_log_id: string;
+  message: string;
+}
+
+/** A store "Fix Now" can sync: its id (none: the backend's choice), and its button's label. */
+interface SyncTarget {
+  integrationId?: string;
+  label: string;
+}
+
+/**
+ * The store(s) the BULK_PRODUCTS_UNLINKED fix syncs (BUG-489): the store the issue names; else
+ * each active store, one button each, as the backend syncs one store per request and refuses
+ * to choose among several; else none named, and the backend says why it has no store to sync.
+ */
+function syncTargetsOf(issue: Issue, integrations: IntegrationSummary[]): SyncTarget[] {
+  if (issue.integration_id) {
+    return [{ integrationId: issue.integration_id, label: "Fix Now" }];
+  }
+  const active = integrations.filter((integration) => integration.is_active);
+  if (active.length === 0) {
+    return [{ label: "Fix Now" }];
+  }
+  if (active.length === 1) {
+    return [{ integrationId: active[0].id, label: "Fix Now" }];
+  }
+  return active.map((integration) => ({
+    integrationId: integration.id,
+    label: `Sync ${storeHost(integration.store_url)}`,
+  }));
+}
+
+/**
+ * Queues the sync of one store and says how it went: the backend's own text when it refuses
+ * (a sync of the store already running, several stores and none chosen, no active store, the
+ * queue unavailable).
+ */
+function StoreSyncButton({ target, onQueued }: { target: SyncTarget; onQueued: () => void }) {
+  const syncMutation = useMutation({
+    mutationFn: () =>
+      api.post<StoreSyncQueued>(
+        STORE_SYNC_ENDPOINT,
+        target.integrationId ? { integration_id: target.integrationId } : undefined
+      ),
+    onSuccess: onQueued,
+  });
+
+  return (
+    <div className="flex flex-wrap items-center">
+      <button
+        onClick={() => syncMutation.mutate()}
+        disabled={syncMutation.isPending}
+        className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md disabled:opacity-50 disabled:cursor-not-allowed"
+      >
+        {syncMutation.isPending ? "Queueing sync..." : target.label}
+      </button>
+      {syncMutation.isSuccess && (
+        <span className="ml-2 text-xs text-green-600">Sync queued ✓</span>
+      )}
+      {syncMutation.isError && (
+        <span role="alert" className="ml-2 text-xs text-red-600">
+          {getErrorMessage(syncMutation.error)}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function StoreSyncFix({ targets, onQueued }: { targets: SyncTarget[]; onQueued: () => void }) {
+  return (
+    <div className="mt-2 space-y-2">
+      <p className="text-xs">{WHAT_THE_SYNC_LINKS}</p>
+      {targets.length > 1 && (
+        <p className="text-xs">Several stores are connected: sync the store whose products are unlinked.</p>
+      )}
+      {targets.map((target) => (
+        <StoreSyncButton key={target.integrationId ?? "backend-choice"} target={target} onQueued={onQueued} />
+      ))}
+    </div>
+  );
+}
+
 export function DiagnosticPanel() {
   const [isOpen, setIsOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -92,11 +194,6 @@ export function DiagnosticPanel() {
       setIsLoading(false);
     }
   };
-
-  const bulkSyncMutation = useMutation({
-    mutationFn: () => api.post<{ queued: boolean }>("/api/v1/product-sync/sync/bulk"),
-    onSuccess: runDiagnostic,
-  });
 
   const getSeverityColor = (severity: string) => {
     switch (severity) {
@@ -283,21 +380,10 @@ export function DiagnosticPanel() {
                           💡 {issue.suggestion}
                         </p>
                         {issue.type === "BULK_PRODUCTS_UNLINKED" && (
-                          <div className="mt-2">
-                            <button
-                              onClick={() => bulkSyncMutation.mutate()}
-                              disabled={bulkSyncMutation.isPending}
-                              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md disabled:opacity-50 disabled:cursor-not-allowed"
-                            >
-                              {bulkSyncMutation.isPending ? "Queueing sync..." : "Fix Now"}
-                            </button>
-                            {bulkSyncMutation.isSuccess && (
-                              <span className="ml-2 text-xs text-green-600">Sync queued ✓</span>
-                            )}
-                            {bulkSyncMutation.isError && (
-                              <span className="ml-2 text-xs text-red-600">Failed to queue sync</span>
-                            )}
-                          </div>
+                          <StoreSyncFix
+                            targets={syncTargetsOf(issue, data.integrations)}
+                            onQueued={runDiagnostic}
+                          />
                         )}
                       </div>
                     </div>

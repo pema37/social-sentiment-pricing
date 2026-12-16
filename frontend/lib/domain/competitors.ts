@@ -187,7 +187,8 @@ export function competitorProductToFormData(cp: Partial<CompetitorProduct>): Com
     competitor_product_url: cp.competitor_product_url ?? '',
     competitor_sku: cp.competitor_sku ?? '',
     currency: cp.currency ?? 'USD',
-    match_confidence: decimalToFormString(cp.match_confidence) || '1.0',
+    // Only a missing confidence (null/undefined) defaults to 1.0; zero and other values are kept.
+    match_confidence: decimalToFormString(cp.match_confidence ?? '1.0'),
     notes: cp.notes ?? '',
     is_active: cp.is_active ?? true,
     current_price: decimalToFormString(cp.current_price),

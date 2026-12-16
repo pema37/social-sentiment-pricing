@@ -34,10 +34,14 @@ export const intelligenceApi = {
   experiment: (categoryId: string) =>
     api.get<ExperimentStatus>(`${BASE}/experiments/${categoryId}`),
 
-  /** Calibration accuracy reports. */
-  calibration: (categoryId?: string) =>
+  /**
+   * Calibration accuracy reports. With `days` (1-365 on the server), only outcomes recorded
+   * in the last `days` days count; without it, outcomes of any date.
+   */
+  calibration: (categoryId?: string, days?: number) =>
     api.get<CalibrationReport[]>(`${BASE}/calibration`, {
       ...(categoryId && { category_id: categoryId }),
+      ...(days !== undefined && { days }),
     }),
 
   /** Drift detection alerts. */

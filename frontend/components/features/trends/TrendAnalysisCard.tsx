@@ -2,7 +2,6 @@
 
 import { useState } from 'react';
 import { Card } from '@/components/ui/Card';
-import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import {
   Sparkles,
@@ -15,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { TrendAnalysisResponse } from '@/types/trend-analysis';
 import { getTrendDisplayInfo } from '@/types/trend-analysis';
+import { formatLocaleDateTime } from '@/lib/domain/dates';
 
 interface TrendAnalysisCardProps {
   analysis?: TrendAnalysisResponse;
@@ -190,7 +190,8 @@ export function TrendAnalysisCard({
         <div className="flex items-center gap-1">
           <Clock className="h-3 w-3" />
           <span>
-            Generated {new Date(analysis.generated_at).toLocaleString()}
+            {/* "Generated at an unknown time", never "Invalid Date" (BUG-492) */}
+            Generated {formatLocaleDateTime(analysis.generated_at, 'at an unknown time')}
           </span>
         </div>
         <span>

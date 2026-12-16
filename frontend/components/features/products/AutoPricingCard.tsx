@@ -4,6 +4,7 @@
 import { Zap, Clock } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
 import { useToggleAutoPricing, type Product } from '@/lib/hooks/use-products';
+import { formatLocaleDate, UNKNOWN_DATE } from '@/lib/domain/dates';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -17,8 +18,9 @@ interface AutoPricingCardProps {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** "Unknown" for a value that is missing or does not parse, never "Invalid Date" (BUG-492). */
 function formatDate(dateString: string): string {
-  return new Date(dateString).toLocaleDateString('en-US', {
+  return formatLocaleDate(dateString, UNKNOWN_DATE, 'en-US', {
     year: 'numeric',
     month: 'short',
     day: 'numeric',

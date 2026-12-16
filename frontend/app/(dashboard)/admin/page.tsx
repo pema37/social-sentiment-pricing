@@ -1,4 +1,6 @@
 // Admin Page
+// FIXED (2026-12-11, BUG-482): it let in is_superuser, which GET /auth/me never sends, so all got
+// Access Denied. Admins only = role "ADMIN", as the backend checks (core/deps.py require_admin).
 'use client';
 
 import { useRouter } from 'next/navigation';
@@ -9,7 +11,8 @@ export default function AdminPage() {
   const router = useRouter();
   const { user } = useAuthStore();
 
-  if (!user?.is_superuser) {
+  // No user (still loading, signed out) is no admin either.
+  if (user?.role !== 'ADMIN') {
     return (
       <div className="flex flex-col items-center justify-center min-h-[60vh] text-center">
         <h2 className="text-xl font-semibold text-gray-200 mb-2">Access Denied</h2>

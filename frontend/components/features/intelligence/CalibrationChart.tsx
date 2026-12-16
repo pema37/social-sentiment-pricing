@@ -11,6 +11,39 @@ interface CalibrationChartProps {
   isLoading?: boolean;
 }
 
+/** A share between 0 and 1, the range of both axes of the plot. */
+function isFraction(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+/**
+ * The bands the chart can plot, read from a report's `confidence_bands`.
+ * The API types each entry as `{ [key: string]: unknown }`; the backend sends
+ * `{ band: '0.7-0.8', predicted: 0.75, actual: 0.68, count: 42 }`. Each entry is checked
+ * instead of cast: one without that shape (a missing or non-numeric value, a share outside
+ * 0-1, a negative count) is left out rather than drawn in the wrong place.
+ */
+export function parseCalibrationBands(raw: CalibrationReport['confidence_bands']): CalibrationBand[] {
+  if (!Array.isArray(raw)) return [];
+  const bands: CalibrationBand[] = [];
+  for (const entry of raw) {
+    // Decoded JSON can hold anything here, whatever the generated type says.
+    if (typeof entry !== 'object' || entry === null) continue;
+    const { band, predicted, actual, count } = entry;
+    if (
+      typeof band === 'string' &&
+      isFraction(predicted) &&
+      isFraction(actual) &&
+      typeof count === 'number' &&
+      Number.isFinite(count) &&
+      count >= 0
+    ) {
+      bands.push({ band, predicted, actual, count });
+    }
+  }
+  return bands;
+}
+
 /**
  * SVG-based calibration chart.
  * X-axis: predicted confidence, Y-axis: actual accuracy.
@@ -137,7 +170,7 @@ export function CalibrationChart({ reports, isLoading }: CalibrationChartProps) 
   }
 
   const report = reports?.[0];
-  const bands = (report?.confidence_bands ?? []) as unknown as CalibrationBand[];
+  const bands = parseCalibrationBands(report?.confidence_bands);
 
   return (
     <Card>

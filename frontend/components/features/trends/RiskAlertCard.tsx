@@ -15,6 +15,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import type { RiskAlert } from '@/types/trend-analysis';
+import { formatLocaleDate, parseTimestamp } from '@/lib/domain/dates';
 
 interface RiskAlertCardProps {
   risk: RiskAlert;
@@ -63,8 +64,12 @@ export function RiskAlertCard({ risk, onAcknowledge, onViewDetails }: RiskAlertC
     }
   };
 
+  // "at an unknown time" for a timestamp that is missing or does not parse (BUG-492): every
+  // difference was NaN, so it read "Detected Just now"; null counted the days since 1970
+  // ("Detected 20798d ago" in December 2026).
   const formatTimeAgo = (dateString: string) => {
-    const date = new Date(dateString);
+    const date = parseTimestamp(dateString);
+    if (!date) return 'at an unknown time';
     const now = new Date();
     const diffMs = now.getTime() - date.getTime();
     const diffMins = Math.floor(diffMs / 60000);
@@ -153,7 +158,7 @@ export function RiskAlertCard({ risk, onAcknowledge, onViewDetails }: RiskAlertC
               {risk.expires_at && (
                 <>
                   {' • '}
-                  Expires {new Date(risk.expires_at).toLocaleDateString()}
+                  Expires {formatLocaleDate(risk.expires_at, 'on an unknown date')}
                 </>
               )}
             </span>

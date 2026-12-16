@@ -10,34 +10,21 @@ import {
   SIMULATE_OPTIONS,
   CATEGORY_OPTIONS,
 } from "@/components/features/trends/market/constants";
-import type {
-  TrendAgent,
-  StreamEvent,
-  SimulateTrend,
-  Forecast,
-  MarketData,
-  ThoughtType,
-} from "@/components/features/trends/market/types";
+import type { MarketTrendScenario, TrendAgent } from "@/lib/api/market-trends-visual";
+import { useMarketTrendsVisual } from "@/lib/hooks/use-market-trends-visual";
 
-interface AgentOutput {
-  agent: TrendAgent;
-  content: string;
-  thoughtType?: ThoughtType;
-}
+/** "next_2_weeks" as "next 2 weeks"; a dash when there is nothing to show. */
+const readable = (value: string) => value.replace(/_/g, " ") || "—";
 
 export default function MarketTrendsPage() {
   const [product, setProduct] = useState("Wireless Earbuds");
   const [category, setCategory] = useState("electronics");
-  const [simulateTrend, setSimulateTrend] = useState<SimulateTrend>("neutral");
+  const [simulateTrend, setSimulateTrend] = useState<MarketTrendScenario>("neutral");
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [imagePreview, setImagePreview] = useState<string | null>(null);
-  const [outputs, setOutputs] = useState<AgentOutput[]>([]);
-  const [isRunning, setIsRunning] = useState(false);
-  const [activeAgent, setActiveAgent] = useState<TrendAgent | null>(null);
-  const [forecast, setForecast] = useState<Forecast | null>(null);
-  const [marketData, setMarketData] = useState<MarketData | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const { outputs, activeAgent, forecast, marketData, isRunning, error, run, stop } =
+    useMarketTrendsVisual();
 
   const handleImageChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -55,109 +42,8 @@ export default function MarketTrendsPage() {
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
-  const runAnalysis = async () => {
-    setIsRunning(true);
-    setOutputs([]);
-    setForecast(null);
-    setMarketData(null);
-    abortRef.current = new AbortController();
-
-    try {
-      const baseUrl = process.env.NEXT_PUBLIC_API_URL || "";
-      let response: Response;
-
-      if (imageFile) {
-        const formData = new FormData();
-        formData.append("product", product);
-        formData.append("category", category);
-        formData.append("simulate_trend", simulateTrend);
-        formData.append("image", imageFile);
-
-        response = await fetch(`${baseUrl}/api/v1/trends-visual/analyze/stream`, {
-          method: "POST",
-          body: formData,
-          credentials: "include",
-          signal: abortRef.current.signal,
-        });
-      } else {
-        const params = new URLSearchParams({
-          product,
-          category,
-          simulate_trend: simulateTrend,
-        });
-        response = await fetch(
-          `${baseUrl}/api/v1/trends-visual/analyze/stream?${params}`,
-          {
-            credentials: "include",
-            signal: abortRef.current.signal,
-          }
-        );
-      }
-
-      const reader = response.body?.getReader();
-      const decoder = new TextDecoder();
-      if (!reader) throw new Error("No reader");
-
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n\n");
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          if (!line.startsWith("data: ")) continue;
-          try {
-            const event: StreamEvent = JSON.parse(line.slice(6));
-
-            if (event.done) {
-              if (event.metadata?.market_data)
-                setMarketData(event.metadata.market_data);
-              break;
-            }
-            if (event.error) throw new Error(event.error);
-
-            if (event.agent && event.content) {
-              setActiveAgent(event.agent as TrendAgent);
-              setOutputs((prev) => [
-                ...prev,
-                {
-                  agent: event.agent as TrendAgent,
-                  content: event.content!,
-                  thoughtType: event.thought_type || undefined,
-                },
-              ]);
-            }
-
-            if (event.metadata?.forecast) {
-              setForecast(event.metadata.forecast);
-            }
-          } catch (e) {
-            if (e instanceof SyntaxError) {
-              console.error("SSE parse error:", e);
-            } else {
-              throw e;
-            }
-          }
-        }
-      }
-    } catch (e) {
-      if ((e as Error).name !== "AbortError") {
-        console.error("Analysis failed:", e);
-      }
-    } finally {
-      setIsRunning(false);
-      setActiveAgent(null);
-    }
-  };
-
-  const stopAnalysis = () => {
-    abortRef.current?.abort();
-    setIsRunning(false);
-  };
+  const runAnalysis = () =>
+    run({ product, category, scenario: simulateTrend, image: imageFile });
 
   const forecastStyle = forecast
     ? DIRECTION_STYLES[forecast.direction] || DIRECTION_STYLES.stable
@@ -210,7 +96,7 @@ export default function MarketTrendsPage() {
             <label className="block text-sm font-medium mb-2">Simulate Trend</label>
             <select
               value={simulateTrend}
-              onChange={(e) => setSimulateTrend(e.target.value as SimulateTrend)}
+              onChange={(e) => setSimulateTrend(e.target.value as MarketTrendScenario)}
               className="w-full rounded-lg border bg-background px-4 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50"
               disabled={isRunning}
             >
@@ -266,7 +152,7 @@ export default function MarketTrendsPage() {
 
         <div className="flex justify-end">
           <button
-            onClick={isRunning ? stopAnalysis : runAnalysis}
+            onClick={isRunning ? stop : runAnalysis}
             className={`px-6 py-2 rounded-lg text-sm font-medium transition-colors ${
               isRunning
                 ? "bg-destructive text-destructive-foreground hover:bg-destructive/90"
@@ -276,6 +162,11 @@ export default function MarketTrendsPage() {
             {isRunning ? "Stop" : "Analyze Trends"}
           </button>
         </div>
+        {error && (
+          <p role="alert" className="mt-3 text-sm text-destructive">
+            {error}
+          </p>
+        )}
       </div>
 
       {/* Agent Cards */}
@@ -314,20 +205,22 @@ export default function MarketTrendsPage() {
             <div>
               <div className="text-sm text-muted-foreground">Direction</div>
               <div className={`text-lg font-bold ${forecastStyle.text} uppercase`}>
-                {forecast.direction.replace("_", " ")}
+                {readable(forecast.direction)}
               </div>
             </div>
             <div>
               <div className="text-sm text-muted-foreground">Confidence</div>
-              <div className="text-lg font-bold">{forecast.confidence}%</div>
+              <div className="text-lg font-bold">
+                {forecast.confidence === null ? "—" : `${forecast.confidence}%`}
+              </div>
             </div>
             <div>
               <div className="text-sm text-muted-foreground">Action</div>
-              <div className="text-lg font-bold">{forecast.recommended_action}</div>
+              <div className="text-lg font-bold">{forecast.recommended_action || "—"}</div>
             </div>
             <div>
               <div className="text-sm text-muted-foreground">Timeframe</div>
-              <div className="text-lg font-bold">{forecast.timeframe}</div>
+              <div className="text-lg font-bold">{readable(forecast.timeframe)}</div>
             </div>
           </div>
         </div>

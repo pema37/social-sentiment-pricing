@@ -1,0 +1,121 @@
+// frontend/components/features/dashboard/__tests__/SentimentOverview.timestamps.test.tsx
+//
+// BUG-492: the dashboard's "Sentiment Trend" chart labelled each point with
+// new Date(point.timestamp).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+// unguarded: a timestamp that does not parse was plotted at "Invalid Date", and null at "Dec 31"
+// (the 1970 epoch west of UTC). Such a point is now left out of the line: on a time
+// axis a point needs its date. When no point is left, the card says "No sentiment data
+// available", as for an empty timeline. Valid points are labelled exactly as before.
+//
+// recharts is replaced by a stand-in that lists the data it is given (happy-dom has no layout,
+// so ResponsiveContainer would draw nothing).
+
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import type { ReactNode } from 'react';
+import type { SentimentDataPoint, SentimentTrend } from '@/types/sentiment';
+
+const mocks = vi.hoisted(() => ({ trend: { data: undefined as unknown } }));
+
+vi.mock('@/lib/hooks/use-analytics', () => ({
+  useSentimentTrend: () => ({ data: mocks.trend.data, isLoading: false }),
+}));
+
+vi.mock('recharts', () => {
+  function Chart({ data }: { data: object[] }) {
+    return (
+      <ol aria-label="chart points">
+        {data.map((point, i) => (
+          <li key={i}>{JSON.stringify(point)}</li>
+        ))}
+      </ol>
+    );
+  }
+  function Container({ children }: { children?: ReactNode }) {
+    return <>{children}</>;
+  }
+  const Nothing = () => null;
+  return {
+    ResponsiveContainer: Container,
+    LineChart: Chart,
+    Line: Nothing,
+    XAxis: Nothing,
+    YAxis: Nothing,
+    CartesianGrid: Nothing,
+    Tooltip: Nothing,
+    ReferenceLine: Nothing,
+  };
+});
+
+import { SentimentOverview } from '../SentimentOverview';
+
+// The API may send anything in place of a timestamp, so the fixtures type it loosely.
+type PointFromApi = Omit<SentimentDataPoint, 'timestamp'> & { timestamp?: unknown };
+
+function trendWith(timeline: PointFromApi[]): SentimentTrend {
+  return {
+    product_id: null,
+    period_days: 30,
+    current_score: 0.4,
+    previous_score: 0.3,
+    change: 0.1,
+    trend: 'up',
+    // The type promises string timestamps; the API response does not.
+    timeline: timeline as SentimentDataPoint[],
+  };
+}
+
+/** Noon UTC: the same calendar day in every time zone from UTC-11 to UTC+11. */
+const DEC_10 = '2026-12-10T12:00:00Z';
+const DEC_12 = '2026-12-12T12:00:00.123456+00:00';
+
+const UNREADABLE: PointFromApi[] = [
+  { timestamp: null, score: 0.9, mention_count: 7 },
+  { timestamp: 'garbage', score: -0.9, mention_count: 8 },
+  { timestamp: '', score: 0.1, mention_count: 9 },
+  { score: 0.2, mention_count: 10 }, // no timestamp at all
+];
+
+function plottedPoints(): unknown[] {
+  const list = screen.getByRole('list', { name: 'chart points' });
+  return [...list.querySelectorAll('li')].map((item) => JSON.parse(item.textContent ?? 'null'));
+}
+
+describe('SentimentOverview timestamps', () => {
+  beforeEach(() => {
+    mocks.trend.data = undefined;
+  });
+
+  it('labels a valid point exactly as before', () => {
+    mocks.trend.data = trendWith([{ timestamp: DEC_10, score: 0.5, mention_count: 4 }]);
+    render(<SentimentOverview />);
+
+    const label = new Date(DEC_10).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    expect(plottedPoints()).toEqual([{ date: label, score: 0.5, mentions: 4 }]);
+    expect(label).toBe('Dec 10');
+  });
+
+  it('leaves out the points whose timestamp is missing or does not parse', () => {
+    mocks.trend.data = trendWith([
+      { timestamp: DEC_10, score: 0.5, mention_count: 4 },
+      ...UNREADABLE,
+      { timestamp: DEC_12, score: -0.25, mention_count: 2 },
+    ]);
+    render(<SentimentOverview />);
+
+    expect(plottedPoints()).toEqual([
+      { date: 'Dec 10', score: 0.5, mentions: 4 },
+      { date: 'Dec 12', score: -0.25, mentions: 2 },
+    ]);
+    expect(screen.queryByText(/Invalid Date/)).toBeNull();
+    expect(screen.queryByText(/Dec 31/)).toBeNull();
+  });
+
+  it('says there is no data when no point has a readable timestamp, as for an empty timeline', () => {
+    mocks.trend.data = trendWith(UNREADABLE);
+    render(<SentimentOverview />);
+
+    expect(screen.queryByRole('list', { name: 'chart points' })).toBeNull();
+    expect(screen.getByText('No sentiment data available')).toBeTruthy();
+  });
+});

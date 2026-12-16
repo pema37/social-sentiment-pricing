@@ -4,6 +4,7 @@
 import { History, TrendingUp, TrendingDown, Minus } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
 import { usePriceHistory } from '@/lib/hooks/use-products';
+import { priceHistoryRows, type PriceHistoryRow } from '@/lib/domain/price-history';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -84,15 +85,20 @@ function ChangeIcon({ change }: ChangeIconProps) {
   return <Minus className="h-4 w-4 text-gray-400" />;
 }
 
+/** What is shown for a price or a date that is missing or not valid. */
+const MISSING_VALUE = '—';
+
 interface PriceHistoryItemProps {
-  price: number;
-  date: string;
-  previousPrice?: number;
-  source?: string;
+  row: PriceHistoryRow;
 }
 
-function PriceHistoryItem({ price, date, previousPrice, source }: PriceHistoryItemProps) {
-  const change = previousPrice != null && previousPrice !== 0 ? ((price - previousPrice) / previousPrice) * 100 : 0;
+/**
+ * One change of the price.
+ * FIXED (2026-12-11, audit-r2-3): a price that was missing or not a number read "$NaN"; it
+ * reads "—" now, with no change next to it. A valid price is formatted as before.
+ */
+function PriceHistoryItem({ row }: PriceHistoryItemProps) {
+  const change = row.changePercent ?? 0;
   
   const changeColorClass = change > 0
     ? 'text-green-600'
@@ -105,19 +111,21 @@ function PriceHistoryItem({ price, date, previousPrice, source }: PriceHistoryIt
       <div className="flex items-center gap-2">
         <ChangeIcon change={change} />
         <div>
-          <p className="font-medium text-gray-900">{formatCurrency(price)}</p>
-          <p className="text-xs text-gray-500">{formatDate(date)}</p>
+          <p className="font-medium text-gray-900">
+            {row.price !== null ? formatCurrency(row.price) : MISSING_VALUE}
+          </p>
+          <p className="text-xs text-gray-500">{row.date ? formatDate(row.date) : MISSING_VALUE}</p>
         </div>
       </div>
       <div className="text-right">
-        {previousPrice != null && previousPrice !== 0 && (
+        {row.changePercent !== null && (
           <p className={`text-sm font-medium ${changeColorClass}`}>
             {change >= 0 && '+'}
-            {(Number(change ?? 0)).toFixed(1)}%
+            {change.toFixed(1)}%
           </p>
         )}
-        {source && (
-          <p className="text-xs text-gray-400 capitalize">{source}</p>
+        {row.reason && (
+          <p className="text-xs text-gray-400 capitalize">{row.reason}</p>
         )}
       </div>
     </div>
@@ -135,7 +143,7 @@ export function PriceHistoryCard({ productId }: PriceHistoryCardProps) {
     return <LoadingState />;
   }
 
-  const history = data || [];
+  const history = priceHistoryRows(data || []);
 
   if (history.length === 0) {
     return <EmptyState />;
@@ -152,14 +160,8 @@ export function PriceHistoryCard({ productId }: PriceHistoryCardProps) {
       </div>
 
       <div className="space-y-1">
-        {history.map((item, index) => (
-          <PriceHistoryItem
-            key={item.id || index}
-            price={parseFloat(item.price)}
-            date={item.created_at}
-            previousPrice={history[index + 1] ? parseFloat(history[index + 1].price) : undefined}
-            source={item.change_reason || undefined}
-          />
+        {history.map((row, index) => (
+          <PriceHistoryItem key={row.id ?? index} row={row} />
         ))}
       </div>
     </Card>

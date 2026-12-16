@@ -6,6 +6,8 @@ import { WagmiProvider } from 'wagmi'
 import { RainbowKitProvider, darkTheme } from '@rainbow-me/rainbowkit'
 import { wagmiConfig } from '@/lib/web3/config'
 import { Toaster } from '@/components/ui/Toaster'
+import { loginPathFor } from '@/lib/domain/redirects'
+import { useClearQueryCacheOnUserChange } from '@/lib/hooks/use-auth'
 import { toast } from 'sonner'
 import {
   isAuthError,
@@ -27,9 +29,9 @@ interface ProvidersProps {
 function handleAuthFailure() {
   // Avoid redirect loops if already on login page
   if (typeof window !== 'undefined' && !window.location.pathname.startsWith('/login')) {
-    // Redirect to login — middleware will handle preserving the return path
-    // via ?redirect= query param on subsequent server-side requests.
-    window.location.href = '/login'
+    // Redirect to login, asking it to come back here afterwards (with the query
+    // string: /integrations/claim needs its integration_id).
+    window.location.href = loginPathFor(window.location.pathname + window.location.search)
   }
 }
 
@@ -97,6 +99,10 @@ export function Providers({ children }: ProvidersProps) {
       },
     },
   }))
+
+  // The cache belongs to the signed-in account: a different user signing in on this tab
+  // starts from an empty cache (Sign Out clears it too).
+  useClearQueryCacheOnUserChange(queryClient)
 
   return (
     <WagmiProvider config={wagmiConfig}>

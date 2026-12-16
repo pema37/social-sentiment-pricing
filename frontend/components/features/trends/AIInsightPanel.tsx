@@ -10,6 +10,7 @@ import {
   Clock,
 } from 'lucide-react';
 import type { AIInsight } from '@/types/trend-analysis';
+import { formatLocaleDateTime } from '@/lib/domain/dates';
 
 interface AIInsightPanelProps {
   insight?: AIInsight;
@@ -112,7 +113,8 @@ export function AIInsightPanel({ insight, isLoading }: AIInsightPanelProps) {
         <div className="flex items-center gap-1">
           <Clock className="h-3 w-3" />
           <span>
-            Generated {new Date(insight.generated_at).toLocaleString()}
+            {/* "Generated at an unknown time", never "Invalid Date" (BUG-492) */}
+            Generated {formatLocaleDateTime(insight.generated_at, 'at an unknown time')}
           </span>
         </div>
         <span>{insight.data_points_analyzed.toLocaleString()} data points analyzed</span>

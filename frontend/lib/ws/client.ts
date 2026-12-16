@@ -55,15 +55,22 @@ export class WebSocketClient {
   }
 
   /**
-   * Connect to WebSocket server
+   * Connect to WebSocket server.
+   *
+   * FIXED (2026-12-10): a call while the socket was still CONNECTING opened a second one and
+   * left the first one running with its handlers, so every event was delivered once per
+   * socket. A connecting socket is now kept, and a socket being replaced is closed and
+   * detached first.
    */
   connect(): void {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      console.log('[WS] Already connected');
+    const state = this.ws?.readyState;
+    if (state === WebSocket.OPEN || state === WebSocket.CONNECTING) {
       return;
     }
 
     this.isIntentionallyClosed = false;
+    this.clearReconnectTimer();
+    this.releaseSocket();
 
     try {
       const resolvedUrl = typeof this.url === 'function' ? this.url() : this.url;
@@ -82,11 +89,7 @@ export class WebSocketClient {
     this.isIntentionallyClosed = true;
     this.stopHeartbeat();
     this.clearReconnectTimer();
-
-    if (this.ws) {
-      this.ws.close(1000, 'Client disconnected');
-      this.ws = null;
-    }
+    this.releaseSocket();
   }
 
   /**
@@ -141,6 +144,30 @@ export class WebSocketClient {
   // ─────────────────────────────────────────────────────────────────────────
   // Private methods
   // ─────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Let go of the current socket: detach its handlers, so nothing it still receives or
+   * reports reaches this client, and close it. A socket that was connected reports the
+   * disconnection here, since its own close event is no longer listened to.
+   */
+  private releaseSocket(): void {
+    const ws = this.ws;
+    if (!ws) return;
+    this.ws = null;
+
+    const wasConnected = ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CLOSING;
+    ws.onopen = null;
+    ws.onclose = null;
+    ws.onerror = null;
+    ws.onmessage = null;
+    if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) {
+      ws.close(1000, 'Client disconnected');
+    }
+    if (wasConnected) {
+      this.stopHeartbeat();
+      this.onDisconnectHandlers.forEach((handler) => handler());
+    }
+  }
 
   private setupEventListeners(): void {
     if (!this.ws) return;

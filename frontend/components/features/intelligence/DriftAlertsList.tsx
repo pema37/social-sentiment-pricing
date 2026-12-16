@@ -12,6 +12,7 @@ import {
   CheckCircle,
 } from 'lucide-react';
 import type { DriftAlert } from '@/types/intelligence';
+import { formatLocaleDate } from '@/lib/domain/dates';
 
 type DriftSeverity = DriftAlert['severity'];
 type DriftType = DriftAlert['drift_type'];
@@ -79,7 +80,8 @@ function AlertRow({ alert }: { alert: DriftAlert }) {
             {alert.metric_name}: <span className="font-medium">{alert.current_value.toFixed(3)}</span>
             {' '}(threshold: {alert.threshold.toFixed(3)})
           </span>
-          <span>{new Date(alert.detected_at).toLocaleDateString()}</span>
+          {/* "Date unknown", never "Invalid Date" or the 1970 epoch (BUG-492) */}
+          <span>{formatLocaleDate(alert.detected_at, 'Date unknown')}</span>
           {alert.requires_action && (
             <span className="text-amber-600 font-medium">Action required</span>
           )}

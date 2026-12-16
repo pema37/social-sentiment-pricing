@@ -15,7 +15,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { competitorsApi } from '@/lib/api/competitors';
 import { useToast } from '@/lib/hooks/use-toast';
-import { competitorKeys } from '@/lib/api/query-keys';
+import { competitorKeys, productKeys } from '@/lib/api/query-keys';
 import type {
   CompetitorSearchRequest,
   ProductMatchRequest,
@@ -119,6 +119,8 @@ export function useProductMatch() {
         if (variables.auto_link) {
           queryClient.invalidateQueries({ queryKey: competitorKeys.products() });
           queryClient.invalidateQueries({ queryKey: competitorKeys.all });
+          // The product page's price suggestion is computed from the linked competitor prices
+          queryClient.invalidateQueries({ queryKey: productKeys.priceSuggestion(variables.product_id) });
         }
       } else {
         toast.info({
@@ -177,6 +179,10 @@ export function useBulkMatch() {
       if (variables.auto_link) {
         queryClient.invalidateQueries({ queryKey: competitorKeys.products() });
         queryClient.invalidateQueries({ queryKey: competitorKeys.all });
+        // Each matched product's price suggestion is computed from its linked competitor prices
+        for (const productId of variables.product_ids) {
+          queryClient.invalidateQueries({ queryKey: productKeys.priceSuggestion(productId) });
+        }
       }
     },
     onError: (error: Error) => {

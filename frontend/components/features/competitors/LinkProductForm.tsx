@@ -1,7 +1,7 @@
 'use client';
 
 // Link product to competitor form
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { X, AlertCircle, RefreshCw } from 'lucide-react';
 import { useProducts } from '@/lib/hooks/use-products';
 import { useCompetitors } from '@/lib/hooks/use-competitors';
@@ -10,8 +10,14 @@ import type { CreateCompetitorProductRequest } from '@/types';
 interface LinkProductFormProps {
   preselectedCompetitorId?: string;
   preselectedProductId?: string;
-  onSubmit: (data: CreateCompetitorProductRequest) => void;
+  /**
+   * Creates the link. Return the request's promise: the form refuses further submits until it
+   * settles. A rejection means the link was not created; report it in the caller (e.g. the
+   * mutation's onError toast) - the form only unlocks so the merchant can retry.
+   */
+  onSubmit: (data: CreateCompetitorProductRequest) => Promise<unknown>;
   onCancel: () => void;
+  /** The caller's own pending flag (e.g. the create mutation's isPending). */
   isSubmitting?: boolean;
 }
 
@@ -29,6 +35,12 @@ export function LinkProductForm({
   const [currentPrice, setCurrentPrice] = useState('');
   const [currency, setCurrency] = useState('USD');
   const [notes, setNotes] = useState('');
+  // BUG-110: one link per submit. The ref is set synchronously, so it also stops a second submit
+  // that arrives before React re-renders: the caller's isSubmitting (TanStack Query isPending)
+  // only reaches this form after a setTimeout(0) and a render. The state drives the button.
+  const submitInFlight = useRef(false);
+  const [isAwaitingSubmit, setIsAwaitingSubmit] = useState(false);
+  const isPending = Boolean(isSubmitting) || isAwaitingSubmit;
 
   const { 
     data: productsData, 
@@ -53,20 +65,30 @@ export function LinkProductForm({
     refetchCompetitors();
   }, [refetchProducts, refetchCompetitors]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
+    if (isSubmitting || submitInFlight.current) return;
     if (!competitorId || !productId || !competitorProductName.trim()) return;
 
-    onSubmit({
-      competitor_id: competitorId,
-      product_id: productId,
-      competitor_product_name: competitorProductName.trim(),
-      competitor_product_url: competitorProductUrl.trim() || undefined,
-      current_price: currentPrice ? currentPrice : undefined,
-      currency,
-      notes: notes.trim() || undefined,
-    });
+    submitInFlight.current = true;
+    setIsAwaitingSubmit(true);
+    try {
+      await onSubmit({
+        competitor_id: competitorId,
+        product_id: productId,
+        competitor_product_name: competitorProductName.trim(),
+        competitor_product_url: competitorProductUrl.trim() || undefined,
+        current_price: currentPrice ? currentPrice : undefined,
+        currency,
+        notes: notes.trim() || undefined,
+      });
+    } catch {
+      // The caller reports the failure (useCreateCompetitorProduct shows an error toast).
+    } finally {
+      submitInFlight.current = false;
+      setIsAwaitingSubmit(false);
+    }
   };
 
   // Handle retry for failed queries
@@ -277,10 +299,10 @@ export function LinkProductForm({
             </button>
             <button
               type="submit"
-              disabled={isSubmitting || hasError || !competitorId || !productId || !competitorProductName.trim()}
+              disabled={isPending || hasError || !competitorId || !productId || !competitorProductName.trim()}
               className="flex-1 px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              {isSubmitting ? 'Linking...' : 'Link Product'}
+              {isPending ? 'Linking...' : 'Link Product'}
             </button>
           </div>
         </form>

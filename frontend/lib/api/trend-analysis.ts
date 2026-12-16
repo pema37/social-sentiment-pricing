@@ -1,9 +1,12 @@
 /**
  * Trend Analysis API Client
  * API functions for the AI trend analysis feature.
+ *
+ * Query values go through the client's `params` (URLSearchParams encodes each one) and a path
+ * id through encodeURIComponent, so no value can add or change a parameter or a path (BUG-108).
  */
 
-import { api } from './client';
+import { api, apiClient } from './client';
 import type {
   TrendAnalysisRequest,
   TrendAnalysisResponse,
@@ -35,9 +38,10 @@ export async function analyzeProductOpportunity(
   productId: string,
   useModel: 'openai' | 'gemini' = 'gemini'
 ): Promise<PricingOpportunity> {
-  return api.post<PricingOpportunity>(
-    `${BASE_URL}/opportunity/${productId}?use_model=${useModel}`
-  );
+  return apiClient<PricingOpportunity>(`${BASE_URL}/opportunity/${encodeURIComponent(productId)}`, {
+    method: 'POST',
+    params: { use_model: useModel },
+  });
 }
 
 /**
@@ -46,9 +50,10 @@ export async function analyzeProductOpportunity(
 export async function detectRisks(
   useModel: 'openai' | 'gemini' = 'gemini'
 ): Promise<RiskDetectionResponse> {
-  return api.post<RiskDetectionResponse>(
-    `${BASE_URL}/risks?use_model=${useModel}`
-  );
+  return apiClient<RiskDetectionResponse>(`${BASE_URL}/risks`, {
+    method: 'POST',
+    params: { use_model: useModel },
+  });
 }
 
 /**
@@ -58,9 +63,10 @@ export async function generateInsight(
   days: number = 30,
   useModel: 'openai' | 'gemini' = 'gemini'
 ): Promise<AIInsight> {
-  return api.post<AIInsight>(
-    `${BASE_URL}/insight?days=${days}&use_model=${useModel}`
-  );
+  return apiClient<AIInsight>(`${BASE_URL}/insight`, {
+    method: 'POST',
+    params: { days, use_model: useModel },
+  });
 }
 
 /**

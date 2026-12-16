@@ -3,9 +3,9 @@
 
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
-import { formatDistanceToNow, format } from 'date-fns';
 import { ArrowLeft } from 'lucide-react';
 import { useAlert, useAcknowledgeAlert, useResolveAlert } from '@/lib/hooks/use-alerts';
+import { formatTimeAgo, formatTimestamp, parseTimestamp } from '@/lib/domain/dates';
 import { AlertBadge, AlertStatusBadge } from '@/components/features/alerts';
 
 const alertTypeLabels: Record<string, string> = {
@@ -70,6 +70,8 @@ export default function AlertDetailPage() {
 
   const isPending = alert.status === 'pending';
   const isAcknowledged = alert.status === 'acknowledged';
+  // A missing or unparseable date reads "Unknown" instead of crashing the page (BUG-114).
+  const createdAt = parseTimestamp(alert.created_at);
 
   return (
     <div className="p-6 max-w-3xl mx-auto">
@@ -133,10 +135,12 @@ export default function AlertDetailPage() {
             <div>
               <dt className="text-gray-500">Created</dt>
               <dd className="text-gray-900 mt-0.5">
-                {format(new Date(alert.created_at), 'PPp')}
-                <span className="text-gray-500 ml-1">
-                  ({formatDistanceToNow(new Date(alert.created_at), { addSuffix: true })})
-                </span>
+                {formatTimestamp(alert.created_at)}
+                {createdAt && (
+                  <span className="text-gray-500 ml-1">
+                    ({formatTimeAgo(createdAt)})
+                  </span>
+                )}
               </dd>
             </div>
 
@@ -144,7 +148,7 @@ export default function AlertDetailPage() {
               <div>
                 <dt className="text-gray-500">Acknowledged</dt>
                 <dd className="text-gray-900 mt-0.5">
-                  {format(new Date(alert.acknowledged_at), 'PPp')}
+                  {formatTimestamp(alert.acknowledged_at)}
                 </dd>
               </div>
             )}
@@ -153,7 +157,7 @@ export default function AlertDetailPage() {
               <div>
                 <dt className="text-gray-500">Resolved</dt>
                 <dd className="text-gray-900 mt-0.5">
-                  {format(new Date(alert.resolved_at), 'PPp')}
+                  {formatTimestamp(alert.resolved_at)}
                 </dd>
               </div>
             )}

@@ -7,7 +7,9 @@ import { Suspense, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { useAuthStore } from '@/lib/stores/auth-store';
+import { DEFAULT_AFTER_LOGIN, safeRedirectPath } from '@/lib/domain/redirects';
 import { Button, Input } from '@/components/ui';
+import { PasswordResetNotice } from '@/components/features/auth/PasswordResetNotice';
 
 function LoginForm() {
   const router = useRouter();
@@ -21,7 +23,9 @@ function LoginForm() {
   // Redirect target — set by middleware for protected routes,
   // or by oauth callback for the Shopify claim flow.
   // e.g. /integrations/claim?integration_id=xxx&platform=shopify
-  const redirectParam = searchParams.get('redirect');
+  // Anyone can put ?redirect= into a link, so only a path on this site is kept;
+  // anything else (another host, javascript:, ...) is dropped.
+  const redirectParam = safeRedirectPath(searchParams.get('redirect'), '');
 
   // Form state
   const [email, setEmail] = useState('');
@@ -39,7 +43,7 @@ function LoginForm() {
     if (result.success) {
       // ?redirect param in URL (set by middleware or Shopify install flow),
       // otherwise default to dashboard
-      router.push(redirectParam || '/dashboard');
+      router.push(redirectParam || DEFAULT_AFTER_LOGIN);
     } else {
       setError(result.error || 'Login failed');
       setIsLoading(false);
@@ -47,7 +51,7 @@ function LoginForm() {
   };
 
   // Show a contextual message when arriving from Shopify install
-  const isShopifyInstall = redirectParam?.startsWith('/integrations/claim');
+  const isShopifyInstall = redirectParam.startsWith('/integrations/claim');
 
   return (
     <div>
@@ -81,6 +85,9 @@ function LoginForm() {
           </p>
         </div>
       )}
+
+      {/* Set by the reset-password page once the new password is saved (BUG-352) */}
+      <PasswordResetNotice />
 
       {/* Error message */}
       {error && (

@@ -2,6 +2,8 @@
 // Main navigation for the dashboard - always visible on the left
 // Updated Feb 21, 2026 — Shopify embedded context awareness
 // Updated Mar 02, 2026 — Added Pricing Audit link
+// FIXED (2026-12-11): the Admin link showed for every user, and /admin answers "Access Denied" to
+// anyone but an admin. It shows for an admin only (role "ADMIN"), and not while the user loads.
 
 'use client';
 
@@ -9,10 +11,10 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { cn } from '@/lib/utils';
 import { useShopifyEmbedded } from '@/lib/context/shopify-embedded';
+import { useAuthStore } from '@/lib/stores/auth-store';
 import {
   LayoutDashboard,
   Package,
-  Users,
   MessageSquare,
   DollarSign,
   Settings,
@@ -47,6 +49,8 @@ interface NavItem {
   standaloneOnly?: boolean;
   /** If true, only show in Shopify embedded mode */
   embeddedOnly?: boolean;
+  /** If true, only show to an admin (role "ADMIN"): the page denies access to anyone else */
+  adminOnly?: boolean;
 }
 
 // ─── Navigation config ───────────────────────────────────────────────
@@ -82,7 +86,7 @@ const pricingItems: NavItem[] = [
 const systemItems: NavItem[] = [
   { label: 'Settings', href: '/settings', icon: Settings },
   { label: 'API Keys', href: '/api-keys', icon: Key },
-  { label: 'Admin', href: '/admin', icon: Shield },
+  { label: 'Admin', href: '/admin', icon: Shield, adminOnly: true },
 ];
 
 // ─── Component ───────────────────────────────────────────────────────
@@ -95,6 +99,9 @@ interface SidebarProps {
 export function Sidebar({ onLogout, onLinkClick }: SidebarProps) {
   const pathname = usePathname();
   const { isEmbedded } = useShopifyEmbedded();
+  // An admin is role "ADMIN", compared exactly: the check of app/(dashboard)/admin/page.tsx and of
+  // the backend (core/deps.py require_admin). No user yet (still loading) is no admin.
+  const isAdmin = useAuthStore((state) => !state.isLoading && state.user?.role === 'ADMIN');
 
   const closeOnAnchorInteraction = (target: EventTarget | null) => {
     if (!(target instanceof HTMLElement)) return;
@@ -115,11 +122,12 @@ export function Sidebar({ onLogout, onLinkClick }: SidebarProps) {
     closeOnAnchorInteraction(event.target);
   };
 
-  // Filter items based on embedded context
+  // Filter items based on embedded context and on who is signed in
   const filterItems = (items: NavItem[]): NavItem[] =>
     items.filter((item) => {
       if (item.standaloneOnly && isEmbedded) return false;
       if (item.embeddedOnly && !isEmbedded) return false;
+      if (item.adminOnly && !isAdmin) return false;
       return true;
     });
 

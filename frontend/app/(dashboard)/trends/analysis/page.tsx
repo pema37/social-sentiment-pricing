@@ -19,7 +19,6 @@ import {
 import {
   useQuickStats,
   useRunTrendAnalysis,
-  useDetectRisks,
   useGenerateInsight,
 } from '@/lib/hooks/use-trend-analysis';
 
@@ -31,7 +30,8 @@ export default function TrendAnalysisPage() {
 
   const { data: quickStats, isLoading: statsLoading, refetch: refetchStats } = useQuickStats();
   const runAnalysis = useRunTrendAnalysis();
-  const detectRisks = useDetectRisks();
+  // Risks come with the analysis (analysisResult.risks); the page never ran a separate
+  // risk detection, so its unused useDetectRisks() is gone (BUG-328).
   const generateInsight = useGenerateInsight();
 
   const handleRunAnalysis = async (params: { days: number; useModel: 'openai' | 'gemini' }) => {

@@ -3,6 +3,7 @@
 import { memo, useMemo } from 'react';
 import { Card } from '@/components/ui';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
+import { formatLocaleDate } from '@/lib/domain/dates';
 
 interface SentimentChartProps {
   data: Array<{ timestamp: string; score: number; mention_count: number }>;
@@ -16,16 +17,23 @@ function toSafeNumber(value: unknown, fallback = 0): number {
   return isNaN(num) ? fallback : num;
 }
 
-function formatDate(timestamp: string): string {
-  return new Date(timestamp).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+/** "Dec 10", or null for a timestamp that is missing or does not parse (BUG-492). */
+function formatDate(timestamp: string): string | null {
+  return formatLocaleDate(timestamp, null, 'en-US', { month: 'short', day: 'numeric' });
 }
 
 export const SentimentChart = memo(function SentimentChart({ data, className }: SentimentChartProps) {
-  const chartData = useMemo(() => data.map((point) => ({ 
-    date: formatDate(point.timestamp), 
-    // CRITICAL FIX: Number() converts strings to numbers, ?? does NOT
-    score: toSafeNumber(point.score)
-  })), [data]);
+  // A point whose timestamp is missing or does not parse is left out of the line (BUG-492): it
+  // was plotted at "Invalid Date", or at "Dec 31" (the 1970 epoch) for null.
+  const chartData = useMemo(() => data.flatMap((point) => {
+    const date = formatDate(point.timestamp);
+    if (date === null) return [];
+    return [{
+      date,
+      // CRITICAL FIX: Number() converts strings to numbers, ?? does NOT
+      score: toSafeNumber(point.score)
+    }];
+  }), [data]);
 
   if (chartData.length === 0) return null;
 

@@ -5,7 +5,7 @@ import { useState } from 'react';
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import { ArrowLeft, Globe, ExternalLink, Pencil, Plus } from 'lucide-react';
-import { formatDistanceToNow } from 'date-fns';
+import { formatTimeAgo } from '@/lib/domain/dates';
 import {
   useCompetitor,
   useCompetitorProducts,
@@ -134,7 +134,7 @@ export default function CompetitorDetailPage() {
         </div>
 
         <div className="px-6 py-3 bg-gray-50 border-t border-gray-100 text-sm text-gray-500">
-          Added {formatDistanceToNow(new Date(competitor.created_at), { addSuffix: true })}
+          Added {formatTimeAgo(competitor.created_at, 'on an unknown date')}
         </div>
       </div>
 

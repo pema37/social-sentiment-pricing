@@ -4,26 +4,46 @@
 // Hooks for product synchronization with e-commerce stores
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { api } from '@/lib/api';
+import { api } from '@/lib/api/client';
+import { getErrorMessage, isAuthError } from '@/lib/api/errors';
 import { toast } from 'sonner';
 import { productKeys } from '@/lib/api/query-keys';
+
+// backend/api/v1/routes/product_sync.py: router prefix "/products", mounted under "/api/v1".
+// The client puts the endpoint right after the API host, so the prefix belongs here.
+const PRODUCTS_API = '/api/v1/products';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types (snake_case - matches raw API response, no transformation in client)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * What a link is to its store: 'active' (sync_enabled), or 'not_found': disabled because the
+ * store did not have the product (a full sync did not see it, or the store reported it deleted).
+ */
+export type SyncLinkStatus = 'active' | 'not_found';
+
+/** A link as GET /sync-status sends it: unset values arrive as null, not as missing keys. */
 export interface SyncLink {
   link_id: string;
   integration_id: string;
   platform: string;
   store_url: string;
   external_product_id: string;
-  external_variant_id?: string;
+  external_variant_id?: string | null;
+  /** False for a link the store no longer has: no price goes through it. */
   sync_enabled: boolean;
-  last_synced_at?: string;
-  external_price?: number;
+  /** Same as sync_enabled, named. Absent from backends older than BUG-473. */
+  status?: SyncLinkStatus;
+  last_synced_at?: string | null;
+  external_price?: number | null;
 }
 
+/**
+ * An active store the product can be pushed to: it has no enabled link for the product. A store
+ * whose links are all not_found is one: the push relinks the product the store still has, or
+ * creates it again when the store says it is gone.
+ */
 export interface AvailableIntegration {
   integration_id: string;
   platform: string;
@@ -33,10 +53,16 @@ export interface AvailableIntegration {
 export interface SyncStatus {
   product_id: string;
   product_name: string;
+  /** Any link, not_found ones included. */
   has_links: boolean;
+  /** At least one active link. Absent from backends older than BUG-473. */
+  has_active_links?: boolean;
   links: SyncLink[];
   available_integrations: AvailableIntegration[];
 }
+
+/** What a successful push did: linked already, relinked, created, or created again in place of a gone product. */
+export type SyncAction = 'already_linked' | 'relinked' | 'created' | 'replaced';
 
 export interface SyncResultItem {
   integration_id: string;
@@ -45,6 +71,7 @@ export interface SyncResultItem {
   success: boolean;
   external_product_id?: string;
   link_id?: string;
+  action?: SyncAction;
   error?: string;
   error_code?: string;
 }
@@ -64,15 +91,50 @@ export interface BulkSyncDetail {
   platform: string;
   success: boolean;
   external_product_id?: string;
+  action?: SyncAction;
   error?: string;
+  error_code?: string;
 }
 
-export interface BulkSyncResult {
+/** POST /sync/bulk after pushing: counted per product and store. */
+export interface BulkSyncSummary {
+  /** Never sent with this answer: its absence tells it from the other two. */
+  success?: undefined;
   total_products: number;
   total_integrations: number;
+  /** Now linked by this call: created in the store, or relinked to the product it still has. */
   pushed: number;
+  /** How many of `pushed` were relinks. */
+  relinked: number;
+  /** Already linked: nothing to do. */
+  skipped: number;
   failed: number;
   details: BulkSyncDetail[];
+}
+
+/** POST /sync/bulk when no product needed a push. */
+export interface BulkSyncNothingToPush {
+  success: true;
+  message: string;
+  pushed: 0;
+}
+
+/**
+ * POST /sync/bulk when the user has no store to push to: HTTP 200 without counters.
+ * (An unknown or inactive integration_id is refused with a 404 or a 400 instead.)
+ */
+export interface BulkSyncNoStore {
+  success: false;
+  error: string;
+}
+
+export type BulkSyncResult = BulkSyncSummary | BulkSyncNothingToPush | BulkSyncNoStore;
+
+export interface BulkSyncParams {
+  /** The products to push. Leave out to push every product a store has no enabled link for. */
+  productIds?: string[];
+  /** The store to push to. Leave out to push to every active store. */
+  integrationId?: string;
 }
 
 export interface LinkProductParams {
@@ -80,6 +142,42 @@ export interface LinkProductParams {
   integrationId: string;
   externalProductId: string;
   externalVariantId?: string;
+}
+
+/** POST /{id}/link: the backend answers 400 instead when it could not make the link. */
+export interface LinkProductResult {
+  product_id: string;
+  product_name: string;
+  integration_id: string;
+  platform: string;
+  success: true;
+  link_id: string;
+  message: string;
+}
+
+/**
+ * DELETE /{id}/link/{integration_id}?link_id= deletes one link: a product has one per variant
+ * to a store, and the card lists each of them, an active one next to a not-found one included.
+ */
+export interface UnlinkProductParams {
+  productId: string;
+  integrationId: string;
+  /**
+   * The link to delete (SyncLink.link_id). Without it the backend deletes the product's only
+   * link to the store, and refuses with a 409 when it has several (BUG-473): it used to delete
+   * whichever it found first, which could be the active one.
+   */
+  linkId: string;
+}
+
+/** DELETE /{id}/link/{integration_id}?link_id= */
+export interface UnlinkProductResult {
+  success: true;
+  message: string;
+  product_id: string;
+  integration_id: string;
+  /** The link deleted. Absent from backends older than BUG-473. */
+  link_id?: string;
 }
 
 interface ApiErrorData {
@@ -105,7 +203,7 @@ export function useProductSyncStatus(productId: string) {
   return useQuery({
     queryKey: productKeys.syncStatusDetail(productId),
     queryFn: async (): Promise<SyncStatus> => {
-      return api.get<SyncStatus>(`/products/${productId}/sync-status`);
+      return api.get<SyncStatus>(`${PRODUCTS_API}/${productId}/sync-status`);
     },
     enabled: !!productId,
   });
@@ -125,7 +223,7 @@ export function useSyncProduct() {
       productId: string; 
       integrationId?: string;
     }): Promise<SyncResult> => {
-      return api.post<SyncResult>(`/products/${productId}/sync`, {
+      return api.post<SyncResult>(`${PRODUCTS_API}/${productId}/sync`, {
         integration_id: integrationId || null
       });
     },
@@ -138,6 +236,68 @@ export function useSyncProduct() {
       // Also invalidate product details
       queryClient.invalidateQueries({ 
         queryKey: productKeys.detail(variables.productId) 
+      });
+    },
+  });
+}
+
+export interface SyncToStoresParams {
+  productId: string;
+  /** The stores to push the product to, in this order: one POST /{id}/sync each, naming it. */
+  stores: AvailableIntegration[];
+}
+
+/**
+ * Hook to push a product to each of the stores named, one request per store
+ * (POST /{id}/sync with its integration_id), one after the other.
+ *
+ * The answer gathers every store's result, as POST /{id}/sync without integration_id would
+ * give them, so that the same feedback applies. A store whose request is refused (a 404 for a
+ * store no longer active, a 5xx) is a failed result with the backend's message, and the next
+ * store is still pushed to; a 401 (the session is gone) stops the pushes and rejects. The sync
+ * status and the product are read again afterwards, whatever happened: some stores may have
+ * been pushed to before one failed.
+ *
+ * BUG-473 follow-up: ProductStoreSync's "Sync to All Stores" pushes with this to the stores the
+ * product has no link to. POST /{id}/sync without integration_id pushes to every store, so
+ * also to a store where the product was not found, where it relinks it or creates it again
+ * without the warning that store's own row carries.
+ */
+export function useSyncProductToStores() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async ({ productId, stores }: SyncToStoresParams): Promise<SyncResult> => {
+      const results: SyncResultItem[] = [];
+      let productName = '';
+      for (const store of stores) {
+        try {
+          const answer = await api.post<SyncResult>(`${PRODUCTS_API}/${productId}/sync`, {
+            integration_id: store.integration_id,
+          });
+          productName = answer.product_name || productName;
+          results.push(...(answer.results ?? []));
+        } catch (error) {
+          if (isAuthError(error)) {
+            throw error;
+          }
+          results.push({
+            integration_id: store.integration_id,
+            platform: store.platform,
+            store_url: store.store_url,
+            success: false,
+            error: getErrorMessage(error),
+          });
+        }
+      }
+      return { product_id: productId, product_name: productName, results };
+    },
+    onSettled: (_data, _error, variables) => {
+      queryClient.invalidateQueries({
+        queryKey: productKeys.syncStatusDetail(variables.productId)
+      });
+      queryClient.invalidateQueries({
+        queryKey: productKeys.detail(variables.productId)
       });
     },
   });
@@ -207,8 +367,8 @@ export function useLinkProduct() {
   const queryClient = useQueryClient();
   
   return useMutation({
-    mutationFn: async (params: LinkProductParams) => {
-      return api.post(`/products/${params.productId}/link`, {
+    mutationFn: async (params: LinkProductParams): Promise<LinkProductResult> => {
+      return api.post<LinkProductResult>(`${PRODUCTS_API}/${params.productId}/link`, {
         integration_id: params.integrationId,
         external_product_id: params.externalProductId,
         external_variant_id: params.externalVariantId,
@@ -229,20 +389,16 @@ export function useLinkProduct() {
 }
 
 /**
- * Hook to unlink a product from an e-commerce store
+ * Hook to unlink a product from an e-commerce store: the one link linkId names
  */
 export function useUnlinkProduct() {
   const queryClient = useQueryClient();
   
   return useMutation({
-    mutationFn: async ({ 
-      productId, 
-      integrationId 
-    }: { 
-      productId: string; 
-      integrationId: string;
-    }) => {
-      return api.delete(`/products/${productId}/link/${integrationId}`);
+    mutationFn: async ({ productId, integrationId, linkId }: UnlinkProductParams): Promise<UnlinkProductResult> => {
+      return api.delete<UnlinkProductResult>(
+        `${PRODUCTS_API}/${productId}/link/${integrationId}?link_id=${encodeURIComponent(linkId)}`
+      );
     },
     onSuccess: (_, variables) => {
       queryClient.invalidateQueries({ 
@@ -258,6 +414,12 @@ export function useUnlinkProduct() {
   });
 }
 
+function isEmptySelection(params?: BulkSyncParams): boolean {
+  return params?.productIds?.length === 0;
+}
+
+const NOTHING_SELECTED: BulkSyncNothingToPush = { success: true, message: 'No products selected', pushed: 0 };
+
 /**
  * Hook to bulk sync products
  */
@@ -265,21 +427,31 @@ export function useBulkSyncProducts() {
   const queryClient = useQueryClient();
   
   return useMutation({
-    mutationFn: async (params?: { 
-      productIds?: string[]; 
-      integrationId?: string;
-    }): Promise<BulkSyncResult> => {
-      return api.post<BulkSyncResult>('/products/sync/bulk', {
-        product_ids: params?.productIds || null,
+    mutationFn: async (params?: BulkSyncParams): Promise<BulkSyncResult> => {
+      // The backend reads an empty product_ids like a missing one: every product a store
+      // has no enabled link for. An empty selection syncs nothing, so it is never sent.
+      if (isEmptySelection(params)) {
+        return NOTHING_SELECTED;
+      }
+      return api.post<BulkSyncResult>(`${PRODUCTS_API}/sync/bulk`, {
+        product_ids: params?.productIds ?? null,
         integration_id: params?.integrationId || null,
       });
     },
-    onSuccess: (data) => {
-      // Invalidate all product queries
-      queryClient.invalidateQueries({ queryKey: productKeys.all });
-      queryClient.invalidateQueries({ queryKey: productKeys.syncStatus() });
-      
-      if (data.pushed > 0) {
+    onSuccess: (data, params) => {
+      if (!isEmptySelection(params)) {
+        // Invalidate all product queries
+        queryClient.invalidateQueries({ queryKey: productKeys.all });
+        queryClient.invalidateQueries({ queryKey: productKeys.syncStatus() });
+      }
+
+      if (data.success === false) {
+        toast.info('No stores connected', {
+          description: 'Connect a WooCommerce or Shopify store first'
+        });
+      } else if (data.success === true) {
+        toast.info('No products to sync');
+      } else if (data.pushed > 0) {
         toast.success(`Synced ${data.pushed} products`, {
           description: data.failed > 0 ? `${data.failed} failed` : undefined
         });

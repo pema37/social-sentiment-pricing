@@ -23,7 +23,8 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { ConfidenceIndicator } from '@/components/features/pricing';
-import { cn, formatCurrency, formatPercentage, formatDate, formatRelativeTime } from '@/lib/utils';
+import { RecommendationTimeline } from '@/components/features/pricing/RecommendationTimeline';
+import { cn, formatCurrency, formatPercentage, formatRelativeTime } from '@/lib/utils';
 import {
   useRecommendation,
   useApproveRecommendation,
@@ -428,70 +429,11 @@ export default function RecommendationDetailPage() {
           )}
         </Card>
 
-        {/* Timeline / Metadata Card */}
-        <Card padding="md">
-          <h2 className="text-lg font-semibold text-gray-900 mb-4">
-            Timeline
-          </h2>
-
-          <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <span className="text-sm text-gray-500">Created</span>
-              <span className="text-sm text-gray-900">
-                {formatDate(recommendation.created_at)}
-              </span>
-            </div>
-
-            <div className="flex items-center justify-between">
-              <span className="text-sm text-gray-500">Expires</span>
-              <span className="text-sm text-gray-900">
-                {formatDate(recommendation.expires_at)}
-              </span>
-            </div>
-
-            {recommendation.reviewed_at && (
-              <div className="flex items-center justify-between">
-                <span className="text-sm text-gray-500">Reviewed</span>
-                <span className="text-sm text-gray-900">
-                  {formatDate(recommendation.reviewed_at)}
-                </span>
-              </div>
-            )}
-
-            {recommendation.applied_at && (
-              <div className="flex items-center justify-between">
-                <span className="text-sm text-gray-500">Applied</span>
-                <span className="text-sm text-gray-900">
-                  {formatDate(recommendation.applied_at)}
-                </span>
-              </div>
-            )}
-
-            {recommendation.rejection_reason && (
-              <div className="pt-3 border-t border-gray-100">
-                <p className="text-sm text-gray-500 mb-1">Rejection Reason</p>
-                <p className="text-sm text-red-700 bg-red-50 p-3 rounded-lg">
-                  {recommendation.rejection_reason}
-                </p>
-              </div>
-            )}
-
-            {recommendation.rule_id && (
-              <div className="flex items-center justify-between pt-3 border-t border-gray-100">
-                <span className="text-sm text-gray-500">Triggered by Rule</span>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => router.push(`/pricing/rules/${recommendation.rule_id}`)}
-                  className="p-0 h-auto"
-                >
-                  <ExternalLink className="h-4 w-4 mr-1" />
-                  View Rule
-                </Button>
-              </div>
-            )}
-          </div>
-        </Card>
+        {/* Timeline / Metadata Card ("Applied" only for an applied recommendation) */}
+        <RecommendationTimeline
+          recommendation={recommendation}
+          onViewRule={(ruleId) => router.push(`/pricing/rules/${ruleId}`)}
+        />
 
         {/* Actions */}
         {isPending && (

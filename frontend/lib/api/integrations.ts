@@ -47,6 +47,35 @@ export async function connectWooCommerce(data: WooCommerceConnectRequest): Promi
   return api.post<Integration>(`${BASE}/woocommerce/connect`, data);
 }
 
+// ==================== Claiming a connection ====================
+
+/** What claiming an unowned connection would attach, as the backend names it. */
+export interface ClaimPreview {
+  integration_id: string;
+  platform: string;
+  shop_domain: string;
+  account_email: string;
+}
+
+export interface ClaimResult {
+  ok: boolean;
+  integration_id: string;
+  status: string;
+}
+
+/**
+ * The shop a claim would attach, and to which account. Writes nothing.
+ * 404 for anything that cannot be claimed (owned, without a token, unknown).
+ */
+export async function getClaimPreview(integrationId: string): Promise<ClaimPreview> {
+  return api.get<ClaimPreview>(`${BASE}/${encodeURIComponent(integrationId)}/claim`);
+}
+
+/** Attach the connection to the signed-in account. Only after the merchant confirmed it. */
+export async function claimIntegration(integrationId: string): Promise<ClaimResult> {
+  return api.post<ClaimResult>(`${BASE}/${encodeURIComponent(integrationId)}/claim`, {});
+}
+
 // ==================== Integration CRUD ====================
 
 /**

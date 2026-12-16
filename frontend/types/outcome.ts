@@ -8,6 +8,8 @@
 // Then re-export from: frontend/types/index.ts
 // ============================================
 
+import type { PaginatedResponse } from './common';
+
 // ── Enums ──
 
 export type OutcomeLabel = 'positive' | 'negative' | 'neutral' | 'inconclusive';
@@ -38,6 +40,15 @@ export type RecommendationSource =
 
 // ── Core Outcome ──
 
+/**
+ * One stored outcome, as GET /api/v1/outcomes/{id} sends it and as the items of an OutcomePage.
+ * Decimals arrive as strings.
+ * Before the BUG-478 backend half, the backend's OutcomeResponse sent only the ids, the rule, the
+ * prices, the single-window sales, units and revenue figures, the score and label,
+ * original_confidence, measurement_window_hours and the timestamps. From such a backend every
+ * other field is absent (undefined). The transforms in lib/api/outcomes.ts read an absent window,
+ * confidence, evidence, decision or status field as null.
+ */
 export interface RecommendationOutcome {
   id: string;
   user_id: string;
@@ -244,14 +255,31 @@ export interface StrategistEvidence {
 
 // ── API Response Types ──
 
+/**
+ * Query of GET /api/v1/outcomes/ (backend list_outcomes). What is left out gets the backend's
+ * default: days 30, page 1, page_size 20. The route pages by page number; it has no offset.
+ */
 export interface OutcomeListParams {
   product_id?: string;
   rule_id?: string;
   outcome_label?: OutcomeLabel;
+  /** How many days back to look, by measured_at; at most 365. */
   days?: number;
+  /** Page number, from 1. */
+  page?: number;
+  /** Outcomes per page, 1 to 100. */
+  page_size?: number;
+  /** The earlier name for page_size, still used by callers; page_size wins when both are given. */
   limit?: number;
-  offset?: number;
 }
+
+/**
+ * What GET /api/v1/outcomes/ answers: one page of outcomes, latest measured_at first, with its
+ * pagination (backend PaginatedResponse[OutcomeResponse]). The backend sets measured_at when it
+ * records the merchant's decision and again at each window measurement, so the page and its total
+ * also hold outcomes not measured yet.
+ */
+export type OutcomePage = PaginatedResponse<RecommendationOutcome>;
 
 export interface ConfidenceCalibration {
   sample_size: number;
@@ -351,11 +379,28 @@ export interface OutcomeCardData {
     urgency: number | null;
     dataQuality: number | null;
   };
-  merchantDecision: MerchantDecision;
+  /**
+   * What the merchant did with the recommendation. null when the outcome does not say: a backend
+   * without the BUG-478 backend half leaves merchant_decision out. Show it as not recorded.
+   */
+  merchantDecision: MerchantDecision | null;
   measurementWindows: OutcomeWindowData[];
-  measurementStatus: MeasurementStatus;
+  /** Which windows have been measured. null when the backend left measurement_status out (as above). */
+  measurementStatus: MeasurementStatus | null;
   appliedAt: string;
   hasEvidence: boolean;
+}
+
+/**
+ * One page of the outcome list as cards (useOutcomeCardPage), with how many outcomes there are over
+ * every page, so a view of the latest 20 can say "Latest 20 of 134 outcomes". Not "measured": the
+ * count includes outcomes not measured yet (see OutcomePage).
+ */
+export interface OutcomeCardPage {
+  /** The outcomes on the page as cards, in the list's order (latest measured_at first). */
+  cards: OutcomeCardData[];
+  /** How many outcomes match the query over every page; never fewer than cards.length. */
+  total: number;
 }
 
 

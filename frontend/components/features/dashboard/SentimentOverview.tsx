@@ -14,6 +14,7 @@ import {
 } from 'recharts';
 import { Card, CardTitle } from '@/components/ui';
 import { useSentimentTrend } from '@/lib/hooks/use-analytics';
+import { formatLocaleDate } from '@/lib/domain/dates';
 import { TrendingUp, TrendingDown, Minus } from 'lucide-react';
 
 interface SentimentOverviewProps {
@@ -34,15 +35,21 @@ export function SentimentOverview({ productId, days = 30 }: SentimentOverviewPro
   const chartData = useMemo(() => {
     if (!data?.timeline) return [];
     
-    return data.timeline.map((point) => ({
-      date: new Date(point.timestamp).toLocaleDateString('en-US', { 
-        month: 'short', 
-        day: 'numeric' 
-      }),
-      // CRITICAL FIX: Use Number() to convert strings to numbers
-      score: toSafeNumber(point.score),
-      mentions: toSafeNumber(point.mention_count),
-    }));
+    // A point whose timestamp is missing or does not parse is left out of the line (BUG-492):
+    // it was plotted at "Invalid Date", or at "Dec 31" (the 1970 epoch) for null.
+    return data.timeline.flatMap((point) => {
+      const date = formatLocaleDate(point.timestamp, null, 'en-US', {
+        month: 'short',
+        day: 'numeric',
+      });
+      if (date === null) return [];
+      return [{
+        date,
+        // CRITICAL FIX: Use Number() to convert strings to numbers
+        score: toSafeNumber(point.score),
+        mentions: toSafeNumber(point.mention_count),
+      }];
+    });
   }, [data]);
 
   const trendConfig: Record<string, { icon: React.ElementType; color: string; label: string }> = {

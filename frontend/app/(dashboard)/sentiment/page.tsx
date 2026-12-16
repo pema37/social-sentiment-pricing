@@ -72,8 +72,12 @@ export default function SentimentPage() {
   // Fetch dashboard overview
   const { data: dashboardData } = useDashboardOverview();
 
+  // The products answer's items, or none. `productsData?.items.find(...)` covered a missing
+  // answer only: an answer with `items: null` threw while rendering (BUG-100).
+  const products = productsData?.items ?? [];
+
   // Get selected product name
-  const selectedProduct = productsData?.items.find((p) => p.id === selectedProductId);
+  const selectedProduct = products.find((p) => p.id === selectedProductId);
 
   // Filter mentions by platform
   const filteredMentions = useMemo(() => {
@@ -104,7 +108,7 @@ export default function SentimentPage() {
           <ProductSelector
             value={selectedProductId}
             onChange={setSelectedProductId}
-            products={productsData?.items || []}
+            products={products}
             isLoading={productsLoading}
           />
           <PeriodSelector value={days} onChange={setDays} />

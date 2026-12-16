@@ -1,16 +1,31 @@
 'use client';
 
 // Register Page
-import { useState } from 'react';
-import { useRouter } from 'next/navigation';
+import { Suspense, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { useAuthStore } from '@/lib/stores/auth-store';
+import { loginPathFor } from '@/lib/domain/redirects';
 import { Button, Input } from '@/components/ui';
 
 export default function RegisterPage() {
+  return (
+    <Suspense fallback={null}>
+      <RegisterForm />
+    </Suspense>
+  );
+}
+
+function RegisterForm() {
   const router = useRouter();
+  const searchParams = useSearchParams();
   const { register } = useAuthStore();
-  
+
+  // Where login should send the user afterwards (the login page passes it on, e.g.
+  // the Shopify claim page after an App Store install). Only a path on this site is
+  // kept; loginPathFor drops anything else.
+  const redirectParam = searchParams.get('redirect');
+
   // Form state
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -41,8 +56,8 @@ export default function RegisterPage() {
     const result = await register(email, password, fullName);
 
     if (result.success) {
-      // Redirect to login with success message
-      router.push('/login?registered=true');
+      // Redirect to login with success message, keeping where to go after signing in
+      router.push(loginPathFor(redirectParam, { registered: 'true' }));
     } else {
       setError(result.error || 'Registration failed');
       setIsLoading(false);
@@ -124,7 +139,7 @@ export default function RegisterPage() {
       <p className="mt-6 text-center text-sm text-gray-500">
         Already have an account?{' '}
         <Link
-          href="/login"
+          href={loginPathFor(redirectParam)}
           className="text-blue-600 hover:text-blue-700 font-medium"
         >
           Sign in

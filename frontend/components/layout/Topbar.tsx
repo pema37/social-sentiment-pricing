@@ -6,19 +6,15 @@
 
 import { useAuthStore } from '@/lib/stores/auth-store';
 import { LogOut, User } from 'lucide-react';
-import { useRouter } from 'next/navigation';
+import { useSignOut } from '@/lib/hooks/use-auth';
 import { useShopifyEmbedded } from '@/lib/context/shopify-embedded';
 import { NotificationBell } from '@/components/features/alerts';
 
 export function Topbar() {
-  const router = useRouter();
-  const { user, logout } = useAuthStore();
+  const user = useAuthStore((state) => state.user);
+  // Leaves at once; the server is told in the background (see useSignOut).
+  const signOut = useSignOut();
   const { isEmbedded, shopDomain } = useShopifyEmbedded();
-
-  const handleLogout = () => {
-    logout();
-    router.push('/login');
-  };
 
   return (
     <header className="h-16 bg-white border-b border-gray-200 flex items-center justify-between px-8">
@@ -55,7 +51,7 @@ export function Topbar() {
         {/* Logout — only in standalone mode */}
         {!isEmbedded && (
           <button
-            onClick={handleLogout}
+            onClick={signOut}
             className="p-2 text-gray-500 hover:text-gray-700 hover:bg-gray-100 rounded-lg transition-colors"
             title="Logout"
           >

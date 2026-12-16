@@ -5,42 +5,28 @@ import { useState, useRef, useEffect } from 'react';
 import Link from 'next/link';
 import { Bell, Wifi, WifiOff } from 'lucide-react';
 import { useUnreadAlertCount, useAlerts } from '@/lib/hooks/use-alerts';
-import { useRealtimeAlerts } from '@/lib/ws';
-import { useToast } from '@/lib/hooks/use-toast';
 import { AlertItem } from './AlertItem';
+import { useAlertsRealtime } from './AlertsRealtimeProvider';
 
 export function NotificationBell() {
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
-  const toast = useToast();
-  
+
   // Existing query-based data
-  const { data: unreadData, refetch: refetchUnread } = useUnreadAlertCount();
-  const { data: alertsData, isLoading, refetch: refetchAlerts } = useAlerts({ 
-    limit: 5, 
-    status: 'pending' 
+  const { data: unreadData } = useUnreadAlertCount();
+  const { data: alertsData, isLoading } = useAlerts({
+    page_size: 5,
+    status: 'pending'
   });
-  
-  // Real-time WebSocket alerts
-  const { 
-    isConnected, 
-    latestAlert, 
+
+  // Real-time alerts: the one connection of the tab, from AlertsRealtimeProvider, which
+  // shows the toast and refreshes these queries when an alert arrives.
+  const {
+    isConnected,
+    latestAlert,
     alertCount: newAlertCount,
-    clearAlertCount 
-  } = useRealtimeAlerts({
-    enabled: true,
-    onNewAlert: (alert) => {
-      // Show toast notification for new alerts
-      toast.info({
-        title: alert.title || 'New Alert',
-        message: alert.message || 'You have a new notification',
-      });
-      
-      // Refetch to update the list
-      refetchUnread();
-      refetchAlerts();
-    },
-  });
+    clearAlertCount
+  } = useAlertsRealtime();
 
   // Calculate total unread (API count + new real-time alerts)
   const baseUnreadCount = unreadData?.unread_count ?? 0;

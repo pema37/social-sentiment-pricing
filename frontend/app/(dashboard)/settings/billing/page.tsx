@@ -40,6 +40,7 @@ import {
 } from '@/lib/hooks/use-shopify-billing';
 import { verifyShopifyCharge } from '@/lib/api/shopify-billing';
 import type { ShopifyPlanInfo } from '@/lib/api/shopify-billing';
+import { formatLocaleDate } from '@/lib/domain/dates';
 
 // =============================================================================
 // PLAN DISPLAY CONFIG (shared)
@@ -68,6 +69,14 @@ const PLAN_CONFIG: Record<string, {
     description: 'For large organizations',
   },
 };
+
+/**
+ * A renewal date as "Renews …" shows it, e.g. "Dec 10, 2026". "on an unknown date" for a value
+ * that does not parse: it read "Renews Invalid Date" (BUG-492).
+ */
+function formatRenewalDate(value: string | null | undefined): string {
+  return formatLocaleDate(value, 'on an unknown date', 'en-US', { year: 'numeric', month: 'short', day: 'numeric' });
+}
 
 // =============================================================================
 // SHOPIFY BILLING UI
@@ -283,11 +292,7 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
               <Calendar className="w-4 h-4" />
               <span>
                 Renews{' '}
-                {new Date(status.current_period_end).toLocaleDateString('en-US', {
-                  year: 'numeric',
-                  month: 'short',
-                  day: 'numeric',
-                })}
+                {formatRenewalDate(status.current_period_end)}
               </span>
             </div>
           </div>
@@ -354,9 +359,11 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
                         </span>
                         <span className="text-sm text-gray-500">/month</span>
                       </div>
-                      <p className="text-xs text-blue-600 mt-1">
-                        {plan.trial_days}-day free trial
-                      </p>
+                      {plan.trial_days > 0 && (
+                        <p className="text-xs text-blue-600 mt-1">
+                          {plan.trial_days}-day free trial
+                        </p>
+                      )}
                     </div>
 
                     {/* Features */}
@@ -381,9 +388,11 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
                     >
                       {isCurrent
                         ? 'Current Plan'
-                        : hasActiveSub
-                        ? 'Switch Plan'
-                        : 'Start Free Trial'}
+                        : plan.tier === 'free'
+                          ? hasActiveSub ? 'Downgrade to Free' : 'Start for Free'
+                          : hasActiveSub
+                            ? 'Switch Plan'
+                            : 'Start Free Trial'}
                     </Button>
                   </div>
                 );
@@ -453,15 +462,6 @@ function MneeBillingPage() {
   const currentTier: SubscriptionTier = subscription?.tier || 'free';
   const isActive = subscription?.status === 'active';
   const plans = (plansData as PlansResponse)?.plans || [];
-
-  const formatDate = (dateStr: string | null | undefined) => {
-    if (!dateStr) return null;
-    return new Date(dateStr).toLocaleDateString('en-US', {
-      year: 'numeric',
-      month: 'short',
-      day: 'numeric',
-    });
-  };
 
   const formatPrice = (price: string | undefined | null) => {
     if (!price) return '$0';
@@ -539,7 +539,7 @@ function MneeBillingPage() {
           {subscription?.current_period_end ? (
             <div className="flex items-center gap-1">
               <Calendar className="w-4 h-4" />
-              <span>Renews {formatDate(subscription.current_period_end)}</span>
+              <span>Renews {formatRenewalDate(subscription.current_period_end)}</span>
             </div>
           ) : (
             <div className="flex items-center gap-1">

@@ -22,8 +22,6 @@ export function CurrentPlan() {
     return null;
   }
 
-  const isActive = subscription.status === 'active';
-
   const formatDate = (dateStr: string | null) => {
     if (!dateStr) return 'N/A';
     return new Date(dateStr).toLocaleDateString('en-US', {
@@ -44,6 +42,8 @@ export function CurrentPlan() {
         return <span className={`${baseClasses} bg-red-100 text-red-800`}>Cancelled</span>;
       case 'trialing':
         return <span className={`${baseClasses} bg-blue-100 text-blue-800`}>Trialing</span>;
+      case 'frozen':
+        return <span className={`${baseClasses} bg-yellow-100 text-yellow-800`}>On Hold</span>;
       default:
         return <span className={`${baseClasses} bg-gray-100 text-gray-800`}>Inactive</span>;
     }
@@ -145,6 +145,19 @@ export function CurrentPlan() {
             <p className="text-sm text-yellow-700">
               Your subscription payment is overdue. Please update your payment to
               continue accessing premium features.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {subscription.status === 'frozen' && (
+        <div className="mt-4 bg-yellow-50 border border-yellow-200 rounded-lg p-4 flex items-start gap-3">
+          <AlertCircle className="h-5 w-5 text-yellow-600 shrink-0" />
+          <div>
+            <p className="font-medium text-yellow-800">Subscription On Hold</p>
+            <p className="text-sm text-yellow-700">
+              Shopify has put this subscription on hold because a payment is outstanding.
+              It becomes active again once the payment goes through.
             </p>
           </div>
         </div>

@@ -20,7 +20,7 @@ export function EthWalletCard() {
   const { disconnect } = useDisconnect();
   const { openConnectModal } = useConnectModal();
   const chainId = useChainId();
-  const { balance, isLoadingBalance } = useMNEE();
+  const { balance, isLoadingBalance, balanceError, refetchBalance } = useMNEE();
   
   // Get contract address and etherscan URL based on current network
   const mneeContract = getMneeContractAddress(chainId);
@@ -162,13 +162,16 @@ export function EthWalletCard() {
     }
   };
 
-  // Safe balance formatting helper
-  const formatBalance = (bal: unknown): string => {
-    if (bal == null) return '0.00';
+  // The balance with two decimals, or null when it could not be read.
+  // FIXED (2026-12-11, BUG-111): a failed read showed "0.00 MNEE", which reads as an empty
+  // wallet; it now shows that the balance is unavailable, with a retry.
+  const formatBalance = (bal: unknown): string | null => {
+    if (bal == null || bal === '') return null;
     const num = Number(bal);
-    if (isNaN(num)) return '0.00';
+    if (!Number.isFinite(num)) return null;
     return num.toFixed(2);
   };
+  const balanceText = balanceError ? null : formatBalance(balance);
 
   return (
     <Card className="p-6">
@@ -331,12 +334,28 @@ export function EthWalletCard() {
               <p className="text-xs text-purple-600 mb-1">MNEE Balance</p>
               {isLoadingBalance ? (
                 <div className="h-8 w-24 bg-purple-100 animate-pulse rounded" />
+              ) : balanceText === null ? (
+                <div role="alert">
+                  <p className="text-sm font-medium text-red-700">Balance unavailable</p>
+                  <p className="text-xs text-red-600 mt-1">
+                    Your MNEE balance could not be loaded. Check your connection and try again.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => refetchBalance()}
+                    className="mt-2 text-xs font-medium text-purple-700 hover:underline"
+                  >
+                    Retry
+                  </button>
+                </div>
               ) : (
-                <p className="text-2xl font-bold text-purple-900">
-                  {formatBalance(balance)} MNEE
-                </p>
+                <>
+                  <p className="text-2xl font-bold text-purple-900">
+                    {balanceText} MNEE
+                  </p>
+                  <p className="text-xs text-purple-600 mt-1">≈ ${balanceText} USD</p>
+                </>
               )}
-              <p className="text-xs text-purple-600 mt-1">≈ ${formatBalance(balance)} USD</p>
             </div>
           )}
 

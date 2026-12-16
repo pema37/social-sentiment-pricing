@@ -34,7 +34,7 @@ export interface PaginatedCompetitors {
   total: number;
   page: number;
   page_size: number;
-  pages: number;
+  total_pages: number;
 }
 
 /**
@@ -97,7 +97,7 @@ export interface PaginatedCompetitorProducts {
   total: number;
   page: number;
   page_size: number;
-  pages: number;
+  total_pages: number;
 }
 
 /**

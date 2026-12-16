@@ -1,6 +1,7 @@
 import { memo } from 'react';
 import { SourceBadge } from './source-badge';
 import { cn } from '@/lib/utils';
+import { parseTimestamp } from '@/lib/domain/dates';
 
 export interface Mention {
   id: string;
@@ -13,8 +14,12 @@ export interface Mention {
   collected_at: string;
 }
 
+// "Date unknown" for a timestamp that is missing or does not parse (BUG-492): every difference
+// was NaN, so it fell through to the date and printed "Invalid Date"; null printed "Dec 31" (1970).
 function formatRelativeTime(timestamp: string): string {
-  const diffMs = Date.now() - new Date(timestamp).getTime();
+  const date = parseTimestamp(timestamp);
+  if (!date) return 'Date unknown';
+  const diffMs = Date.now() - date.getTime();
   const diffMins = Math.floor(diffMs / 60000);
   const diffHours = Math.floor(diffMs / 3600000);
   const diffDays = Math.floor(diffMs / 86400000);
@@ -22,7 +27,7 @@ function formatRelativeTime(timestamp: string): string {
   if (diffMins < 60) return `${diffMins}m ago`;
   if (diffHours < 24) return `${diffHours}h ago`;
   if (diffDays < 7) return `${diffDays}d ago`;
-  return new Date(timestamp).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 }
 
 export const MentionCard = memo(function MentionCard({ mention, className }: { mention: Mention; className?: string }) {

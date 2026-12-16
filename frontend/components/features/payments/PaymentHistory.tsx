@@ -2,13 +2,19 @@
 
 'use client';
 
-import { Receipt, ExternalLink, Clock, CheckCircle, XCircle, AlertCircle } from 'lucide-react';
+import { Receipt, ExternalLink, Clock, CheckCircle, XCircle, AlertCircle, CircleHelp } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
 import { usePaymentHistory } from '@/lib/hooks/use-payments';
-import { formatMneeAmount } from '@/lib/api/payments';
+import { formatMneeAmount, paymentNetworkOf, transactionExplorerUrl } from '@/lib/api/payments';
 import type { PaymentStatus } from '@/types/payment';
 
-const STATUS_CONFIG: Record<PaymentStatus, { icon: React.ReactNode; color: string; label: string }> = {
+interface StatusDisplay {
+  icon: React.ReactNode;
+  color: string;
+  label: string;
+}
+
+const STATUS_CONFIG: Record<PaymentStatus, StatusDisplay> = {
   pending: {
     icon: <Clock className="h-4 w-4" />,
     color: 'bg-yellow-100 text-yellow-700',
@@ -40,6 +46,24 @@ const STATUS_CONFIG: Record<PaymentStatus, { icon: React.ReactNode; color: strin
     label: 'Refunded',
   },
 };
+
+/**
+ * How to show a payment's status. The API types it as any string, so a status missing from
+ * STATUS_CONFIG gets a neutral badge with the status in words ("partially_refunded" reads
+ * "Partially refunded"; no status reads "Unknown").
+ * FIXED (2026-12-11, BUG-112): such a status crashed the whole payment history.
+ */
+function statusDisplayFor(status: unknown): StatusDisplay {
+  if (typeof status === 'string' && Object.hasOwn(STATUS_CONFIG, status)) {
+    return STATUS_CONFIG[status as PaymentStatus];
+  }
+  const words = typeof status === 'string' ? status.replace(/_+/g, ' ').trim().replace(/\s+/g, ' ') : '';
+  return {
+    icon: <CircleHelp className="h-4 w-4" />,
+    color: 'bg-gray-100 text-gray-700',
+    label: words ? words.charAt(0).toUpperCase() + words.slice(1) : 'Unknown',
+  };
+}
 
 export function PaymentHistory() {
   const { data, isLoading } = usePaymentHistory({ limit: 10 });
@@ -92,7 +116,9 @@ export function PaymentHistory() {
       ) : (
         <div className="space-y-3">
           {payments.map((payment) => {
-            const statusConfig = STATUS_CONFIG[payment.status];
+            const statusConfig = statusDisplayFor(payment.status);
+            // The explorer of the payment's network; none when the network is not known (FE-R2-5).
+            const explorerUrl = payment.txid ? transactionExplorerUrl(payment.txid, paymentNetworkOf(payment)) : null;
             
             return (
               <div
@@ -134,15 +160,21 @@ export function PaymentHistory() {
                   <div className="mt-3 pt-3 border-t">
                     <div className="flex items-center justify-between text-sm">
                       <span className="text-gray-500">Transaction:</span>
-                      <a
-                        href={`https://whatsonchain.com/tx/${payment.txid}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="flex items-center gap-1 text-blue-600 hover:underline font-mono"
-                      >
-                        {truncateTxid(payment.txid)}
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
+                      {explorerUrl ? (
+                        <a
+                          href={explorerUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="flex items-center gap-1 text-blue-600 hover:underline font-mono"
+                        >
+                          {truncateTxid(payment.txid)}
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      ) : (
+                        <span className="font-mono text-gray-700" title={payment.txid}>
+                          {truncateTxid(payment.txid)}
+                        </span>
+                      )}
                     </div>
                   </div>
                 )}

@@ -6,5 +6,6 @@ export {
   fakeUser,
   fakeProduct,
   fakePricingRule,
+  fakeAlert,
 } from './msw-handlers';
 

@@ -5,7 +5,6 @@
 import { useState, useMemo } from 'react';
 import {
   Search,
-  Filter,
   SlidersHorizontal,
   Package,
   Loader2,

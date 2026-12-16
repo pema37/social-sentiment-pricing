@@ -31,7 +31,8 @@ export default function IntelligencePage() {
 
   // Individual data for full components
   const { data: experiments, isLoading: experimentsLoading } = useExperiments();
-  const { data: calibration, isLoading: calibrationLoading } = useCalibration();
+  // All categories, outcomes of the selected time range.
+  const { data: calibration, isLoading: calibrationLoading } = useCalibration(undefined, timeRange);
   const { data: driftAlerts, isLoading: driftLoading } = useDriftAlerts();
   const { data: categories, isLoading: categoriesLoading } = useCategoryPerformance({
     min_recommendations: 5,
@@ -124,10 +125,8 @@ export default function IntelligencePage() {
           experiments={experiments ?? []}
           isLoading={experimentsLoading}
         />
-        <CalibrationChart
-          reports={calibration ?? (dashboard?.recent_calibration ? [dashboard.recent_calibration] : [])}
-          isLoading={calibrationLoading && dashboardLoading}
-        />
+        {/* No fallback to dashboard.recent_calibration: that report covers every date. */}
+        <CalibrationChart reports={calibration ?? []} isLoading={calibrationLoading} />
       </div>
 
       {/* Category Performance Table — full width */}

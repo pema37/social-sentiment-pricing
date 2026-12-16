@@ -1,7 +1,7 @@
 // Single alert item component
 'use client';
 
-import { formatDistanceToNow } from 'date-fns';
+import { formatTimeAgo } from '@/lib/domain/dates';
 import { AlertBadge } from './AlertBadge';
 import { AlertStatusBadge } from './AlertStatusBadge';
 import { useAcknowledgeAlert, useResolveAlert } from '@/lib/hooks/use-alerts';
@@ -60,8 +60,9 @@ export function AlertItem({ alert }: AlertItemProps) {
           <h4 className="font-medium text-gray-900 truncate">{alert.title}</h4>
           <p className="text-sm text-gray-600 mt-1 line-clamp-2">{alert.message}</p>
           
+          {/* A bad created_at must not throw: this also renders in the shell's NotificationBell (BUG-481). */}
           <p className="text-xs text-gray-400 mt-2">
-            {formatDistanceToNow(new Date(alert.created_at), { addSuffix: true })}
+            {formatTimeAgo(alert.created_at, 'Date unknown')}
           </p>
         </div>
 

@@ -7,7 +7,7 @@
  * Supports single payments and split payments.
 **/
 
-import { useState, useCallback, useEffect } from 'react'
+import { useState, useCallback, useEffect, useRef } from 'react'
 import { useAccount } from 'wagmi'
 import { useMNEE } from '@/lib/web3'
 
@@ -49,8 +49,11 @@ export function PayWithMNEE({
   } = useMNEE()
   
   const [showConfirm, setShowConfirm] = useState(false)
-  const [callbackFired, setCallbackFired] = useState(false)
-  
+  // One-shot latch for onSuccess / onError. A ref (not state) because it is
+  // never rendered, and it flips synchronously, so an effect that is re-run
+  // before the next render (e.g. StrictMode) cannot fire a callback twice.
+  const callbackFiredRef = useRef(false)
+
   const amountStr = typeof amount === 'number' ? amount.toString() : amount
   const amountNum = parseFloat(amountStr)
   const hasEnoughBalance = parseFloat(balance) >= amountNum
@@ -67,15 +70,15 @@ export function PayWithMNEE({
   
   // Fire callbacks only once via useEffect (not in render body)
   useEffect(() => {
-    if (paymentStep === 'success' && transferHash && onSuccess && !callbackFired) {
-      setCallbackFired(true)
+    if (paymentStep === 'success' && transferHash && onSuccess && !callbackFiredRef.current) {
+      callbackFiredRef.current = true
       onSuccess(transferHash)
     }
-    if (paymentStep === 'error' && transferError && onError && !callbackFired) {
-      setCallbackFired(true)
+    if (paymentStep === 'error' && transferError && onError && !callbackFiredRef.current) {
+      callbackFiredRef.current = true
       onError(transferError)
     }
-  }, [paymentStep, transferHash, transferError, onSuccess, onError, callbackFired])
+  }, [paymentStep, transferHash, transferError, onSuccess, onError])
   
   const handlePay = () => {
     if (!isConnected || !hasEnoughBalance) return

@@ -3,7 +3,7 @@
 // Competitor product card component
 import { useState } from 'react';
 import { ExternalLink, Trash2, RefreshCw } from 'lucide-react';
-import { formatDistanceToNow } from 'date-fns';
+import { formatTimeAgo } from '@/lib/domain/dates';
 import { 
   useDeleteCompetitorProduct, 
   useScrapeCompetitorPrice 
@@ -126,10 +126,10 @@ export function CompetitorProductCard({
             )}
           </div>
 
-          {/* Last Updated */}
+          {/* Last Updated: no line when never updated; a value that does not parse must not throw (BUG-481). */}
           {competitorProduct.last_price_update && (
             <p className="text-xs text-gray-400 mt-2">
-              Price updated {formatDistanceToNow(new Date(competitorProduct.last_price_update), { addSuffix: true })}
+              Price updated {formatTimeAgo(competitorProduct.last_price_update, 'at an unknown time')}
             </p>
           )}
         </div>

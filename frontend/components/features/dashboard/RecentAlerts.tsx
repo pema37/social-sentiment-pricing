@@ -3,7 +3,7 @@
 
 import Link from 'next/link';
 import { Bell, AlertTriangle, Info, CheckCircle } from 'lucide-react';
-import { formatDistanceToNow } from 'date-fns';
+import { formatTimeAgo } from '@/lib/domain/dates';
 import type { Alert } from '@/types/alert';
 
 interface RecentAlertsProps {
@@ -45,8 +45,9 @@ function AlertRow({ alert }: { alert: Alert }) {
             >
               {alert.status}
             </span>
+            {/* A bad created_at must not throw and take the dashboard down (BUG-481). */}
             <span className="text-xs text-gray-400">
-              {formatDistanceToNow(new Date(alert.created_at), { addSuffix: true })}
+              {formatTimeAgo(alert.created_at, 'Date unknown')}
             </span>
           </div>
         </div>

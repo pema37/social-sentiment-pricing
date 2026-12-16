@@ -10,20 +10,30 @@ import { usePathname, useRouter } from 'next/navigation';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
 import { Menu, X, User, LogOut } from 'lucide-react';
-import { useAuthStore } from '@/lib/stores/auth-store';
+import { useSignOut } from '@/lib/hooks/use-auth';
 import { useShopifyEmbedded } from '@/lib/context/shopify-embedded';
-import { NotificationBell } from '@/components/features/alerts';
+import { AlertsRealtimeProvider, NotificationBell } from '@/components/features/alerts';
 
 interface DashboardShellProps {
   children: React.ReactNode;
 }
 
 export function DashboardShell({ children }: DashboardShellProps) {
+  // One real-time alerts connection for both bells (the mobile header's and the Topbar's).
+  return (
+    <AlertsRealtimeProvider>
+      <ShellFrame>{children}</ShellFrame>
+    </AlertsRealtimeProvider>
+  );
+}
+
+function ShellFrame({ children }: DashboardShellProps) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [reopenBlockedUntil, setReopenBlockedUntil] = useState(0);
   const pathname = usePathname();
   const router = useRouter();
-  const { logout } = useAuthStore();
+  // Sign Out (standalone mode only) leaves at once; the server is told in the background.
+  const signOut = useSignOut();
   const { isEmbedded } = useShopifyEmbedded();
 
   const closeSidebarFromNav = () => {
@@ -49,12 +59,6 @@ export function DashboardShell({ children }: DashboardShellProps) {
     };
   }, [sidebarOpen]);
 
-  // Handle logout — only used in standalone mode
-  const handleLogout = () => {
-    logout();
-    router.push('/login');
-  };
-
   return (
     <div className="min-h-screen bg-gray-50">
       {/* Mobile overlay */}
@@ -74,7 +78,7 @@ export function DashboardShell({ children }: DashboardShellProps) {
       `}>
         {/* Only pass onLogout in standalone mode */}
         <Sidebar 
-          onLogout={isEmbedded ? undefined : handleLogout} 
+          onLogout={isEmbedded ? undefined : signOut} 
           onLinkClick={closeSidebarFromNav}
         />
       </div>
@@ -135,7 +139,7 @@ export function DashboardShell({ children }: DashboardShellProps) {
             {/* Logout — only in standalone mode */}
             {!isEmbedded && (
               <button
-                onClick={handleLogout}
+                onClick={signOut}
                 className="p-2 text-gray-500 hover:text-gray-700 hover:bg-gray-100 rounded-lg"
                 title="Logout"
               >

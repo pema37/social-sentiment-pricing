@@ -18,8 +18,9 @@ describe('Products API Contract', () => {
       expect(data).toHaveProperty('items');
       expect(data).toHaveProperty('total');
       expect(data).toHaveProperty('page');
-      expect(data).toHaveProperty('per_page');
-      expect(data).toHaveProperty('pages');
+      // backend schemas/common.py PaginatedResponse
+      expect(data).toHaveProperty('page_size');
+      expect(data).toHaveProperty('total_pages');
       expect(Array.isArray(data.items)).toBe(true);
     });
 
@@ -43,8 +44,8 @@ describe('Products API Contract', () => {
             items: [],
             total: 0,
             page: 1,
-            per_page: 20,
-            pages: 0,
+            page_size: 20,
+            total_pages: 0,
           })
         )
       );

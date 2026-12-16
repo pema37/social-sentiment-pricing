@@ -3,6 +3,7 @@
 // Single place to fix when API changes - components don't know API details
 
 import { z } from 'zod';
+import { parseTimestamp } from './dates';
 import type { 
   Alert,
   AlertConfiguration,
@@ -317,10 +318,15 @@ export function getAlertStatusLabel(status: AlertStatus): string {
 }
 
 /**
- * Format alert time relative to now
+ * Format alert time relative to now: "Just now", "5m ago", "3h ago", "2d ago", then the date.
+ *
+ * "Date unknown" for a timestamp that is missing or does not parse (BUG-492). Every difference
+ * was NaN for such a value, so it fell through to toLocaleDateString() and printed "Invalid
+ * Date"; null was the 1970 epoch's date ("12/31/1969" west of UTC).
  */
-export function formatAlertTime(dateString: string): string {
-  const date = new Date(dateString);
+export function formatAlertTime(dateString: string | null | undefined): string {
+  const date = parseTimestamp(dateString);
+  if (!date) return 'Date unknown';
   const now = new Date();
   const diffMs = now.getTime() - date.getTime();
   const diffMins = Math.floor(diffMs / 60000);

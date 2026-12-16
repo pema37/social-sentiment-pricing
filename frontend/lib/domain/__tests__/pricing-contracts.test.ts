@@ -3,6 +3,7 @@
 import { describe, it, expect } from 'vitest';
 import { server } from '@/lib/testing';
 import { http, HttpResponse } from 'msw';
+import { pricingApi } from '@/lib/api';
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000';
 const api = (path: string) => `${API}/api/v1${path}`;
@@ -10,18 +11,23 @@ const authHeader = { Authorization: 'Bearer fake-jwt-token' };
 
 describe('Pricing API Contract', () => {
   describe('GET /pricing/rules', () => {
-    it('returns array of pricing rules', async () => {
+    // The backend answers PaginatedResponse[PricingRuleResponse] (pricing/rules.py), which the
+    // rules page reads as rulesData.items. The mock answered a bare array until 2026-12-10.
+    it('returns paginated pricing rules', async () => {
       const res = await fetch(api('/pricing/rules'), { headers: authHeader });
 
       expect(res.status).toBe(200);
       const data = await res.json();
-      expect(Array.isArray(data)).toBe(true);
+      expect(Array.isArray(data)).toBe(false);
+      expect(Object.keys(data).sort()).toEqual(['items', 'page', 'page_size', 'total', 'total_pages']);
+      expect(Array.isArray(data.items)).toBe(true);
+      expect(data.total).toBe(data.items.length);
     });
 
     it('each rule has required fields', async () => {
       const res = await fetch(api('/pricing/rules'), { headers: authHeader });
       const data = await res.json();
-      const rule = data[0];
+      const rule = data.items[0];
 
       expect(rule).toHaveProperty('id');
       expect(rule).toHaveProperty('name');
@@ -33,14 +39,24 @@ describe('Pricing API Contract', () => {
       expect(rule).toHaveProperty('cooldown_hours');
     });
 
-    it('returns empty array when no rules', async () => {
+    it('reaches pricingApi.getRules as a page of rules', async () => {
+      const page = await pricingApi.getRules();
+
+      expect(page.items.map((rule) => rule.id)).toEqual(['rule-001']);
+      expect(page.total_pages).toBe(1);
+    });
+
+    it('returns an empty page when no rules', async () => {
       server.use(
-        http.get(api('/pricing/rules'), () => HttpResponse.json([]))
+        http.get(api('/pricing/rules'), () =>
+          HttpResponse.json({ items: [], total: 0, page: 1, page_size: 20, total_pages: 0 })
+        )
       );
 
       const res = await fetch(api('/pricing/rules'), { headers: authHeader });
       const data = await res.json();
-      expect(data).toHaveLength(0);
+      expect(data.items).toHaveLength(0);
+      expect(data.total).toBe(0);
     });
   });
 

@@ -148,7 +148,7 @@ export interface SyncLogsResponse {
   total: number;
   page: number;
   page_size: number;
-  pages: number;
+  total_pages: number;
 }
 
 // ============================================

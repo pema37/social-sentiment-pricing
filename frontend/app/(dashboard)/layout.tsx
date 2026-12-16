@@ -22,6 +22,7 @@ import {
 } from '@/lib/context/shopify-embedded';
 import { DashboardShell } from '@/components/layout';
 import { ErrorBoundary } from '@/components/ui';
+import { loginPathFor } from '@/lib/domain/redirects';
 
 // ─── Outer wrapper: provides Shopify context + Suspense boundary ─────
 
@@ -43,7 +44,7 @@ export default function DashboardLayout({
 
 function DashboardAuthGate({ children }: { children: React.ReactNode }) {
   const router = useRouter();
-  const { isAuthenticated, isLoading, checkAuth } = useAuthStore();
+  const { isAuthenticated, isLoading, signedOut, checkAuth } = useAuthStore();
   const { isEmbedded, isSessionReady, sessionError } = useShopifyEmbedded();
 
   // Standalone path: check existing JWT on mount
@@ -54,12 +55,18 @@ function DashboardAuthGate({ children }: { children: React.ReactNode }) {
     }
   }, [isEmbedded, checkAuth]);
 
-  // Standalone path: redirect to login if not authenticated
+  // Standalone path: redirect to login if not authenticated, asking it to come back
+  // here (with the query string: /integrations/claim needs its integration_id).
+  // After a Sign Out, plain /login: the next account to sign in on this tab must not
+  // land on the previous one's last page (useSignOut has pushed /login already, and
+  // Next's router keeps the newer of two pending navigations).
   useEffect(() => {
     if (!isEmbedded && !isLoading && !isAuthenticated) {
-      router.push('/login');
+      router.push(
+        signedOut ? '/login' : loginPathFor(window.location.pathname + window.location.search)
+      );
     }
-  }, [isEmbedded, isLoading, isAuthenticated, router]);
+  }, [isEmbedded, isLoading, isAuthenticated, signedOut, router]);
 
   // ── Loading states ──────────────────────────────────────────────────
 

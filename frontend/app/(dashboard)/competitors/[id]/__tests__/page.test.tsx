@@ -1,0 +1,201 @@
+// frontend/app/(dashboard)/competitors/[id]/__tests__/page.test.tsx
+//
+// BUG-110 at the page. The BUGS.md entry said the competitor page passed LinkProductForm a
+// static `isSubmitting`; it never did (it has passed useCreateCompetitorProduct().isPending
+// since the page was added), and the first test pins that. The duplicate links came from the
+// form: isPending reaches it a render after the click, and a second click in between created
+// a second link. A failed link also left an unhandled promise rejection behind.
+
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, act, within } from '@testing-library/react';
+import type { Competitor, CreateCompetitorProductRequest } from '@/types';
+
+type CreateLink = (link: CreateCompetitorProductRequest) => Promise<unknown>;
+
+const mocks = vi.hoisted(() => {
+  const competitor: Competitor = {
+    id: 'comp-1',
+    user_id: 'user-1',
+    name: 'Acme',
+    website: null,
+    description: null,
+    scraping_config: null,
+    is_active: true,
+    scrape_frequency_minutes: 60,
+    last_scraped_at: null,
+    consecutive_failures: 0,
+    created_at: '2026-01-01T00:00:00Z',
+    updated_at: '2026-01-01T00:00:00Z',
+  };
+  return {
+    competitor,
+    product: { id: 'prod-1', name: 'Widget', current_price: 19.99 },
+    createPending: false,
+    createLink: vi.fn<CreateLink>(),
+    refetch: vi.fn(),
+  };
+});
+
+vi.mock('next/navigation', () => ({
+  useParams: () => ({ id: 'comp-1' }),
+}));
+
+vi.mock('@/lib/hooks/use-competitors', () => ({
+  useCompetitor: () => ({ data: mocks.competitor, isLoading: false, error: null }),
+  useCompetitorProducts: () => ({ data: { items: [] }, isLoading: false }),
+  useUpdateCompetitor: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useCreateCompetitorProduct: () => ({
+    mutateAsync: mocks.createLink,
+    isPending: mocks.createPending,
+  }),
+  // LinkProductForm's competitor list.
+  useCompetitors: () => ({
+    data: { items: [mocks.competitor] },
+    isLoading: false,
+    isError: false,
+    refetch: mocks.refetch,
+  }),
+}));
+
+vi.mock('@/lib/hooks/use-products', () => ({
+  useProducts: () => ({
+    data: { items: [mocks.product] },
+    isLoading: false,
+    isError: false,
+    refetch: mocks.refetch,
+  }),
+}));
+
+import CompetitorDetailPage from '../page';
+
+const FORM_TITLE = 'Link Competitor Product';
+const NAME_PLACEHOLDER = 'e.g., Premium Widget XL';
+
+/** A promise the test settles by hand, standing in for mutateAsync's request. */
+function deferred() {
+  let resolve!: () => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** Opens the Link Product modal from the page header and fills it in; returns its form. */
+function openAndFillLinkForm() {
+  fireEvent.click(screen.getByRole('button', { name: 'Link Product' }));
+  const nameInput = screen.getByPlaceholderText(NAME_PLACEHOLDER);
+  const form = nameInput.closest('form');
+  if (!form) throw new Error('the Link Product modal has no form');
+
+  // The competitor is preselected by the page; pick the product and name the match.
+  const [productSelect] = within(form).getAllByRole('combobox');
+  fireEvent.change(productSelect, { target: { value: 'prod-1' } });
+  fireEvent.change(nameInput, { target: { value: 'Acme Widget XL' } });
+  return form;
+}
+
+function submitButtonIn(form: HTMLFormElement) {
+  return within(form).getByRole<HTMLButtonElement>('button', {
+    name: /^(Link Product|Linking\.\.\.)$/,
+  });
+}
+
+function nextMacrotask() {
+  return new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
+let unhandledRejections: unknown[];
+const recordUnhandledRejection = (reason: unknown) => {
+  unhandledRejections.push(reason);
+};
+
+describe('CompetitorDetailPage Link Product (BUG-110)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.createLink.mockReset();
+    mocks.createPending = false;
+    unhandledRejections = [];
+    process.on('unhandledRejection', recordUnhandledRejection);
+  });
+
+  afterEach(() => {
+    process.off('unhandledRejection', recordUnhandledRejection);
+  });
+
+  it("gives the form the create mutation's live pending state, not a fixed value", () => {
+    const view = render(<CompetitorDetailPage />);
+    const form = openAndFillLinkForm();
+    expect(submitButtonIn(form).disabled).toBe(false);
+    expect(submitButtonIn(form).textContent).toBe('Link Product');
+
+    mocks.createPending = true;
+    view.rerender(<CompetitorDetailPage />);
+    expect(submitButtonIn(form).disabled).toBe(true);
+    expect(submitButtonIn(form).textContent).toBe('Linking...');
+
+    mocks.createPending = false;
+    view.rerender(<CompetitorDetailPage />);
+    expect(submitButtonIn(form).disabled).toBe(false);
+    expect(submitButtonIn(form).textContent).toBe('Link Product');
+  });
+
+  it('creates one link when Link Product is clicked twice before isPending arrives', () => {
+    mocks.createLink.mockReturnValue(deferred().promise);
+    render(<CompetitorDetailPage />);
+    const button = submitButtonIn(openAndFillLinkForm());
+
+    act(() => {
+      button.click();
+      button.click();
+    });
+
+    expect(mocks.createLink).toHaveBeenCalledTimes(1);
+    expect(mocks.createLink).toHaveBeenCalledWith({
+      competitor_id: 'comp-1',
+      product_id: 'prod-1',
+      competitor_product_name: 'Acme Widget XL',
+      competitor_product_url: undefined,
+      current_price: undefined,
+      currency: 'USD',
+      notes: undefined,
+    });
+  });
+
+  it('closes the form once the link is created', async () => {
+    const created = deferred();
+    mocks.createLink.mockReturnValue(created.promise);
+    render(<CompetitorDetailPage />);
+    fireEvent.click(submitButtonIn(openAndFillLinkForm()));
+    expect(screen.getByRole('heading', { name: FORM_TITLE })).toBeTruthy();
+
+    await act(async () => {
+      created.resolve();
+    });
+
+    expect(screen.queryByRole('heading', { name: FORM_TITLE })).toBeNull();
+    expect(mocks.createLink).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the form open for a retry when creating the link fails, without an unhandled rejection', async () => {
+    const failed = deferred();
+    mocks.createLink.mockReturnValueOnce(failed.promise).mockReturnValueOnce(deferred().promise);
+    render(<CompetitorDetailPage />);
+    const form = openAndFillLinkForm();
+    fireEvent.click(submitButtonIn(form));
+
+    // useCreateCompetitorProduct's onError shows the toast; mutateAsync still rejects.
+    await act(async () => {
+      failed.reject(new Error('Request failed with status code 500'));
+    });
+    await nextMacrotask();
+
+    expect(unhandledRejections).toEqual([]);
+    expect(screen.getByRole('heading', { name: FORM_TITLE })).toBeTruthy();
+    expect(submitButtonIn(form).disabled).toBe(false);
+
+    fireEvent.click(submitButtonIn(form));
+    expect(mocks.createLink).toHaveBeenCalledTimes(2);
+  });
+});

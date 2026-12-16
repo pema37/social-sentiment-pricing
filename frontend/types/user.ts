@@ -10,13 +10,27 @@
 /**
  * User response from /auth/me and other endpoints
  * Matches: components["schemas"]["UserResponse"]
+ *
+ * FIXED (2026-12-11, BUG-482): declared is_superuser, which the backend never sends, and no
+ * role, which it always sends: pages that gated on is_superuser let nobody in.
  */
 export interface User {
   id: string;
   email: string;
   full_name: string | null;
+  /**
+   * "ADMIN" or "USER" (backend models/user.py, default "USER"). An admin is role "ADMIN",
+   * compared exactly, as the backend's admin check does (core/deps.py require_admin).
+   * GET /auth/me always sends it; optional only so that User objects written without it still
+   * type-check. No role is no admin.
+   */
+  role?: string;
   is_active: boolean;
-  is_superuser: boolean;
+  /**
+   * @deprecated The backend has no such field and never sends it: an admin is role "ADMIN".
+   * Optional only so that User objects written with it still type-check.
+   */
+  is_superuser?: boolean;
   created_at: string;
   updated_at: string | null;
 }

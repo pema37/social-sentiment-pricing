@@ -12,6 +12,7 @@ import {
   Clock,
 } from 'lucide-react';
 import type { ExperimentStatus, ExperimentArmStatus } from '@/types/intelligence';
+import { formatLocaleDate } from '@/lib/domain/dates';
 
 interface ExperimentStatusCardProps {
   experiments: ExperimentStatus[];
@@ -89,7 +90,8 @@ function ExperimentRow({ experiment }: { experiment: ExperimentStatus }) {
           {experiment.last_updated && (
             <span className="text-xs text-gray-400 flex items-center gap-1">
               <Clock className="w-3 h-3" />
-              {new Date(experiment.last_updated).toLocaleDateString()}
+              {/* "Date unknown", never "Invalid Date" (BUG-492) */}
+              {formatLocaleDate(experiment.last_updated, 'Date unknown')}
             </span>
           )}
           {expanded ? (

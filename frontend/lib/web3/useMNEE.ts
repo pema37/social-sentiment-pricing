@@ -19,6 +19,8 @@ export interface UseMNEEReturn {
   balance: string
   balanceRaw: bigint
   isLoadingBalance: boolean
+  /** Set when the balance could not be read; `balance` is then '0', which is not the balance. */
+  balanceError: Error | null
   refetchBalance: () => void
   transfer: (to: string, amount: string) => void
   isTransferring: boolean
@@ -42,9 +44,10 @@ export function useMNEE(): UseMNEEReturn {
   const contractAddress = getMneeContractAddress(chainId)
   
   // Read MNEE balance
-  const { 
-    data: balanceRaw, 
+  const {
+    data: balanceRaw,
     isLoading: isLoadingBalance,
+    error: balanceError,
     refetch: refetchBalance,
   } = useReadContract({
     address: contractAddress,
@@ -128,6 +131,7 @@ export function useMNEE(): UseMNEEReturn {
     balance,
     balanceRaw: (balanceRaw as bigint) || BigInt(0),
     isLoadingBalance,
+    balanceError: (balanceError as Error | null) ?? null,
     refetchBalance,
     transfer,
     isTransferring,

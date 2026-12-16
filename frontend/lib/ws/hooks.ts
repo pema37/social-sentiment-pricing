@@ -5,6 +5,12 @@
  * WebSocket React Hooks
  * 
  * Provides easy-to-use hooks for real-time updates in React components.
+ *
+ * FIXED (2026-12-10): each hook's effect depended on the callbacks it was given. Callers pass
+ * inline callbacks, new on every render, so every render re-ran the effect and called
+ * connect() again (which, while the socket was CONNECTING, opened a second one). The
+ * callbacks are now read through a ref; the connection follows only `enabled` (and the
+ * product, for sentiment), and is closed when the effect is cleaned up.
  */
 
 import { useEffect, useState, useCallback, useRef } from 'react';
@@ -16,7 +22,7 @@ import {
   createSentimentClient 
 } from './client';
 import { alertKeys, productKeys, sentimentKeys } from '@/lib/api/query-keys';
-import type { SentimentLabel } from '@/types/sentiment';
+import type { SentimentAnalyzer, SentimentLabel } from '@/types/sentiment';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -35,13 +41,20 @@ interface AlertMessage {
   };
 }
 
+/**
+ * What backend services/pricing/price_events.py emit_price_changed sends after a committed
+ * price change (core/websocket.py broadcast_price_update wraps it). previous_price is null
+ * when there was no old price, change_percent is null when the old price is missing or 0,
+ * and recommendation_id is null for a change that applied no recommendation.
+ */
 interface PriceUpdateMessage {
   type: 'price_update';
   product_id: string;
   data: {
     current_price: number;
-    previous_price: number;
-    change_percent: number;
+    previous_price: number | null;
+    change_percent: number | null;
+    recommendation_id: string | null;
   };
 }
 
@@ -55,7 +68,7 @@ interface SentimentUpdateData {
     neutral: number;
   };
   topics?: string[];
-  analyzed_by?: string;
+  analyzed_by?: SentimentAnalyzer;
 }
 
 interface MentionUpdateData {
@@ -95,6 +108,18 @@ interface UseWebSocketResult {
   disconnect: () => void;
 }
 
+/**
+ * A ref that always holds the latest `value`. Effects call callbacks through it, so an
+ * inline callback that is new on every render does not re-run them.
+ */
+function useLatestRef<T>(value: T) {
+  const ref = useRef(value);
+  useEffect(() => {
+    ref.current = value;
+  });
+  return ref;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // useRealtimeAlerts Hook
 // ─────────────────────────────────────────────────────────────────────────────
@@ -115,33 +140,25 @@ export function useRealtimeAlerts(
   const { enabled = true, onNewAlert, onConnect, onDisconnect } = options;
   
   const clientRef = useRef<WebSocketClient | null>(null);
+  const callbacks = useLatestRef({ onNewAlert, onConnect, onDisconnect });
   const queryClient = useQueryClient();
   
   const [isConnected, setIsConnected] = useState(false);
   const [latestAlert, setLatestAlert] = useState<AlertMessage['data'] | null>(null);
   const [alertCount, setAlertCount] = useState(0);
 
-  // Initialize client
+  // Create the client, register the handlers and connect, in one effect that only
+  // `enabled` re-runs. The cleanup closes the socket.
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    
-    clientRef.current = createAlertsClient();
-    
-    return () => {
-      clientRef.current?.disconnect();
-      clientRef.current = null;
-    };
-  }, []);
+    if (typeof window === 'undefined' || !enabled) return;
 
-  // Setup connection and handlers
-  useEffect(() => {
-    const client = clientRef.current;
-    if (!client || !enabled) return;
+    const client = createAlertsClient();
+    clientRef.current = client;
 
     // Connection handlers
     const unsubConnect = client.onConnect(() => {
       setIsConnected(true);
-      onConnect?.();
+      callbacks.current.onConnect?.();
       
       // Subscribe to alerts
       client.send({ type: 'subscribe' });
@@ -149,7 +166,7 @@ export function useRealtimeAlerts(
 
     const unsubDisconnect = client.onDisconnect(() => {
       setIsConnected(false);
-      onDisconnect?.();
+      callbacks.current.onDisconnect?.();
     });
 
     // Message handler for new alerts
@@ -163,7 +180,7 @@ export function useRealtimeAlerts(
       queryClient.invalidateQueries({ queryKey: alertKeys.all });
       
       // Call custom handler
-      onNewAlert?.(alertData);
+      callbacks.current.onNewAlert?.(alertData);
     });
 
     // Connect
@@ -171,10 +188,12 @@ export function useRealtimeAlerts(
 
     return () => {
       unsubConnect();
-      unsubDisconnect();
       unsubMessage();
+      client.disconnect(); // reports the disconnection to the handler below, then lets go
+      unsubDisconnect();
+      if (clientRef.current === client) clientRef.current = null;
     };
-  }, [enabled, onConnect, onDisconnect, onNewAlert, queryClient]);
+  }, [enabled, queryClient, callbacks]);
 
   const connect = useCallback(() => {
     clientRef.current?.connect();
@@ -216,37 +235,29 @@ export function useRealtimePrices(
   const { enabled = true, onPriceUpdate, onConnect, onDisconnect } = options;
   
   const clientRef = useRef<WebSocketClient | null>(null);
+  const callbacks = useLatestRef({ onPriceUpdate, onConnect, onDisconnect });
   const queryClient = useQueryClient();
   
   const [isConnected, setIsConnected] = useState(false);
   const [latestUpdate, setLatestUpdate] = useState<PriceUpdateMessage | null>(null);
 
-  // Initialize client
+  // Create the client, register the handlers and connect, in one effect that only
+  // `enabled` re-runs. The cleanup closes the socket.
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    
-    clientRef.current = createPricesClient();
-    
-    return () => {
-      clientRef.current?.disconnect();
-      clientRef.current = null;
-    };
-  }, []);
+    if (typeof window === 'undefined' || !enabled) return;
 
-  // Setup connection and handlers
-  useEffect(() => {
-    const client = clientRef.current;
-    if (!client || !enabled) return;
+    const client = createPricesClient();
+    clientRef.current = client;
 
     const unsubConnect = client.onConnect(() => {
       setIsConnected(true);
-      onConnect?.();
+      callbacks.current.onConnect?.();
       client.send({ type: 'subscribe' });
     });
 
     const unsubDisconnect = client.onDisconnect(() => {
       setIsConnected(false);
-      onDisconnect?.();
+      callbacks.current.onDisconnect?.();
     });
 
     const unsubMessage = client.on('price_update', (data) => {
@@ -257,17 +268,19 @@ export function useRealtimePrices(
       // Invalidate product queries to refresh prices
       queryClient.invalidateQueries({ queryKey: productKeys.all });
       
-      onPriceUpdate?.(update);
+      callbacks.current.onPriceUpdate?.(update);
     });
 
     client.connect();
 
     return () => {
       unsubConnect();
-      unsubDisconnect();
       unsubMessage();
+      client.disconnect(); // reports the disconnection to the handler below, then lets go
+      unsubDisconnect();
+      if (clientRef.current === client) clientRef.current = null;
     };
-  }, [enabled, onConnect, onDisconnect, onPriceUpdate, queryClient]);
+  }, [enabled, queryClient, callbacks]);
 
   const connect = useCallback(() => {
     clientRef.current?.connect();
@@ -314,6 +327,7 @@ export function useRealtimeSentiment(
   } = options;
   
   const clientRef = useRef<WebSocketClient | null>(null);
+  const callbacks = useLatestRef({ onSentimentUpdate, onNewMention, onConnect, onDisconnect });
   const queryClient = useQueryClient();
 
   const [isConnected, setIsConnected] = useState(false);
@@ -330,12 +344,12 @@ export function useRealtimeSentiment(
 
     const unsubConnect = client.onConnect(() => {
       setIsConnected(true);
-      onConnect?.();
+      callbacks.current.onConnect?.();
     });
 
     const unsubDisconnect = client.onDisconnect(() => {
       setIsConnected(false);
-      onDisconnect?.();
+      callbacks.current.onDisconnect?.();
     });
 
     const unsubSentiment = client.on('sentiment_update', (data) => {
@@ -345,7 +359,7 @@ export function useRealtimeSentiment(
       // Invalidate sentiment queries
       queryClient.invalidateQueries({ queryKey: sentimentKeys.all });
 
-      onSentimentUpdate?.(update);
+      callbacks.current.onSentimentUpdate?.(update);
     });
 
     const unsubMention = client.on('new_mention', (data) => {
@@ -355,20 +369,20 @@ export function useRealtimeSentiment(
       // Invalidate sentiment queries
       queryClient.invalidateQueries({ queryKey: sentimentKeys.all });
 
-      onNewMention?.(mention);
+      callbacks.current.onNewMention?.(mention);
     });
 
     client.connect();
 
     return () => {
       unsubConnect();
-      unsubDisconnect();
       unsubSentiment();
       unsubMention();
-      client.disconnect();
-      clientRef.current = null;
+      client.disconnect(); // reports the disconnection to the handler below, then lets go
+      unsubDisconnect();
+      if (clientRef.current === client) clientRef.current = null;
     };
-  }, [enabled, productId, onConnect, onDisconnect, onSentimentUpdate, onNewMention, queryClient]);
+  }, [enabled, productId, queryClient, callbacks]);
 
   const connect = useCallback(() => {
     clientRef.current?.connect();

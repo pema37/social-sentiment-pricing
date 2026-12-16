@@ -22,7 +22,7 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import Image from 'next/image';
 import { Trash2 } from 'lucide-react';
-import { Integration, PLATFORM_CONFIGS } from '@/types/integration';
+import { Integration } from '@/types/integration';
 import {
   useDisconnectIntegration,
   useTriggerSync,
@@ -30,6 +30,8 @@ import {
   useInitOAuth,
   useProductLinks,
 } from '@/lib/hooks/use-integrations';
+import { getPlatformConfig, UNKNOWN_PLATFORM_NAME } from '@/lib/domain/integrations';
+import { getErrorMessage } from '@/lib/api/errors';
 import { Button } from '@/components/ui';
 import { formatRelativeTime } from '@/lib/utils';
 
@@ -52,7 +54,9 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
   // Cache the last known sync data to prevent UI from reverting to stale props
   const [cachedSyncData, setCachedSyncData] = useState<CachedSyncData | null>(null);
 
-  const config = PLATFORM_CONFIGS[integration.platform];
+  // null for a platform without a PLATFORM_CONFIGS entry: the header then shows a generic icon
+  // and name instead of crashing on config.logo and taking the whole list down (BUG-476).
+  const config = getPlatformConfig(integration.platform);
   const disconnect = useDisconnectIntegration();
   const triggerSync = useTriggerSync();
   const initOAuth = useInitOAuth();
@@ -112,14 +116,17 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
 
   // Fetch linked products for price range summary
   const { data: productLinksData } = useProductLinks(integration.id);
+  // Read the optional chain once so the memo is keyed on a plain local (the
+  // links array) that React Compiler can match against its inferred deps.
+  const links = productLinksData?.links;
   const priceRange = useMemo(() => {
-    if (!productLinksData?.links?.length) return null;
-    const prices = productLinksData.links
+    if (!links?.length) return null;
+    const prices = links
       .map((l) => l.external_price)
       .filter((p): p is number => p !== null && p > 0);
     if (prices.length === 0) return null;
     return { min: Math.min(...prices), max: Math.max(...prices), count: prices.length };
-  }, [productLinksData?.links]);
+  }, [links]);
 
   // Check if this is a disconnected/invalid integration
   const isDisconnected = integration.status === 'disconnected';
@@ -157,18 +164,22 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
       {/* Header */}
       <div className="flex items-start justify-between">
         <div className="flex items-center gap-3">
-          <Image
-            src={config.logo}
-            alt={config.name}
-            width={32}
-            height={32}
-            className="h-8 w-8 object-contain"
-          />
+          {config ? (
+            <Image
+              src={config.logo}
+              alt={config.name}
+              width={32}
+              height={32}
+              className="h-8 w-8 object-contain"
+            />
+          ) : (
+            <UnknownPlatformIcon />
+          )}
           <div>
             <h3 className="font-medium text-gray-900">
               {integration.store_name || integration.store_url}
             </h3>
-            <p className="text-sm text-gray-500">{config.name}</p>
+            <p className="text-sm text-gray-500">{config?.name ?? UNKNOWN_PLATFORM_NAME}</p>
           </div>
         </div>
         <span
@@ -241,7 +252,9 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
       {integration.error_message && (
         <div className="mt-3 rounded-md bg-red-50 p-3 space-y-2">
           <p className="text-xs text-red-700">{integration.error_message}</p>
-          {integration.status === 'error' && (
+          {/* Reconnect only a platform the app knows (BUG-493): the OAuth init takes shopify or
+              woocommerce, so for another platform the click got a 422. */}
+          {integration.status === 'error' && config && (
             <button
               onClick={() =>
                 initOAuth.mutate({
@@ -252,8 +265,15 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
               disabled={initOAuth.isPending}
               className="text-xs font-semibold text-red-700 underline hover:no-underline disabled:opacity-50"
             >
-              {initOAuth.isPending ? 'Redirecting to Shopify…' : '↻ Reconnect this store'}
+              {initOAuth.isPending ? `Redirecting to ${config.name}…` : '↻ Reconnect this store'}
             </button>
+          )}
+          {/* A failed reconnect says why, here (BUG-493): useInitOAuth has no onError, and the
+              app-wide mutation toast is not shown (no sonner <Toaster /> is mounted). */}
+          {initOAuth.isError && (
+            <p role="alert" className="text-xs text-red-700">
+              Could not reconnect this store: {getErrorMessage(initOAuth.error)}
+            </p>
           )}
         </div>
       )}
@@ -309,6 +329,23 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
         )}
       </div>
     </article>
+  );
+}
+
+/** Generic store icon in the 32px logo slot, for a platform without a logo in PLATFORM_CONFIGS. */
+function UnknownPlatformIcon() {
+  return (
+    <svg
+      role="img"
+      aria-label={UNKNOWN_PLATFORM_NAME}
+      className="h-8 w-8 rounded-md bg-gray-100 p-1.5 text-gray-400"
+      fill="none"
+      viewBox="0 0 24 24"
+      stroke="currentColor"
+      strokeWidth={2}
+    >
+      <path strokeLinecap="round" strokeLinejoin="round" d="M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z" />
+    </svg>
   );
 }
 

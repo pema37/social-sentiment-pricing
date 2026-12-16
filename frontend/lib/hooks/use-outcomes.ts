@@ -12,11 +12,12 @@
 // ============================================
 
 import { useQuery } from '@tanstack/react-query';
-import { outcomesApi, transformOutcomeToCard, getBestLift } from '@/lib/api/outcomes';
+import { outcomesApi, transformOutcomeToCard, transformOutcomePageToCards, getBestLift } from '@/lib/api/outcomes';
 /* eslint-disable @typescript-eslint/no-unused-vars */
 import type {
   OutcomeListParams,
   OutcomeCardData,
+  OutcomeCardPage,
   RecommendationOutcome,
   ConfidenceCalibration,
   MerchantModificationPattern,
@@ -51,7 +52,7 @@ export function useOutcomes(params: OutcomeListParams = {}) {
   });
 }
 
-/** List outcomes pre-transformed to card format. */
+/** List outcomes pre-transformed to card format. useOutcomeCardPage gives them with the total. */
 export function useOutcomeCards(params: OutcomeListParams = {}) {
   return useQuery({
     queryKey: [...outcomeKeys.list(params), 'cards'],
@@ -59,6 +60,19 @@ export function useOutcomeCards(params: OutcomeListParams = {}) {
       const outcomes = await outcomesApi.list(params);
       return outcomes.map(transformOutcomeToCard);
     },
+  });
+}
+
+/**
+ * One page of outcomes as cards, with how many outcomes there are over every page (the list
+ * route's total), for a view that says "Latest 20 of 134 outcomes" (OutcomeDashboard).
+ * Its cache entry is its own: the data is { cards, total }, not useOutcomeCards' array.
+ */
+export function useOutcomeCardPage(params: OutcomeListParams = {}) {
+  return useQuery({
+    queryKey: [...outcomeKeys.list(params), 'card-page'],
+    queryFn: async (): Promise<OutcomeCardPage> =>
+      transformOutcomePageToCards(await outcomesApi.listPage(params)),
   });
 }
 
@@ -152,10 +166,11 @@ export function useRulePerformance(ruleId: string | undefined, days = 90) {
 /** 
  * Dashboard-level outcome summary.
  * Combines accuracy stats with calibration status. 
+ * Both cover the same window: the `days` the caller selected.
  */
 export function useOutcomeDashboard(days = 30) {
   const accuracy = useAccuracyStats(days);
-  const calibration = useConfidenceCalibration({ days: 90 });
+  const calibration = useConfidenceCalibration({ days });
 
   return {
     accuracy: accuracy.data,

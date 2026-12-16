@@ -28,6 +28,7 @@ export * from './retrospective-audit';
 export * from './intelligence';
 export * from './outcome';
 export * from './trend-analysis';
+export * from './autonomous';
 
 // Re-export generated types for direct access if needed
 // Usage: import type { components } from '@/types/api-generated';

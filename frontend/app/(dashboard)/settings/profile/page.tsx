@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/Input';
 import { User, Mail, Calendar, Save } from 'lucide-react';
 import { useAuthStore } from '@/lib/stores/auth-store';
 import { useUpdateProfile } from '@/lib/hooks/use-user';
+import { formatLocaleDate } from '@/lib/domain/dates';
 
 export default function ProfileSettingsPage() {
   const { user } = useAuthStore();
@@ -35,14 +36,9 @@ export default function ProfileSettingsPage() {
 
   const hasChanges = fullName !== user?.full_name || email !== user?.email;
 
-  const formatDate = (dateString: string | undefined) => {
-    if (!dateString) return 'N/A';
-    return new Date(dateString).toLocaleDateString('en-US', {
-      year: 'numeric',
-      month: 'long',
-      day: 'numeric',
-    });
-  };
+  // 'N/A' for a created_at that is missing or does not parse, never "Invalid Date" (BUG-492).
+  const formatDate = (dateString: string | undefined) =>
+    formatLocaleDate(dateString, 'N/A', 'en-US', { year: 'numeric', month: 'long', day: 'numeric' });
 
   return (
     <div className="space-y-6">

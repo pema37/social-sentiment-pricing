@@ -24,7 +24,7 @@ import {
   useSyncLogs,
   useProductLinks,
 } from '@/lib/hooks/use-integrations';
-import { PLATFORM_CONFIGS } from '@/types/integration';
+import { getPlatformConfig, UNKNOWN_PLATFORM_NAME } from '@/lib/domain/integrations';
 import { formatRelativeTime } from '@/lib/utils';
 
 // ==================== Main Component ====================
@@ -72,7 +72,8 @@ export default function IntegrationDetailPage() {
     );
   }
 
-  const config = PLATFORM_CONFIGS[integration.platform];
+  // null for an unknown platform: the header then shows a generic name and icon (BUG-099).
+  const config = getPlatformConfig(integration.platform);
   const currentSyncStatus = syncStatus?.sync_status || integration.sync_status;
   const isSyncing = currentSyncStatus === 'syncing';
 
@@ -105,18 +106,22 @@ export default function IntegrationDetailPage() {
         <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           {/* Store info */}
           <div className="flex items-center gap-4">
-            <Image
-              src={config.logo}
-              alt={config.name}
-              width={48}
-              height={48}
-              className="h-12 w-12"
-            />
+            {config ? (
+              <Image
+                src={config.logo}
+                alt={config.name}
+                width={48}
+                height={48}
+                className="h-12 w-12"
+              />
+            ) : (
+              <UnknownPlatformIcon />
+            )}
             <div>
               <h1 className="text-xl font-semibold text-gray-900">
                 {integration.store_name || integration.store_url}
               </h1>
-              <p className="text-sm text-gray-500">{config.name}</p>
+              <p className="text-sm text-gray-500">{config?.name ?? UNKNOWN_PLATFORM_NAME}</p>
             </div>
           </div>
 
@@ -441,6 +446,23 @@ function LoadingSkeleton() {
       <div className="h-64 animate-pulse rounded-lg bg-gray-100" />
       <div className="h-48 animate-pulse rounded-lg bg-gray-100" />
     </div>
+  );
+}
+
+/** Generic store icon in the 48px logo slot, for a platform without a logo in PLATFORM_CONFIGS. */
+function UnknownPlatformIcon() {
+  return (
+    <svg
+      role="img"
+      aria-label={UNKNOWN_PLATFORM_NAME}
+      className="h-12 w-12 rounded-lg bg-gray-100 p-2.5 text-gray-400"
+      fill="none"
+      viewBox="0 0 24 24"
+      stroke="currentColor"
+      strokeWidth={2}
+    >
+      <path strokeLinecap="round" strokeLinejoin="round" d="M16 11V7a4 4 0 00-8 0v4M5 9h14l1 12H4L5 9z" />
+    </svg>
   );
 }
 

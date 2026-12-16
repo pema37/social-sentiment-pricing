@@ -18,8 +18,11 @@ export const intelligenceKeys = {
     [...intelligenceKeys.all, 'experiments', categoryId ?? 'all'] as const,
   experiment: (categoryId: string) =>
     [...intelligenceKeys.all, 'experiment', categoryId] as const,
-  calibration: (categoryId?: string) =>
-    [...intelligenceKeys.all, 'calibration', categoryId ?? 'global'] as const,
+  /** Each time window has its own key; without one, the all-time key, a prefix of theirs. */
+  calibration: (categoryId?: string, days?: number) =>
+    days === undefined
+      ? ([...intelligenceKeys.all, 'calibration', categoryId ?? 'global'] as const)
+      : ([...intelligenceKeys.all, 'calibration', categoryId ?? 'global', { days }] as const),
   driftAlerts: (severity?: DriftSeverity) =>
     [...intelligenceKeys.all, 'drift-alerts', severity ?? 'all'] as const,
   categories: (params?: Record<string, unknown>) =>
@@ -66,10 +69,13 @@ export function useExperiment(categoryId: string | undefined) {
   });
 }
 
-export function useCalibration(categoryId?: string) {
+/** Calibration report of the last `days` days (the page's time range), or of any date without it. */
+export function useCalibration(categoryId?: string, days?: number) {
   return useQuery({
-    queryKey: intelligenceKeys.calibration(categoryId),
-    queryFn: () => intelligenceApi.calibration(categoryId),
+    queryKey: intelligenceKeys.calibration(categoryId, days),
+    // Without a window the call is the one it always was (pinned by use-intelligence.test.tsx).
+    queryFn: () =>
+      days === undefined ? intelligenceApi.calibration(categoryId) : intelligenceApi.calibration(categoryId, days),
     staleTime: 10 * 60 * 1000, // 10 min — calibration changes slowly
   });
 }

@@ -8,8 +8,8 @@ import { Button } from '@/components/ui/Button';
 import { PayWithMNEE } from './PayWithMNEE';
 import { usePlans, useSubscription, useSubscribe, useConfirmPayment, useDowngradeToFree } from '@/lib/hooks/use-payments';
 import { useToast } from '@/lib/hooks/use-toast';
+import { DEFAULT_PAYMENT_NETWORK, confirmationOutcome } from '@/lib/api/payments';
 import type { SubscriptionPlan, SubscriptionTier } from '@/types/payment';
-import type { PaymentNetwork } from '@/app/(dashboard)/payments/page';
 
 // =============================================================================
 // Constants
@@ -33,15 +33,21 @@ const TIER_COLORS: Record<SubscriptionTier, string> = {
 // Types
 // =============================================================================
 
-interface SubscriptionPlansProps {
-  activeNetwork: PaymentNetwork;
-}
-
 interface PlanCardProps {
   plan: SubscriptionPlan;
   currentTier: SubscriptionTier;
   onSelect: (tier: SubscriptionTier) => void;
   isLoading: boolean;
+  /** No plan can be chosen meanwhile (a sent transaction waits for its confirmation). */
+  disabled?: boolean;
+}
+
+/** A transaction that was sent and that the backend has not confirmed yet: it can be confirmed again. */
+interface UnconfirmedTransaction {
+  txHash: string;
+  /** 'pending': the backend cannot check it yet; 'error': the confirmation request failed. */
+  kind: 'pending' | 'error';
+  message: string;
 }
 
 interface PaymentInfo {
@@ -58,7 +64,7 @@ interface PaymentInfo {
 // Plan Card Component
 // =============================================================================
 
-function PlanCard({ plan, currentTier, onSelect, isLoading }: PlanCardProps) {
+function PlanCard({ plan, currentTier, onSelect, isLoading, disabled = false }: PlanCardProps) {
   const isCurrentPlan = plan.id === currentTier;
   const isProfessional = plan.id === 'professional';
   
@@ -145,7 +151,7 @@ function PlanCard({ plan, currentTier, onSelect, isLoading }: PlanCardProps) {
 
       <Button
         onClick={() => onSelect(plan.id)}
-        disabled={isCurrentPlan || isLoading || isLowerPaidTier}
+        disabled={isCurrentPlan || isLoading || isLowerPaidTier || disabled}
         variant={isProfessional ? 'primary' : 'secondary'}
         className={`w-full ${isProfessional ? 'bg-purple-600 hover:bg-purple-700' : ''}`}
         isLoading={isLoading}
@@ -180,7 +186,7 @@ function EthereumPayment({ paymentInfo, onSuccess, onCancel }: EthereumPaymentPr
       <Card className="p-6 bg-red-50 border-red-200">
         <h3 className="text-lg font-semibold text-red-800 mb-2">Configuration Error</h3>
         <p className="text-sm text-red-700">
-          Ethereum payments are not configured. Please use BSV network or contact support.
+          Ethereum payments are not configured. Please contact support.
         </p>
         <Button onClick={onCancel} variant="secondary" className="mt-4">
           Go Back
@@ -251,56 +257,53 @@ function EthereumPayment({ paymentInfo, onSuccess, onCancel }: EthereumPaymentPr
 }
 
 // =============================================================================
-// BSV Payment Component (Manual)
+// Unconfirmed Payment Component
 // =============================================================================
 
-interface BsvPaymentProps {
-  paymentInfo: PaymentInfo;
-  onCancel: () => void;
+interface UnconfirmedPaymentProps {
+  transaction: UnconfirmedTransaction;
+  onRetry: () => void;
+  /** Drops the payment request, so a plan can be chosen again. */
+  onDismiss: () => void;
 }
 
-function BsvPayment({ paymentInfo, onCancel }: BsvPaymentProps) {
+/**
+ * A sent transaction the backend has not confirmed: pending (it cannot be checked yet) or not
+ * confirmed because the request failed. Either way the transaction was sent, so it is shown
+ * with an action that confirms the same transaction again (no second payment is offered), and
+ * one that dismisses it (a request that keeps failing left only a page reload).
+ */
+function UnconfirmedPayment({ transaction, onRetry, onDismiss }: UnconfirmedPaymentProps) {
+  const pending = transaction.kind === 'pending';
+
   return (
-    <Card className="p-6 bg-orange-50 border-orange-200">
-      <h3 className="text-lg font-semibold text-orange-900 mb-4">
-        Complete Your Payment
+    <Card className={`p-6 ${pending ? 'bg-yellow-50 border-yellow-200' : 'bg-red-50 border-red-200'}`}>
+      <h3 className={`text-lg font-semibold mb-2 ${pending ? 'text-yellow-800' : 'text-red-800'}`}>
+        {pending ? 'Payment pending' : 'Could not confirm payment'}
       </h3>
-      
-      <div className="space-y-3">
-        <div>
-          <span className="text-sm text-gray-600">Amount:</span>
-          <p className="font-bold text-xl">{paymentInfo.amount} MNEE</p>
-        </div>
-        <div>
-          <span className="text-sm text-gray-600">Send to:</span>
-          <p className="font-mono text-sm bg-white p-2 rounded border break-all">
-            {paymentInfo.payment_address}
-          </p>
-        </div>
-        <div>
-          <span className="text-sm text-gray-600">Memo (required):</span>
-          <p className="font-mono text-sm bg-white p-2 rounded border">
-            {paymentInfo.memo}
-          </p>
-        </div>
-        <div className="border-t pt-3">
-          <p className="text-sm font-medium text-gray-700">Instructions:</p>
-          <ol className="list-decimal list-inside text-sm space-y-1 mt-2 text-gray-600">
-            <li>Open your BSV wallet (HandCash or RelayX)</li>
-            <li>Send exactly {paymentInfo.amount} MNEE to the address above</li>
-            <li>Include memo: {paymentInfo.memo}</li>
-            <li>Wait for confirmation (usually &lt; 1 minute)</li>
-          </ol>
-        </div>
+      <p className={`text-sm ${pending ? 'text-yellow-700' : 'text-red-700'}`}>{transaction.message}</p>
+      {!pending && (
+        <p className="text-sm text-red-700 mt-1">
+          Your transaction was sent: check it again to activate your plan.
+        </p>
+      )}
+
+      <div className="mt-4">
+        <span className="text-sm text-gray-600">Transaction:</span>
+        <p className="font-mono text-xs bg-white p-2 rounded border break-all">{transaction.txHash}</p>
+        <p className="text-xs text-gray-600 mt-1">
+          If you dismiss this, keep the transaction hash: support can confirm the payment with it.
+        </p>
       </div>
 
-      <Button 
-        onClick={onCancel} 
-        variant="secondary" 
-        className="w-full mt-4"
-      >
-        Cancel
-      </Button>
+      <div className="mt-4 flex gap-3">
+        <Button onClick={onRetry} variant="primary">
+          Check payment again
+        </Button>
+        <Button onClick={onDismiss} variant="secondary">
+          Dismiss
+        </Button>
+      </div>
     </Card>
   );
 }
@@ -309,7 +312,7 @@ function BsvPayment({ paymentInfo, onCancel }: BsvPaymentProps) {
 // Main Component
 // =============================================================================
 
-export function SubscriptionPlans({ activeNetwork }: SubscriptionPlansProps) {
+export function SubscriptionPlans() {
   const { data: plansData, isLoading: plansLoading } = usePlans();
   const { data: subscription, isLoading: subLoading, refetch: refetchSubscription } = useSubscription();
   const subscribeMutation = useSubscribe();
@@ -320,6 +323,7 @@ export function SubscriptionPlans({ activeNetwork }: SubscriptionPlansProps) {
   const [selectedTier, setSelectedTier] = useState<SubscriptionTier | null>(null);
   const [paymentInfo, setPaymentInfo] = useState<PaymentInfo | null>(null);
   const [isConfirming, setIsConfirming] = useState(false);
+  const [unconfirmed, setUnconfirmed] = useState<UnconfirmedTransaction | null>(null);
   const refetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Cleanup timeout on unmount
@@ -331,12 +335,8 @@ export function SubscriptionPlans({ activeNetwork }: SubscriptionPlansProps) {
     };
   }, []);
 
-  // Reset payment when network changes
-  useEffect(() => {
-    setPaymentInfo(null);
-    setSelectedTier(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeNetwork]);
+  // Payments are made on Ethereum: the backend refuses BSV (BUG-337, FE-R2-1). The payment
+  // request no longer has to be dropped when the network changes (BUG-328): it cannot change.
 
   const handleSelectPlan = async (tier: SubscriptionTier) => {
     setSelectedTier(tier);
@@ -357,7 +357,7 @@ export function SubscriptionPlans({ activeNetwork }: SubscriptionPlansProps) {
       // For paid tiers, create payment request
       const result = await subscribeMutation.mutateAsync({ 
         tier, 
-        network: activeNetwork
+        network: DEFAULT_PAYMENT_NETWORK
       });
       
       setPaymentInfo({
@@ -365,7 +365,7 @@ export function SubscriptionPlans({ activeNetwork }: SubscriptionPlansProps) {
         amount: result.amount,
         payment_address: result.payment_address,
         payment_id: result.payment_id,
-        network: activeNetwork,
+        network: DEFAULT_PAYMENT_NETWORK,
         memo: result.memo,
         tier: tier,
       });
@@ -384,9 +384,39 @@ export function SubscriptionPlans({ activeNetwork }: SubscriptionPlansProps) {
     }
   };
 
-  const handlePaymentSuccess = async (txHash: string) => {
-    console.log('Payment txHash:', txHash);
+  // The payment is over (its plan is active, it was refused, or the merchant dismissed it): a
+  // new one can be started.
+  const finishPayment = () => {
+    setPaymentInfo(null);
+    setSelectedTier(null);
+    setUnconfirmed(null);
+    // Refetch subscription to get updated tier
+    if (refetchTimerRef.current) {
+      clearTimeout(refetchTimerRef.current);
+    }
+    refetchTimerRef.current = setTimeout(() => {
+      refetchSubscription();
+    }, 2000);
+  };
 
+  /**
+   * Ask the backend to confirm the payment with the transaction `txHash` (sent by the wallet,
+   * or sent earlier and not confirmed yet).
+   *
+   * FIXED (2026-12-11, FE-R2-3): an answer with success false showed a green "Payment
+   * Received!", a failed request "Transaction confirmed. Subscription will activate shortly.",
+   * and the payment was dropped either way, with no way to confirm the transaction again.
+   * Success is shown only for success true. "processing" (the transaction cannot be checked
+   * yet) is shown as pending, with the server's message and an action that confirms the same
+   * transaction again; so is a request that failed (the transaction was sent). Any other answer
+   * is a refusal: the server's message, as an error.
+   *
+   * FIXED (2026-12-14, follow-up): a payment confirmed before, but not with this transaction
+   * (success false, "confirmed"), read "Payment not confirmed": it is a warning now. A refusal
+   * that leaves a "processing" payment as it is (it waits for another transaction) is a refusal,
+   * not pending (confirmationOutcome).
+   */
+  const confirmTransaction = async (txHash: string) => {
     if (!paymentInfo?.payment_id) {
       toast.error({
         title: 'Error',
@@ -406,31 +436,46 @@ export function SubscriptionPlans({ activeNetwork }: SubscriptionPlansProps) {
         },
       });
 
-      if (response.success) {
+      const outcome = confirmationOutcome(response);
+      if (outcome === 'activated') {
         toast.success({
           title: 'Subscription Activated!',
           message: `You are now on the ${response.subscription_tier || paymentInfo.tier} plan.`,
         });
-      } else {
-        toast.success({
-          title: 'Payment Received!',
-          message: response.message || 'Your subscription is being activated.',
+        finishPayment();
+      } else if (outcome === 'confirmed-by-another') {
+        // Its plan was activated by that confirmation (the subscription is fetched again); this
+        // transaction confirmed nothing.
+        toast.warning({
+          title: 'Payment already confirmed',
+          message:
+            'This payment is already confirmed, but not with this transaction. ' +
+            'If you sent MNEE for it twice, contact support.',
         });
+        finishPayment();
+      } else if (outcome === 'pending') {
+        setUnconfirmed({
+          txHash,
+          kind: 'pending',
+          message: response.message || 'Payment not confirmed yet. Try again in a few minutes.',
+        });
+      } else {
+        toast.error({
+          title: 'Payment not confirmed',
+          message: response.message || 'The payment could not be confirmed.',
+        });
+        finishPayment();
       }
     } catch (error) {
       console.error('Confirm error:', error);
-      toast.warning({
-        title: 'Payment Sent',
-        message: 'Transaction confirmed. Subscription will activate shortly.',
-      });
+      const message =
+        error instanceof Error && error.message.trim()
+          ? error.message
+          : 'The payment could not be confirmed. Please try again.';
+      toast.error({ title: 'Could not confirm payment', message });
+      setUnconfirmed({ txHash, kind: 'error', message });
     } finally {
       setIsConfirming(false);
-      setPaymentInfo(null);
-      setSelectedTier(null);
-      // Refetch subscription to get updated tier
-      refetchTimerRef.current = setTimeout(() => {
-        refetchSubscription();
-      }, 2000);
     }
   };
 
@@ -468,6 +513,7 @@ export function SubscriptionPlans({ activeNetwork }: SubscriptionPlansProps) {
             currentTier={currentTier}
             onSelect={handleSelectPlan}
             isLoading={(subscribeMutation.isPending || downgradeToFreeMutation.isPending) && selectedTier === plan.id}
+            disabled={isConfirming || unconfirmed !== null}
           />
         ))}
       </div>
@@ -482,22 +528,22 @@ export function SubscriptionPlans({ activeNetwork }: SubscriptionPlansProps) {
         </Card>
       )}
 
-      {/* Payment Section - Network Aware! */}
-      {paymentInfo && paymentInfo.status === 'pending' && !isConfirming && (
-        <>
-          {activeNetwork === 'ethereum' ? (
-            <EthereumPayment
-              paymentInfo={paymentInfo}
-              onSuccess={handlePaymentSuccess}
-              onCancel={handleCancelPayment}
-            />
-          ) : (
-            <BsvPayment
-              paymentInfo={paymentInfo}
-              onCancel={handleCancelPayment}
-            />
-          )}
-        </>
+      {/* A sent transaction the backend has not confirmed yet */}
+      {unconfirmed && !isConfirming && (
+        <UnconfirmedPayment
+          transaction={unconfirmed}
+          onRetry={() => void confirmTransaction(unconfirmed.txHash)}
+          onDismiss={finishPayment}
+        />
+      )}
+
+      {/* Payment Section (MNEE on Ethereum) */}
+      {paymentInfo && paymentInfo.status === 'pending' && !isConfirming && !unconfirmed && (
+        <EthereumPayment
+          paymentInfo={paymentInfo}
+          onSuccess={confirmTransaction}
+          onCancel={handleCancelPayment}
+        />
       )}
     </div>
   );

@@ -54,6 +54,54 @@ interface StructuredErrorDetail {
 
 interface ApiErrorResponse {
   detail?: string | ValidationErrorDetail[] | StructuredErrorDetail;
+  /** The deployed backend's handlers (core/exception_handlers.py) send the detail here too. */
+  error?: unknown;
+}
+
+/**
+ * The text for a store that refused ActualPrice's credentials (Bug 313.01): the merchant has to
+ * reconnect the store, and retrying does not help.
+ */
+export const RECONNECT_STORE_MESSAGE =
+  "Your store refused ActualPrice's credentials. Reconnect your store in Settings → Integrations.";
+
+/**
+ * The backend's codes for a store that refused ActualPrice's credentials: the approval routes'
+ * CREDENTIALS_INVALID_RECONNECT_REQUIRED, and the push and sync results' INVALID_CREDENTIALS.
+ * Whatever message comes with them (a store's own text, for a push result), the reconnect
+ * message is shown.
+ */
+const RECONNECT_ERROR_CODES: ReadonlySet<string> = new Set([
+  'CREDENTIALS_INVALID_RECONNECT_REQUIRED',
+  'INVALID_CREDENTIALS',
+]);
+
+/** What a structured error says: the text to show, and the backend's code when it sent one. */
+export interface StructuredError {
+  message: string;
+  errorCode?: string;
+}
+
+/**
+ * The structured error a value of an error body holds: a {message, error_code} object, as the
+ * pricing approval routes send in `detail` (and the backend's handler again in `error`).
+ *
+ * The message is the server's own, shown as it is (it is written for the merchant: "This
+ * recommendation is already being applied...", the OUT_OF_BOUNDS bounds, VARIANT_PRICES_DIFFER),
+ * except for the codes of a refused store credential, which get RECONNECT_STORE_MESSAGE. Null
+ * for anything else: a text, a list, or an object without a message to show.
+ */
+export function structuredErrorOf(value: unknown): StructuredError | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const { message, error_code: code } = value as Record<string, unknown>;
+  const errorCode = typeof code === 'string' && code ? code : undefined;
+  if (errorCode && RECONNECT_ERROR_CODES.has(errorCode)) {
+    return { message: RECONNECT_STORE_MESSAGE, errorCode };
+  }
+  if (typeof message === 'string' && message.trim()) {
+    return { message, errorCode };
+  }
+  return null;
 }
 
 /**
@@ -67,6 +115,11 @@ export function parseApiError(error: unknown): ParsedApiError {
       message: 'Unable to connect to the server',
       suggestion: 'Please check your internet connection and try again',
     };
+  }
+
+  // The API client's ApiError (lib/api/client.ts), which keeps the response body in `details`
+  if (error && typeof error === 'object' && 'status' in error && 'details' in error) {
+    return parseClientError(error as ClientErrorShape);
   }
 
   // Response errors with status codes
@@ -98,6 +151,40 @@ export function parseApiError(error: unknown): ParsedApiError {
   };
 }
 
+/** What parseApiError reads of an ApiError (lib/api/client.ts; not imported: client.ts imports this file). */
+interface ClientErrorShape {
+  status: number;
+  message?: unknown;
+  details?: unknown;
+}
+
+/**
+ * An ApiError of the API client.
+ *
+ * FIXED (2026-12-11): parseApiError read the body from a `data` key, which ApiError does not
+ * have (it keeps the body in `details`), so every ApiError was parsed as if it had no body: the
+ * backend's message gave way to the status's stock text in getErrorMessage, the app-wide
+ * mutation toast, and a structured error_code was never mapped. The code and the suggestion
+ * now come from `details`; the message is the ApiError's own, which the client derived from the
+ * same body (parseErrorMessage), so the app-wide toast says what the hooks' toasts say.
+ */
+function parseClientError(error: ClientErrorShape): ParsedApiError {
+  const message = typeof error.message === 'string' && error.message.trim() ? error.message : undefined;
+
+  // No answer at all (status 0): the client could not reach the server.
+  if (!error.status) {
+    return {
+      code: ErrorCodes.NETWORK_ERROR,
+      message: message ?? 'Unable to connect to the server',
+      suggestion: 'Please check your internet connection and try again',
+      status: error.status,
+    };
+  }
+
+  const parsed = parseResponseError(error.status, error.details as ApiErrorResponse | undefined);
+  return { ...parsed, message: message ?? parsed.message, status: error.status };
+}
+
 /**
  * Check if detail is a structured error object (Priority 3 fix)
  */
@@ -127,6 +214,9 @@ function mapBackendErrorCode(backendCode: string, status: number): ErrorCode {
     'PRICE_PUSH_FAILED': ErrorCodes.PRICE_PUSH_FAILED,
     'UNAUTHORIZED': ErrorCodes.UNAUTHORIZED,
     'VALIDATION_ERROR': ErrorCodes.VALIDATION_ERROR,
+    // A store that refused ActualPrice's credentials: reconnect it (see RECONNECT_ERROR_CODES).
+    'CREDENTIALS_INVALID_RECONNECT_REQUIRED': ErrorCodes.INTEGRATION_NOT_ACTIVE,
+    'INVALID_CREDENTIALS': ErrorCodes.INTEGRATION_NOT_ACTIVE,
   };
   
   if (backendCode in codeMap) {
@@ -152,13 +242,15 @@ function parseResponseError(status: number, data?: ApiErrorResponse): ParsedApiE
 
   // ═══════════════════════════════════════════════════════════════════════════
   // Priority 3 FIX: Handle structured error responses from backend
-  // Format: { detail: { message: "...", error_code: "..." } }
+  // Format: { detail: { message: "...", error_code: "..." } }, the same object again under
+  // `error` in the deployed backend's body (structuredErrorOf: the message to show)
   // ═══════════════════════════════════════════════════════════════════════════
-  if (isStructuredError(detail)) {
-    const errorCode = mapBackendErrorCode(detail.error_code || '', status);
+  const structured = structuredErrorOf(detail) ?? structuredErrorOf(data?.error);
+  if (structured) {
+    const errorCode = mapBackendErrorCode(structured.errorCode ?? '', status);
     return {
       code: errorCode,
-      message: detail.message,
+      message: structured.message,
       suggestion: getSuggestionForErrorCode(errorCode),
       status,
     };

@@ -89,15 +89,19 @@ export interface PaginatedAlerts {
   total: number;
   page: number;
   page_size: number;
-  pages: number;
+  total_pages: number;
 }
 
 /**
- * Alert filter params for list endpoint
+ * Alert filter params for list endpoint (GET /api/v1/alerts/).
+ * Matches: operations["list_alerts_api_v1_alerts__get"]["parameters"]["query"]
+ *
+ * FIXED (2026-12-10): this declared skip/limit, which the endpoint does not read (it pages
+ * with page, from 1, and page_size): every call got page 1 with 20 alerts.
  */
 export interface AlertFilterParams {
-  skip?: number;
-  limit?: number;
+  page?: number;
+  page_size?: number;
   status?: AlertStatus;
   severity?: AlertSeverity;
   alert_type?: AlertType;

@@ -3,7 +3,8 @@
 //
 // FIX (2026-01-27): Added structured error handling for approval endpoints
 
-import { api } from './client';
+import { api, ApiError } from './client';
+import { structuredErrorOf } from './errors';
 import type {
   PricingRule,
   PaginatedPricingRules,
@@ -40,20 +41,51 @@ export class ApprovalError extends Error {
 }
 
 /**
+ * The ApprovalError of a structured error body: { detail: { message, error_code } }, the same
+ * object again under `error` in the deployed backend's body. Null when the body has none.
+ */
+function approvalErrorOf(body: unknown): ApprovalError | null {
+  if (!body || typeof body !== 'object') return null;
+  const { detail, error } = body as Record<string, unknown>;
+  for (const value of [detail, error]) {
+    const structured = structuredErrorOf(value);
+    if (structured?.errorCode) {
+      const { suggestion } = value as Record<string, unknown>;
+      return new ApprovalError({
+        message: structured.message,
+        error_code: structured.errorCode,
+        suggestion: typeof suggestion === 'string' ? suggestion : '',
+      });
+    }
+  }
+  return null;
+}
+
+/**
  * Parse error response and extract structured details if available
+ *
+ * FIXED (2026-12-11): the body was looked for in `error.detail`, but ApiError keeps it in
+ * `details`, so no ApprovalError was ever built: every approval error became an Error with the
+ * status text (409 APPLY_IN_PROGRESS read "This email is already registered."). The message is
+ * the server's (structuredErrorOf: the reconnect message for a refused store credential).
+ * What is thrown carries no HTTP status: app/providers.tsx would take a 410 (an expired
+ * recommendation) for an expired session and send the merchant to sign in.
  */
 function parseApprovalError(error: unknown): ApprovalError | Error {
+  // The API client's ApiError keeps the response body in `details`
+  const approvalError = approvalErrorOf(error instanceof ApiError ? error.details : error);
+  if (approvalError) {
+    return approvalError;
+  }
+
+  // Not structured: the client's message (already read from the body), without the status
+  if (error instanceof ApiError) {
+    return new Error(error.message);
+  }
+
   // Check if it's an API error with structured detail
   if (error && typeof error === 'object') {
     const err = error as { detail?: ApprovalErrorDetail | string; message?: string };
-    
-    // Backend returns { detail: { message, error_code, suggestion } }
-    if (err.detail && typeof err.detail === 'object') {
-      const detail = err.detail as ApprovalErrorDetail;
-      if (detail.message && detail.error_code) {
-        return new ApprovalError(detail);
-      }
-    }
     
     // Fallback: detail is just a string
     if (err.detail && typeof err.detail === 'string') {

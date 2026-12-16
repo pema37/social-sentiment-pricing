@@ -115,7 +115,7 @@ export interface paths {
         put?: never;
         /**
          * Test Alert
-         * @description Test alerting system (dev only).
+         * @description Test alerting system (dev only, admin only). Requires admin role.
          */
         post: operations["test_alert_health_test_alert_post"];
         delete?: never;
@@ -155,7 +155,7 @@ export interface paths {
         put?: never;
         /**
          * Login
-         * @description Login and receive JWT tokens (JSON body).
+         * @description Login and receive JWT tokens (JSON body + httpOnly cookies).
          */
         post: operations["login_api_v1_auth_login_post"];
         delete?: never;
@@ -175,7 +175,12 @@ export interface paths {
         put?: never;
         /**
          * Login Oauth
-         * @description Login via OAuth2 form (for Swagger UI).
+         * @description Login via OAuth2 form (for Swagger UI): the tokens are in the answer, no cookie is set.
+         *
+         *     Swagger UI sends the access token it gets here as a bearer token. The frontend signs
+         *     in with POST /login. A form can be submitted from any site without a CORS preflight,
+         *     so a cookie set here would let any page sign its visitors in to an account of its
+         *     choosing (see the module docstring).
          */
         post: operations["login_oauth_api_v1_auth_login_oauth_post"];
         delete?: never;
@@ -197,10 +202,31 @@ export interface paths {
          * Refresh Tokens
          * @description Get new access token using a valid refresh token.
          *
-         *     This endpoint allows the frontend to silently refresh the session
-         *     without forcing the user to re-login.
+         *     Reads the refresh token from:
+         *       1. httpOnly cookie ``ssp_refresh_token`` (preferred — browser clients)
+         *       2. JSON body ``refresh_token`` field (fallback — API clients)
          */
         post: operations["refresh_tokens_api_v1_auth_refresh_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/logout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Logout
+         * @description Clear httpOnly auth cookies.
+         */
+        post: operations["logout_api_v1_auth_logout_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -278,8 +304,11 @@ export interface paths {
         put?: never;
         /**
          * Forgot Password
-         * @description Request a password reset token.
-         *     In production, this would send an email. For dev, it prints the token.
+         * @description Request a password reset.
+         *
+         *     The answer is the same whether the address belongs to an active account, to an
+         *     inactive one or to nobody, and so is the work done before it: one token signed and
+         *     one line logged. Reset e-mails are not implemented yet: nothing is sent.
          */
         post: operations["forgot_password_api_v1_auth_forgot_password_post"];
         delete?: never;
@@ -573,6 +602,189 @@ export interface paths {
          *     - Existing description (if any) for improvement
          */
         post: operations["generate_description_api_v1_products__product_id__generate_description_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/products/{product_id}/price-history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Price History
+         * @description Return the price change audit trail for a product owned by the current user.
+         */
+        get: operations["get_price_history_api_v1_products__product_id__price_history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/products/bulk/auto-pricing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk Set Auto Pricing
+         * @description Enable or disable auto-pricing for a batch of the current user's products.
+         */
+        post: operations["bulk_set_auto_pricing_api_v1_products_bulk_auto_pricing_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/products/{product_id}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sync Product To Store
+         * @description Push a product to e-commerce store(s).
+         *
+         *     Creates the product in WooCommerce/Shopify and establishes
+         *     the ProductIntegrationLink for future price syncing.
+         */
+        post: operations["sync_product_to_store_api_v1_products__product_id__sync_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/products/{product_id}/link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Link Product To Store
+         * @description Manually link an SSP product to an existing e-commerce product.
+         *
+         *     Use this when:
+         *     - The product already exists in both systems
+         *     - Auto-sync failed and you want to manually specify the mapping
+         *     - You imported products separately and need to connect them
+         */
+        post: operations["link_product_to_store_api_v1_products__product_id__link_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/products/{product_id}/sync-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Product Sync Status
+         * @description Get the sync status for a product.
+         *
+         *     Shows:
+         *     - Which stores the product is linked to
+         *     - Which integrations are available for syncing
+         *     - Last sync timestamps
+         */
+        get: operations["get_product_sync_status_api_v1_products__product_id__sync_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/products/sync/bulk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk Sync Products
+         * @description Push multiple products to e-commerce store(s).
+         *
+         *     If product_ids is not specified, syncs all products that don't have links.
+         *     Useful for initial setup or recovering from sync issues.
+         */
+        post: operations["bulk_sync_products_api_v1_products_sync_bulk_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/products/{product_id}/link/{integration_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Unlink Product From Store
+         * @description Remove the link between an SSP product and an e-commerce product.
+         *
+         *     This does NOT delete the product from either system - it just
+         *     removes the sync relationship. Price changes will no longer be pushed.
+         */
+        delete: operations["unlink_product_from_store_api_v1_products__product_id__link__integration_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/product-sync/sync/bulk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk Import From Store
+         * @description Trigger a full product import from the connected e-commerce platform.
+         *
+         *     Fires a Celery task that pulls all products from Shopify/WooCommerce
+         *     and creates ProductIntegrationLink records for any unlinked products.
+         *     Fixes the BULK_PRODUCTS_UNLINKED diagnostic issue.
+         */
+        post: operations["bulk_import_from_store_api_v1_product_sync_sync_bulk_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1205,7 +1417,7 @@ export interface paths {
         /**
          * Process Mentions
          * @description Queue a background task to process pending mentions through sentiment analysis.
-         *     Returns a task_id to check status.
+         *     Returns a task_id to check status. Restricted to admin users.
          */
         post: operations["process_mentions_api_v1_sentiment_process_post"];
         delete?: never;
@@ -1401,10 +1613,12 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Get Price History
+         * Get Competitor Product Price History
          * @description Get price history for a competitor product.
+         *
+         *     Returns historical price data points for charting and analysis.
          */
-        get: operations["get_price_history_api_v1_competitors_products__competitor_product_id__history_get"];
+        get: operations["get_competitor_product_price_history_api_v1_competitors_products__competitor_product_id__history_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1777,6 +1991,18 @@ export interface paths {
         /**
          * Init Oauth
          * @description Start OAuth flow for connecting a store.
+         *
+         *     Allows reconnect when the existing integration is in ERROR or
+         *     DISCONNECTED state. Only blocks if status is ACTIVE (healthy token).
+         *
+         *     SECURITY (2026-11-30): an integration nobody owns is no longer taken over here.
+         *     From 2026-03-21 this route adopted an unowned integration of the same store (an App
+         *     Store install not claimed yet) and emptied its token, so that the merchant's next
+         *     connection would not leave a duplicate. Typing a store's name proves nothing about
+         *     the store: anyone signed in could undo a merchant's install that way, and the
+         *     merchant had to install again. Such an integration is claimed by the browser that
+         *     completed its OAuth (POST /{id}/claim), and the claim merges it into the claimer's own
+         *     integration of the shop, which avoids the duplicate instead.
          */
         post: operations["init_oauth_api_v1_integrations_oauth_init_post"];
         delete?: never;
@@ -1794,14 +2020,40 @@ export interface paths {
         };
         /**
          * Oauth Callback
-         * @description OAuth callback - handles both authenticated flow and fresh Shopify installs.
+         * @description OAuth callback — three install paths:
          *
-         *     UPDATED (2026-02-20): After successful Shopify OAuth, redirect to billing
-         *     plan selection page instead of dashboard. This is required for Shopify App
-         *     Store compliance — merchants must be able to select a plan after install.
+         *     1. Embedded App Store install (host param present):
+         *        → integrations page with connected=true
          *
-         *     For reinstalls where a billing subscription already exists, Shopify
-         *     automatically reactivates it, so the billing page will show the active plan.
+         *     2. Direct install URL, merchant was logged in (user_id set, no host):
+         *        → /integrations?connected=true (integration is fully linked)
+         *
+         *     3. Direct install URL, merchant was NOT logged in (user_id=None, no host):
+         *        → /login?redirect=/integrations/claim?integration_id=xxx
+         *        Frontend login page redirects after auth, claim page links the integration.
+         *
+         *     The route has no login: all three paths arrive as a browser redirect from Shopify,
+         *     and Shopify signs that redirect. So before anything else happens (no advisory lock,
+         *     no database read or write, no outbound request):
+         *
+         *     - `shop` must be a shop host, <name>.myshopify.com. The code exchange posts the
+         *       app's client secret to that host.
+         *     - the query string's HMAC must verify against the client secret. What is verified
+         *       is every query parameter as received except `hmac` itself (Shopify sends code,
+         *       hmac, host, shop, state and timestamp), sorted by name. A parameter that occurs
+         *       twice, a missing `hmac` and a missing client secret all fail the check. See
+         *       services/integration/shopify_auth.py for the details.
+         *
+         *     A signed request proves the token comes from the shop, not which of our accounts may
+         *     have it. An integration that a user started and that has never held a token (anyone
+         *     signed in can start one for any shop name) gets the token only if this browser is
+         *     signed in as that user. Otherwise the token is kept for a claim: a new integration
+         *     nobody owns, and a redirect to /integrations/claim?integration_id=... instead of the
+         *     three paths above (see _keep_token_for_a_claim). Integrations that already held a
+         *     token (the app opened again, a reinstall) and unowned ones are continued as before.
+         *
+         *     The integration a state names must be a Shopify integration of the signed shop;
+         *     anything else is refused (400) before anything is written or sent.
          */
         get: operations["oauth_callback_api_v1_integrations_oauth_callback_get"];
         put?: never;
@@ -1826,6 +2078,72 @@ export interface paths {
          * @description Connect a WooCommerce store using API keys.
          */
         post: operations["connect_woocommerce_api_v1_integrations_woocommerce_connect_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/integrations/{integration_id}/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Preview Claim
+         * @description What a claim of this integration would do, for the claim page to show before the
+         *     merchant confirms it: the platform and the shop, as stored here, and the signed-in
+         *     account they would be attached to. Nothing is read from the request but the id, and
+         *     nothing is written.
+         *
+         *     SECURITY (2026-12-01): the claim page used to POST the claim as soon as it loaded. A
+         *     link to it with the id of an integration of someone else's shop (an install of their
+         *     own shop completed while signed out, or a callback of their shop opened in the
+         *     victim's browser) attached that shop to whoever was signed in, ACTIVE and with its
+         *     webhooks. The Origin rule cannot stop it: the request comes from the frontend itself.
+         *     The page now asks first, naming the shop this route answers with, never a value from
+         *     the link.
+         *
+         *     The same conditions as claim_integration(): an integration nobody owns that holds a
+         *     token. Anything else (owned, waiting for a token, revoked by an uninstall, unknown)
+         *     answers the same 404, so ids cannot be told apart. So does one whose shop cannot be
+         *     named (no store address stored): a confirmation must name what it attaches.
+         */
+        get: operations["preview_claim_api_v1_integrations__integration_id__claim_get"];
+        put?: never;
+        /**
+         * Claim Integration
+         * @description Attach an orphaned integration (user_id=None) to the authenticated user.
+         *
+         *     Called after App Store installs where the merchant was not logged in
+         *     during the OAuth flow. The login page redirects here after auth.
+         *
+         *     FIXED (2026-03-21): Removed the status == ACTIVE requirement. Previously,
+         *     if any background job (health check, Celery beat) or UI action changed
+         *     the integration status between OAuth completion and the merchant completing
+         *     the claim flow, claim would return 404 and the integration would remain
+         *     permanently orphaned with no way to recover without manual DB intervention.
+         *
+         *     Now: claim works for any orphaned integration (user_id=None) that has a
+         *     real token (not the b"pending" placeholder). Status is set to ACTIVE
+         *     on claim — the token was already validated during OAuth, so there's no
+         *     reason to leave the integration in DISCONNECTED state.
+         *
+         *     SECURITY (2026-11-30): the id of an unowned integration is sent only to the browser
+         *     that completed OAuth for it (the callback's redirect), which is what makes it safe
+         *     to hand the token to whoever signs in there. If the claimer already has an
+         *     integration for the same shop (the one they started with /oauth/init, when the
+         *     callback could not see their session, or an older connection), the token goes into
+         *     that integration, which keeps its id, product links and settings, and the unowned
+         *     one is deleted instead of becoming a duplicate. Either way the shop's webhooks are
+         *     then registered for the claimed integration, best effort, as the callback does.
+         *
+         *     SECURITY (2026-12-01): the claim page shows what GET /{id}/claim (preview_claim)
+         *     answers and sends this request only when the merchant confirms it.
+         */
+        post: operations["claim_integration_api_v1_integrations__integration_id__claim_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1916,7 +2234,7 @@ export interface paths {
          * Trigger Sync
          * @description Trigger a product sync from the e-commerce platform.
          *
-         *     The sync runs in the background - it's safe to refresh or navigate away.
+         *     The sync runs in a Celery worker via the sync queue.
          *     Poll GET /{integration_id}/sync/progress for real-time updates.
          */
         post: operations["trigger_sync_api_v1_integrations__integration_id__sync_post"];
@@ -1965,7 +2283,6 @@ export interface paths {
          * Get All Sync Status
          * @description Get sync status for ALL user's integrations.
          *
-         *     Use on dashboard or integrations list to show which stores are syncing.
          *     Frontend should poll this every 3 seconds if any_syncing is true.
          */
         get: operations["get_all_sync_status_api_v1_integrations_sync_status_all_get"];
@@ -2031,6 +2348,29 @@ export interface paths {
         get: operations["get_sync_logs_api_v1_integrations__integration_id__sync_logs_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/integrations/{integration_id}/sync/recover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Recover Stuck Sync
+         * @description Recover an integration stuck in 'syncing' status.
+         *
+         *     Called by the frontend when sync polling times out after 5 minutes.
+         *     Resets the integration sync_status to 'error' so the user can retry.
+         */
+        post: operations["recover_stuck_sync_api_v1_integrations__integration_id__sync_recover_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2111,6 +2451,12 @@ export interface paths {
         /**
          * Check Integration Health
          * @description Check if an integration connection is healthy.
+         *
+         *     FIXED (2026-03-13): Persists the result back to the integrations table
+         *     so that:
+         *     - A failed token is immediately visible in the DB (status = ERROR)
+         *     - init_oauth can detect the ERROR state and allow reconnect
+         *     - The Celery health-poll task and this endpoint share the same write path
          */
         get: operations["check_integration_health_api_v1_integrations__integration_id__health_get"];
         put?: never;
@@ -2174,11 +2520,10 @@ export interface paths {
          * Shop Redact
          * @description Handle shop data deletion (48 hours after uninstall).
          *
-         *     TODO: Implement full cleanup before going live:
-         *     - Delete Integration record for this shop
-         *     - Delete ProductIntegrationLinks
-         *     - Delete cached Shopify product data
-         *     - Audit log the deletion
+         *     Deletes all data associated with the shop:
+         *     - IntegrationSyncLog records
+         *     - ProductIntegrationLink records
+         *     - Integration record itself
          */
         post: operations["shop_redact_api_v1_integrations_shopify_gdpr_shop_redact_post"];
         delete?: never;
@@ -2220,6 +2565,11 @@ export interface paths {
          * List Shopify Plans
          * @description List available Shopify billing plans.
          *
+         *     Returns all three tiers:
+         *       - Free ($0/mo): no Shopify recurring charge is created for this tier
+         *       - Starter ($29/mo): recurring charge with 14-day free trial
+         *       - Professional ($99/mo): recurring charge with 14-day free trial
+         *
          *     No auth required — this can be called from the embedded app
          *     before the merchant has logged in, to display pricing.
          */
@@ -2244,6 +2594,13 @@ export interface paths {
         /**
          * Create Shopify Subscription
          * @description Create a Shopify recurring subscription.
+         *
+         *     Supported paid tiers (both include a 14-day free trial):
+         *       - starter      ($29/mo)
+         *       - professional ($99/mo)
+         *
+         *     For the free tier no Shopify charge is created — the subscription is
+         *     activated locally without a confirmationUrl redirect.
          *
          *     Returns a confirmation_url to redirect the merchant to Shopify's
          *     billing approval page. After approval, Shopify redirects back to
@@ -2340,8 +2697,14 @@ export interface paths {
          * Change Shopify Plan
          * @description Change Shopify plan (upgrade or downgrade).
          *
+         *     Supported transitions:
+         *       - Any tier → starter ($29/mo, 14-day free trial)
+         *       - Any tier → professional ($99/mo, 14-day free trial)
+         *       - Any paid tier → free ($0/mo, cancels existing Shopify charge)
+         *
          *     Creates a new subscription with APPLY_IMMEDIATELY replacement
-         *     behavior. Merchant must approve the new charge via Shopify.
+         *     behavior. Merchant must approve the new charge via Shopify for
+         *     paid tiers (starter/professional).
          */
         post: operations["change_shopify_plan_api_v1_integrations_shopify_billing_change_plan_post"];
         delete?: never;
@@ -2367,6 +2730,122 @@ export interface paths {
          *     the local subscription to free tier.
          */
         post: operations["cancel_shopify_subscription_api_v1_integrations_shopify_billing_cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/integrations/shopify/billing/webhook/subscriptions-update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Handle Subscription Update
+         * @description Handle APP_SUBSCRIPTIONS_UPDATE webhook from Shopify.
+         *
+         *     Fired when a subscription status changes on Shopify's side:
+         *       - ACTIVE      → merchant approved a new subscription
+         *       - CANCELLED   → merchant cancelled from Shopify Admin
+         *       - DECLINED    → payment failed or charge rejected
+         *       - EXPIRED     → trial ended without approval
+         *       - FROZEN      → store payment on hold (Shopify paused the store)
+         *       - PENDING     → charge created, awaiting approval
+         *
+         *     Shopify requires a 200 response within 5 seconds — all DB work
+         *     must be fast. No external API calls here.
+         *
+         *     Payload shape (relevant fields):
+         *       {
+         *         "app_subscription": {
+         *           "admin_graphql_api_id": "gid://shopify/AppSubscription/123",
+         *           "name": "Professional",
+         *           "status": "CANCELLED",
+         *           "admin_graphql_api_shop_id": "gid://shopify/Shop/456",
+         *           "created_at": "...",
+         *           "updated_at": "..."
+         *         }
+         *       }
+         *
+         *     The update acts on the subscription it is about and on nothing else: the local
+         *     subscription whose shopify_charge_id is admin_graphql_api_id (the signed body names it;
+         *     the body names no shop domain, and X-Shopify-Shop-Domain, which the signature does not
+         *     cover, is only logged). No subscription holds that id: nothing changes. That is also the
+         *     case of the subscription a plan change replaced (CANCELLED after the new one was
+         *     verified), and of a charge that was never approved (DECLINED, EXPIRED): they end no plan.
+         *     Until 2026-12-01 the update went to the owner of the shop's most recently changed
+         *     integration holding a token, so an account that held another shop's token was
+         *     downgraded by that shop's cancellation.
+         */
+        post: operations["handle_subscription_update_api_v1_integrations_shopify_billing_webhook_subscriptions_update_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/integrations/shopify/billing/webhook/app-uninstalled": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Handle App Uninstalled
+         * @description Handle APP_UNINSTALLED webhook from Shopify.
+         *
+         *     Fired immediately when a merchant uninstalls the app.
+         *
+         *     Actions, for every integration of the shop that holds a token:
+         *       1. Mark integration as DISCONNECTED
+         *       2. Clear the stored access token (token is now invalid)
+         *       3. Downgrade its owner's local subscription to free, once, when that plan can only
+         *          be billed through this shop (below)
+         *
+         *     Uninstalling revokes the app's access to the shop, so every token of the shop is dead,
+         *     however many integrations hold one: two accounts that each connected the shop, a
+         *     connection waiting for a claim next to one of an account, connections completed
+         *     without the session and never claimed. Integrations of the shop that hold no token
+         *     are left as they are.
+         *
+         *     Who is downgraded (2026-12-01). Shopify cancels the app's subscription on the shop when
+         *     the app is uninstalled (AppSubscriptionStatus CANCELLED: "the app being uninstalled" is
+         *     one of its causes), so the plan that subscription paid for ends here. That the matching
+         *     app_subscriptions/update reaches us as well is not something to rely on: the shop's
+         *     subscriptions to it are the per-shop ones registered at connection, which go away with
+         *     the app, and Shopify documents no order between the two deliveries. But the subscription
+         *     row records which AppSubscription pays (shopify_charge_id), not which shop it is on. So the uninstall
+         *     downgrades an owner only when the plan can only be on this shop: Shopify bills it and the
+         *     account has no Shopify integration of any other shop that holds or once held a token
+         *     (_plan_billed_through_this_shop_alone; one that never completed OAuth, such as a shop name
+         *     typed into /oauth/init, could not have paid and does not count). Every other owner (an
+         *     account that also holds another shop, for instance one attached by a claim) is left to the
+         *     update of its own AppSubscription, which handle_subscription_update matches exactly. Until
+         *     2026-12-01 every owner was downgraded, and an owner without a subscription was given a
+         *     free one.
+         *
+         *     The shop is the one the signed body names (myshopify_domain); X-Shopify-Shop-Domain,
+         *     which the signature does not cover, only when the body names none.
+         *
+         *     Note: Full data deletion (GDPR shop/redact) fires 48 hours later
+         *     and is handled in shopify_gdpr.py.
+         *
+         *     Payload shape:
+         *       {
+         *         "id": 12345678,
+         *         "myshopify_domain": "cool-store.myshopify.com",
+         *         ...
+         *       }
+         */
+        post: operations["handle_app_uninstalled_api_v1_integrations_shopify_billing_webhook_app_uninstalled_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2484,10 +2963,11 @@ export interface paths {
         put?: never;
         /**
          * Shopify Webhook
-         * @description Handle incoming Shopify webhooks.
+         * @description Handle incoming Shopify product webhooks.
          *
          *     Headers:
-         *     - X-Shopify-Topic: e.g., "products/create", "products/update"
+         *     - X-Shopify-Topic: "products/create", "products/update" or "products/delete"; any other
+         *       topic is answered 200 and changes nothing (after the signature is checked)
          *     - X-Shopify-Hmac-Sha256: HMAC signature for verification
          *     - X-Shopify-Shop-Domain: The shop domain
          */
@@ -2560,72 +3040,6 @@ export interface paths {
          *     Called when disconnecting an integration.
          */
         delete: operations["unregister_webhooks_api_v1_webhooks__integration_id__unregister_delete"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/webhooks/shopify/gdpr/customers-data-request": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Shopify Customers Data Request
-         * @description Shopify GDPR: Customer data request.
-         *     Called when a customer requests their data from a store that has your app installed.
-         *     Required by Shopify even if you don't store customer data.
-         */
-        post: operations["shopify_customers_data_request_api_v1_webhooks_shopify_gdpr_customers_data_request_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/webhooks/shopify/gdpr/customers-redact": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Shopify Customers Redact
-         * @description Shopify GDPR: Customer data erasure.
-         *     Called when a store owner requests deletion of customer data.
-         *     Required by Shopify even if you don't store customer data.
-         */
-        post: operations["shopify_customers_redact_api_v1_webhooks_shopify_gdpr_customers_redact_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/webhooks/shopify/gdpr/shop-redact": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Shopify Shop Redact
-         * @description Shopify GDPR: Shop data erasure.
-         *     Called 48 hours after a store uninstalls your app.
-         *     Delete all data associated with this store.
-         */
-        post: operations["shopify_shop_redact_api_v1_webhooks_shopify_gdpr_shop_redact_post"];
-        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -2787,6 +3201,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/payments/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Payment History
+         * @description Get user's payment history.
+         */
+        get: operations["get_payment_history_api_v1_payments_history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/payments/{payment_id}": {
         parameters: {
             query?: never;
@@ -2822,26 +3256,6 @@ export interface paths {
          *     Verifies the transaction on blockchain and activates subscription.
          */
         post: operations["confirm_payment_api_v1_payments__payment_id__confirm_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/payments/history": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Payment History
-         * @description Get user's payment history.
-         */
-        get: operations["get_payment_history_api_v1_payments_history_get"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3830,6 +4244,252 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/prospect/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Generate Prospect Audit
+         * @description Generate a free pricing audit teaser.
+         *
+         *     No authentication required. Rate limited to 10 requests/minute per IP.
+         *
+         *     Prospect provides either:
+         *     - A Shopify store URL (we fetch /products.json)
+         *     - A list of products with names and prices
+         *
+         *     Returns headline impact numbers + top 5 worst offenders.
+         *     Full report + PDF requires email (see /prospect/audit/pdf).
+         */
+        post: operations["generate_prospect_audit_api_v1_prospect_audit_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/prospect/audit/pdf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Generate Prospect Pdf
+         * @description Generate the full pricing audit PDF.
+         *
+         *     Requires email capture. Rate limited to 5 requests/minute per IP.
+         *     The email gets pushed to HubSpot CRM for follow-up outreach.
+         */
+        post: operations["generate_prospect_pdf_api_v1_prospect_audit_pdf_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/prospect/analytics/event": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Track Event
+         * @description Track a prospect audit funnel event. Public, no auth required.
+         *     Rate limited to 30/minute per IP.
+         */
+        post: operations["track_event_api_v1_prospect_analytics_event_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/prospect/analytics/metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Funnel Metrics
+         * @description Get prospect audit funnel metrics for the last N days.
+         *
+         *     Admin only. The counts cover every prospect's audits, not the caller's own data, so
+         *     any signed-in merchant could read them while this asked for a login only (fixed
+         *     2026-12-10).
+         */
+        get: operations["get_funnel_metrics_api_v1_prospect_analytics_metrics_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audit/retrospective": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Generate Retrospective Audit
+         * @description Generate a new retrospective loss audit and persist it.
+         */
+        post: operations["generate_retrospective_audit_api_v1_audit_retrospective_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audit/retrospective/latest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Latest Audit
+         * @description Get the latest audit for this user.
+         *
+         *     Returns cached version if available (< 24h old).
+         *     Pass force_refresh=true to regenerate.
+         */
+        get: operations["get_latest_audit_api_v1_audit_retrospective_latest_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audit/retrospective/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Past Audits
+         * @description List past audits for this user.
+         */
+        get: operations["list_past_audits_api_v1_audit_retrospective_history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audit/retrospective/{audit_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Audit By Id
+         * @description Retrieve a specific past audit by ID.
+         */
+        get: operations["get_audit_by_id_api_v1_audit_retrospective__audit_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audit/retrospective/pdf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Generate Retrospective Pdf
+         * @description Generate a retrospective loss audit and return it as a downloadable PDF.
+         */
+        post: operations["generate_retrospective_pdf_api_v1_audit_retrospective_pdf_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audit/retrospective/email": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Email Audit Pdf
+         * @description Generate a retrospective audit and email the PDF to a prospect.
+         *
+         *     This is the "Share via Email" button on the audit dashboard.
+         *     Generates a fresh audit, builds the branded PDF, and sends it
+         *     via SendGrid with the big red headline number in the email body.
+         */
+        post: operations["email_audit_pdf_api_v1_audit_retrospective_email_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audit/price-check/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Price Check Stream
+         * @description Stream a Price Check scan via Server-Sent Events.
+         *     The frontend connects with EventSource and receives JSON events
+         *     as each agent completes its work.
+         */
+        get: operations["price_check_stream_api_v1_audit_price_check_stream_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/visual-pricing/health": {
         parameters: {
             query?: never;
@@ -3841,7 +4501,7 @@ export interface paths {
          * Demo Health Check
          * @description Health check for the Visual Pricing demo.
          *
-         *     Verifies that Gemini 3 is available and the demo is ready.
+         *     Verifies that Gemini 3 is available and the demo is ready. Public — no auth.
          */
         get: operations["demo_health_check_api_v1_visual_pricing_health_get"];
         put?: never;
@@ -4141,9 +4801,9 @@ export interface paths {
         };
         /**
          * Intelligence Health Check
-         * @description Health check for the Market Intelligence demo.
+         * @description Health check for the Market Intelligence service.
          *
-         *     Verifies that You.com and Gemini APIs are configured.
+         *     Verifies that You.com and Gemini APIs are configured. Public — no auth.
          */
         get: operations["intelligence_health_check_api_v1_market_intelligence_health_get"];
         put?: never;
@@ -4163,10 +4823,11 @@ export interface paths {
         };
         /**
          * Analyze Market Streaming Get
-         * @description GET version of /analyze for easy browser and curl testing.
+         * @description GET version of /analyze for easy browser and curl testing. Requires authentication.
          *
          *     Example:
-         *         curl -N "http://localhost:8000/api/v1/market-intelligence/analyze?product_name=Nike+Air+Max+90&current_price=130"
+         *         curl -N -H "Authorization: Bearer <jwt>" \
+         *             "http://localhost:8000/api/v1/market-intelligence/analyze?product_name=Nike+Air+Max+90&current_price=130"
          */
         get: operations["analyze_market_streaming_get_api_v1_market_intelligence_analyze_get"];
         put?: never;
@@ -4179,102 +4840,9 @@ export interface paths {
          *     2. Analyst synthesizes market position via Gemini
          *     3. Strategist recommends optimal price with confidence score
          *
-         *     Returns Server-Sent Events (SSE) stream.
+         *     Returns Server-Sent Events (SSE) stream. Requires authentication.
          */
         post: operations["analyze_market_streaming_api_v1_market_intelligence_analyze_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/agent/health": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Agent Health
-         * @description Free endpoint — lets agents discover ActualPrice capabilities.
-         */
-        get: operations["agent_health_api_v1_agent_health_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/agent/pricing-intelligence": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Pricing Intelligence
-         * @description Agent-consumable pricing intelligence.
-         *     Pay $0.01 USDC via x402 to get real-time competitive pricing data.
-         *
-         *     The Scout agent monitors competitors, the Analyst processes sentiment,
-         *     and the Strategist generates the recommendation — all in one query.
-         */
-        get: operations["get_pricing_intelligence_api_v1_agent_pricing_intelligence_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/agent/crisis-detection": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Detect Crisis
-         * @description Real-time crisis detection for any brand.
-         *     Pay $0.01 USDC via x402 to check if a brand is experiencing a social media crisis
-         *     that could impact pricing decisions.
-         *
-         *     The Analyst agent monitors social sentiment across platforms and flags
-         *     significant negative shifts that require immediate pricing action.
-         */
-        get: operations["detect_crisis_api_v1_agent_crisis_detection_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/agent/market-trends": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Market Trends
-         * @description Market trend analysis for a product category.
-         *     Pay $0.01 USDC via x402 to get AI-generated market insights.
-         *
-         *     The Scout agent collects market data, and the Strategist generates
-         *     actionable trend analysis for pricing decisions.
-         */
-        get: operations["get_market_trends_api_v1_agent_market_trends_get"];
-        put?: never;
-        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4779,6 +5347,147 @@ export interface components {
             error?: string | null;
         };
         /**
+         * AuditEmailRequest
+         * @description Request to email an audit PDF.
+         */
+        AuditEmailRequest: {
+            /**
+             * To Email
+             * Format: email
+             */
+            to_email: string;
+            /**
+             * Lookback Days
+             * @default 90
+             */
+            lookback_days: number;
+            /** Store Name */
+            store_name?: string | null;
+            /**
+             * Personal Note
+             * @description Optional personal message included in the email body
+             */
+            personal_note?: string | null;
+        };
+        /** AuditEmailResponse */
+        AuditEmailResponse: {
+            /** Success */
+            success: boolean;
+            /** Message */
+            message: string;
+            /** Message Id */
+            message_id?: string | null;
+        };
+        /**
+         * AuditListItem
+         * @description Summary for listing past audits.
+         */
+        AuditListItem: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Lookback Days */
+            lookback_days: number;
+            /** Total Products Analyzed */
+            total_products_analyzed: number;
+            /** Total Estimated Impact */
+            total_estimated_impact: string;
+            /** Monthly Projected Loss */
+            monthly_projected_loss: string;
+        };
+        /**
+         * AuditListResponse
+         * @description Paginated list of past audits.
+         */
+        AuditListResponse: {
+            /** Items */
+            items: components["schemas"]["AuditListItem"][];
+            /** Total */
+            total: number;
+        };
+        /**
+         * AuditRequest
+         * @description Request to generate a retrospective loss audit.
+         */
+        AuditRequest: {
+            /**
+             * Lookback Days
+             * @description Days to analyze
+             * @default 90
+             */
+            lookback_days: number;
+            /**
+             * Product Ids
+             * @description Specific products to audit. None = all products with competitor data.
+             */
+            product_ids?: string[] | null;
+            /**
+             * Estimated Daily Units
+             * @description Override daily unit estimate. If None, derived from order data or defaults to 5.
+             */
+            estimated_daily_units?: number | null;
+            /**
+             * Include Sentiment
+             * @description Factor sentiment into optimal price calculation
+             * @default true
+             */
+            include_sentiment: boolean;
+        };
+        /**
+         * AuditSummary
+         * @description Top-level headline numbers for the audit.
+         */
+        AuditSummary: {
+            /** Total Products Analyzed */
+            total_products_analyzed: number;
+            /** Lookback Days */
+            lookback_days: number;
+            /**
+             * Analysis Period Start
+             * Format: date-time
+             */
+            analysis_period_start: string;
+            /**
+             * Analysis Period End
+             * Format: date-time
+             */
+            analysis_period_end: string;
+            /** Total Estimated Impact */
+            total_estimated_impact: string;
+            /** Total Lost Revenue */
+            total_lost_revenue: string;
+            /** Total Missed Margin */
+            total_missed_margin: string;
+            /** Avg Days Overpriced */
+            avg_days_overpriced: string;
+            /** Avg Days Underpriced */
+            avg_days_underpriced: string;
+            /** Avg Overpriced Gap Percent */
+            avg_overpriced_gap_percent?: string | null;
+            /**
+             * Top Loss Products
+             * @description Product names sorted by total_estimated_impact desc, top 5
+             */
+            top_loss_products: string[];
+            /**
+             * Monthly Projected Loss
+             * @description total_estimated_impact / lookback_days * 30
+             */
+            monthly_projected_loss: string;
+            /**
+             * Annual Projected Loss
+             * @description total_estimated_impact / lookback_days * 365
+             */
+            annual_projected_loss: string;
+        };
+        /**
          * AuthorScoreRequest
          * @description Request to score an author's trustworthiness.
          * @example {
@@ -4884,6 +5593,18 @@ export interface components {
              * Format: date-time
              */
             calculated_at: string;
+        };
+        /**
+         * AvailableIntegrationResponse
+         * @description Response for an available integration.
+         */
+        AvailableIntegrationResponse: {
+            /** Integration Id */
+            integration_id: string;
+            /** Platform */
+            platform: string;
+            /** Store Url */
+            store_url: string;
         };
         /**
          * BalanceInfo
@@ -5136,6 +5857,24 @@ export interface components {
             image?: string | null;
         };
         /**
+         * BulkAutoPricingRequest
+         * @description Body for the bulk auto-pricing toggle.
+         */
+        BulkAutoPricingRequest: {
+            /** Product Ids */
+            product_ids: string[];
+            /** Enabled */
+            enabled: boolean;
+        };
+        /**
+         * BulkAutoPricingResponse
+         * @description Result of the bulk auto-pricing toggle.
+         */
+        BulkAutoPricingResponse: {
+            /** Updated Count */
+            updated_count: number;
+        };
+        /**
          * BulkMatchRequest
          * @description Request schema for bulk matching.
          */
@@ -5160,6 +5899,22 @@ export interface components {
              * @default 0.8
              */
             auto_link_threshold: number;
+        };
+        /**
+         * BulkSyncRequest
+         * @description Request to sync multiple products.
+         */
+        BulkSyncRequest: {
+            /**
+             * Product Ids
+             * @description Specific product IDs to sync. If None, syncs all products without links.
+             */
+            product_ids?: string[] | null;
+            /**
+             * Integration Id
+             * @description Specific integration to sync to. If None, syncs to all active integrations.
+             */
+            integration_id?: string | null;
         };
         /**
          * CalibrationReport
@@ -5440,16 +6195,6 @@ export interface components {
             your_position: string;
             /** Recommendation */
             recommendation: string;
-        };
-        /**
-         * CompetitorPriceHistoryListResponse
-         * @description Paginated list of price history.
-         */
-        CompetitorPriceHistoryListResponse: {
-            /** Items */
-            items: components["schemas"]["CompetitorPriceHistoryResponse"][];
-            /** Total */
-            total: number;
         };
         /**
          * CompetitorPriceHistoryResponse
@@ -6203,6 +6948,47 @@ export interface components {
              */
             email: string;
         };
+        /** FunnelMetrics */
+        FunnelMetrics: {
+            /** Period Days */
+            period_days: number;
+            /** Page Views */
+            page_views: number;
+            /** Audits Started */
+            audits_started: number;
+            /** Audits Completed */
+            audits_completed: number;
+            /** Emails Submitted */
+            emails_submitted: number;
+            /** Pdfs Downloaded */
+            pdfs_downloaded: number;
+            /** Demos Clicked */
+            demos_clicked: number;
+            /**
+             * Start Rate
+             * @description audits_started / page_views
+             */
+            start_rate: string;
+            /**
+             * Completion Rate
+             * @description audits_completed / audits_started
+             */
+            completion_rate: string;
+            /**
+             * Email Conversion
+             * @description emails_submitted / audits_completed
+             */
+            email_conversion: string;
+            /**
+             * Pdf Conversion
+             * @description pdfs_downloaded / emails_submitted
+             */
+            pdf_conversion: string;
+            /** Unique Stores */
+            unique_stores: number;
+            /** Unique Emails */
+            unique_emails: number;
+        };
         /**
          * GenerateDescriptionRequest
          * @description Request for AI description generation.
@@ -6489,6 +7275,28 @@ export interface components {
              */
             features?: string[] | null;
         };
+        /**
+         * LinkProductRequest
+         * @description Request to manually link a product to an existing e-commerce product.
+         */
+        LinkProductRequest: {
+            /**
+             * Integration Id
+             * Format: uuid
+             * @description Integration to link to
+             */
+            integration_id: string;
+            /**
+             * External Product Id
+             * @description Product ID in the e-commerce store
+             */
+            external_product_id: string;
+            /**
+             * External Variant Id
+             * @description Variant ID (for Shopify)
+             */
+            external_variant_id?: string | null;
+        };
         /** LoginRequest */
         LoginRequest: {
             /**
@@ -6737,6 +7545,12 @@ export interface components {
         /**
          * OAuthInitRequest
          * @description Request to start OAuth flow
+         *
+         *     For Shopify the store URL has to name a shop: `my-store`, `my-store.myshopify.com`
+         *     or `https://my-store.myshopify.com`. The value is stored on the integration, and the
+         *     OAuth callback posts the app's client secret to the host it names, so a custom
+         *     domain or any other host is refused here (422) instead of being stored. The value
+         *     itself is kept as typed (lower-cased), so reconnecting finds the existing row.
          */
         OAuthInitRequest: {
             platform: components["schemas"]["EcommercePlatform"];
@@ -7015,6 +7829,20 @@ export interface components {
             new_password: string;
         };
         /**
+         * PaymentHistoryResponse
+         * @description Paginated payment history.
+         */
+        PaymentHistoryResponse: {
+            /** Payments */
+            payments: components["schemas"]["PaymentInfo"][];
+            /** Total */
+            total: number;
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+        };
+        /**
          * PaymentInfo
          * @description Payment information for display.
          */
@@ -7166,6 +7994,43 @@ export interface components {
              * @default false
              */
             sync_enabled: boolean;
+        };
+        /**
+         * PriceHistoryEntry
+         * @description Single row in a product's price-change audit trail.
+         */
+        PriceHistoryEntry: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Old Price */
+            old_price: string;
+            /** New Price */
+            new_price: string;
+            /** Change Percent */
+            change_percent: string;
+            /** Change Reason */
+            change_reason: string;
+            /** Recommendation Id */
+            recommendation_id: string | null;
+            /** Revenue Before */
+            revenue_before: string | null;
+            /** Revenue After */
+            revenue_after: string | null;
+            /** Revenue Impact */
+            revenue_impact: string | null;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
         };
         /**
          * PricePushRequest
@@ -7350,6 +8215,35 @@ export interface components {
              * @description ISO timestamp of on-chain execution
              */
             executed_at?: string | null;
+        };
+        /**
+         * PricingGapDay
+         * @description A single day where a pricing gap existed.
+         */
+        PricingGapDay: {
+            /**
+             * Date
+             * Format: date-time
+             */
+            date: string;
+            /** Your Price */
+            your_price: string;
+            /** Competitor Avg Price */
+            competitor_avg_price: string;
+            /** Optimal Price */
+            optimal_price: string;
+            /**
+             * Gap Amount
+             * @description your_price - optimal_price (positive = overpriced)
+             */
+            gap_amount: string;
+            /** Gap Percent */
+            gap_percent: string;
+            /**
+             * Gap Type
+             * @description 'overpriced' | 'underpriced' | 'aligned'
+             */
+            gap_type: string;
         };
         /**
          * PricingOpportunityResponse
@@ -7699,7 +8593,7 @@ export interface components {
             max_price?: number | string | null;
             /**
              * Sentiment Multiplier
-             * @default 0.1
+             * @default 0.2
              */
             sentiment_multiplier: number | string;
             /**
@@ -7908,6 +8802,22 @@ export interface components {
              */
             auto_pricing_enabled: boolean;
         };
+        /**
+         * ProductSyncStatusResponse
+         * @description Response showing sync status for a product.
+         */
+        ProductSyncStatusResponse: {
+            /** Product Id */
+            product_id: string;
+            /** Product Name */
+            product_name: string;
+            /** Has Links */
+            has_links: boolean;
+            /** Links */
+            links: components["schemas"]["SyncLinkResponse"][];
+            /** Available Integrations */
+            available_integrations: components["schemas"]["AvailableIntegrationResponse"][];
+        };
         /** ProductUpdate */
         ProductUpdate: {
             /** Name */
@@ -7938,6 +8848,117 @@ export interface components {
             auto_pricing_enabled?: boolean | null;
             /** Keywords */
             keywords?: string[] | null;
+        };
+        /**
+         * ProspectAuditRequest
+         * @description Request for a public prospect audit.
+         *     Provide EITHER store_url OR products — not both.
+         */
+        ProspectAuditRequest: {
+            /**
+             * Store Url
+             * @description Shopify store URL, e.g. https://mystore.myshopify.com
+             */
+            store_url?: string | null;
+            /**
+             * Products
+             * @description List of products with name + price
+             */
+            products?: components["schemas"]["ProspectProductRow"][] | null;
+        };
+        /**
+         * ProspectAuditTeaser
+         * @description Public teaser results. Shows headline numbers + top 5 products.
+         *     Full breakdown + PDF requires email.
+         */
+        ProspectAuditTeaser: {
+            /** Store Name */
+            store_name?: string | null;
+            /** Total Products Found */
+            total_products_found: number;
+            /** Products With Market Data */
+            products_with_market_data: number;
+            /**
+             * Estimated Monthly Impact
+             * @description Projected monthly loss from pricing gaps
+             */
+            estimated_monthly_impact: string;
+            /** Products Overpriced */
+            products_overpriced: number;
+            /** Products Underpriced */
+            products_underpriced: number;
+            /** Avg Gap Percent */
+            avg_gap_percent?: string | null;
+            /**
+             * Top Products
+             * @description Top 5 products by estimated impact — the teaser
+             */
+            top_products: components["schemas"]["ProspectProductResult"][];
+            /**
+             * Remaining Products Count
+             * @description Number of additional products in the full report
+             */
+            remaining_products_count: number;
+            /**
+             * Cta Message
+             * @default Enter your email to get the full report with all products and a downloadable PDF.
+             */
+            cta_message: string;
+        };
+        /**
+         * ProspectPDFRequest
+         * @description Request for the full PDF — requires email.
+         */
+        ProspectPDFRequest: {
+            /**
+             * Email
+             * Format: email
+             */
+            email: string;
+            /** Company Name */
+            company_name?: string | null;
+            /** Store Url */
+            store_url?: string | null;
+            /** Products */
+            products?: components["schemas"]["ProspectProductRow"][] | null;
+        };
+        /**
+         * ProspectProductResult
+         * @description Lightweight audit result for one product.
+         */
+        ProspectProductResult: {
+            /** Name */
+            name: string;
+            /** Sku */
+            sku?: string | null;
+            /** Your Price */
+            your_price: string;
+            /** Market Avg Price */
+            market_avg_price?: string | null;
+            /** Gap Percent */
+            gap_percent?: string | null;
+            /**
+             * Gap Type
+             * @default no_data
+             */
+            gap_type: ("overpriced" | "underpriced" | "aligned" | "no_data") | null;
+            /**
+             * Competitor Count
+             * @default 0
+             */
+            competitor_count: number;
+        };
+        /**
+         * ProspectProductRow
+         * @description A single product from CSV paste.
+         */
+        ProspectProductRow: {
+            /** Name */
+            name: string;
+            /** Price */
+            price: number | string;
+            /** Sku */
+            sku?: string | null;
         };
         /**
          * ProviderInfo
@@ -8139,6 +9160,36 @@ export interface components {
             new_password: string;
         };
         /**
+         * RetrospectiveAuditResponse
+         * @description Complete retrospective loss audit report.
+         */
+        RetrospectiveAuditResponse: {
+            /**
+             * Id
+             * Format: uuid
+             * @description Audit ID for retrieval
+             */
+            id: string;
+            /**
+             * User Id
+             * Format: uuid
+             */
+            user_id: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            summary: components["schemas"]["AuditSummary"];
+            /** Sku Results */
+            sku_results: components["schemas"]["SKUAuditResult"][];
+            /**
+             * Methodology
+             * @default This audit compares your historical prices against competitor average prices over the analysis period. 'Lost revenue' estimates sales volume reduction from overpricing using price elasticity modeling. 'Missed margin' calculates additional profit available from underpriced items. Estimates use conservative assumptions and actual results may vary.
+             */
+            methodology: string;
+        };
+        /**
          * RiskAlertResponse
          * @description A risk alert.
          */
@@ -8278,6 +9329,75 @@ export interface components {
          * @enum {string}
          */
         RuleType: "sentiment_threshold" | "competitor_relative" | "time_based" | "volume_surge" | "viral_detection";
+        /**
+         * SKUAuditResult
+         * @description Retrospective audit for a single product/SKU.
+         */
+        SKUAuditResult: {
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Product Name */
+            product_name: string;
+            /** Sku */
+            sku?: string | null;
+            /** Category */
+            category?: string | null;
+            /** Current Price */
+            current_price: string;
+            /** Current Competitor Avg */
+            current_competitor_avg?: string | null;
+            /** Current Gap Percent */
+            current_gap_percent?: string | null;
+            /** Competitor Count */
+            competitor_count: number;
+            /** Competitor Names */
+            competitor_names: string[];
+            /**
+             * Days Overpriced
+             * @description Days where your price > optimal by >2%
+             */
+            days_overpriced: number;
+            /** Avg Overpriced Gap Percent */
+            avg_overpriced_gap_percent?: string | null;
+            /**
+             * Estimated Lost Revenue
+             * @description Revenue lost from being overpriced (lower sales volume)
+             * @default 0
+             */
+            estimated_lost_revenue: string;
+            /**
+             * Days Underpriced
+             * @description Days where your price < optimal by >2%
+             */
+            days_underpriced: number;
+            /** Avg Underpriced Gap Percent */
+            avg_underpriced_gap_percent?: string | null;
+            /**
+             * Estimated Missed Margin
+             * @description Margin left on the table from underpricing
+             * @default 0
+             */
+            estimated_missed_margin: string;
+            /**
+             * Days Aligned
+             * @description Days within ±2% of optimal
+             */
+            days_aligned: number;
+            /**
+             * Total Estimated Impact
+             * @description lost_revenue + missed_margin
+             * @default 0
+             */
+            total_estimated_impact: string;
+            /**
+             * Daily Gaps
+             * @description Day-by-day gap timeline for charting
+             */
+            daily_gaps?: components["schemas"]["PricingGapDay"][];
+        };
         /**
          * SentimentAnalytics
          * @description Sentiment trends over time.
@@ -8516,10 +9636,10 @@ export interface components {
         ShopifyPlanChangeRequest: {
             /**
              * New Tier
-             * @description New plan tier to switch to
+             * @description New plan tier to switch to: free ($0), starter ($29), professional ($99)
              * @enum {string}
              */
-            new_tier: "starter" | "professional" | "enterprise";
+            new_tier: "free" | "starter" | "professional";
             /**
              * Shop Domain
              * @description Shop domain (auto-detected from integration if not provided)
@@ -8559,10 +9679,10 @@ export interface components {
         ShopifySubscribeRequest: {
             /**
              * Tier
-             * @description Plan tier: starter ($49), professional ($149), enterprise ($499)
+             * @description Plan tier: free ($0), starter ($29), professional ($99)
              * @enum {string}
              */
-            tier: "starter" | "professional" | "enterprise";
+            tier: "free" | "starter" | "professional";
             /**
              * Shop Domain
              * @description Shop domain (auto-detected from integration if not provided)
@@ -8802,6 +9922,30 @@ export interface components {
             suggested_questions: string[];
         };
         /**
+         * SyncLinkResponse
+         * @description Response for a single sync link.
+         */
+        SyncLinkResponse: {
+            /** Link Id */
+            link_id: string;
+            /** Integration Id */
+            integration_id: string;
+            /** Platform */
+            platform: string;
+            /** Store Url */
+            store_url: string;
+            /** External Product Id */
+            external_product_id: string;
+            /** External Variant Id */
+            external_variant_id?: string | null;
+            /** Sync Enabled */
+            sync_enabled: boolean;
+            /** Last Synced At */
+            last_synced_at?: string | null;
+            /** External Price */
+            external_price?: number | null;
+        };
+        /**
          * SyncLogResponse
          * @description Sync log entry
          */
@@ -8832,6 +9976,17 @@ export interface components {
             products_deleted: number;
             /** Error Details */
             error_details: string | null;
+        };
+        /**
+         * SyncProductRequest
+         * @description Request to sync a product to e-commerce store(s).
+         */
+        SyncProductRequest: {
+            /**
+             * Integration Id
+             * @description Specific integration to sync to. If None, syncs to all active integrations.
+             */
+            integration_id?: string | null;
         };
         /**
          * SyncStatusResponse
@@ -8887,6 +10042,32 @@ export interface components {
             /** Description */
             description: string;
         };
+        /** TrackEventRequest */
+        TrackEventRequest: {
+            /**
+             * Event Type
+             * @description One of: page_view, audit_started, audit_completed, email_submitted, pdf_downloaded, demo_clicked
+             */
+            event_type: string;
+            /** Store Url */
+            store_url?: string | null;
+            /** Email */
+            email?: string | null;
+            /**
+             * Input Mode
+             * @description 'url' or 'csv'
+             */
+            input_mode?: string | null;
+            /** Products Found */
+            products_found?: number | null;
+            /** Estimated Impact */
+            estimated_impact?: string | null;
+        };
+        /** TrackEventResponse */
+        TrackEventResponse: {
+            /** Ok */
+            ok: boolean;
+        };
         /**
          * TrendAnalysisRequest
          * @description Request to run AI trend analysis.
@@ -8905,26 +10086,59 @@ export interface components {
             product_ids?: string[] | null;
             /**
              * Use Model
-             * @description AI model to use: 'openai' or 'gemini'
-             * @default openai
+             * @description AI model to use: 'gemini' or 'openai'
+             * @default gemini
              */
             use_model: string;
         };
         /**
          * TrendAnalysisResponse
-         * @description Response model for non-streaming trend analysis.
+         * @description Complete trend analysis result.
          */
         TrendAnalysisResponse: {
-            /** Status */
-            status: string;
-            /** Message */
-            message: string;
-            /** Product */
-            product?: string | null;
-            /** Category */
-            category?: string | null;
-            /** Message Count */
-            message_count?: number | null;
+            /** Analysis Id */
+            analysis_id: string;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            market_sentiment: components["schemas"]["TrendDirection"];
+            /** Market Sentiment Score */
+            market_sentiment_score: number;
+            /**
+             * Predictions
+             * @default []
+             */
+            predictions: components["schemas"]["TrendPredictionResponse"][];
+            /**
+             * Opportunities
+             * @default []
+             */
+            opportunities: components["schemas"]["PricingOpportunityResponse"][];
+            /**
+             * Risks
+             * @default []
+             */
+            risks: components["schemas"]["RiskAlertResponse"][];
+            /**
+             * Insights
+             * @default []
+             */
+            insights: components["schemas"]["AIInsightResponse"][];
+            /** Executive Summary */
+            executive_summary: string;
+            /**
+             * Recommended Actions
+             * @default []
+             */
+            recommended_actions: string[];
+            /** Products Analyzed */
+            products_analyzed: number;
+            /** Mentions Analyzed */
+            mentions_analyzed: number;
+            /** Time Range Days */
+            time_range_days: number;
         };
         /**
          * TrendCategoriesResponse
@@ -9150,6 +10364,22 @@ export interface components {
             type: string;
         };
         /**
+         * VisualTrendAnalysisResponse
+         * @description Response model for non-streaming trend analysis.
+         */
+        VisualTrendAnalysisResponse: {
+            /** Status */
+            status: string;
+            /** Message */
+            message: string;
+            /** Product */
+            product?: string | null;
+            /** Category */
+            category?: string | null;
+            /** Message Count */
+            message_count?: number | null;
+        };
+        /**
          * WalletAddressUpdate
          * @description Request schema for updating wallet address.
          */
@@ -9307,55 +10537,6 @@ export interface components {
             consumer_key: string;
             /** Consumer Secret */
             consumer_secret: string;
-        };
-        /**
-         * TrendAnalysisResponse
-         * @description Complete trend analysis result.
-         */
-        schemas__trend_analysis__TrendAnalysisResponse: {
-            /** Analysis Id */
-            analysis_id: string;
-            /**
-             * Generated At
-             * Format: date-time
-             */
-            generated_at: string;
-            market_sentiment: components["schemas"]["TrendDirection"];
-            /** Market Sentiment Score */
-            market_sentiment_score: number;
-            /**
-             * Predictions
-             * @default []
-             */
-            predictions: components["schemas"]["TrendPredictionResponse"][];
-            /**
-             * Opportunities
-             * @default []
-             */
-            opportunities: components["schemas"]["PricingOpportunityResponse"][];
-            /**
-             * Risks
-             * @default []
-             */
-            risks: components["schemas"]["RiskAlertResponse"][];
-            /**
-             * Insights
-             * @default []
-             */
-            insights: components["schemas"]["AIInsightResponse"][];
-            /** Executive Summary */
-            executive_summary: string;
-            /**
-             * Recommended Actions
-             * @default []
-             */
-            recommended_actions: string[];
-            /** Products Analyzed */
-            products_analyzed: number;
-            /** Mentions Analyzed */
-            mentions_analyzed: number;
-            /** Time Range Days */
-            time_range_days: number;
         };
     };
     responses: never;
@@ -9603,9 +10784,9 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody: {
+        requestBody?: {
             content: {
-                "application/json": components["schemas"]["RefreshRequest"];
+                "application/json": components["schemas"]["RefreshRequest"] | null;
             };
         };
         responses: {
@@ -9625,6 +10806,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    logout_api_v1_auth_logout_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
         };
@@ -10048,6 +11249,7 @@ export interface operations {
                 page_size?: number;
                 is_active?: boolean | null;
                 category?: string | null;
+                search?: string | null;
             };
             header?: never;
             path?: never;
@@ -10301,6 +11503,271 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_price_history_api_v1_products__product_id__price_history_get: {
+        parameters: {
+            query?: {
+                /** @description Limit to last N days */
+                days?: number | null;
+                /** @description Max rows to return */
+                limit?: number | null;
+            };
+            header?: never;
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PriceHistoryEntry"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bulk_set_auto_pricing_api_v1_products_bulk_auto_pricing_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BulkAutoPricingRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BulkAutoPricingResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sync_product_to_store_api_v1_products__product_id__sync_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["SyncProductRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    link_product_to_store_api_v1_products__product_id__link_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkProductRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_product_sync_status_api_v1_products__product_id__sync_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProductSyncStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bulk_sync_products_api_v1_products_sync_bulk_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["BulkSyncRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unlink_product_from_store_api_v1_products__product_id__link__integration_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                product_id: string;
+                integration_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    bulk_import_from_store_api_v1_product_sync_sync_bulk_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
         };
@@ -11134,13 +12601,11 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Successful Response */
-            200: {
+            204: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content: {
-                    "application/json": unknown;
-                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -11658,10 +13123,13 @@ export interface operations {
             };
         };
     };
-    get_price_history_api_v1_competitors_products__competitor_product_id__history_get: {
+    get_competitor_product_price_history_api_v1_competitors_products__competitor_product_id__history_get: {
         parameters: {
             query?: {
+                /** @description Number of days of history */
                 days?: number;
+                /** @description Maximum records to return */
+                limit?: number;
             };
             header?: never;
             path: {
@@ -11677,7 +13145,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["CompetitorPriceHistoryListResponse"];
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
@@ -12413,10 +13881,10 @@ export interface operations {
             query: {
                 code: string;
                 shop: string;
-                state?: string;
-                hmac?: string;
-                host?: string;
-                timestamp?: string;
+                state?: string | null;
+                hmac?: string | null;
+                host?: string | null;
+                timestamp?: string | null;
             };
             header?: never;
             path?: never;
@@ -12464,6 +13932,68 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IntegrationResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_claim_api_v1_integrations__integration_id__claim_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                integration_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    claim_integration_api_v1_integrations__integration_id__claim_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                integration_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
@@ -12776,6 +14306,37 @@ export interface operations {
             };
         };
     };
+    recover_stuck_sync_api_v1_integrations__integration_id__sync_recover_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                integration_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_product_links_api_v1_integrations__integration_id__links_get: {
         parameters: {
             query?: never;
@@ -13036,6 +14597,8 @@ export interface operations {
             query: {
                 /** @description The shop domain from Shopify */
                 shop: string;
+                hmac?: string | null;
+                timestamp?: string | null;
             };
             header?: never;
             path?: never;
@@ -13153,7 +14716,7 @@ export interface operations {
         parameters: {
             query: {
                 charge_id: string;
-                shop?: string;
+                shop?: string | null;
             };
             header?: never;
             path?: never;
@@ -13184,7 +14747,7 @@ export interface operations {
     get_shopify_billing_status_api_v1_integrations_shopify_billing_status_get: {
         parameters: {
             query?: {
-                shop_domain?: string;
+                shop_domain?: string | null;
             };
             header?: never;
             path?: never;
@@ -13265,6 +14828,70 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ShopifyCancelResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    handle_subscription_update_api_v1_integrations_shopify_billing_webhook_subscriptions_update_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Shopify-Hmac-Sha256"?: string | null;
+                "X-Shopify-Shop-Domain"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    handle_app_uninstalled_api_v1_integrations_shopify_billing_webhook_app_uninstalled_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Shopify-Hmac-Sha256"?: string | null;
+                "X-Shopify-Shop-Domain"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
@@ -13559,66 +15186,6 @@ export interface operations {
             };
         };
     };
-    shopify_customers_data_request_api_v1_webhooks_shopify_gdpr_customers_data_request_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    shopify_customers_redact_api_v1_webhooks_shopify_gdpr_customers_redact_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    shopify_shop_redact_api_v1_webhooks_shopify_gdpr_shop_redact_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
     webhook_status_api_v1_webhooks_status_get: {
         parameters: {
             query?: never;
@@ -13834,6 +15401,38 @@ export interface operations {
             };
         };
     };
+    get_payment_history_api_v1_payments_history_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PaymentHistoryResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_payment_api_v1_payments__payment_id__get: {
         parameters: {
             query?: never;
@@ -13887,38 +15486,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConfirmPaymentResponse"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_payment_history_api_v1_payments_history_get: {
-        parameters: {
-            query?: {
-                limit?: number;
-                offset?: number;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PaymentInfo"][];
                 };
             };
             /** @description Validation Error */
@@ -14081,8 +15648,8 @@ export interface operations {
     get_trends_api_v1_market_trends_trends_get: {
         parameters: {
             query?: {
-                category?: string;
-                source?: string;
+                category?: string | null;
+                source?: string | null;
                 limit?: number;
             };
             header?: never;
@@ -14190,7 +15757,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["schemas__trend_analysis__TrendAnalysisResponse"];
+                    "application/json": components["schemas"]["TrendAnalysisResponse"];
                 };
             };
             /** @description Validation Error */
@@ -15248,6 +16815,367 @@ export interface operations {
             };
         };
     };
+    generate_prospect_audit_api_v1_prospect_audit_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProspectAuditRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProspectAuditTeaser"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    generate_prospect_pdf_api_v1_prospect_audit_pdf_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProspectPDFRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    track_event_api_v1_prospect_analytics_event_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TrackEventRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackEventResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_funnel_metrics_api_v1_prospect_analytics_metrics_get: {
+        parameters: {
+            query?: {
+                days?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FunnelMetrics"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    generate_retrospective_audit_api_v1_audit_retrospective_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuditRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetrospectiveAuditResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_latest_audit_api_v1_audit_retrospective_latest_get: {
+        parameters: {
+            query?: {
+                lookback_days?: number;
+                /** @description Skip cache and regenerate */
+                force_refresh?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetrospectiveAuditResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_past_audits_api_v1_audit_retrospective_history_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_audit_by_id_api_v1_audit_retrospective__audit_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                audit_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetrospectiveAuditResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    generate_retrospective_pdf_api_v1_audit_retrospective_pdf_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuditRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    email_audit_pdf_api_v1_audit_retrospective_email_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AuditEmailRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditEmailResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    price_check_stream_api_v1_audit_price_check_stream_get: {
+        parameters: {
+            query: {
+                /** @description Shopify or WooCommerce store URL */
+                store_url: string;
+                /** @description Lead capture email */
+                email: string;
+                /** @description Optional product category */
+                category?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     demo_health_check_api_v1_visual_pricing_health_get: {
         parameters: {
             query?: never;
@@ -15498,7 +17426,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["TrendAnalysisResponse"];
+                    "application/json": components["schemas"]["VisualTrendAnalysisResponse"];
                 };
             };
             /** @description Validation Error */
@@ -15721,119 +17649,6 @@ export interface operations {
                 "application/json": components["schemas"]["IntelligenceQueryRequest"];
             };
         };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    agent_health_api_v1_agent_health_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    get_pricing_intelligence_api_v1_agent_pricing_intelligence_get: {
-        parameters: {
-            query?: {
-                product?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    detect_crisis_api_v1_agent_crisis_detection_get: {
-        parameters: {
-            query?: {
-                brand?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_market_trends_api_v1_agent_market_trends_get: {
-        parameters: {
-            query?: {
-                category?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

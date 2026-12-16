@@ -31,7 +31,9 @@ export type SubscriptionStatus =
   | 'inactive' 
   | 'past_due' 
   | 'cancelled' 
-  | 'trialing';
+  | 'trialing'
+  // Shopify put the store's app subscription on hold (backend SubscriptionStatus.FROZEN)
+  | 'frozen';
 
 // ============================================
 // WALLET TYPES
@@ -338,6 +340,7 @@ export const SUBSCRIPTION_STATUS_COLORS: Record<SubscriptionStatus, string> = {
   past_due: 'yellow',
   cancelled: 'red',
   trialing: 'blue',
+  frozen: 'yellow',
 };
 
 export interface PlansResponse {
