@@ -1,0 +1,26 @@
+# Development and CI tooling for the backend (not installed in the production image).
+#
+#   pip install -r requirements.txt -r requirements-dev.txt
+#
+# Versions are pinned on purpose. CI used to `pip install pytest ruff ...` with no
+# versions, so a new ruff or pytest release could turn the build red (or change
+# what it checks) without a single line of this repo changing. Bump deliberately.
+
+# ── Tests ─────────────────────────────────────────────────────
+pytest==9.2.0
+pytest-asyncio==1.5.0
+pytest-cov==7.1.0
+# pyproject.toml passes --timeout=60 to every run; without this plugin pytest
+# exits with a usage error (exit code 4) before collecting a single test.
+pytest-timeout==2.4.0
+# Makes the `env = [...]` block in pyproject.toml take effect. 1.5.1 is the newest
+# release that accepts requirements.txt's python-dotenv==1.2.1 (1.6+ need a newer
+# python-dotenv and make `pip install -r requirements.txt -r requirements-dev.txt`
+# fail with ResolutionImpossible).
+pytest-env==1.5.1
+# Async SQLite driver for tests/integration/test_price_apply_idempotency.py.
+aiosqlite==0.22.1
+
+# ── Lint / types ──────────────────────────────────────────────
+ruff==0.17.6
+mypy==2.4.1

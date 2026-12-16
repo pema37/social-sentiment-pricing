@@ -1,8 +1,24 @@
 # Ruff configuration for ActualPrice backend
 # https://docs.astral.sh/ruff/
 
-target-version = "py313"
+# Must be the OLDEST Python the code runs on. Production is built from
+# backend/Dockerfile (python:3.11-slim) and CI uses 3.11 too (BUG-464); local dev may use 3.13. With a
+# newer target, ruff's pyupgrade fixes can introduce 3.12+/3.13-only code
+# (PEP 695 generics, PEP 696 type-argument defaults) that breaks production.
+target-version = "py311"
 line-length = 120
+
+# Never lint or reformat these:
+#   alembic/versions — committed migrations are never edited (CLAUDE.md, "Migrations")
+#   get-pip.py       — vendored third-party bootstrap script
+extend-exclude = [
+    "alembic/versions",
+    "get-pip.py",
+]
+# Apply the excludes to paths passed explicitly as well (editors, pre-commit hooks,
+# `ruff format alembic/versions/x.py`); by default ruff only honours them when it
+# discovers files itself.
+force-exclude = true
 
 [lint]
 select = [
@@ -25,9 +41,36 @@ ignore = [
     "RUF012",  # mutable class variables — SQLModel pattern
 ]
 
+# Intentional maths/typography in docstrings, comments and log strings
+# (e.g. "confidence × weight", "α/β priors", "7–14 days"). Whitelisting these
+# keeps RUF001-RUF003 active for genuine homoglyph mistakes.
+allowed-confusables = ["×", "α", "σ", "–", "ℹ"]
+
 [lint.per-file-ignores]
-"tests/*" = ["B", "SIM", "N"]  # Relax rules in test files
+# Tests install sys.modules mocks before importing the code under test, so
+# their imports cannot sit at the top of the file (E402).
+"tests/*" = ["B", "SIM", "N", "E402"]  # Relax rules in test files
 "alembic/*" = ["E", "F"]       # Auto-generated migration files
+# FastAPI resolves route-handler signatures at runtime (path/query/body parameter
+# types), so imports used only in those annotations must still be real imports.
+# Following TC001-TC003 here has already broken routes twice (see the FIX notes in
+# api/v1/routes/intelligence.py and api/v1/routes/integrations/crud.py).
+"api/*" = ["TC001", "TC002", "TC003"]
+# main.py configures logging and Sentry before importing the routers on purpose
+# (E402), and groups router imports by feature under explanatory comments, which
+# isort-style sorting would scramble (I001).
+"./main.py" = ["E402", "I001"]  # "./" = the entry point only, not any file named main.py
+# PROTECTED FILE (CONTRIBUTING.md: no edits without explicit approval). Formatting
+# was approved and applied; the one remaining finding needs a code change (adding
+# `from exc` to the re-raise in the ENCRYPTION_KEY base64 check), so it is waived
+# here until that edit is approved. Delete this line once it is made.
+"core/config.py" = ["B904"]
+
+[lint.flake8-type-checking]
+# Pydantic and SQLModel resolve field annotations at runtime, so the imports those
+# annotations use must stay real imports. Without this, TC001-TC003 tell you to move
+# them under `if TYPE_CHECKING:`, which breaks the model at import time.
+runtime-evaluated-base-classes = ["pydantic.BaseModel", "sqlmodel.SQLModel"]
 
 [lint.isort]
 known-first-party = ["core", "db", "models", "routes", "schemas", "services"]

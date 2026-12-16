@@ -9,8 +9,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # AP-020: Normalised to 3.13 (matches ci.yml)
-  PYTHON_VERSION: "3.13"
+  # BUG-464: 3.11 = production (backend/railway.toml builds backend/Dockerfile,
+  # FROM python:3.11-slim). Keep ci.yml and type-check.yml on the same version.
+  PYTHON_VERSION: "3.11"
   NODE_VERSION: "20"
 
 jobs:
@@ -37,15 +38,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('backend/requirements*.txt') }}
+          # The Python version is in the key: a cache saved under another version matched
+          # exactly, so wheels for this version were never saved (BUG-464).
+          key: ${{ runner.os }}-py${{ env.PYTHON_VERSION }}-pip-${{ hashFiles('backend/requirements*.txt') }}
           restore-keys: |
-            ${{ runner.os }}-pip-
+            ${{ runner.os }}-py${{ env.PYTHON_VERSION }}-pip-
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install ruff mypy
+          pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Ruff lint check
         run: ruff check . --output-format=github
@@ -53,8 +55,11 @@ jobs:
       - name: Ruff format check
         run: ruff format --check .
 
+      # Advisory: continue-on-error keeps the job green but shows the step's real
+      # result, where `|| true` reported success no matter what.
       - name: MyPy type check
-        run: mypy . --ignore-missing-imports --no-error-summary || true
+        continue-on-error: true
+        run: mypy . --ignore-missing-imports --no-error-summary
 
   # ──────────────────────────────────────────────
   # Backend: Pytest Suite
@@ -122,18 +127,23 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('backend/requirements*.txt') }}
+          # The Python version is in the key: a cache saved under another version matched
+          # exactly, so wheels for this version were never saved (BUG-464).
+          key: ${{ runner.os }}-py${{ env.PYTHON_VERSION }}-pip-${{ hashFiles('backend/requirements*.txt') }}
           restore-keys: |
-            ${{ runner.os }}-pip-
+            ${{ runner.os }}-py${{ env.PYTHON_VERSION }}-pip-
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install pytest pytest-asyncio pytest-cov
+          # requirements-dev.txt pins the test tooling, including pytest-timeout
+          # (needed for --timeout below and in pyproject.toml's addopts).
+          pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Run full test suite
         run: |
+          # Without pipefail the step reports tee's exit code and hides failures.
+          set -o pipefail
           pytest tests/ \
             -v \
             --tb=short \
@@ -190,22 +200,28 @@ jobs:
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
+      # The lockfile is written by npm 11 on developer machines, but Node 20 ships
+      # npm 10, whose `npm ci` rejects it ("Missing: zod@3.25.76 from lock file").
+      # Read the lockfile with the same npm major that writes it.
+      - name: Use npm 11
+        run: npm install -g npm@11.16.0
+
       - name: Install dependencies
         run: npm ci
 
+      # Advisory (warnings do not fail the job); see the note on MyPy above.
       - name: ESLint check
-        run: npx eslint . --max-warnings=0 || true
+        continue-on-error: true
+        run: npx eslint . --max-warnings=0
 
       - name: TypeScript type check
         run: npx tsc --noEmit
 
-      - name: Run Vitest (if tests exist)
-        run: |
-          if [ -d "src/__tests__" ] || [ -d "tests" ] || find src -name "*.test.*" -o -name "*.spec.*" | head -1 | grep -q .; then
-            npx vitest run --reporter=verbose
-          else
-            echo "⚠️  No frontend tests found yet — skipping Vitest"
-          fi
+      # The old guard looked for src/ and tests/, which this project does not have
+      # (tests live in lib/**, components/** and app/** __tests__ folders), so the
+      # suite was always skipped here.
+      - name: Run Vitest
+        run: npx vitest run --reporter=verbose
 
       - name: Next.js build check
         run: npx next build

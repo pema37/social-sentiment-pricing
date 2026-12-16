@@ -18,7 +18,7 @@ ActualPrice is a SaaS platform that helps e-commerce merchants optimize their pr
 
 ## 🤖 Powered by Google Gemini 3
 
-ActualPrice uses **Gemini 3 Flash** (`gemini-2.0-flash`) as the primary AI engine across all features:
+ActualPrice uses **Gemini 3.6 Flash** (`gemini-3.6-flash`) as the primary AI engine across all features:
 
 | Feature | Gemini 3 Capability | Description |
 |---------|---------------------|-------------|
@@ -32,7 +32,7 @@ ActualPrice uses **Gemini 3 Flash** (`gemini-2.0-flash`) as the primary AI engin
 
 ### Gemini 3 Features Used
 
-- **Native Thinking Levels** — Configurable reasoning depth (`minimal` / `low` / `high`) via `ThinkingConfig`, letting agents trade speed for deeper analysis
+- **Native Thinking Levels** — Configurable reasoning depth (`minimal` / `low` / `medium` / `high` on Gemini 3.6 Flash, which defaults to `medium`) via `ThinkingConfig`, letting agents trade speed for deeper analysis. `minimal` is not supported on Gemini 4 models or `gemini-3.8-flash`, so the Scout agent's `minimal` must be revisited before any move to those
 - **Thought Signatures** — Extracts native `part.thought` flags from Gemini 3 responses, displayed as real-time "agent thinking" in the UI
 - **Multimodal Vision** — Visual Pricing and Launch Detector accept product screenshots for Gemini image analysis
 - **1M Token Context** — Crisis Detector feeds comprehensive sentiment history for full-context analysis
@@ -41,8 +41,8 @@ ActualPrice uses **Gemini 3 Flash** (`gemini-2.0-flash`) as the primary AI engin
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                    Gemini 3 Flash                           │
-│               (gemini-2.0-flash)                      │
+│                    Gemini 3.6 Flash                         │
+│                   (gemini-3.6-flash)                        │
 ├─────────────────────────────────────────────────────────────┤
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐         │
 │  │   Vision    │  │  Language   │  │  Streaming  │         │
@@ -65,7 +65,7 @@ ActualPrice uses **Gemini 3 Flash** (`gemini-2.0-flash`) as the primary AI engin
 ## ✨ Key Features
 
 ### 🧠 AI-Powered Sentiment Analysis
-- **Hybrid Analysis Engine** — Gemini 3 Flash (primary) + VADER (fast baseline) for robust sentiment scoring
+- **Hybrid Analysis Engine** — Gemini 3.6 Flash (primary) + VADER (fast baseline) for robust sentiment scoring
 - **Real-time Monitoring** — Tracks mentions across Reddit, Twitter, and news sources
 - **Sarcasm Detection** — AI identifies sarcastic posts that would fool basic sentiment tools
 
@@ -103,7 +103,7 @@ ActualPrice uses **Gemini 3 Flash** (`gemini-2.0-flash`) as the primary AI engin
 | Frontend | Next.js 14, TypeScript, Tailwind CSS, React Query |
 | Backend | FastAPI, Python 3.11, SQLModel, Pydantic |
 | Database | PostgreSQL (Neon), Redis |
-| **AI/ML** | **Google Gemini 3 Flash (primary)**, VADER Sentiment |
+| **AI/ML** | **Google Gemini 3.6 Flash (primary)**, VADER Sentiment |
 | Background Jobs | Celery, Redis |
 | Integrations | Shopify API, WooCommerce REST API |
 | Payments | MNEE, MetaMask (ETH) |
@@ -213,7 +213,7 @@ See `ACTUALPRICE_CONTRACTS.md` for detailed API contracts and type definitions.
                          ┌───────────────────┼───────────────────┐
                          ▼                   ▼                   ▼
                    ┌──────────┐        ┌──────────┐        ┌──────────┐
-                   │  Reddit  │        │ Gemini 3 │        │ Shopify/ │
+                   │  Reddit  │        │Gemini 3.6│        │ Shopify/ │
                    │   API    │        │  Flash   │        │   WC     │
                    └──────────┘        └──────────┘        └──────────┘
 ```

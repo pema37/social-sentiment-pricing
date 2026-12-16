@@ -49,8 +49,12 @@ You should see `(.venv)` in your terminal prompt. Always activate this before wo
 ### 2.2 Install Dependencies
 
 ```bash
-pip install -r requirements.txt
+pip install -r backend/requirements.txt -r backend/requirements-dev.txt
 ```
+
+`requirements.txt` is what production installs. `requirements-dev.txt` adds the pinned
+test and lint tooling (pytest and its plugins, ruff, mypy) that CI uses; without it
+`pytest` exits with a usage error because `pyproject.toml` passes `--timeout=60`.
 
 If you get errors about `psycopg2`, install the prerequisites:
 ```bash
@@ -399,7 +403,7 @@ Make sure:
 Make sure your virtual environment is activated (`(.venv)` in your prompt) and all dependencies are installed:
 ```bash
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r backend/requirements.txt -r backend/requirements-dev.txt
 ```
 
 ---

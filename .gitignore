@@ -161,3 +161,7 @@ STATE.md
 /package-lock.json
 /yarn.lock
 /frontend/yarn.lock
+
+# Private business documents (briefs, strategy, contractor notes). Never commit:
+# the GitHub repository is public.
+ActualPrice Docs/

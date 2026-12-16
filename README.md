@@ -2,7 +2,7 @@
 
 **AI-driven Social Sentiment Pricing for E-commerce**
 
-*Powered by Google Gemini 2.0 Flash*
+*Powered by Google Gemini 3.6 Flash*
 
 ---
 
@@ -16,7 +16,7 @@ And then: what if the price could adjust automatically, with payments settling i
 
 ## 🤖 Powered by Google Gemini
 
-ActualPrice uses **Gemini 2.0 Flash** for all AI-powered features:
+ActualPrice uses **Gemini 3.6 Flash** (`gemini-3.6-flash`) for all AI-powered features:
 
 | Feature | Gemini Capability | Description |
 |---------|-------------------|-------------|
@@ -56,7 +56,7 @@ Accept MNEE stablecoin at checkout. Payments settle instantly with automatic rev
 - **Framework:** FastAPI (Python)
 - **Task Queue:** Celery with Redis
 - **Database:** PostgreSQL (Neon)
-- **AI/ML:** Google Gemini 2.0 Flash (primary) + VADER (baseline)
+- **AI/ML:** Google Gemini 3.6 Flash (primary) + VADER (baseline)
 
 ### Frontend
 - **Framework:** Next.js 14 with TypeScript
@@ -108,8 +108,8 @@ cd backend
 python -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
 
-# Install dependencies
-pip install -r requirements.txt
+# Install dependencies (requirements-dev.txt adds the pinned test and lint tooling)
+pip install -r requirements.txt -r requirements-dev.txt
 
 # Set up environment variables
 cp .env.example .env
@@ -207,7 +207,7 @@ docker-compose up -d
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                    Gemini 2.0 Flash                         │
+│                    Gemini 3.6 Flash                         │
 ├─────────────────────────────────────────────────────────────┤
 │                                                             │
 │  ┌─────────────┐  ┌─────────────┐  ┌─────────────┐         │
@@ -251,7 +251,7 @@ MNEE changes the economics: near-zero fees, instant settlement, and programmable
 
 | Service | Purpose |
 |---------|---------|
-| **Google Gemini 2.0 Flash** | Primary AI for all features (vision, sentiment, multi-agent systems) |
+| **Google Gemini 3.6 Flash** | Primary AI for all features (vision, sentiment, multi-agent systems) |
 | **VADER Sentiment** | Fast baseline sentiment scoring |
 | **Reddit API (PRAW)** | Social monitoring |
 | **Twitter API v2** | Social monitoring |

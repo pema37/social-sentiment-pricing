@@ -31,17 +31,32 @@ jobs:
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
+      # The lockfile is written by npm 11 on developer machines, but Node 20 ships
+      # npm 10, whose `npm ci` rejects it ("Missing: zod@3.25.76 from lock file").
+      # Read the lockfile with the same npm major that writes it.
+      - name: Use npm 11
+        run: npm install -g npm@11.16.0
+
       - name: Install dependencies
         run: npm ci
 
       # NEW: Generate fresh types from staging backend
+      # This is drift detection (the next step only warns), so an unreachable
+      # staging server must not fail the job: fall back to the committed types.
       - name: Generate types from backend
-        run: npm run generate-types
+        run: |
+          if ! npm run generate-types; then
+            echo "::warning::Could not fetch openapi.json from staging (${STAGING_API_URL}); using the committed types/api-generated.ts"
+            git checkout -- types/api-generated.ts
+            echo "TYPES_FROM_STAGING=false" >> "$GITHUB_ENV"
+          fi
 
       # NEW: Check if generated types changed
       - name: Check for type drift
         run: |
-          if git diff --exit-code types/api-generated.ts; then
+          if [ "${TYPES_FROM_STAGING:-true}" = "false" ]; then
+            echo "::warning::Type drift check skipped: staging was unreachable, nothing was generated."
+          elif git diff --exit-code types/api-generated.ts; then
             echo "✅ Generated types match committed version"
           else
             echo "::warning::Generated types differ from committed version!"
@@ -75,24 +90,25 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
+          # 3.11 on purpose: it is what production runs (backend/Dockerfile).
           python-version: '3.11'
           cache: 'pip'
-          cache-dependency-path: backend/requirements.txt
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt -r requirements-dev.txt
 
+      # Advisory: continue-on-error shows the real result instead of always passing.
       - name: Run type check with mypy
-        run: |
-          pip install mypy
-          mypy . --ignore-missing-imports --no-error-summary || true
+        continue-on-error: true
+        run: mypy . --ignore-missing-imports --no-error-summary
 
       - name: Run linter
-        run: |
-          pip install ruff
-          ruff check .
+        run: ruff check .
 
   # NEW: Build check to ensure everything compiles
   build-check:
@@ -115,11 +131,22 @@ jobs:
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
+      # The lockfile is written by npm 11 on developer machines, but Node 20 ships
+      # npm 10, whose `npm ci` rejects it ("Missing: zod@3.25.76 from lock file").
+      # Read the lockfile with the same npm major that writes it.
+      - name: Use npm 11
+        run: npm install -g npm@11.16.0
+
       - name: Install dependencies
         run: npm ci
 
+      # Same fallback as above: build with the committed types if staging is down.
       - name: Generate types
-        run: npm run generate-types
+        run: |
+          if ! npm run generate-types; then
+            echo "::warning::Could not fetch openapi.json from staging (${STAGING_API_URL}); building with the committed types/api-generated.ts"
+            git checkout -- types/api-generated.ts
+          fi
 
       - name: Build
         run: npm run build
