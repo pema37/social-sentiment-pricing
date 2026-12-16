@@ -30,13 +30,17 @@ export { integrationKeys };
 
 // ========== NEW: Timeout configuration (Bug #6) ==========
 /**
- * Maximum time to poll for sync status before giving up (5 minutes).
- * If sync takes longer than this, we stop polling and show an error.
- * 
- * The backend has a 15-minute timeout for stuck syncs, but we timeout
- * earlier on the frontend to give users feedback sooner.
+ * Maximum time to poll for sync status before giving up (7 minutes).
+ *
+ * Three clocks, on purpose:
+ * - Celery hard limit is 300 seconds. A live task is not marked failed before that.
+ * - Manual recover (POST /sync/recover) uses the open log's started_at and 6 minutes.
+ * - This poll waits 7 minutes, then calls recover, so the 6 minute window has passed.
+ *   Calling recover at 5 minutes was always too early and the request did nothing.
+ * - The beat watchdog stays at 15 minutes. It covers a dead worker when this page
+ *   is not open, and it does not race a sync we are still polling.
  */
-const SYNC_POLLING_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+const SYNC_POLLING_TIMEOUT_MS = 7 * 60 * 1000; // 7 minutes
 
 /**
  * Polling interval for sync status
@@ -154,8 +158,8 @@ export function useIntegrationHealth(id: string | null) {
  * @param options.onTimeout - Callback when polling times out
  * 
  * PATCHED (2026-01-28): Added timeout protection to prevent infinite spinner.
- * If sync status stays 'syncing' for more than 5 minutes, we stop polling
- * and call the onTimeout callback so the UI can show an error.
+ * If sync status stays 'syncing' past the poll timeout, we stop polling,
+ * ask the backend to recover the sync, and call onTimeout.
  */
 export function useSyncStatus(
   integrationId: string | null, 
@@ -351,8 +355,8 @@ export function usePushPricesBulk() {
  * Hook to poll sync status until complete or timeout
  * Use this after triggering a sync to track progress
  * 
- * PATCHED (2026-01-28): Added timeout protection. If polling exceeds 5 minutes,
- * returns isTimedOut: true so the UI can show an appropriate message.
+ * PATCHED (2026-01-28): Added timeout protection. If polling exceeds the
+ * sync timeout, returns isTimedOut: true so the UI can show an appropriate message.
  */
 export function useSyncPolling(integrationId: string | null) {
   const queryClient = useQueryClient();

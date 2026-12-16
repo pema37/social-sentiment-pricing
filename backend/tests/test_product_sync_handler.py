@@ -258,6 +258,49 @@ class TestUpsertProduct:
         assert c == 1
         assert u == 0
 
+    @pytest.mark.asyncio
+    async def test_creates_one_link_per_variant_never_collapses(self):
+        """Regression: multi-variant products must get one link row each."""
+        handler, _db, prod_repo, link_repo = _make_handler()
+        link_repo.find_by_external_id = AsyncMock(return_value=None)
+        sibling = MagicMock(product_id=uuid4())
+        # First create has no sibling; subsequent variants reuse it.
+        link_repo.find_any_by_external_product = AsyncMock(
+            side_effect=[None, sibling, sibling]
+        )
+        new_product = MagicMock(id=sibling.product_id)
+        prod_repo.create = AsyncMock(return_value=new_product)
+        link_repo.create = AsyncMock()
+
+        integration = _make_integration()
+        variants = [
+            MagicMock(id="var-1", sku="SKU-1", price=10.0, compare_at_price=None),
+            MagicMock(id="var-2", sku="SKU-2", price=12.0, compare_at_price=None),
+            MagicMock(id="var-3", sku="SKU-3", price=14.0, compare_at_price=None),
+        ]
+        ext = _FakeExternalProduct(id="ext-1", variants=variants)
+
+        c, u = await handler.upsert_product(integration, ext)
+
+        assert c == 1
+        assert u == 2
+        assert link_repo.create.await_count == 3
+        assert link_repo.find_by_external_id.await_count == 3
+        created_variant_ids = [
+            call.kwargs["external_variant_id"] for call in link_repo.create.await_args_list
+        ]
+        assert created_variant_ids == ["var-1", "var-2", "var-3"]
+        # Lookups must be keyed by variant — never a product-only collapse.
+        looked_up = []
+        for call in link_repo.find_by_external_id.await_args_list:
+            if "external_variant_id" in call.kwargs:
+                looked_up.append(call.kwargs["external_variant_id"])
+            elif len(call.args) > 2:
+                looked_up.append(call.args[2])
+            else:
+                looked_up.append(None)
+        assert looked_up == ["var-1", "var-2", "var-3"]
+
 
 class TestUpdateExisting:
     @pytest.mark.asyncio
@@ -359,6 +402,82 @@ class TestCreateOrLink:
         call_kw = link_repo.create.call_args[1]
         assert call_kw["external_variant_id"] == "var-1"
 
+    @pytest.mark.asyncio
+    async def test_gid_match_updates_existing_link(self):
+        """Shopify GID match succeeds: existing link is updated, not recreated."""
+        handler, _db, prod_repo, link_repo = _make_handler()
+        gid = "gid://shopify/Product/111"
+        existing_link = MagicMock(product_id=uuid4())
+        link_repo.find_by_external_id = AsyncMock(return_value=existing_link)
+
+        product = MagicMock(name="Widget", sku="W-1", current_price=10.0)
+        prod_repo.find_by_id = AsyncMock(return_value=product)
+        prod_repo.update = AsyncMock(return_value=product)
+        link_repo.update_prices = AsyncMock()
+
+        integration = _make_integration()
+        ext = _FakeExternalProduct(id=gid, title="Widget", sku="SHARED-SKU")
+
+        c, u = await handler.upsert_product(integration, ext)
+        assert c == 0
+        assert u == 1
+        link_repo.find_by_external_id.assert_awaited_once_with(
+            integration.id,
+            gid,
+            external_variant_id=None,
+        )
+        prod_repo.find_by_sku.assert_not_awaited()
+        prod_repo.create.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_same_title_without_gid_match_does_not_attach_wrong_product(self):
+        """Name/title (and SKU) must not link to an existing product when GID differs.
+
+        A same-title local product is irrelevant: no GID match → create new,
+        never find_by_sku / name fallback that could attach the wrong product.
+        """
+        handler, _db, prod_repo, link_repo = _make_handler()
+        link_repo.find_by_external_id = AsyncMock(return_value=None)
+        link_repo.find_any_by_external_product = AsyncMock(return_value=None)
+        new_product = MagicMock(id=uuid4())
+        prod_repo.create = AsyncMock(return_value=new_product)
+        link_repo.create = AsyncMock()
+        # If name/SKU fallback were still present, this would be the wrong target.
+        wrong_product = MagicMock(id=uuid4(), name="Widget", sku="SHARED-SKU")
+        prod_repo.find_by_sku = AsyncMock(return_value=wrong_product)
+
+        integration = _make_integration()
+        ext = _FakeExternalProduct(
+            id="gid://shopify/Product/999",
+            title="Widget",
+            sku="SHARED-SKU",
+            price=42.0,
+        )
+
+        c, u = await handler.upsert_product(integration, ext)
+        assert c == 1
+        assert u == 0
+        prod_repo.find_by_sku.assert_not_awaited()
+        prod_repo.create.assert_awaited_once()
+        link_kw = link_repo.create.call_args[1]
+        assert link_kw["product_id"] == new_product.id
+        assert link_kw["external_product_id"] == "gid://shopify/Product/999"
+        assert link_kw["product_id"] != wrong_product.id
+
+    @pytest.mark.asyncio
+    async def test_missing_external_id_fails_loudly(self):
+        """Unmatched / missing Shopify GID must raise, not silently name-match."""
+        handler, _db, prod_repo, link_repo = _make_handler()
+        integration = _make_integration()
+        ext = _FakeExternalProduct(id="", title="Widget", sku="W-1")
+
+        with pytest.raises(SyncError, match="external product ID"):
+            await handler.upsert_product(integration, ext)
+
+        prod_repo.find_by_sku.assert_not_awaited()
+        prod_repo.create.assert_not_awaited()
+        link_repo.create.assert_not_awaited()
+
 
 class TestSyncAllProducts:
     @pytest.mark.asyncio
@@ -445,4 +564,43 @@ class TestSyncAllProducts:
                 _c, _u, d = await handler.sync_all_products(integration, "incremental")
 
         assert d == 0
+        link_repo.disable_missing.assert_not_awaited()
+
+
+class TestSyncAllProductsEmptyFetchGuard:
+    """A full sync that fetches nothing must not disable existing links.
+
+    Mirrors TestSyncProductsEmptyFetchGuard for the Celery single-pass path.
+    """
+
+    @pytest.mark.asyncio
+    async def test_empty_full_fetch_with_links_raises_and_keeps_links(self):
+        handler, _db, _prod_repo, link_repo = _make_handler()
+        sync_result = _make_sync_result(products=[], has_more=False)
+        mock_service = AsyncMock()
+        mock_service.fetch_products = AsyncMock(return_value=sync_result)
+        link_repo.count_active = AsyncMock(return_value=3)
+        link_repo.disable_missing = AsyncMock(return_value=3)
+
+        with patch.object(ProductSyncHandler, "get_service", return_value=mock_service):
+            with patch("services.integration.handlers.product_sync_handler.decrypt_token", return_value="token"):
+                with pytest.raises(SyncError, match="Nothing was unlinked"):
+                    await handler.sync_all_products(_make_integration(), "full")
+
+        link_repo.disable_missing.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_empty_full_fetch_without_links_succeeds(self):
+        handler, _db, _prod_repo, link_repo = _make_handler()
+        sync_result = _make_sync_result(products=[], has_more=False)
+        mock_service = AsyncMock()
+        mock_service.fetch_products = AsyncMock(return_value=sync_result)
+        link_repo.count_active = AsyncMock(return_value=0)
+        link_repo.disable_missing = AsyncMock(return_value=0)
+
+        with patch.object(ProductSyncHandler, "get_service", return_value=mock_service):
+            with patch("services.integration.handlers.product_sync_handler.decrypt_token", return_value="token"):
+                created, updated, deleted = await handler.sync_all_products(_make_integration(), "full")
+
+        assert (created, updated, deleted) == (0, 0, 0)
         link_repo.disable_missing.assert_not_awaited()
