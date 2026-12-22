@@ -27,14 +27,14 @@ ActualPrice uses **Gemini 3.6 Flash** (`gemini-3.6-flash`) for all AI-powered fe
 | **Sentiment Analysis** | Gemini Language | Real-time analysis of social media mentions with emotion detection, sarcasm detection, and topic extraction |
 | **AI Support Chat** | Gemini Language | Contextual merchant assistance with conversation history |
 
-All features use **streaming responses** for real-time thinking visualization.
+The multi-agent and market-trend features use **streaming responses** for real-time thinking visualization.
 
 ---
 
 ## ✨ Features
 
 ### 🎯 Sentiment Engine
-Continuously monitors Twitter and Reddit for product mentions, brand sentiment, and viral moments. When buzz spikes, you know immediately.
+Continuously monitors Reddit for product mentions, brand sentiment, and viral moments. When buzz spikes, you know immediately.
 
 ### 📊 Competitor Tracking
 Track competitor prices automatically. When they move, you see it in your dashboard alongside the context—are they responding to the same trend you're seeing?
@@ -46,7 +46,7 @@ Our Gemini-powered engine synthesizes sentiment data, competitor movements, and 
 Connect your Shopify or WooCommerce store and let ActualPrice push price updates directly. Set guardrails (min/max price, maximum daily changes) and choose between auto-apply or approval-based workflows.
 
 ### 💰 MNEE Payments
-Accept MNEE stablecoin at checkout. Payments settle instantly with automatic revenue splits—80% merchant, 15% affiliate, 5% platform—executed by smart contract.
+Pay for your ActualPrice plan in MNEE stablecoin. Payments settle on-chain as a single MNEE transfer to ActualPrice's wallet.
 
 ---
 
@@ -59,19 +59,17 @@ Accept MNEE stablecoin at checkout. Payments settle instantly with automatic rev
 - **AI/ML:** Google Gemini 3.6 Flash (primary) + VADER (baseline)
 
 ### Frontend
-- **Framework:** Next.js 14 with TypeScript
+- **Framework:** Next.js 16 with TypeScript
 - **Styling:** Tailwind CSS
 - **State:** React Query
 
 ### Integrations
 - Shopify Admin API
 - WooCommerce REST API
-- Twitter API v2
 - Reddit API (PRAW)
 
 ### Payments
-- Ethers.js + WalletConnect
-- Solidity smart contracts for automated payment splits
+- wagmi + viem + WalletConnect
 
 ---
 
@@ -84,7 +82,7 @@ Accept MNEE stablecoin at checkout. Payments settle instantly with automatic rev
 | Feature | URL | Description |
 |---------|-----|-------------|
 | **Visual Pricing** | [`/demo/visual-pricing`](https://ssp-staging.vercel.app/demo/visual-pricing) | Upload a competitor product image → Watch 3 AI agents collaborate in real-time |
-| **Crisis Detector** | [`/demo/crisis-detector`](https://ssp-staging.vercel.app/demo/crisis-detector) | Paste social media content → Get severity analysis and recommended actions |
+| **Crisis Detector** | [`/demo/crisis-detector`](https://ssp-staging.vercel.app/demo/crisis-detector) | Enter a product name, optionally simulating a crisis → Get severity analysis and recommended actions |
 | **Launch Detector** | [`/demo/launch-detector`](https://ssp-staging.vercel.app/demo/launch-detector) | Upload competitor announcement → See threat assessment and strategic response |
 | **Market Trends** | [`/demo/market-trends`](https://ssp-staging.vercel.app/demo/market-trends) | Analyze market signals → Get trend insights and pricing opportunities |
 
@@ -93,7 +91,7 @@ Accept MNEE stablecoin at checkout. Payments settle instantly with automatic rev
 ## 🚀 Getting Started
 
 ### Prerequisites
-- Node.js 18+
+- Node.js 20.9+
 - Python 3.11+
 - PostgreSQL (or Neon account)
 - Redis
@@ -147,7 +145,9 @@ npm run dev
 ```env
 DATABASE_URL=postgresql://user:pass@host:5432/dbname
 REDIS_URL=redis://localhost:6379
-SECRET_KEY=your-secret-key
+JWT_SECRET_KEY=your-secret-key-of-at-least-32-characters
+# A Fernet key: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+ENCRYPTION_KEY=your-fernet-key
 
 # AI Provider (Primary)
 GEMINI_API_KEY=your-gemini-api-key
@@ -155,14 +155,10 @@ GEMINI_API_KEY=your-gemini-api-key
 # Social APIs
 REDDIT_CLIENT_ID=...
 REDDIT_CLIENT_SECRET=...
-TWITTER_BEARER_TOKEN=...
 
-# E-commerce
-SHOPIFY_API_KEY=...
-SHOPIFY_API_SECRET=...
-WOOCOMMERCE_URL=...
-WOOCOMMERCE_KEY=...
-WOOCOMMERCE_SECRET=...
+# E-commerce (WooCommerce keys are entered in the app, one pair per store)
+SHOPIFY_CLIENT_ID=...
+SHOPIFY_CLIENT_SECRET=...
 ```
 
 ### Frontend (.env.local)
@@ -198,7 +194,7 @@ docker-compose up -d
               ┌────────────────┼────────────────┐
               ▼                ▼                ▼
        ┌───────────┐    ┌───────────┐    ┌───────────┐
-       │  Twitter  │    │  Reddit   │    │  Shopify/ │
+       │  Gemini   │    │  Reddit   │    │  Shopify/ │
        │  API      │    │  API      │    │  WooComm  │
        └───────────┘    └───────────┘    └───────────┘
 ```
@@ -235,7 +231,6 @@ docker-compose up -d
 | Revenue Increase | 15-25% through optimized pricing |
 | Payment Fees | 2-3% savings vs traditional processors |
 | Settlement Time | Instant vs 2-3 day delays |
-| Affiliate Payouts | Automated via smart contract |
 
 ---
 
@@ -254,10 +249,9 @@ MNEE changes the economics: near-zero fees, instant settlement, and programmable
 | **Google Gemini 3.6 Flash** | Primary AI for all features (vision, sentiment, multi-agent systems) |
 | **VADER Sentiment** | Fast baseline sentiment scoring |
 | **Reddit API (PRAW)** | Social monitoring |
-| **Twitter API v2** | Social monitoring |
 | **Shopify Admin API** | Store integration |
 | **WooCommerce REST API** | Store integration |
-| **Ethers.js** | Blockchain interaction |
+| **wagmi + viem** | Blockchain interaction |
 | **WalletConnect** | Wallet connectivity |
 
 ---

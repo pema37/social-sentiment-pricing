@@ -10,7 +10,7 @@ This document explains how we work. Read the whole thing before writing any code
 We use two branches:
 
 - **`main`** — Production. Deploys to `social-sentiment-pricing.vercel.app` (frontend) and production Railway service (backend). Never push directly to main.
-- **`develop`** — Staging. Deploys to `ssp-staging.vercel.app` (frontend) and `ssp-staging` Railway service (backend). All work merges here first.
+- **`develop`** — Staging. Deploys to `ssp-staging.vercel.app` (frontend) and the `social-sentiment-pricing` Railway service, staging environment (backend). All work merges here first.
 
 **How to work:**
 
@@ -82,7 +82,7 @@ Every PR must include:
 
 1. **Title** following commit convention (e.g., `feat: add competitor price comparison endpoint`)
 2. **Description** — What changed and why. 2-3 sentences minimum.
-3. **Tests pass locally** — Run `pytest` from the backend directory. All 4,900+ tests must pass.
+3. **Tests pass locally** — Run `pytest` from the backend directory. All 8,600+ tests must pass.
 4. **No lint errors** — Backend and frontend should have zero errors.
 5. **Screenshot** — Required for any frontend/UI changes.
 
@@ -103,9 +103,9 @@ social-sentiment-pricing/
 │   │   └── session.py          # Database engine + session dependency
 │   ├── models/                 # SQLModel database tables (21 models)
 │   ├── schemas/                # Pydantic request/response DTOs (22 files)
-│   ├── api/v1/routes/          # HTTP endpoints (32 route files + 8 sub-packages, ~150 endpoints)
+│   ├── api/v1/routes/          # HTTP endpoints (25 route files + 7 sub-packages, ~250 endpoints)
 │   ├── services/               # Business logic layer (100+ files across ~15 domain folders)
-│   ├── integrations/           # Shopify, WooCommerce, MNEE
+│   │   └── integration/        # Shopify, WooCommerce
 │   ├── workers/                # Celery background tasks
 │   └── alembic/                # Database migrations
 ├── frontend/                   # Next.js 16 + TypeScript
@@ -114,10 +114,10 @@ social-sentiment-pricing/
 │   │   └── (dashboard)/        # All protected pages
 │   ├── components/
 │   │   ├── layout/             # Sidebar, Topbar, Shells
-│   │   ├── ui/                 # Button, Card, Input (shadcn/ui)
+│   │   ├── ui/                 # Button, Card, Input (custom Tailwind components)
 │   │   └── features/           # Domain components (products/, sentiment/)
 │   ├── lib/
-│   │   ├── api/                # API client + React Query hooks
+│   │   ├── api/                # API client + per-domain API functions (hooks in lib/hooks/)
 │   │   ├── auth/               # Token management
 │   │   └── stores/             # Zustand state stores
 │   └── types/                  # TypeScript type definitions
@@ -136,13 +136,13 @@ These are non-negotiable. Breaking them means your PR will be rejected.
 ### Backend Rules
 
 1. **No new top-level folders** without explicit approval from the project lead.
-   Use only: `core/`, `db/`, `models/`, `schemas/`, `api/`, `services/`, `integrations/`, `workers/`, `alembic/`.
+   Use only: `core/`, `db/`, `models/`, `schemas/`, `api/`, `services/` (integration code in `services/integration/`), `workers/`, `alembic/`.
 
 2. **No `os.getenv()` or `.env` loading outside of `core/config.py`.**
    All environment variables are read once in config.py. Everything else imports `settings` from there.
 
 3. **No direct database connections.**
-   No `psycopg2.connect()`, no raw drivers. Always use `Session(engine)` via `Depends(get_session)` from `db/session.py`.
+   No `psycopg2.connect()`, no raw drivers. Always use the `AsyncSession` from `Depends(get_session)` in `db/session.py`.
 
 4. **No experimental scripts in the repo.**
    No `test_scratch.py`, no debug modules, no notebooks. Experiments stay local.
@@ -152,13 +152,13 @@ These are non-negotiable. Breaking them means your PR will be rejected.
    - `backend/core/config.py`
    - `backend/core/security.py`
    - `backend/db/session.py`
-   - `alembic/env.py`
+   - `backend/alembic/env.py`
 
 6. **One router file per domain.**
-   All endpoints go in `backend/api/v1/routes/`. Example: all product endpoints live in `products.py`, all sentiment endpoints in `sentiment.py`.
+   All endpoints go in `backend/api/v1/routes/`. Example: all product endpoints live in `products.py`, all sentiment endpoints in the `sentiment/` package.
 
 7. **Routers talk schemas at the edges, models internally.**
-   Pydantic schemas handle request/response. SQLModel models handle database operations. Don't expose internal fields like `password_hash` through the API.
+   Pydantic schemas handle request/response. SQLModel models handle database operations. Don't expose internal fields like `hashed_password` through the API.
 
 8. **Schema changes follow the migration flow:**
    - Update SQLModel model
@@ -208,11 +208,11 @@ The API URL mapping between frontend and backend is intentionally 1:1:
 
 | Frontend Page              | Backend API              |
 |----------------------------|--------------------------|
-| `/auth/login`              | `/api/v1/auth/login`     |
-| `/dashboard/products`      | `/api/v1/products`       |
-| `/dashboard/competitors`   | `/api/v1/competitors`    |
-| `/dashboard/sentiment`     | `/api/v1/sentiment`      |
-| `/dashboard/suggestions`   | `/api/v1/suggestions`    |
+| `/login`                   | `/api/v1/auth/login`     |
+| `/products`                | `/api/v1/products`       |
+| `/competitors`             | `/api/v1/competitors`    |
+| `/sentiment`               | `/api/v1/sentiment`      |
+| `/suggestions`             | none (placeholder page)  |
 
 ---
 
@@ -226,11 +226,11 @@ cd backend
 pytest
 ```
 
-All 4,900+ tests must pass. If your changes break existing tests, fix them before opening the PR.
+All 8,600+ tests must pass. If your changes break existing tests, fix them before opening the PR.
 
 To run a specific test file:
 ```bash
-pytest tests/test_sentiment.py -v
+pytest tests/test_sentiment_analyzer.py -v
 ```
 
 To run tests matching a keyword:
@@ -258,7 +258,7 @@ Deployments are automatic via CI/CD:
 
 | Branch    | Frontend Deployment         | Backend Deployment      |
 |-----------|-----------------------------|-------------------------|
-| `develop` | ssp-staging.vercel.app      | ssp-staging (Railway)   |
+| `develop` | ssp-staging.vercel.app      | social-sentiment-pricing (Railway staging) |
 | `main`    | social-sentiment-pricing.vercel.app | production (Railway) |
 
 When your PR merges to `develop`, staging updates automatically within ~2 minutes.
@@ -281,9 +281,9 @@ You do **not** need access to Railway or Vercel dashboards. If something breaks 
 
 Before your first PR, confirm:
 
-- [ ] You can run the backend locally (`uvicorn backend.main:app --reload`)
+- [ ] You can run the backend locally (`uvicorn main:app --reload` from `backend/`)
 - [ ] You can run the frontend locally (`npm run dev` from `frontend/`)
-- [ ] You can run the test suite and all 4,900+ tests pass
+- [ ] You can run the test suite and all 8,600+ tests pass
 - [ ] You've read this entire document
 - [ ] You've read `DEVELOPER_SETUP.md`
 - [ ] You understand the branch workflow (feature branch → PR → develop)

@@ -12,7 +12,7 @@ Install these before anything else:
 | Tool | Version | How to check | How to install |
 |------|---------|--------------|----------------|
 | Python | 3.11+ | `python3 --version` | [python.org](https://python.org) or `brew install python` |
-| Node.js | 18+ | `node --version` | [nodejs.org](https://nodejs.org) or `brew install node` |
+| Node.js | 20.9+ | `node --version` | [nodejs.org](https://nodejs.org) or `brew install node` |
 | PostgreSQL | 14+ | `psql --version` | [postgresql.org](https://postgresql.org) or `brew install postgresql` |
 | Git | 2.x | `git --version` | [git-scm.com](https://git-scm.com) |
 
@@ -53,8 +53,9 @@ pip install -r backend/requirements.txt -r backend/requirements-dev.txt
 ```
 
 `requirements.txt` is what production installs. `requirements-dev.txt` adds the pinned
-test and lint tooling (pytest and its plugins, ruff, mypy) that CI uses; without it
-`pytest` exits with a usage error because `pyproject.toml` passes `--timeout=60`.
+test and lint tooling (pytest and its plugins, ruff, mypy) that CI uses. Without it
+`pytest` is not installed in the venv, and a `pytest` from elsewhere that lacks its plugins
+exits with a usage error because `pyproject.toml` passes `--timeout=60`.
 
 If you get errors about `psycopg2`, install the prerequisites:
 ```bash
@@ -69,14 +70,16 @@ pip install psycopg2-binary
 
 ### 2.3 Set Up Environment Variables
 
-Copy the example env file:
+Copy the example env file to `backend/.env`, the only env file the backend reads:
 ```bash
-cp .env.example .env
+cp .env.example backend/.env
 ```
 
-Then edit `.env` with your own values. See the **Environment Variables Reference** section below for what each variable does and how to get your own keys.
+Then edit `backend/.env` with your own values. See the **Environment Variables Reference** section below for what each variable does and how to get your own keys.
 
-**IMPORTANT:** The `.env` file is in `.gitignore` and must NEVER be committed. If git tries to track it, something is wrong.
+Everything you start from `backend/` (the server, `alembic`, a Celery worker or beat) reads this file, so keep its `DATABASE_URL` and `REDIS_URL` pointed at your own local services.
+
+**IMPORTANT:** `backend/.env` is in `.gitignore` and must NEVER be committed. If git tries to track it, something is wrong.
 
 ### 2.4 Set Up Your Local Database
 
@@ -86,7 +89,7 @@ Then edit `.env` with your own values. See the **Environment Variables Reference
 # Create a development database
 createdb ssp_dev
 
-# Your DATABASE_URL in .env should be:
+# Your DATABASE_URL in backend/.env should be:
 # DATABASE_URL=postgresql://your_username:your_password@localhost:5432/ssp_dev
 ```
 
@@ -95,22 +98,25 @@ createdb ssp_dev
 ```bash
 docker run --name ssp-postgres -e POSTGRES_DB=ssp_dev -e POSTGRES_PASSWORD=devpassword -p 5432:5432 -d postgres:14
 
-# Your DATABASE_URL in .env should be:
+# Your DATABASE_URL in backend/.env should be:
 # DATABASE_URL=postgresql://postgres:devpassword@localhost:5432/ssp_dev
 ```
 
 ### 2.5 Run Database Migrations
 
+Run it from `backend/`, where `alembic.ini` is:
 ```bash
+cd backend
 alembic upgrade head
 ```
 
-This creates all the tables in your local database. If you get a connection error, check your DATABASE_URL in `.env`.
+This creates all the tables in the database that `DATABASE_URL` in `backend/.env` names, so make sure it is your local one. If you get a connection error, check that `DATABASE_URL`.
 
 ### 2.6 Start the Backend
 
+Still in `backend/`:
 ```bash
-uvicorn backend.main:app --reload
+uvicorn main:app --reload
 ```
 
 You should see:
@@ -120,15 +126,15 @@ INFO:     Started reloader process
 ```
 
 Verify it works:
-- Open http://localhost:8000 → should return `{"message": "SSP backend is running"}`
+- Open http://localhost:8000 → should return `{"app": "Social Sentiment Pricing API", "version": "0.1.0", "status": "running", "docs": "/docs"}`
 - Open http://localhost:8000/docs → interactive API documentation (Swagger UI)
-- Open http://localhost:8000/api/v1/health → health check response
+- Open http://localhost:8000/health → health check (`"database": "ok"` once your database answers)
 
 ---
 
 ## 3. Frontend Setup
 
-Open a **new terminal tab** (keep the backend running in the first one).
+Open a **new terminal tab** at the project root (keep the backend running in the first one).
 
 ### 3.1 Install Dependencies
 
@@ -148,7 +154,7 @@ NEXT_PUBLIC_API_URL=http://localhost:8000
 
 This tells the frontend where to find the backend API when running locally.
 
-**IMPORTANT:** Never prefix secrets with `NEXT_PUBLIC_` — that exposes them to the client browser. Only the API URL should be public.
+**IMPORTANT:** Never prefix secrets with `NEXT_PUBLIC_` — that exposes them to the client browser. Only the API URL should be public. (Today the frontend also reads `NEXT_PUBLIC_SENTRY_DSN`, `NEXT_PUBLIC_SHOPIFY_API_KEY`, `NEXT_PUBLIC_WALLETCONNECT_PROJECT_ID` and `NEXT_PUBLIC_ALCHEMY_SEPOLIA_URL`.)
 
 ### 3.3 Start the Frontend
 
@@ -158,7 +164,7 @@ npm run dev
 
 You should see:
 ```
-▲ Next.js 14.x
+▲ Next.js 16.x
 - Local: http://localhost:3000
 ```
 
@@ -177,13 +183,13 @@ cd backend
 pytest
 ```
 
-This runs the full test suite (4,268+ tests). All tests must pass before you open a PR.
+This runs the full test suite (8,600+ tests). All tests must pass before you open a PR.
 
 Useful test commands:
 
 ```bash
 # Run a specific test file
-pytest tests/test_sentiment.py -v
+pytest tests/test_sentiment_analyzer.py -v
 
 # Run tests matching a keyword
 pytest -k "test_pricing" -v
@@ -195,27 +201,30 @@ pytest -s
 pytest -x
 ```
 
-### Frontend Tests (if applicable)
+### Frontend Tests
+
+From the project root:
 
 ```bash
 cd frontend
+npm run test:run      # Vitest suite, single run
 npm run lint          # Check for lint errors
-npm run type-check    # TypeScript type checking (if configured)
+npx tsc --noEmit      # TypeScript type checking, as CI runs it
 ```
 
 ---
 
 ## 5. Environment Variables Reference
 
-Below is every environment variable the app uses. Create your `.env` file based on this.
+Below are the main environment variables. The root `.env.example` lists more, and every variable the backend's own code reads is a field of `Settings` in `backend/core/config.py`. Create your `backend/.env` file based on this.
 
-### .env.example
+### Example `backend/.env`
 
 ```bash
 # =============================================================
 # ActualPrice / Social Sentiment Pricing - Environment Variables
 # =============================================================
-# Copy this file to .env and fill in your own values.
+# Copy this file to backend/.env and fill in your own values.
 # NEVER commit .env to git. NEVER use production credentials locally.
 # =============================================================
 
@@ -231,38 +240,45 @@ DATABASE_URL=postgresql://your_username:your_password@localhost:5432/ssp_dev
 JWT_SECRET_KEY=generate-your-own-secret-key-here
 ALGORITHM=HS256
 ACCESS_TOKEN_EXPIRE_MINUTES=60
+# Encrypts the stored shop tokens. It must be a Fernet key, not a hex string. Generate your own:
+# python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+ENCRYPTION_KEY=generate-your-own-fernet-key-here
 
 # --- Google Gemini AI ---
 # Get your own key: https://aistudio.google.com/apikey (free tier available)
-GOOGLE_GEMINI_API_KEY=your-gemini-api-key-here
+GEMINI_API_KEY=your-gemini-api-key-here
 
 # --- Shopify (only needed if working on Shopify integration) ---
 # Create a dev store: https://partners.shopify.com → Development stores
 # Then create a custom app in that store to get these values
-SHOPIFY_API_KEY=your-dev-shopify-api-key
-SHOPIFY_API_SECRET=your-dev-shopify-api-secret
-SHOPIFY_APP_URL=http://localhost:3000
+SHOPIFY_CLIENT_ID=your-dev-shopify-client-id
+SHOPIFY_CLIENT_SECRET=your-dev-shopify-client-secret
+# Shopify returns to BACKEND_URL + /api/v1/integrations/oauth/callback, which then opens FRONTEND_URL
+BACKEND_URL=http://localhost:8000
+FRONTEND_URL=http://localhost:3000
 
 # --- Social APIs (only needed if working on sentiment features) ---
-# Twitter: https://developer.twitter.com (apply for API access)
-TWITTER_API_KEY=your-twitter-api-key
-TWITTER_API_SECRET=your-twitter-api-secret
+# Twitter/X (future: no code uses it yet)
 TWITTER_BEARER_TOKEN=your-twitter-bearer-token
 
 # Reddit: https://www.reddit.com/prefs/apps (create a "script" app)
 REDDIT_CLIENT_ID=your-reddit-client-id
 REDDIT_CLIENT_SECRET=your-reddit-client-secret
 
-# NewsAPI: https://newsapi.org (free tier: 100 requests/day)
-NEWS_API_KEY=your-newsapi-key
-
-# --- Redis (only needed if working on background jobs) ---
+# --- Redis (needed for background jobs, live updates and session refresh) ---
 # Install Redis locally or use Docker: docker run -p 6379:6379 -d redis
+# A worker or beat started from backend/ takes REDIS_URL from this file, for its broker and its
+# results. Keep it on your own Redis: with another environment's REDIS_URL, your local worker would
+# take that environment's tasks (they would then never run there) and run them with your local code
+# and settings, and a local beat would send its periodic tasks a second time. The worker logs the
+# broker's host and port when it starts.
+# The CELERY_BROKER_URL line below is read by no code. Only environment variables override REDIS_URL:
+# CELERY_BROKER_URL for the broker (docker-compose sets one) and CELERY_RESULT_BACKEND for results.
 REDIS_URL=redis://localhost:6379/0
 CELERY_BROKER_URL=redis://localhost:6379/0
 
 # --- App Settings ---
-APP_ENV=development
+ENVIRONMENT=development
 DEBUG=true
 CORS_ORIGINS=http://localhost:3000
 ```
@@ -272,15 +288,16 @@ CORS_ORIGINS=http://localhost:3000
 **Need immediately (to run the app locally):**
 - `DATABASE_URL` — Set up a local PostgreSQL database
 - `JWT_SECRET_KEY` — Generate one with the command shown above
+- `ENCRYPTION_KEY` — Generate one with the Fernet command shown above
 
 **Need for AI features:**
-- `GOOGLE_GEMINI_API_KEY` — Get your own free key from [Google AI Studio](https://aistudio.google.com/apikey)
+- `GEMINI_API_KEY` — Get your own free key from [Google AI Studio](https://aistudio.google.com/apikey)
 
 **Need only if assigned Shopify tasks:**
-- `SHOPIFY_API_KEY`, `SHOPIFY_API_SECRET` — Ask the project lead to help create a dev store
+- `SHOPIFY_CLIENT_ID`, `SHOPIFY_CLIENT_SECRET` — Ask the project lead to help create a dev store
 
 **Need only if assigned sentiment pipeline tasks:**
-- `TWITTER_API_KEY`, `REDDIT_CLIENT_ID`, `NEWS_API_KEY` — Get your own free-tier keys
+- `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET` — Get your own free-tier keys
 
 **You do NOT need:**
 - Railway dashboard access
@@ -296,7 +313,7 @@ CORS_ORIGINS=http://localhost:3000
 1. Go to https://aistudio.google.com/apikey
 2. Sign in with any Google account
 3. Click "Create API Key"
-4. Copy the key into your `.env` as `GOOGLE_GEMINI_API_KEY`
+4. Copy the key into your `backend/.env` as `GEMINI_API_KEY`
 
 ### Local PostgreSQL Database
 ```bash
@@ -312,7 +329,7 @@ createdb ssp_dev
 ### JWT Secret Key
 ```bash
 python3 -c "import secrets; print(secrets.token_hex(32))"
-# Copy the output into your .env as JWT_SECRET_KEY
+# Copy the output into your backend/.env as JWT_SECRET_KEY
 ```
 
 ---
@@ -336,15 +353,15 @@ git pull origin develop
 git checkout -b feature/your-task-name
 
 # 5. Start backend (terminal 1)
-uvicorn backend.main:app --reload
+cd backend && uvicorn main:app --reload
 
-# 6. Start frontend (terminal 2)
+# 6. Start frontend (terminal 2, from the project root)
 cd frontend && npm run dev
 
 # 7. Code your changes...
 
-# 8. Run tests before committing
-cd backend && pytest
+# 8. Run tests before committing (in a third terminal, from the project root)
+(cd backend && pytest)
 
 # 9. Commit and push
 git add .
@@ -358,8 +375,8 @@ git push origin feature/your-task-name
 
 ## 8. Troubleshooting
 
-### "ModuleNotFoundError: No module named 'backend'"
-You're probably running from the wrong directory. Make sure you're in the project root (`social-sentiment-pricing/`) not inside `backend/`.
+### "ModuleNotFoundError: No module named 'core'"
+You're probably running from the wrong directory. Run `uvicorn`, `alembic` and `pytest` from inside `backend/`, not from the project root (`social-sentiment-pricing/`).
 
 ### "psycopg2 - Error: pg_config not found"
 Install PostgreSQL development headers:
@@ -375,7 +392,7 @@ pip install psycopg2-binary
 ```
 
 ### "Connection refused" when running backend
-Your local PostgreSQL isn't running. Start it:
+If the error names port 5432, your local PostgreSQL isn't running. Start it:
 ```bash
 # macOS
 brew services start postgresql
@@ -386,9 +403,10 @@ sudo systemctl start postgresql
 # Docker
 docker start ssp-postgres
 ```
+If it names port 6379, Redis isn't running: start it with `brew services start redis` (macOS) or `docker run -p 6379:6379 -d redis`.
 
 ### "alembic upgrade head" fails
-Check that your `DATABASE_URL` in `.env` is correct and the database exists:
+Run it from `backend/`, and check that your `DATABASE_URL` in `backend/.env` is correct and the database exists:
 ```bash
 psql -l  # Lists all databases. Make sure ssp_dev is there.
 ```
@@ -413,7 +431,7 @@ pip install -r backend/requirements.txt -r backend/requirements-dev.txt
 - **Never use production credentials locally.** You have your own keys.
 - **Never push `.env` files to git.** They contain secrets.
 - **Never push directly to `main` or `develop`.** Use feature branches + PRs.
-- **Never modify protected files** (`main.py`, `config.py`, `security.py`, `session.py`) without explicit approval from the project lead.
+- **Never modify protected files** (`main.py`, `config.py`, `security.py`, `session.py`, `alembic/env.py`) without explicit approval from the project lead.
 - **Never run untested code against any shared database.**
 
 ---

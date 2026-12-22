@@ -25,7 +25,7 @@ ActualPrice uses **Gemini 3.6 Flash** (`gemini-3.6-flash`) as the primary AI eng
 | **Visual Pricing Intelligence** | Vision + Streaming + Thinking Levels | Multi-agent system analyzes competitor product images in real-time |
 | **Crisis Detection** | Language + Streaming + Thought Signatures | Detects PR crises from sentiment data with severity assessment |
 | **Launch Detection** | Vision + Multimodal + Thinking Levels | Identifies competitor product launches from screenshots |
-| **Market Trends** | Language + Streaming + Thought Signatures | AI monitors trending topics, seasonal patterns, and demand shifts |
+| **Market Trends** | Language + Streaming | AI monitors trending topics, seasonal patterns, and demand shifts |
 | **Sentiment Analysis** | Language | Hybrid analysis with Gemini 3 primary, VADER baseline |
 | **AI Market Analysis** | Language | Generates insights about market trends and pricing opportunities |
 | **AI Support Chat** | Language | Contextual merchant assistance |
@@ -33,9 +33,9 @@ ActualPrice uses **Gemini 3.6 Flash** (`gemini-3.6-flash`) as the primary AI eng
 ### Gemini 3 Features Used
 
 - **Native Thinking Levels** — Configurable reasoning depth (`minimal` / `low` / `medium` / `high` on Gemini 3.6 Flash, which defaults to `medium`) via `ThinkingConfig`, letting agents trade speed for deeper analysis. `minimal` is not supported on Gemini 4 models or `gemini-3.8-flash`, so the Scout agent's `minimal` must be revisited before any move to those
-- **Thought Signatures** — Extracts native `part.thought` flags from Gemini 3 responses, displayed as real-time "agent thinking" in the UI
+- **Thought Signatures** — Reads native `part.thought` flags from Gemini 3 stream chunks; the real-time "agent thinking" labels in the UI come from keyword classification of the streamed text
 - **Multimodal Vision** — Visual Pricing and Launch Detector accept product screenshots for Gemini image analysis
-- **1M Token Context** — Crisis Detector feeds comprehensive sentiment history for full-context analysis
+- **Sentiment Context** — Crisis Detector feeds the last 24 hours of sentiment, one point per hour, into its analysis
 
 ### Multi-Agent Architecture
 
@@ -53,9 +53,9 @@ ActualPrice uses **Gemini 3.6 Flash** (`gemini-3.6-flash`) as the primary AI eng
 │  ┌─────────────────────────────────────────────────────┐   │
 │  │            Multi-Agent Orchestration                 │   │
 │  │  • Scout → Analyst → Strategist (Visual Pricing)     │   │
-│  │  • Monitor → Analyzer → Response (Crisis)            │   │
+│  │  • Monitor → Investigator → Response (Crisis)        │   │
 │  │  • Scanner → Validator → Assessor (Launch Detection) │   │
-│  │  • Collector → Analyzer → Forecaster (Market Trends) │   │
+│  │  • Observer → Analyst → Forecaster (Market Trends)   │   │
 │  └─────────────────────────────────────────────────────┘   │
 └─────────────────────────────────────────────────────────────┘
 ```
@@ -66,7 +66,7 @@ ActualPrice uses **Gemini 3.6 Flash** (`gemini-3.6-flash`) as the primary AI eng
 
 ### 🧠 AI-Powered Sentiment Analysis
 - **Hybrid Analysis Engine** — Gemini 3.6 Flash (primary) + VADER (fast baseline) for robust sentiment scoring
-- **Real-time Monitoring** — Tracks mentions across Reddit, Twitter, and news sources
+- **Real-time Monitoring** — Tracks mentions on Reddit
 - **Sarcasm Detection** — AI identifies sarcastic posts that would fool basic sentiment tools
 
 ### 💰 Dynamic Pricing Engine
@@ -92,7 +92,7 @@ ActualPrice uses **Gemini 3.6 Flash** (`gemini-3.6-flash`) as the primary AI eng
 
 ### 💳 Crypto Payments
 - **MNEE Integration** — Accept cryptocurrency payments for subscriptions
-- **BSV & ETH Support** — Multiple blockchain payment options
+- **ETH Support** — MNEE payments on Ethereum (BSV payments are disabled)
 
 ---
 
@@ -100,7 +100,7 @@ ActualPrice uses **Gemini 3.6 Flash** (`gemini-3.6-flash`) as the primary AI eng
 
 | Layer | Technology |
 |-------|------------|
-| Frontend | Next.js 14, TypeScript, Tailwind CSS, React Query |
+| Frontend | Next.js 16, TypeScript, Tailwind CSS, React Query |
 | Backend | FastAPI, Python 3.11, SQLModel, Pydantic |
 | Database | PostgreSQL (Neon), Redis |
 | **AI/ML** | **Google Gemini 3.6 Flash (primary)**, VADER Sentiment |
@@ -115,7 +115,7 @@ ActualPrice uses **Gemini 3.6 Flash** (`gemini-3.6-flash`) as the primary AI eng
 
 ### Prerequisites
 - Python 3.11+
-- Node.js 18+
+- Node.js 20.9+
 - PostgreSQL
 - Redis
 - **Google Gemini API Key**
@@ -156,7 +156,7 @@ cp .env.example .env.local
 # Edit .env.local with your API URL
 
 # Generate TypeScript types from backend (run when backend schemas change)
-npm run generate-api-types
+npm run generate-types:local
 
 # Start development server
 npm run dev
@@ -168,14 +168,16 @@ npm run dev
 ```env
 DATABASE_URL=postgresql://user:pass@host:5432/dbname
 REDIS_URL=redis://localhost:6379
-SECRET_KEY=your-secret-key
+JWT_SECRET_KEY=your-secret-key-of-at-least-32-characters
+# A Fernet key: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+ENCRYPTION_KEY=your-fernet-key
 
 # AI Provider (Primary)
 GEMINI_API_KEY=your-gemini-api-key
 
 # Integrations
-SHOPIFY_API_KEY=...
-SHOPIFY_API_SECRET=...
+SHOPIFY_CLIENT_ID=...
+SHOPIFY_CLIENT_SECRET=...
 ```
 
 **Frontend (.env.local)**
@@ -224,8 +226,8 @@ See `ACTUALPRICE_CONTRACTS.md` for detailed API contracts and type definitions.
 |------|----------|-------------|
 | `fetch_all_mentions` | Every 30 min | Fetches social mentions for products |
 | `process_pending_mentions` | Every 5 min | Analyzes sentiment (VADER + Gemini 3) |
-| `generate_recommendations` | Every hour | Creates pricing recommendations |
-| `fetch_competitor_prices` | Every 30 min | Updates competitor price data |
+| `generate_all_recommendations` | Every hour | Creates pricing recommendations |
+| `check_competitor_prices` | Every 30 min | Queues recommendations when a competitor price differs by over 5% |
 
 ---
 
@@ -266,7 +268,7 @@ social-sentiment-pricing/
 | Demo | URL | Description |
 |------|-----|-------------|
 | **Visual Pricing** | [`/demo/visual-pricing`](https://ssp-staging.vercel.app/demo/visual-pricing) | Upload competitor image → Watch 3 AI agents collaborate in real-time |
-| **Crisis Detection** | [`/demo/crisis-detector`](https://ssp-staging.vercel.app/demo/crisis-detector) | Paste social content → Get severity analysis and recommended actions |
+| **Crisis Detection** | [`/demo/crisis-detector`](https://ssp-staging.vercel.app/demo/crisis-detector) | Enter a product name → Get severity analysis of sample sentiment data and recommended actions |
 | **Launch Detection** | [`/demo/launch-detector`](https://ssp-staging.vercel.app/demo/launch-detector) | Upload competitor announcement → See threat assessment |
 | **Market Trends** | [`/demo/market-trends`](https://ssp-staging.vercel.app/demo/market-trends) | Analyze market signals → Get trend insights and pricing opportunities |
 
