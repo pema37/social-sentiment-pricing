@@ -712,7 +712,8 @@ async def oauth_callback(
     long ago), not about a token the integration already holds: an integration that held
     a token keeps its status, token and error message, so a replay inside the window
     cannot set an ACTIVE integration to ERROR. One without a token is set to ERROR with a
-    fixed message. Either way only the state this callback brought is used up; a callback
+    fixed message, except a PAUSED one, which keeps its status and gets the message
+    (BUG-821). Either way only the state this callback brought is used up; a callback
     without a state leaves the state of a connection in progress where it is.
 
     A signed request proves the token comes from the shop, not which of our accounts may
@@ -727,8 +728,8 @@ async def oauth_callback(
     to /integrations/claim?integration_id=... instead of the three paths above (see
     _keep_token_for_a_claim). So it is for an integration nobody owns that holds a token:
     the app opened again before the claim. A first install is continued as before. A PAUSED
-    integration that held a token stays PAUSED: a new token does not resume its syncs and
-    price pushes.
+    integration stays PAUSED, whether or not it held a token: a new token does not resume
+    its syncs and price pushes (BUG-821).
 
     A completed exchange retires every other token of the shop. The shop's other
     integrations that nobody owns and that hold one are deleted with it
@@ -874,7 +875,10 @@ async def oauth_callback(
             )
         else:
             logger.warning("oauth_callback: code exchange failed for integration %s (%s)", integration.id, reason)
-            integration.status = IntegrationStatus.ERROR
+            # Not a PAUSED one: its merchant paused syncs and price pushes, and a connection
+            # that failed is no request to resume them (BUG-821). It gets the message.
+            if integration.status != IntegrationStatus.PAUSED:
+                integration.status = IntegrationStatus.ERROR
             integration.error_message = failure_message
         db.add(integration)
         await db.commit()
@@ -919,10 +923,12 @@ async def oauth_callback(
 
     if integration.user_id is None:
         integration.status = IntegrationStatus.DISCONNECTED  # until it is claimed
-    elif not (already_held_a_token and integration.status == IntegrationStatus.PAUSED):
-        # A PAUSED integration that held a token stays PAUSED: its merchant paused syncs
-        # and price pushes, and opening the app is no request to resume them (BUG-807
-        # review; this already happened to one stored as the shop host).
+    elif integration.status != IntegrationStatus.PAUSED:
+        # A PAUSED integration stays PAUSED: its merchant paused syncs and price pushes, and
+        # opening the app is no request to resume them (BUG-807 review). Whether or not it
+        # held a token (BUG-821): since BUG-811 the token migration takes the token of a
+        # paused one out of use (b"revoked") when another account's connection holds the
+        # shop's newer pair, and reconnecting it set it ACTIVE.
         integration.status = IntegrationStatus.ACTIVE
     integration.oauth_state = None
     integration.error_message = None
@@ -1128,7 +1134,8 @@ async def claim_integration(
     Now: claim works for any orphaned integration (user_id=None) that has a
     real token (not the b"pending" placeholder). Status is set to ACTIVE
     on claim — the token was already validated during OAuth, so there's no
-    reason to leave the integration in DISCONNECTED state.
+    reason to leave the integration in DISCONNECTED state. A claim into the
+    claimer's own integration leaves a PAUSED one PAUSED (BUG-821).
 
     SECURITY (2026-11-30): the id of an unowned integration is sent only to the browser
     that completed OAuth for it (the callback's redirect), which is what makes it safe
@@ -1178,7 +1185,10 @@ async def claim_integration(
             own.refresh_token_encrypted = integration.refresh_token_encrypted
             own.token_expires_at = integration.token_expires_at
             own.scopes = integration.scopes
-        own.status = IntegrationStatus.ACTIVE
+        # A PAUSED one stays PAUSED: the claim is no request to resume its syncs and price
+        # pushes, as a connection is none in the callback (BUG-821).
+        if own.status != IntegrationStatus.PAUSED:
+            own.status = IntegrationStatus.ACTIVE
         own.error_message = None
         own.oauth_state = None
         own.updated_at = datetime.now(UTC)

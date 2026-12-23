@@ -848,6 +848,73 @@ class TestTheMerchantsDisconnectedOrPausedConnection:
         )
 
 
+async def add_paused_connection_without_a_token(db, tables, user) -> UUID:
+    """
+    A connection its merchant paused, whose token the token migration took out of use: another
+    account's later connection holds the shop's newer pair (BUG-811). The migration leaves a
+    PAUSED one PAUSED, with b"revoked" in place of its pair.
+    """
+    return await add_connection(
+        db,
+        tables,
+        user,
+        "victim-store",
+        status=tables.IntegrationStatus.PAUSED,
+        access_token_encrypted=b"revoked",
+        refresh_token_encrypted=None,
+        token_expires_at=None,
+    )
+
+
+class TestAConnectionNeverEndsAPause:
+    """
+    BUG-821: a claim into a connection its merchant had paused set it ACTIVE, and so did a
+    reconnect when it held no token. Since BUG-811 a PAUSED one holds none once the token
+    migration takes its token out of use. Its syncs and price pushes then started again
+    without the merchant asking. A failed code exchange set it to ERROR, which lost the
+    pause too. Only the merchant ends a pause (PATCH /integrations/{id}).
+    """
+
+    async def test_reconnected_in_its_owners_browser_it_gets_the_pair_and_stays_paused(self, app, db, tables, people):
+        merchants = await add_paused_connection_without_a_token(db, tables, people.merchant)
+
+        await app.open_app("callback-without-state", headers=signed_in(people.merchant))
+
+        after = await state_of(db, tables, merchants)
+        assert (after.status, after.token, after.refresh_token) == (
+            tables.IntegrationStatus.PAUSED,
+            NEW_TOKEN,
+            NEW_REFRESH,
+        )
+
+    async def test_a_claim_into_it_fills_it_and_keeps_the_pause(self, app, db, tables, people):
+        merchants = await add_paused_connection_without_a_token(db, tables, people.merchant)
+
+        await app.open_app("install-route")  # nobody signed in: the token waits for a claim
+        [waiting] = [row.id for row in await integrations(db, tables) if row.user_id is None]
+        claimed = await app.claim(waiting, people.merchant)
+
+        assert claimed.json() == {"ok": True, "integration_id": str(merchants), "status": "paused"}
+        assert {row.id for row in await integrations(db, tables)} == {merchants}
+        after = await state_of(db, tables, merchants)
+        assert (after.status, after.token, after.refresh_token) == (
+            tables.IntegrationStatus.PAUSED,
+            NEW_TOKEN,
+            NEW_REFRESH,
+        )
+
+    async def test_a_failed_exchange_keeps_the_pause_and_records_the_failure(self, app, db, tables, people, routes):
+        merchants = await add_paused_connection_without_a_token(db, tables, people.merchant)
+        app.network.answer("POST", TOKEN_URL, httpx.Response(400, json={"error": "invalid_request"}))
+
+        await app.open_app("callback-without-state", headers=signed_in(people.merchant))
+
+        row = await integration(db, tables, merchants)
+        assert (row.status, row.access_token_encrypted) == (tables.IntegrationStatus.PAUSED, b"revoked")
+        failures = [*routes.oauth._OAUTH_FAILURES.values(), routes.oauth._OAUTH_FAILURE_DEFAULT]
+        assert row.error_message in {message for _reason, message in failures}
+
+
 class TestAClaimKeepsTheNewerPair:
     async def test_a_token_kept_before_the_merchants_connection_was_renewed(self, app, db, tables, people):
         """
