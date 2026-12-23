@@ -107,6 +107,7 @@ import hashlib
 import hmac
 import logging
 import math
+import re
 import threading
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -114,6 +115,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlencode
 
 import httpx
+from celery.exceptions import SoftTimeLimitExceeded
 
 from core.config import settings
 
@@ -148,18 +150,68 @@ OAUTH_ERROR_REJECTED = "token_exchange_rejected"  # the shop answered with an HT
 OAUTH_ERROR_UNREACHABLE = "token_exchange_unreachable"  # no answer: connection error or timeout
 OAUTH_ERROR_BAD_RESPONSE = "token_exchange_bad_response"  # an answer without a usable access token
 OAUTH_ERROR_INVALID_SHOP = "invalid_shop_domain"  # the store URL is not <name>.myshopify.com: nothing was sent
-# Only from refresh_access_token() and migrate_to_expiring_token(): Shopify answered 400 or
-# 401, which for these grants means the token sent is dead (unknown, replaced, expired,
-# revoked, app uninstalled). Final: retrying cannot help, the merchant has to reconnect.
-# Any other failure (no answer, 429, 5xx, an unreadable answer) keeps its code above and
-# may be retried later with the same token.
+# SHOPIFY_CLIENT_ID or SHOPIFY_CLIENT_SECRET is not set: nothing was sent (any token request).
+OAUTH_ERROR_NOT_CONFIGURED = "token_request_not_configured"
+# Only from refresh_access_token() and migrate_to_expiring_token(): Shopify answered that the
+# token sent is dead (unknown, replaced, expired, revoked, app uninstalled), in the words it
+# documents for that grant (_DEAD_REFRESH_TOKEN, _DEAD_SUBJECT_TOKEN). Final: retrying cannot
+# help, the merchant has to reconnect.
 OAUTH_ERROR_TOKEN_DEAD = "token_dead"
+# Only from those two: any other 400 or 401 (invalid_client, an unexpected error code, no
+# code). Not an answer about the shop's token but about the request: the app's client id or
+# secret, its configuration, the request's shape. Nothing is marked; the same token is tried
+# again later. (FIXED 2026-12-15: until then every 400/401 counted as a dead token, so a wrong
+# client secret would have set every Shopify integration to "reconnect required".)
+OAUTH_ERROR_REFUSED = "token_request_refused"
+# Only from those two: any other 4xx but 408 and 429 (402 a frozen shop, 403, 404 no such
+# shop, 423 a locked one). An answer about this shop or this request: sent again it gets
+# the same, and Shopify was reached, so the token migration does not count it as a sign
+# that Shopify is down (FIXED 2026-12-16).
+OAUTH_ERROR_DECLINED = "token_request_declined"
+# Any other failure (no answer, 408, 429, 5xx, an unreadable answer) keeps one of the codes
+# above it and may be retried later with the same token.
+
+# (HTTP status, OAuth `error`) answers that mean the token sent is dead. A refresh token:
+# 401 invalid_request is what Shopify documents ("treat that 401 as final"); a migration's
+# old token: 400 invalid_subject_token. invalid_grant is OAuth's own code for a bad grant
+# (RFC 6749, 5.2) and never means a client-credentials problem (that is invalid_client).
+_DEAD_REFRESH_TOKEN = frozenset({(401, "invalid_request"), (400, "invalid_grant"), (401, "invalid_grant")})
+_DEAD_SUBJECT_TOKEN = frozenset({(400, "invalid_subject_token"), (400, "invalid_grant"), (401, "invalid_grant")})
+
+# The shape of an OAuth error code (RFC 6749, 5.2): the only part of an error answer that is
+# read or logged.
+_OAUTH_ERROR_CODE = re.compile(r"[a-z_]{1,64}")
+
+
+def _oauth_error_code(response: httpx.Response) -> str | None:
+    """The `error` field of a JSON error answer, when it has the shape of an OAuth error code."""
+    try:
+        data = response.json()
+    except SoftTimeLimitExceeded:
+        raise  # a Celery task's time is up (BUG-819): an Exception, but not an unreadable answer
+    except Exception:  # not JSON, or a body that was not read
+        return None
+    code = data.get("error") if isinstance(data, dict) else None
+    return code if isinstance(code, str) and _OAUTH_ERROR_CODE.fullmatch(code) else None
+
 
 # Expiring offline access tokens (required for public apps from 2027-01-01): every token
 # request asks for one. The access token lives 1 hour, the refresh token 90 days.
 # https://shopify.dev/docs/apps/build/authentication-authorization/migrate-to-expiring-offline-access-tokens
 TOKEN_EXCHANGE_GRANT = "urn:ietf:params:oauth:grant-type:token-exchange"
 OFFLINE_TOKEN_TYPE = "urn:shopify:params:oauth:token-type:offline-access-token"
+# The longest access-token lifetime read from an answer (Shopify's is an hour). A larger
+# expires_in is unusable, as a missing one is (FIXED 2026-12-16: past about 2.5e11 seconds,
+# now + expires_in raised OverflowError, which a caller such as the health poll took for
+# credentials that cannot be read, "reconnect").
+MAX_EXPIRES_IN_SECONDS = 366 * 24 * 60 * 60
+
+# A refresh runs while its caller waits, holding the shop's lock and a database connection
+# (token_manager), so a refresh or a migration is sent at most twice (10 s each), not four
+# times with up to 30 s pauses: it starts 5 minutes before the token expires, and the next
+# call tries again. Sending either again is safe: the refresh token stays usable until the
+# new one is used, and a repeated migration answers with the same pair.
+_TOKEN_GRANT_RETRY = RetryConfig(max_retries=1, base_delay=0.5, max_delay=2.0)
 
 # RateLimitedError.retry_after when a 429 carries no usable Retry-After (the value the
 # error has always defaulted to).
@@ -559,6 +611,11 @@ class ShopifyService(
         It asks for an expiring offline token (expiring=1, required for public apps from
         2027-01-01): the result carries refresh_token and expires_at, which the caller
         stores with the access token (token_manager.store_token_pair).
+
+        Sent once (FIXED 2026-12-15): a code can be used only once, and an exchange Shopify
+        has processed retires every other refresh token of the shop. Sending it again after
+        a timeout or a 5xx could only be refused, after Shopify may already have issued a
+        pair nobody stored. Only a connection that was never made is tried once more.
         """
         try:
             shop_domain = self._get_shop_domain(store_url)
@@ -568,12 +625,13 @@ class ShopifyService(
             return OAuthResult(success=False, error=OAUTH_ERROR_INVALID_SHOP)
 
         logger.info("OAuth exchange starting — shop=%s redirect_uri=%s", shop_domain, redirect_uri)
-        result, _status = await self._token_request(
+        result, _status, _error_code = await self._token_request(
             shop_domain,
             token_url,
             {"code": code, "expiring": "1"},
             operation_name="shopify_oauth",
             label="OAuth exchange",
+            one_time=True,
         )
         if result.success:
             logger.info("OAuth exchange succeeded for shop=%s", shop_domain)
@@ -586,15 +644,18 @@ class ShopifyService(
         Shopify rotates both on every refresh, and using the new refresh token retires the
         old one: the caller must store the pair it gets back, in one write, before anything
         else refreshes this shop (services/integration/token_manager.py holds the per-shop
-        lock). On failure the error is OAUTH_ERROR_TOKEN_DEAD when Shopify refused the
-        refresh token (400/401: reconnect needed), another OAUTH_ERROR_* code when the
-        refresh may simply be tried again later with the same refresh token.
+        lock). On failure the error is OAUTH_ERROR_TOKEN_DEAD when Shopify answered that the
+        refresh token is dead (401 invalid_request, or invalid_grant: reconnect needed),
+        OAUTH_ERROR_REFUSED for any other 400/401 (the app's credentials or configuration,
+        not the token), another OAUTH_ERROR_* code when the refresh may simply be tried
+        again later. In every case but the first the refresh token is still the shop's.
         """
         return await self._token_grant(
             store_url,
             {"grant_type": "refresh_token", "refresh_token": refresh_token},
             operation_name="shopify_token_refresh",
             label="Token refresh",
+            dead_answers=_DEAD_REFRESH_TOKEN,
         )
 
     async def migrate_to_expiring_token(self, store_url: str, access_token: str) -> OAuthResult:
@@ -605,8 +666,9 @@ class ShopifyService(
         succeeds, so the caller must store the returned pair before using the shop again.
         If storing fails, repeating this call with the same old token within seven days
         returns the same pair (Shopify's documented recovery). Errors as for
-        refresh_access_token(); OAUTH_ERROR_TOKEN_DEAD means the old token was already
-        invalid.
+        refresh_access_token(); OAUTH_ERROR_TOKEN_DEAD (400 invalid_subject_token, or
+        invalid_grant) means Shopify did not take the old token: not active, not an
+        offline token of this app and shop, or already expiring.
         """
         return await self._token_grant(
             store_url,
@@ -619,12 +681,23 @@ class ShopifyService(
             },
             operation_name="shopify_token_migration",
             label="Token migration",
+            dead_answers=_DEAD_SUBJECT_TOKEN,
         )
 
     async def _token_grant(
-        self, store_url: str, fields: dict[str, str], *, operation_name: str, label: str
+        self,
+        store_url: str,
+        fields: dict[str, str],
+        *,
+        operation_name: str,
+        label: str,
+        dead_answers: frozenset[tuple[int, str]],
     ) -> OAuthResult:
-        """refresh_access_token() and migrate_to_expiring_token(): 400/401 become OAUTH_ERROR_TOKEN_DEAD."""
+        """
+        refresh_access_token() and migrate_to_expiring_token(). An error answer listed in
+        `dead_answers` is OAUTH_ERROR_TOKEN_DEAD; any other 400/401 is OAUTH_ERROR_REFUSED;
+        any other 4xx but 408 and 429 is OAUTH_ERROR_DECLINED.
+        """
         try:
             shop_domain = self._get_shop_domain(store_url)
             token_url = shop_url(shop_domain, "admin/oauth/access_token")
@@ -632,11 +705,28 @@ class ShopifyService(
             logger.warning("%s refused: the store URL is not a Shopify shop domain", label)
             return OAuthResult(success=False, error=OAUTH_ERROR_INVALID_SHOP)
 
-        result, status_code = await self._token_request(
+        result, status_code, error_code = await self._token_request(
             shop_domain, token_url, fields, operation_name=operation_name, label=label
         )
-        if not result.success and status_code in (400, 401):
+        if not result.success and (status_code, error_code) in dead_answers:
             return OAuthResult(success=False, error=OAUTH_ERROR_TOKEN_DEAD)
+        if not result.success and status_code in (400, 401):
+            logger.error(
+                "%s for shop=%s was refused (HTTP %s, %s), not as a dead token: check "
+                "SHOPIFY_CLIENT_ID, SHOPIFY_CLIENT_SECRET and the app's configuration",
+                label,
+                shop_domain,
+                status_code,
+                error_code or "no OAuth error code",
+            )
+            return OAuthResult(success=False, error=OAUTH_ERROR_REFUSED)
+        if (
+            not result.success
+            and status_code is not None
+            and 400 <= status_code < 500
+            and status_code not in (408, 429)
+        ):
+            return OAuthResult(success=False, error=OAUTH_ERROR_DECLINED)
         if result.success and (result.refresh_token is None or result.expires_at is None):
             # Asked for an expiring token and got one that does not expire: storing it as
             # an expiring pair would be wrong, and so would keeping the old one.
@@ -645,22 +735,41 @@ class ShopifyService(
         return result
 
     async def _token_request(
-        self, shop_domain: str, token_url: str, fields: dict[str, str], *, operation_name: str, label: str
-    ) -> tuple[OAuthResult, int | None]:
+        self,
+        shop_domain: str,
+        token_url: str,
+        fields: dict[str, str],
+        *,
+        operation_name: str,
+        label: str,
+        one_time: bool = False,
+    ) -> tuple[OAuthResult, int | None, str | None]:
         """
         POST the client credentials plus `fields` to the shop's token endpoint, form-encoded
         as Shopify documents it, and read the token answer.
 
         Returns the result and, when the shop answered with an HTTP error status, that
-        status (None otherwise). The request carries the app's client secret and a
-        merchant credential: none of what is sent, nor what the remote host answered or an
-        exception's text, is logged or copied into the result (fixed OAUTH_ERROR_* codes).
-        The post goes out on http_client.store_api_client (see exchange_oauth_code).
+        status and the answer's OAuth error code (its `error` field, when it has the shape
+        of one), None otherwise. The request carries the app's client secret and a
+        merchant credential: none of what is sent, an exception's text, or anything the
+        remote host answered other than the status and that code, is logged or copied into
+        the result (fixed OAUTH_ERROR_* codes). Nothing is sent when the client id or
+        secret is not set (OAUTH_ERROR_NOT_CONFIGURED). The post goes out on
+        http_client.store_api_client (see exchange_oauth_code).
+
+        A refresh or a migration is sent again as _TOKEN_GRANT_RETRY allows. A `one_time`
+        request (the code exchange) is sent again only when its connection was never made.
         """
         # Imported here, not with RetryableClient above: tests/test_shopify_service.py
         # imports this module on a stand-in http_client that defines only the two names
         # imported there.
         from .http_client import StoreUrlNotAllowedError, store_api_client
+
+        if not settings.SHOPIFY_CLIENT_ID or not settings.SHOPIFY_CLIENT_SECRET:
+            logger.error(
+                "%s not sent for shop=%s: SHOPIFY_CLIENT_ID or SHOPIFY_CLIENT_SECRET is not set", label, shop_domain
+            )
+            return OAuthResult(success=False, error=OAUTH_ERROR_NOT_CONFIGURED), None, None
 
         body = {
             "client_id": settings.SHOPIFY_CLIENT_ID,
@@ -674,35 +783,60 @@ class ShopifyService(
                 response.raise_for_status()
                 return response.json()
 
+        async def _post_unless_sent():
+            try:
+                return await _post()
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                # No connection, so nothing reached Shopify: the code is still unused. (Also
+                # the shop host without an address: ShopLookupFailedError is a ConnectError.)
+                return await _post()
+
         try:
-            data = await execute_with_retry(_post, config=self.retry_config, operation_name=operation_name)
+            if one_time:
+                data = await _post_unless_sent()
+            else:
+                data = await execute_with_retry(_post, config=_TOKEN_GRANT_RETRY, operation_name=operation_name)
         except httpx.HTTPStatusError as e:
-            logger.error("%s failed for shop=%s: HTTP %s", label, shop_domain, e.response.status_code)
-            return OAuthResult(success=False, error=OAUTH_ERROR_REJECTED), e.response.status_code
+            status_code = e.response.status_code
+            error_code = _oauth_error_code(e.response)
+            logger.error(
+                "%s failed for shop=%s: HTTP %s (%s)",
+                label,
+                shop_domain,
+                status_code,
+                error_code or "no OAuth error code",
+            )
+            return OAuthResult(success=False, error=OAUTH_ERROR_REJECTED), status_code, error_code
         except httpx.RequestError as e:
             # Also the shop host without an address (ShopLookupFailedError, a ConnectError,
             # retried as one) and a redirect whose Location is not read (StoreAnswerRefusedError).
             logger.error("%s request error for shop=%s: %s", label, shop_domain, type(e).__name__)
-            return OAuthResult(success=False, error=OAUTH_ERROR_UNREACHABLE), None
+            return OAuthResult(success=False, error=OAUTH_ERROR_UNREACHABLE), None, None
         except StoreUrlNotAllowedError:
             # The shop host's lookup gave an address that is not public (or more addresses
             # than are checked): nothing was sent, the transport logged why (a fixed text),
             # and it is not retried.
             logger.error("%s refused for shop=%s: the addresses of its host were refused", label, shop_domain)
-            return OAuthResult(success=False, error=OAUTH_ERROR_UNREACHABLE), None
+            return OAuthResult(success=False, error=OAUTH_ERROR_UNREACHABLE), None, None
+        except SoftTimeLimitExceeded:
+            # FIXED 2026-12-21 (BUG-819): Celery's soft time limit, raised while this code
+            # ran, is an Exception. Read as an unreadable answer, a refresh or migration
+            # failed and the task went on until the hard limit killed it.
+            raise
         except Exception as e:
             logger.error("%s unexpected error for shop=%s: %s", label, shop_domain, type(e).__name__)
-            return OAuthResult(success=False, error=OAUTH_ERROR_BAD_RESPONSE), None
+            return OAuthResult(success=False, error=OAUTH_ERROR_BAD_RESPONSE), None, None
 
-        return self._read_token_answer(data, shop_domain, label), None
+        return self._read_token_answer(data, shop_domain, label), None, None
 
     @staticmethod
     def _read_token_answer(data: object, shop_domain: str, label: str) -> OAuthResult:
         """
         The OAuthResult of a token answer: access_token (required), scope, and for an
         expiring token refresh_token and expires_at (now + expires_in seconds). A
-        refresh_token without a usable expires_in, or the reverse, is read as a
-        non-expiring token: neither is kept.
+        refresh_token without a usable expires_in (a whole number of seconds from 1 to
+        MAX_EXPIRES_IN_SECONDS), or the reverse, is read as a non-expiring token: neither
+        is kept.
         """
         access_token = data.get("access_token") if isinstance(data, dict) else None
         if not isinstance(access_token, str) or not access_token:
@@ -716,7 +850,7 @@ class ShopifyService(
             and bool(refresh_token)
             and isinstance(expires_in, int)
             and not isinstance(expires_in, bool)
-            and expires_in > 0
+            and 0 < expires_in <= MAX_EXPIRES_IN_SECONDS
         )
         return OAuthResult(
             success=True,

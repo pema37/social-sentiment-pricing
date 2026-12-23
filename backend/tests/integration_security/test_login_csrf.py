@@ -1032,7 +1032,8 @@ class TestOtherSitesCannotActWithTheSession:
 
         assert response.status_code == 200, response.text
         [row] = await integrations(db, tables)
-        assert (row.id, row.access_token_encrypted, row.oauth_state) == (own, b"pending", response.json()["state"])
+        assert (row.id, row.oauth_state) == (own, response.json()["state"])
+        assert decrypt(row.access_token_encrypted) == OLD_TOKEN  # kept until the new one arrives (BUG-807 review)
 
     async def test_the_frontends_claim_page_still_claims(self, site, db, tables, people):
         """lib/api: POST /{id}/claim with an empty JSON body, the frontend's origin and the session cookie."""

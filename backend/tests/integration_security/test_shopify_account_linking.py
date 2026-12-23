@@ -409,7 +409,12 @@ class TestConnectionStartedInTheApp:
         assert (row.oauth_state, row.error_message) == (None, None)
 
     async def test_reconnect_keeps_the_integration_and_what_hangs_on_it(self, app, db, tables, people, settings):
-        """Reconnect from ERROR empties the token; after the claim the same row is ACTIVE again, links kept."""
+        """
+        Reconnect from ERROR leaves the token in place until the new one arrives (until
+        2026-12-21 it was emptied, and with it the record of whose connection of the shop is
+        the current one). The integration links the shop, so the new token goes into it
+        without a claim, even when the callback sees no session; the links stay.
+        """
         existing = await add_integration(
             db,
             tables,
@@ -426,11 +431,11 @@ class TestConnectionStartedInTheApp:
         await db.commit()
         state = await app.start(people.merchant)  # Reconnect
         started = snapshot(await integration(db, tables, existing.id))
-        assert started.access_token_encrypted == b"pending"
+        assert (decrypt(started.access_token_encrypted), started.status) == (OLD_TOKEN, tables.IntegrationStatus.ERROR)
 
-        unclaimed = await assert_kept_for_a_claim(await app.complete(state=state), db, tables, settings, started)
-        await app.claim(unclaimed.id, people.merchant)
+        response = await app.complete(state=state)
 
+        assert location(response).query["integration_id"] == str(existing.id)
         [row] = await integrations(db, tables)
         assert (row.id, row.status) == (existing.id, tables.IntegrationStatus.ACTIVE)
         assert decrypt(row.access_token_encrypted) == MERCHANTS_TOKEN
@@ -509,12 +514,16 @@ class TestOAuthInitLeavesUnownedIntegrationsAlone:
             (b"pending", tables.IntegrationStatus.DISCONNECTED)
         ]
 
-        reopened = await app.complete(state=await app.install(), host=HOST)  # the merchant opens the app again
-        claimed = await app.claim(installed.id, people.merchant)
+        # The merchant opens the app again: that exchange retires the install's token, so the
+        # new one waits in an integration of its own, and the browser goes to the claim page.
+        reopened = location(await app.complete(state=await app.install(), host=HOST))
+        kept = UUID(reopened.query["integration_id"])
+        claimed = await app.claim(kept, people.merchant)
 
-        assert location(reopened).query["integration_id"] == str(installed.id)
-        assert claimed.json() == {"ok": True, "integration_id": str(installed.id), "status": "active"}
-        row = await integration(db, tables, installed.id)
+        assert reopened.path == "/integrations/claim"
+        assert kept != installed.id
+        assert claimed.json() == {"ok": True, "integration_id": str(kept), "status": "active"}
+        row = await integration(db, tables, kept)
         assert (row.user_id, row.status) == (people.merchant.id, tables.IntegrationStatus.ACTIVE)
         assert decrypt(row.access_token_encrypted) == MERCHANTS_TOKEN
         assert [
@@ -545,7 +554,12 @@ class TestOAuthInitLeavesUnownedIntegrationsAlone:
         ]
 
     async def test_the_merchant_connecting_in_the_app_next_to_an_unclaimed_install(self, app, db, tables, people):
-        """In-app connect, session on the redirect: an integration of the merchant's own; the install can still be claimed into it."""
+        """
+        In-app connect, session on the redirect: an integration of the merchant's own. That
+        exchange retired the install's token, so the install is deleted with it and can no
+        longer be claimed (until 2026-12-21 its claim put the retired token into the
+        merchant's integration).
+        """
         await app.complete(state=await app.install(), host=HOST)
         [installed] = map(snapshot, await integrations(db, tables))
         state = await app.start(people.merchant)
@@ -554,14 +568,8 @@ class TestOAuthInitLeavesUnownedIntegrationsAlone:
         response = await app.complete(state=state, headers=signed_in(people.merchant))
 
         assert location(response).query["integration_id"] == str(started.id)
-        own = await integration(db, tables, started.id)
-        assert (own.user_id, own.status) == (people.merchant.id, tables.IntegrationStatus.ACTIVE)
-        assert (await integration(db, tables, installed.id)).user_id is None
-
-        claimed = await app.claim(installed.id, people.merchant)
-
-        assert claimed.json()["integration_id"] == str(started.id)
-        [row] = await integrations(db, tables)  # merged: one integration for the shop
+        assert (await app.claim(installed.id, people.merchant)).status_code == 404
+        [row] = await integrations(db, tables)  # one integration for the shop
         assert (row.id, row.user_id, row.status) == (started.id, people.merchant.id, tables.IntegrationStatus.ACTIVE)
         assert decrypt(row.access_token_encrypted) == MERCHANTS_TOKEN
 
@@ -634,9 +642,18 @@ class TestInstallRouteChoosesTheRow:
     async def test_a_callback_without_state_uses_the_same_order(
         self, app, db, tables, people, registered_first_and_touched_last
     ):
+        """
+        The merchant's connection is in ERROR, not DISCONNECTED: since 2026-12-16 a
+        disconnected one gets a token without its owner's session no more
+        (test_shopify_shop_lookup.py).
+        """
         registered = registered_first_and_touched_last
         merchants = await add_integration(
-            db, tables, user_id=people.merchant.id, access_token_encrypted=encrypt(OLD_TOKEN)
+            db,
+            tables,
+            user_id=people.merchant.id,
+            status=tables.IntegrationStatus.ERROR,
+            access_token_encrypted=encrypt(OLD_TOKEN),
         )
         await registered.touch()
 
@@ -709,11 +726,12 @@ class TestClaim:
         assert response.status_code == 401
         assert (await integration(db, tables, unowned.id)).user_id is None
 
-    async def test_the_claim_prefers_the_row_waiting_for_a_token_and_clears_its_error(self, app, db, tables, people):
+    async def test_the_claim_prefers_the_row_that_links_the_shop(self, app, db, tables, people):
         """
-        claim_integration's own rule: of the claimer's rows for the shop, the one still
-        waiting for a token first (here the older one), and the merged row is ACTIVE
-        without its old error. (The regression verifier's test.)
+        Of the claimer's rows for the shop, the one choose_shop_integration ranks first, as
+        when the app is opened: here the working connection, not the older row that never got
+        a token. Until 2026-12-21 a row waiting for a token came first; with two rows of one
+        account, that made the row without the product links the ACTIVE one.
         """
         waiting = await add_integration(
             db,
@@ -734,11 +752,28 @@ class TestClaim:
 
         response = await app.claim(unowned.id, people.merchant)
 
+        assert response.json()["integration_id"] == str(holding.id)
+        assert decrypt((await integration(db, tables, holding.id)).access_token_encrypted) == MERCHANTS_TOKEN
+        assert (await integration(db, tables, waiting.id)).access_token_encrypted == b"pending"
+
+    async def test_the_claimed_row_is_active_without_its_old_error(self, app, db, tables, people):
+        """(The regression verifier's test.)"""
+        waiting = await add_integration(
+            db,
+            tables,
+            user_id=people.merchant.id,
+            store_url="victim-store",
+            status=tables.IntegrationStatus.ERROR,
+            error_message="Shopify did not accept the authorization. Please connect your store again.",
+        )
+        unowned = await add_integration(db, tables, access_token_encrypted=encrypt(MERCHANTS_TOKEN))
+
+        response = await app.claim(unowned.id, people.merchant)
+
         assert response.json()["integration_id"] == str(waiting.id)
         row = await integration(db, tables, waiting.id)
         assert decrypt(row.access_token_encrypted) == MERCHANTS_TOKEN
         assert (row.status, row.error_message) == (tables.IntegrationStatus.ACTIVE, None)
-        assert decrypt((await integration(db, tables, holding.id)).access_token_encrypted) == OLD_TOKEN
 
     @pytest.mark.parametrize("newer_stored", ["first", "last"])
     async def test_of_two_rows_waiting_for_a_token_the_claim_takes_the_more_recently_changed(
@@ -886,20 +921,33 @@ class TestTheRule:
         assert auth.holds_token(SimpleNamespace(access_token_encrypted=stored)) is expected
 
     def test_choice_order(self, auth):
+        """
+        Since 2026-12-16 (BUG-807 review) the rows holding a token are no longer ranked
+        alike: first the ones that link the shop to their owner (the newest pair first),
+        then unowned ones, then ones their owner disconnected. Until then "holding-new", an
+        unowned row, came first because it was changed last.
+        """
         now = datetime.now(UTC)
 
-        def row(name, user_id, token, minutes_ago):
+        def row(name, user_id, token, minutes_ago, **fields):
             changed = now - timedelta(minutes=minutes_ago)
             return SimpleNamespace(
-                name=name, user_id=user_id, access_token_encrypted=token, updated_at=changed, created_at=changed
+                name=name,
+                user_id=user_id,
+                access_token_encrypted=token,
+                updated_at=changed,
+                created_at=changed,
+                **fields,
             )
 
         remaining = [
+            row("registered-old", uuid4(), b"pending", 9),  # listed first: only the last change puts it second
             row("registered-new", uuid4(), b"pending", 0),
-            row("registered-old", uuid4(), b"pending", 9),
             row("unowned", None, b"pending", 5),
             row("holding-old", uuid4(), b"token", 8),
             row("holding-new", None, b"token", 7),
+            row("disconnected", uuid4(), b"token", 1, status="disconnected"),
+            row("newest-pair", uuid4(), b"token", 10, status="error", token_expires_at=now + timedelta(minutes=30)),
         ]
         order = []
         while remaining:
@@ -907,8 +955,40 @@ class TestTheRule:
             order.append(chosen.name)
             remaining.remove(chosen)
 
-        assert order == ["holding-new", "holding-old", "unowned", "registered-new", "registered-old"]
+        assert order == [
+            "newest-pair",
+            "holding-old",
+            "holding-new",
+            "disconnected",
+            "unowned",
+            "registered-new",
+            "registered-old",
+        ]
         assert auth.choose_shop_integration([]) is None
+
+    @pytest.mark.parametrize(
+        ("mine", "theirs", "expected"),
+        [
+            (30, 10, True),
+            (10, 30, False),
+            (30, 30, False),
+            (30, None, True),  # theirs does not expire: a token from before expiring tokens
+            (None, 30, False),
+            (None, None, False),  # two such tokens cannot be told apart
+            (30, "no token", True),
+            ("no token", 30, False),
+        ],
+    )
+    def test_holds_newer_pair(self, auth, mine, theirs, expected):
+        now = datetime.now(UTC)
+
+        def row(minutes):
+            if minutes == "no token":
+                return SimpleNamespace(access_token_encrypted=b"pending", token_expires_at=now)
+            expires = None if minutes is None else (now + timedelta(minutes=minutes)).replace(tzinfo=None)
+            return SimpleNamespace(access_token_encrypted=b"token", token_expires_at=expires)
+
+        assert auth.holds_newer_pair(row(mine), row(theirs)) is expected
 
     def test_rows_without_timestamps_can_still_be_chosen(self, auth):
         bare = SimpleNamespace(user_id=None, access_token_encrypted=b"pending")

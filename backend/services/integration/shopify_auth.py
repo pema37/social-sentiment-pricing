@@ -10,8 +10,10 @@ there is one copy of each:
   * how the HMAC that Shopify puts on its browser redirects (app install, OAuth
     callback) is verified, and how recent the `timestamp` it signs must be
     (is_fresh_shopify_timestamp);
-  * which stored integration of a shop a Shopify-signed request continues, and whether
-    an integration already holds a token (see choose_shop_integration).
+  * which stored integration of a shop a Shopify-signed request continues, whether an
+    integration already holds a token, whether it links the shop to its owner's account,
+    and which of two holds the newer token pair (see choose_shop_integration,
+    links_its_shop and holds_newer_pair).
 
 Pure functions: no I/O, no settings, no database. Used by the OAuth callback, install,
 GDPR and billing code (api/v1/routes/integrations/oauth.py, shopify_install.py,
@@ -255,6 +257,59 @@ def holds_token(integration: Any) -> bool:
     return isinstance(value, bytes) and value not in NO_TOKEN_VALUES
 
 
+# IntegrationStatus.DISCONNECTED (models/integration.py; a StrEnum, so equal to its value).
+# Disconnect sets it and leaves the token where it is (DELETE /integrations/{id}).
+_DISCONNECTED = "disconnected"
+
+
+def links_its_shop(integration: Any) -> bool:
+    """
+    True if the integration links its shop to its owner's account: a user owns it, it
+    holds a token, and it is not DISCONNECTED. The embedded app's session applies the same
+    rule to find the account a shop belongs to (ShopifySessionService.link_for_shop in
+    services/integration/shopify_session_service.py). DISCONNECTED is the merchant taking
+    the link away; a row without a token shows only that someone typed the shop's name.
+
+    A row without a status counts as not DISCONNECTED.
+    """
+    return (
+        getattr(integration, "user_id", None) is not None
+        and holds_token(integration)
+        and getattr(integration, "status", None) != _DISCONNECTED
+    )
+
+
+def _pair_expiry(integration: Any) -> datetime | None:
+    value = getattr(integration, "token_expires_at", None)
+    if not isinstance(value, datetime):
+        return None
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
+def holds_newer_pair(integration: Any, other: Any) -> bool:
+    """
+    True if `integration` holds a token that Shopify issued after the one `other` holds.
+    Shopify keeps one current pair per app and shop: each code exchange (and each refresh)
+    retires the pair before it, whichever of our integrations holds that one. The order is
+    told by the access tokens' expiry, which token_manager.store_token_pair records for an
+    expiring pair: a new access token always expires the same time after it was issued
+    (the token manager's _newest_pair relies on the same).
+
+    False when `integration` holds no token. True when `other` holds none. A token without
+    an expiry (a non-expiring offline token) is older than any token that has one, and two
+    such tokens cannot be told apart: False.
+    """
+    if not holds_token(integration):
+        return False
+    mine = _pair_expiry(integration)
+    if mine is None:
+        return False
+    if not holds_token(other):
+        return True
+    theirs = _pair_expiry(other)
+    return theirs is None or mine > theirs
+
+
 _EARLIEST = datetime.min.replace(tzinfo=UTC)
 
 
@@ -274,23 +329,37 @@ def choose_shop_integration(integrations: Iterable[Any]) -> Any | None:
     there are none.
 
     In this order, the most recently changed first within each group:
-      1. one that holds a token: a reinstall, or the app being opened again;
-      2. one nobody owns yet: an install that has not been completed or claimed;
-      3. one a user started (POST /oauth/init) that has never held a token.
-    Rows of the third group are typed by any signed-in user. The callback therefore
-    gives such a row the token only when the browser that completed OAuth is signed in
-    as the row's owner, and keeps the token for a claim otherwise
-    (api/v1/routes/integrations/oauth.py). Until 2026-11-30 the choice was simply the
-    first row the database returned.
+      1. one that links the shop to its owner's account (links_its_shop: owned, holding a
+         token, not DISCONNECTED): the app opened again, or reinstalled, by the merchant.
+         The one holding the newest pair first (holds_newer_pair): an exchange by another
+         account retired the pairs before it, and the callback then gives the token to an
+         older one only in its owner's signed-in browser;
+      2. one nobody owns that holds a token: an install, or a token kept for a claim,
+         that nobody has claimed yet. The callback replaces that token with the new one,
+         which then waits for the claim (oauth.py, _keep_token_for_a_claim);
+      3. one that holds a token and that its owner disconnected;
+      4. one nobody owns without a token: an install that has not been completed;
+      5. one a user started (POST /oauth/init) that has never held a token.
+    Rows of the last group are typed by any signed-in user. The callback therefore gives
+    an integration a user owns the token without that user's signed-in browser only when
+    it holds the shop's link and the newest pair (api/v1/routes/integrations/oauth.py),
+    and keeps the token for a claim otherwise. Until 2026-11-30 the choice was simply the
+    first row the database returned. Until 2026-12-16 every row holding a token ranked
+    alike, whatever its owner and status.
+
+    Given one account's integrations of the shop only, the same order says which of them
+    POST /oauth/init reconnects and which one a claim puts its token into.
     """
 
-    def rank(integration: Any) -> tuple[int, float]:
-        if holds_token(integration):
+    def rank(integration: Any) -> tuple[int, float, float]:
+        owned = getattr(integration, "user_id", None) is not None
+        if links_its_shop(integration):
             group = 0
-        elif getattr(integration, "user_id", None) is None:
-            group = 1
+        elif holds_token(integration):
+            group = 2 if owned else 1
         else:
-            group = 2
-        return group, -_last_change(integration).timestamp()
+            group = 4 if owned else 3
+        newest_pair = (_pair_expiry(integration) if group == 0 else None) or _EARLIEST
+        return group, -newest_pair.timestamp(), -_last_change(integration).timestamp()
 
     return min(integrations, key=rank, default=None)

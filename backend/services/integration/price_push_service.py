@@ -49,7 +49,7 @@ from models.integration import (
     ProductIntegrationLink,
 )
 from models.product import Product
-from services.integration.token_manager import get_access_token
+from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 
 from .schemas import PriceUpdateRequest, PriceUpdateResult
 from .sync_service import SyncService  # Reuse get_service()
@@ -192,6 +192,17 @@ class PricePushService:
 
         try:
             access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
+        except TokenRefreshUnavailableError:
+            # FIXED (2026-12-15): the Shopify token expired and could not be refreshed just
+            # now. Transient: try again later, no reconnect.
+            logger.warning(f"Store token of integration {integration_id} could not be refreshed yet")
+            return {
+                "success": False,
+                "product_id": str(product_id),
+                "error": "Could not refresh the store's access token just now",
+                "error_code": "TOKEN_REFRESH_UNAVAILABLE",
+                "suggestion": "Please try again in a few minutes.",
+            }
         except Exception as e:
             # The exception's type only: never a token, nor text that could hold one.
             logger.error(f"Failed to decrypt credentials for integration {integration_id}: {type(e).__name__}")

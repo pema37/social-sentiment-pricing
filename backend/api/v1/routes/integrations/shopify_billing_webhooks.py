@@ -134,12 +134,15 @@ def _shop_host(shop_domain: object) -> str | None:
         return None
 
 
-async def _integrations_holding_a_token(db: AsyncSession, shop_domain: str | None) -> list[Integration]:
+async def _integrations_holding_a_token(
+    db: AsyncSession, shop_domain: str | None, *, or_taken_out_of_use: bool = False
+) -> list[Integration]:
     """
     The shop's Shopify integrations that hold an access token, whatever their status.
     Integrations of the shop that never received a token (anyone signed in can create one
     by typing the shop's name into POST /oauth/init) are left out, and so are those whose
-    token the uninstall webhook already revoked.
+    token the uninstall webhook already revoked. With or_taken_out_of_use, also those whose
+    token the token migration took out of use (_taken_out_of_use).
 
     store_url holds the shop as it was entered: the host for App Store installs, what the
     merchant typed for connections started in the app ("my-store",
@@ -164,7 +167,36 @@ async def _integrations_holding_a_token(db: AsyncSession, shop_domain: str | Non
         or_(bare, stored.like(f"http://{store_name}%"), stored.like(f"https://{store_name}%")),
     )
     rows = (await db.execute(stmt)).scalars().all()
-    return [row for row in rows if _is_shop(row.store_url, shop_host) and holds_token(row)]
+    return [
+        row
+        for row in rows
+        if _is_shop(row.store_url, shop_host) and (holds_token(row) or (or_taken_out_of_use and _taken_out_of_use(row)))
+    ]
+
+
+def _stored_token(integration: Integration) -> object:
+    token = integration.access_token_encrypted
+    if isinstance(token, str):
+        return token.encode()
+    if isinstance(token, bytearray | memoryview):
+        return bytes(token)
+    return token
+
+
+def _taken_out_of_use(integration: Integration) -> bool:
+    """
+    True for an account's integration whose token the hourly token migration took out of
+    use because another account holds a newer pair of the shop (FIXED 2026-12-21, BUG-811:
+    token_manager.migrate_integration_token, "superseded"): b"revoked" on an integration
+    that is not DISCONNECTED (the uninstall writes b"revoked" with DISCONNECTED). That
+    account may still pay through the shop, so an uninstall decides its plan as it does for
+    an integration that holds a token.
+    """
+    return (
+        integration.user_id is not None
+        and integration.status != IntegrationStatus.DISCONNECTED
+        and _stored_token(integration) == b"revoked"
+    )
 
 
 # The payload's app_subscription.admin_graphql_api_id: gid://shopify/AppSubscription/<number>.
@@ -196,17 +228,13 @@ def _held_a_token(integration: Integration) -> bool:
     completed OAuth.
 
     A completed code exchange records the scopes Shopify granted (the callback, and a claim,
-    which copies them), and neither a reconnect (/oauth/init puts the b"pending" placeholder
-    in place of the token) nor an uninstall (b"revoked", written only over a token) removes
-    them. A row that never completed OAuth has neither: anyone signed in creates one for any
-    shop name by typing it into POST /oauth/init.
+    which copies them), and neither a reconnect (/oauth/init keeps a token until the new one
+    arrives, and puts the b"pending" placeholder in place of b"revoked") nor an uninstall
+    (b"revoked", written only over a token) removes them. A row that never completed OAuth
+    has neither: anyone signed in creates one for any shop name by typing it into POST
+    /oauth/init.
     """
-    token = integration.access_token_encrypted
-    if isinstance(token, str):
-        token = token.encode()
-    elif isinstance(token, bytearray | memoryview):
-        token = bytes(token)
-    return holds_token(integration) or token == b"revoked" or bool(integration.scopes)
+    return holds_token(integration) or _stored_token(integration) == b"revoked" or bool(integration.scopes)
 
 
 async def _plan_billed_through_this_shop_alone(db: AsyncSession, user_id, shop_host: str) -> Subscription | None:
@@ -391,7 +419,8 @@ async def handle_app_uninstalled(
 
     Fired immediately when a merchant uninstalls the app.
 
-    Actions, for every integration of the shop that holds a token:
+    Actions, for every integration of the shop that holds a token, and every one whose token
+    the token migration took out of use (_taken_out_of_use: its owner may pay through the shop):
       1. Mark integration as DISCONNECTED
       2. Clear the stored access token (token is now invalid)
       3. Downgrade its owner's local subscription to free, once, when that plan can only
@@ -457,7 +486,7 @@ async def handle_app_uninstalled(
         logger.warning("app/uninstalled webhook — could not determine shop domain")
         return {"status": "acknowledged", "message": "No shop domain"}
 
-    integrations = await _integrations_holding_a_token(db, shop_domain)
+    integrations = await _integrations_holding_a_token(db, shop_domain, or_taken_out_of_use=True)
     if not integrations:
         logger.info(f"app/uninstalled: no integration of {shop_domain} holds a token — nothing to revoke")
         return {"status": "acknowledged"}

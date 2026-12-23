@@ -747,6 +747,35 @@ class TestOnlyTheShopsOwnPlan:
         assert after.subscriptions[accounts.owner] == ("free", "active")
         assert after.subscriptions[accounts.merchant] == ("professional", "active")
 
+    @pytest.mark.parametrize("status", ["error", "paused"])
+    async def test_an_uninstall_ends_the_plan_of_an_account_whose_token_the_migration_took_out_of_use(
+        self, client, world, accounts, db, tables, settings, status
+    ):
+        """
+        BUG-811 (2026-12-21): the hourly token migration takes an account's old token out of
+        use when another account holds a newer pair of the shop (b"revoked", and ERROR with the
+        reconnect message unless paused). R's plan is still billed through SHOP: its uninstall
+        ends that plan, and disconnects the integration, as for one that holds a token.
+        """
+        row = await db.get(tables.Integration, accounts.rows.owners)
+        row.access_token_encrypted = b"revoked"
+        row.status = tables.IntegrationStatus(status)
+        row.error_message = "CREDENTIALS_INVALID_RECONNECT_REQUIRED" if status == "error" else None
+        await db.commit()
+        body, headers = webhook({"id": 1, "myshopify_domain": SHOP}, settings.SHOPIFY_CLIENT_SECRET)
+
+        response = await client.post(UNINSTALLED, content=body, headers=headers)
+
+        assert (response.status_code, response.json()) == (200, {"status": "acknowledged"})
+        after = await world.state()
+        for disconnected in (accounts.rows.merchants_second, accounts.rows.owners):
+            assert (after.integrations[disconnected].status, after.integrations[disconnected].token) == (
+                tables.IntegrationStatus.DISCONNECTED,
+                b"revoked",
+            )
+        assert after.subscriptions[accounts.owner] == ("free", "active")
+        assert after.subscriptions[accounts.merchant] == ("professional", "active")
+
     async def test_the_merchants_own_cancellation_still_ends_the_merchants_plan(
         self, client, world, accounts, settings
     ):

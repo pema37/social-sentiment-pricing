@@ -71,7 +71,7 @@ from services.integration.base import (
     PriceUpdateResult,
 )
 from services.integration.shopify_service import ShopifyService
-from services.integration.token_manager import get_access_token
+from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 from services.integration.woocommerce_service import WooCommerceService
 
 logger = logging.getLogger(__name__)
@@ -305,6 +305,17 @@ class EcommercePushService:
 
             try:
                 access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
+            except TokenRefreshUnavailableError:
+                # FIXED (2026-12-15): the Shopify token expired and could not be refreshed
+                # just now. Transient, so not INVALID_CREDENTIALS: the push fails as
+                # ALL_PLATFORMS_FAILED and can be tried again, without a reconnect prompt.
+                logger.warning(f"The Shopify token of integration {integration.id} could not be refreshed yet")
+                return {
+                    "platform": platform_name,
+                    "success": False,
+                    "error": "Could not refresh the store's access token just now",
+                    "error_code": "TOKEN_REFRESH_UNAVAILABLE",
+                }
             except Exception as e:
                 # pricing-r3-10 (Bug 313.01): a token stored under another ENCRYPTION_KEY, or no
                 # token. Reconnecting the store stores one under the current key, so this is a

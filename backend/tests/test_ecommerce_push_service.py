@@ -677,6 +677,21 @@ class TestPushToPlatform:
         mock_decrypt.assert_called_once_with("encrypted_token")
 
     @pytest.mark.asyncio
+    async def test_a_token_refresh_that_failed_for_now_is_not_a_credentials_failure(self):
+        """2026-12-15: an expired Shopify token whose refresh failed for now (no answer, 5xx,
+        429, the app's own credentials refused) is transient: TOKEN_REFRESH_UNAVAILABLE, so
+        push_price() fails as ALL_PLATFORMS_FAILED and does not ask for a reconnect."""
+        db = make_mock_db()
+        db.get.return_value = make_integration(platform="shopify")
+        unavailable = push_module.TokenRefreshUnavailableError("my-store.myshopify.com")
+
+        with patch.object(push_module, "get_access_token", AsyncMock(side_effect=unavailable)):
+            result = await EcommercePushService(db)._push_to_platform(make_product(), make_link())
+
+        assert result["success"] is False
+        assert result["error_code"] == "TOKEN_REFRESH_UNAVAILABLE"
+
+    @pytest.mark.asyncio
     @patch.object(push_module, "decrypt_token", return_value="decrypted_token")
     async def test_shopify_success(self, mock_decrypt):
         db = make_mock_db()

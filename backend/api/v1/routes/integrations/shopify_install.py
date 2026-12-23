@@ -13,6 +13,15 @@ callback of a connection in progress then failed with 400 "Invalid OAuth state p
 Now the timestamp must lie in the window the OAuth callback uses (is_fresh_shopify_timestamp
 in services/integration/shopify_auth.py): checked right after the HMAC, before anything
 is read, written or sent (401 otherwise).
+
+FIXED (2026-12-16, BUG-807): the shop's integrations are found by shop host, however their
+address was typed (services/integration/shop_integrations.py). A connection started in the
+app keeps the address as the merchant typed it ("my-store", "https://my-store.myshopify.com"),
+and the lookup compared it with "my-store.myshopify.com". Opening the app then created an
+integration nobody owns, and the callback exchanged the code into it. With expiring tokens
+that retired the refresh token of the merchant's own connection. Other accounts'
+connections of the shop are found too: the merchant's connection ranks first, and the
+callback decides who may have the token (oauth.py).
 """
 
 import logging
@@ -22,12 +31,13 @@ from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
 
 from core.config import settings
 from db.session import get_session
 from models.integration import EcommercePlatform, Integration, IntegrationStatus
+from services.integration.shop_integrations import shopify_integrations_of_shop
 from services.integration.shopify_auth import (
     OAUTH_CALLBACK_MAX_AGE_SECONDS,
     OAUTH_CALLBACK_MAX_SKEW_SECONDS,
@@ -38,6 +48,7 @@ from services.integration.shopify_auth import (
     shopify_timestamp_offset,
     verify_shopify_query_hmac,
 )
+from services.integration.token_manager import shop_lock_key
 
 logger = logging.getLogger(__name__)
 
@@ -110,21 +121,25 @@ async def shopify_install(
 
     state = secrets.token_urlsafe(32)
 
+    # Wait for a callback of this shop that is running (the app opened twice): it replaces an
+    # integration nobody owns that this request would otherwise still read, and write to.
+    # The lock the callback and /oauth/init take, held until the commit below.
+    await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": shop_lock_key(shop)})
+
     # Persist state to DB so the OAuth callback can match it.
     # Without this, callback falls back to find-by-shop and creates
     # an orphaned integration with user_id=None.
     #
     # Several integrations can name the shop, among them ones that any signed-in user
-    # can create by typing the shop's name into /oauth/init. choose_shop_integration
-    # prefers one that already holds a token, then an unowned one. If the state lands in
-    # an integration a user started that never held a token, the callback gives that
-    # user the token only when the browser completing OAuth is signed in as them.
-    stmt = select(Integration).where(
-        Integration.platform == EcommercePlatform.SHOPIFY,
-        Integration.store_url == shop,
-    )
-    result = await db.execute(stmt)
-    integration = choose_shop_integration(result.scalars().all())
+    # can create by typing the shop's name into /oauth/init, and other accounts'
+    # connections. They are found however the address was typed ("my-store",
+    # "https://my-store.myshopify.com": BUG-807). choose_shop_integration prefers the
+    # merchant's connection (holding a token, not disconnected; the newest pair first),
+    # then an unowned one holding a token. Whichever gets the state, the callback gives an
+    # integration a user owns the token without that user's signed-in browser only when it
+    # holds the shop's link and the newest pair (oauth.py,
+    # _may_have_the_token_without_a_session).
+    integration = choose_shop_integration(await shopify_integrations_of_shop(db, shop))
 
     if integration:
         integration.oauth_state = state

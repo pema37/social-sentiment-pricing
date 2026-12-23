@@ -102,16 +102,17 @@ class TestRefusedAddresses:
         for secret in (CLIENT_SECRET, CODE, CODE[:8]):
             assert secret not in caplog.text
 
-    async def test_a_shop_host_without_an_address_is_unreachable_and_retried_as_a_connection_error(
-        self, service, network
-    ):
+    async def test_a_shop_host_without_an_address_is_unreachable_and_tried_once_more(self, service, network):
         network.resolve_in_turn(SHOP, socket.gaierror(socket.EAI_AGAIN, "temporary failure"))
 
         result = await exchange(service)
 
         assert (result.success, result.error, result.access_token) == (False, "token_exchange_unreachable", None)
         assert network.requests == []
-        assert network.lookups == [SHOP] * 4  # 1 + the service's 3 retries, as for any connection error
+        # Sent once more, and only because no connection was made: a code is good for one
+        # exchange, so the exchange is never retried after a request may have reached Shopify
+        # (shopify_service.exchange_oauth_code, FIXED 2026-12-15; until then 1 + 3 retries).
+        assert network.lookups == [SHOP] * 2
 
 
 class TestRedirects:

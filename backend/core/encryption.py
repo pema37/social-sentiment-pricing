@@ -135,14 +135,23 @@ def rotate_token(old_ciphertext: bytes, new_key: str) -> bytes:
     Re-encrypt a single token under a new Fernet key.
 
     Run this once per row in the integrations table during key rotation
-    BEFORE updating ENCRYPTION_KEY in the environment.
+    BEFORE updating ENCRYPTION_KEY in the environment, with the API and the Celery
+    workers stopped: they refresh expiring Shopify tokens (token_manager), and a pair
+    stored during the rotation would be encrypted under the old key.
 
     Usage:
         new_key = Fernet.generate_key().decode()
         for integration in session.query(Integration).all():
-            if integration.access_token_encrypted not in (None, b"pending", b"revoked"):
+            if integration.access_token_encrypted not in (None, b"", b"pending", b"revoked"):
                 integration.access_token_encrypted = rotate_token(
                     integration.access_token_encrypted, new_key
+                )
+            # FIXED (2026-12-15): the refresh token of an expiring Shopify token too.
+            # Left under the old key, every Shopify store would need a reconnect within
+            # the hour (its refresh could not be decrypted).
+            if integration.refresh_token_encrypted:
+                integration.refresh_token_encrypted = rotate_token(
+                    integration.refresh_token_encrypted, new_key
                 )
         session.commit()
         # Then update ENCRYPTION_KEY in Railway → redeploy.

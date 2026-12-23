@@ -285,6 +285,27 @@ class TestPushPriceToPlatform:
         assert result["success"] is False
         assert result["error_code"] == "CREDENTIAL_ERROR"
 
+    @pytest.mark.asyncio
+    async def test_a_token_refresh_that_failed_for_now_is_not_a_credential_error(self):
+        """2026-12-15: an expired Shopify token whose refresh failed for now is transient: try
+        again later, no reconnect."""
+        svc, db = _make_service()
+        integ = _make_integration()
+        svc._get_integration = AsyncMock(return_value=integ)
+
+        link = MagicMock(external_product_id="ext-1", external_variant_id="var-1", sync_enabled=True)
+        _db_returns_scalars_first(db, link)
+        service_module = sys.modules["services.integration.price_push_service"]
+        unavailable = service_module.TokenRefreshUnavailableError("my-store.myshopify.com")
+
+        with patch("services.integration.price_push_service.get_access_token", AsyncMock(side_effect=unavailable)):
+            with patch("services.integration.price_push_service.SyncService") as mock_sync:
+                mock_sync.get_service = MagicMock()
+                result = await svc.push_price_to_platform(integ.id, uuid4(), 19.99)
+
+        assert result["success"] is False
+        assert result["error_code"] == "TOKEN_REFRESH_UNAVAILABLE"
+
 
 class TestCheckProductCanPush:
     @pytest.mark.asyncio

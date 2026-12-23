@@ -494,7 +494,9 @@ class TestSignedCallback:
 
 
 # How the code exchange can fail: (what the shop host answers, the fixed code that results, requests made).
-# 5xx answers, connection errors and timeouts are retried three times by the service.
+# A code is good for one exchange: the service sends it again only when no connection was made
+# (a connection error), never after an answer or a timeout (2026-12-15; until then 5xx answers,
+# connection errors and timeouts were each retried three times).
 FAILED_EXCHANGES = [
     pytest.param(httpx.Response(400, text=REMOTE_TEXT), "token_exchange_rejected", 1, id="400-text"),
     pytest.param(
@@ -504,9 +506,9 @@ FAILED_EXCHANGES = [
         id="400-json",
     ),
     pytest.param(httpx.Response(401, text=REMOTE_TEXT), "token_exchange_rejected", 1, id="401"),
-    pytest.param(httpx.Response(503, text=REMOTE_TEXT), "token_exchange_rejected", 4, id="503-retried"),
-    pytest.param(httpx.ConnectError(REMOTE_TEXT), "token_exchange_unreachable", 4, id="connect-error"),
-    pytest.param(httpx.ReadTimeout(REMOTE_TEXT), "token_exchange_unreachable", 4, id="timeout"),
+    pytest.param(httpx.Response(503, text=REMOTE_TEXT), "token_exchange_rejected", 1, id="503-sent-once"),
+    pytest.param(httpx.ConnectError(REMOTE_TEXT), "token_exchange_unreachable", 2, id="connect-error"),
+    pytest.param(httpx.ReadTimeout(REMOTE_TEXT), "token_exchange_unreachable", 1, id="timeout"),
     pytest.param(httpx.RemoteProtocolError(REMOTE_TEXT), "token_exchange_unreachable", 1, id="protocol-error"),
     pytest.param(httpx.Response(200, text=REMOTE_TEXT), "token_exchange_bad_response", 1, id="200-not-json"),
     pytest.param(httpx.Response(200, json={"error": REMOTE_TEXT}), "token_exchange_bad_response", 1, id="200-no-token"),

@@ -58,7 +58,7 @@ from services.integration import (
     WooCommerceService,
 )
 from services.integration.schemas import ConnectionStatus
-from services.integration.token_manager import get_access_token
+from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 from services.pricing.ecommerce_push_service import (
     VARIANT_PRICES_DIFFER,
     VARIANT_PRICES_DIFFER_MESSAGE,
@@ -304,6 +304,17 @@ async def check_integration_health(
     # write ERROR immediately so the frontend shows the reconnect CTA.
     try:
         access_token = await get_access_token(db, integration, decrypt=decrypt_token)
+    except TokenRefreshUnavailableError:
+        # FIXED (2026-12-15): the Shopify token expired and could not be refreshed just
+        # now. Transient, not a reconnect: answered as unhealthy, the status left as it is.
+        logger.warning("Integration %s: the Shopify token could not be refreshed yet", integration_id)
+        return IntegrationHealthResponse(
+            integration_id=integration.id,
+            platform=integration.platform,
+            store_url=integration.store_url,
+            status=ConnectionStatus.UNHEALTHY.value,
+            checked_at=datetime.now(UTC),
+        )
     except Exception as exc:
         # The exception's type only: never a token, nor text that could hold one.
         logger.warning(f"Failed to decrypt token for integration {integration_id}: {type(exc).__name__}")

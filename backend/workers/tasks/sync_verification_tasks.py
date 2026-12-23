@@ -32,6 +32,8 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
+from celery.exceptions import SoftTimeLimitExceeded
+from sqlalchemy import and_
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import NullPool
@@ -50,7 +52,7 @@ from models.integration import (
 from models.product import Product
 from services.integration.schemas import ConnectionStatus
 from services.integration.shopify_service import ShopifyService
-from services.integration.token_manager import get_access_token
+from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 from services.integration.woocommerce_service import WooCommerceService
 from workers.celery_app import celery_app
 from workers.event_loop import run_async
@@ -178,6 +180,10 @@ async def _verify_all_price_syncs() -> dict:
 
         woo_service = WooCommerceService()
         shopify_service = ShopifyService()
+        # Integrations whose token could not be had this run: asked once, not once per
+        # product link (an expired Shopify token would otherwise be sent to Shopify for a
+        # refresh, under the shop's lock, for every one of its links).
+        token_failures: dict = {}
 
         for link in links:
             product = products.get(link.product_id)
@@ -189,15 +195,23 @@ async def _verify_all_price_syncs() -> dict:
             results["checked"] += 1
 
             try:
-                try:
-                    access_token = await get_access_token(db, integration, decrypt=decrypt_token)
-                except Exception as e:
+                failure = token_failures.get(integration.id)
+                if failure is None:
+                    try:
+                        access_token = await get_access_token(db, integration, decrypt=decrypt_token)
+                    except TokenRefreshUnavailableError as e:
+                        failure = token_failures[integration.id] = f"Store token could not be refreshed yet: {e!s}"
+                    except SoftTimeLimitExceeded:
+                        raise  # the task's time is up (BUG-819): an Exception, but not the token's
+                    except Exception as e:
+                        failure = token_failures[integration.id] = f"Failed to decrypt credentials: {e!s}"
+                if failure is not None:
                     results["errors"] += 1
                     results["error_details"].append(
                         {
                             "product_id": str(product.id),
                             "product_name": product.name,
-                            "error": f"Failed to decrypt credentials: {e!s}",
+                            "error": failure,
                         }
                     )
                     continue
@@ -276,6 +290,8 @@ async def _verify_all_price_syncs() -> dict:
                         f"(diff: ${price_diff})"
                     )
 
+            except SoftTimeLimitExceeded:
+                raise  # the task's time is up (BUG-819): an Exception, but not this product's error
             except Exception as e:
                 results["errors"] += 1
                 results["error_details"].append(
@@ -412,6 +428,8 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
                     results["failed"] += 1
                     logger.error(f"Failed to auto-fix {product.name}: {response.error}")
 
+            except SoftTimeLimitExceeded:
+                raise  # the task's time is up (BUG-819): an Exception, but not this product's error
             except Exception as e:
                 results["failed"] += 1
                 logger.error(f"Error fixing {product.name}: {e}")
@@ -616,7 +634,13 @@ async def _check_all_integration_health() -> dict:
     }
 
     async with session_maker() as db:
-        stmt = select(Integration).where(Integration.status.in_(_HEALTH_POLL_STATUSES))
+        stmt = select(Integration).where(
+            Integration.status.in_(_HEALTH_POLL_STATUSES),
+            # FIXED 2026-12-21 (BUG-811): an integration whose token the token migration took
+            # out of use (b"revoked" with ERROR) has no token to check. Polled, its placeholder
+            # was taken for an unreadable token every 30 minutes.
+            ~and_(Integration.status == IntegrationStatus.ERROR, Integration.access_token_encrypted == b"revoked"),
+        )
         result = await db.execute(stmt)
         integrations = result.scalars().all()
 
@@ -654,6 +678,29 @@ async def _check_all_integration_health() -> dict:
             # ── Decrypt ────────────────────────────────────────────────────
             try:
                 access_token = await get_access_token(db, integration, decrypt=decrypt_token)
+            except TokenRefreshUnavailableError:
+                # FIXED (2026-12-15): the Shopify token expired and could not be refreshed
+                # just now (no answer, 429, 5xx, the app's credentials refused). Transient:
+                # the refresh token is kept and the next poll tries again, so the status
+                # stays as it is. Until then this was "Stored credentials are invalid".
+                logger.warning(
+                    "Health poll: integration %s: the Shopify token could not be refreshed yet; status unchanged",
+                    integration.id,
+                )
+                results["errors"] += 1
+                results["details"].append(
+                    {
+                        "integration_id": str(integration.id),
+                        "store_url": integration.store_url,
+                        "platform": integration.platform.value,
+                        "result": "refresh_unavailable",
+                    }
+                )
+                continue
+            except SoftTimeLimitExceeded:
+                # FIXED 2026-12-21 (BUG-819): the task's time is up. An Exception, so it was
+                # taken for an unusable token: ERROR, "Stored credentials are invalid".
+                raise
             except Exception as exc:
                 logger.warning(
                     f"Health poll: failed to decrypt token for "
@@ -686,6 +733,8 @@ async def _check_all_integration_health() -> dict:
                         store_url=integration.store_url,
                         access_token=access_token,
                     )
+            except SoftTimeLimitExceeded:
+                raise  # the task's time is up (BUG-819): an Exception, but not this store's error
             except Exception as exc:
                 logger.error(f"Health poll: unexpected error for integration {integration.id}: {exc}")
                 results["errors"] += 1
@@ -844,16 +893,50 @@ def check_all_integration_health():
 # single token request under the shop's lock). The hourly run picks up the rest.
 MAX_TOKEN_MIGRATIONS_PER_RUN = 200
 
+# A run stops early (FIXED 2026-12-15) after this many migrations Shopify refused for a
+# reason that is not the token, or could not send (the app's client id or secret: every
+# other one would be refused the same way) ...
+MAX_REFUSED_TOKEN_MIGRATIONS = 3
+# ... or after this many failures in a row (Shopify, or the way to it, is down; or every
+# answer is unreadable, and each such exchange may have invalidated a token). Any other
+# outcome ends the row, "declined" too (FIXED 2026-12-16): a shop that answered 402, 404 or
+# 423 shows Shopify was reached, and counting it let a few frozen or closed shops at the
+# head of the id order stop every run before the rest.
+MAX_FAILED_TOKEN_MIGRATIONS_IN_A_ROW = 10
+
 
 async def _migrate_shopify_tokens_to_expiring() -> dict:
     """
     Swap every stored non-expiring Shopify offline token for an expiring pair.
 
-    Candidates are Shopify integrations without a refresh token; token_manager decides
-    under the shop's lock whether each still needs it (placeholders and already migrated
-    rows are skipped). One session, and one commit, per integration: a failure leaves the
-    others alone, and an integration that failed is tried again next run.
+    Candidates are ACTIVE, PAUSED or ERROR Shopify integrations holding a token (not a
+    placeholder: pending, revoked) without a refresh token, in id order. (FIXED
+    2026-12-15: until then the first 200 rows without a refresh token, in no order,
+    placeholders among them, were picked every hour and could keep the rest from ever
+    being reached.)
+    ERROR too (FIXED 2026-12-16): Shopify invalidates the old token as soon as it has
+    processed an exchange. When its answer is lost (a timeout or a 5xx after Shopify
+    processed it, or the run stopped before its commit), the row keeps the old token, the
+    health poll then finds that token refused and sets ERROR, and only the same exchange
+    sent again within seven days gets the pair back (Shopify answers it with the same
+    pair). Leaving ERROR out, as on 2026-12-15, made those merchants reconnect. The cost:
+    an ERROR integration whose token Shopify no longer takes is sent once an hour, and
+    answered "dead", until its merchant reconnects or disconnects it.
+    Id order: an integration that failed is tried again first, at its place, so when
+    every exchange fails the same way (an answer that cannot be read) each run stops on
+    the same ones instead of moving on to the next merchants.
+    Not DISCONNECTED: nobody uses its token. Not an install nobody has claimed (FIXED
+    2026-12-21, BUG-811: such rows were candidates, and the exchange of their old token
+    retired the pair of the merchant's own integration): the integration that claims it
+    is migrated instead. token_manager decides under the shop's lock whether each still
+    needs it, and leaves a shop that another account's integration links alone
+    ("contested", "superseded": see migrate_integration_token). One session, and one commit, per integration: a failure
+    leaves the others alone, and an integration that failed is tried again next run. The
+    run stops early when the app's own credentials are refused
+    (MAX_REFUSED_TOKEN_MIGRATIONS) or Shopify cannot be reached
+    (MAX_FAILED_TOKEN_MIGRATIONS_IN_A_ROW); what was left is logged.
     """
+    from services.integration.shopify_auth import NO_TOKEN_VALUES
     from services.integration.token_manager import migrate_integration_token
 
     session_maker = get_task_session_maker()
@@ -861,25 +944,72 @@ async def _migrate_shopify_tokens_to_expiring() -> dict:
         rows = await db.execute(
             select(Integration.id)
             .where(Integration.platform == EcommercePlatform.SHOPIFY)
+            .where(Integration.user_id.is_not(None))
             .where(Integration.refresh_token_encrypted.is_(None))
-            .limit(MAX_TOKEN_MIGRATIONS_PER_RUN)
+            .where(Integration.access_token_encrypted.not_in(list(NO_TOKEN_VALUES)))
+            .where(
+                Integration.status.in_([IntegrationStatus.ACTIVE, IntegrationStatus.PAUSED, IntegrationStatus.ERROR])
+            )
+            .order_by(Integration.id)
+            .limit(MAX_TOKEN_MIGRATIONS_PER_RUN + 1)
         )
         integration_ids = list(rows.scalars().all())
+    if len(integration_ids) > MAX_TOKEN_MIGRATIONS_PER_RUN:
+        integration_ids = integration_ids[:MAX_TOKEN_MIGRATIONS_PER_RUN]
+        logger.info(
+            "Shopify token migration: more than %s candidates; the rest wait for the next run",
+            MAX_TOKEN_MIGRATIONS_PER_RUN,
+        )
 
     counts: dict[str, int] = {}
-    for integration_id in integration_ids:
+    stopped = None
+    failed_in_a_row = 0
+    for position, integration_id in enumerate(integration_ids):
         try:
             async with session_maker() as db:
                 result = await migrate_integration_token(db, integration_id)
             outcome = result.outcome
+        except SoftTimeLimitExceeded:
+            # FIXED 2026-12-21 (BUG-819): the task's time is up. An Exception, so it was counted
+            # as one more failure and the run went on until the hard limit killed it.
+            logger.warning(
+                "Shopify token migration stopped at the task's time limit: %s; %s candidates left for the next run",
+                counts,
+                len(integration_ids) - position,
+            )
+            raise
         except Exception as exc:
             logger.error("Token migration of integration %s failed: %s", integration_id, type(exc).__name__)
             outcome = "failed"
         counts[outcome] = counts.get(outcome, 0) + 1
+        failed_in_a_row = failed_in_a_row + 1 if outcome == "failed" else 0
+
+        left = len(integration_ids) - position - 1
+        if counts.get("refused", 0) >= MAX_REFUSED_TOKEN_MIGRATIONS:
+            stopped = "refused"
+            logger.error(
+                "Shopify token migration stopped: Shopify refused %s requests for a reason that is not the "
+                "token, or they could not be sent. Check SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET. "
+                "%s candidates left for the next run",
+                counts["refused"],
+                left,
+            )
+            break
+        if failed_in_a_row >= MAX_FAILED_TOKEN_MIGRATIONS_IN_A_ROW:
+            stopped = "failed"
+            logger.error(
+                "Shopify token migration stopped after %s failures in a row; %s candidates left for the next run",
+                failed_in_a_row,
+                left,
+            )
+            break
 
     if counts:
         logger.info("Shopify token migration run: %s", counts)
-    return {"candidates": len(integration_ids), **counts}
+    summary: dict = {"candidates": len(integration_ids), **counts}
+    if stopped:
+        summary["stopped"] = stopped
+    return summary
 
 
 @celery_app.task(name="workers.tasks.sync_verification_tasks.migrate_shopify_tokens_to_expiring")

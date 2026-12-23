@@ -101,6 +101,43 @@ SECURITY (2026-12-14, BUG-487): the timestamp rule moved, unchanged, to
   services/integration/shopify_auth.py (is_fresh_shopify_timestamp), so that the install
   route (shopify_install.py) applies the same one: a replayed install request used to
   rewrite the oauth_state of a connection in progress.
+
+FIXED (2026-12-16, BUG-807): a Shopify store is found by its shop host, however its address
+  was typed (services/integration/shop_integrations.py).
+  - The callback without a state compared store_url with "<name>.myshopify.com". It missed
+    a connection typed in the app as "my-store" or "https://my-store.myshopify.com",
+    created an integration nobody owns and exchanged the code into that one. With expiring
+    tokens that retired the merchant's refresh token.
+  - /oauth/init missed the user's own connection when it had been typed another way, and
+    started a second one. It also took its advisory lock on the typed text; it now takes the
+    shop's lock, the one the callback and the token manager take. The connection stored as
+    typed still comes first (the Reconnect button sends that integration's own address).
+  - With every spelling found, the most recently changed integration holding a token could
+    be any account's, a disconnected one too, and the callback gave it the shop's new token
+    without a session (as it already did for rows stored as the shop host). An integration a
+    user owns now gets it without its owner's signed-in browser only when it links the shop
+    (links_its_shop, the embedded session's rule) and no other account's integration of
+    the shop holds a pair as new as its own (holds_newer_pair): see
+    _may_have_the_token_without_a_session. Opening the app no longer sets a PAUSED
+    integration ACTIVE, and a claim no longer replaces a newer pair with an older one.
+
+FIXED (2026-12-21, BUG-807, third review):
+  - /oauth/init emptied the token of the integration being reconnected (2026-03-17, above),
+    and with it the record that this account holds the shop's newest pair. When the
+    reconnect was then left unfinished and the app opened again, another account's older
+    connection got the token. A Shopify integration that holds a token now keeps it, with
+    its status and message, until a new one takes its place. A reconnect that is cancelled
+    or fails leaves the integration as it was.
+  - The app opened again before anyone claimed the shop's token ended on "connected" with
+    nothing connected. It now ends on the claim page, with a new id: a claim link handed
+    out for the token before it does not reach the new one (_keep_token_for_a_claim).
+  - Each completed exchange deletes the shop's other integrations that nobody owns and that
+    hold a token: it retired their pairs, and claiming one put a retired pair into the
+    merchant's integration (_delete_superseded_unowned_integrations).
+  - The claim takes the shop's lock: a callback running at the same moment replaced the
+    pair the claim was copying.
+  - The claim puts the token into the claimer's integration that links the shop, or did,
+    before one that never got a token: the product links hang on the former.
 """
 
 import logging
@@ -139,14 +176,17 @@ from schemas.integration import (
 from services.integration import ShopifyService, WebhookRegistrationService, WooCommerceService
 from services.integration.http_client import StoreUrlNotAllowedError, ensure_request_allowed
 from services.integration.schemas import OAuthResult
+from services.integration.shop_integrations import shopify_integrations_of_shop
 from services.integration.shopify_auth import (
     OAUTH_CALLBACK_MAX_AGE_SECONDS,
     OAUTH_CALLBACK_MAX_SKEW_SECONDS,
     InvalidShopDomainError,
     choose_shop_integration,
+    holds_newer_pair,
     holds_token,
     is_fresh_shopify_timestamp,
     is_shop_host,
+    links_its_shop,
     normalize_shop_domain,
     shopify_timestamp_offset,
     verify_shopify_query_hmac,
@@ -157,7 +197,7 @@ from services.integration.shopify_service import (
     OAUTH_ERROR_REJECTED,
     OAUTH_ERROR_UNREACHABLE,
 )
-from services.integration.token_manager import store_token_pair
+from services.integration.token_manager import shop_lock_key, store_token_pair
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +248,9 @@ _STORE_URL_NOT_ALLOWED = (
     "This store URL cannot be used. Enter the public address of your store, for example https://shop.example.com"
 )
 
+# Answer to a Shopify store URL that names no shop. OAuthInitRequest refuses one first (422).
+_NOT_A_SHOP_DOMAIN = "Enter your Shopify store domain, for example my-store.myshopify.com"
+
 
 async def _refuse_unusable_woocommerce_url(store_url: str) -> None:
     """
@@ -245,7 +288,7 @@ async def _signed_in_user_id(request: Request, db: AsyncSession) -> UUID | None:
 
 async def _keep_token_for_a_claim(
     db: AsyncSession,
-    started: Integration,
+    continued: Integration,
     oauth_result: OAuthResult,
     *,
     shop: str,
@@ -255,16 +298,26 @@ async def _keep_token_for_a_claim(
     Store a newly exchanged token in a new integration that nobody owns, and send the
     browser that completed OAuth to the claim page with that integration's id.
 
-    For an integration that a user started (POST /oauth/init, possibly continued by the
-    install route) and that has never held a token, when the browser completing OAuth is
-    not signed in as that user. Typing a shop's name into /oauth/init proves nothing about
-    the shop, so the token must not go to that user. The person who completed OAuth with
+    For an integration a user owns that may not have the token without that user's
+    signed-in browser (see _may_have_the_token_without_a_session), when the browser
+    completing OAuth is not signed in as that user. Mostly one that a user started (POST
+    /oauth/init, possibly continued by the install route) and that has never held a
+    token: typing a shop's name into /oauth/init proves nothing about the shop, so the
+    token must not go to that user. Also one its owner disconnected, and one whose pair
+    another account's later connection retired: these keep the token they hold and their
+    status. The person who completed OAuth with
     Shopify claims it after signing in (POST /{id}/claim); claim_integration() puts the
     token into the claimer's own integration for the shop if there is one, so a merchant
     whose browser did not send the session cookie here still ends up with the integration
     they started. That integration keeps everything but its state, which is used up.
+
+    Also for an integration nobody owns whose token already waited for a claim: the app was
+    opened again before anyone claimed it. The new token goes into an integration with an
+    id of its own, and the old one is deleted: the id is what allows a claim, and only the
+    browser that completed this exchange is sent the new one. Whoever kept the claim link of
+    an earlier opening cannot claim the token of this one.
     """
-    shop_host = normalize_shop_domain(started.store_url)  # what the code was exchanged with
+    shop_host = normalize_shop_domain(continued.store_url)  # what the code was exchanged with
     unclaimed = Integration(
         platform=EcommercePlatform.SHOPIFY,
         store_url=shop_host,
@@ -275,22 +328,42 @@ async def _keep_token_for_a_claim(
     store_token_pair(unclaimed, oauth_result)  # with the refresh token and expiry of an expiring token
     if oauth_result.scope:
         unclaimed.scopes = oauth_result.scope.split(",")
-    started.oauth_state = None
-    db.add(started)
+    continued.oauth_state = None
+    db.add(continued)
     db.add(unclaimed)
+    await _delete_superseded_unowned_integrations(db, shop_host, keep=unclaimed)
     await db.commit()
 
-    logger.warning(
-        "oauth_callback: integration %s was started by an account this browser is not signed in to; "
-        "the token is kept for a claim in integration %s",
-        started.id,
-        unclaimed.id,
-    )
+    if continued.user_id is None:
+        logger.info(
+            "oauth_callback: the token waiting for a claim in integration %s was replaced; the new one waits "
+            "in integration %s",
+            continued.id,
+            unclaimed.id,
+        )
+    else:
+        logger.warning(
+            "oauth_callback: integration %s belongs to an account this browser is not signed in to, and may "
+            "not have the shop's token without it; the token is kept for a claim in integration %s",
+            continued.id,
+            unclaimed.id,
+        )
     query = {"integration_id": str(unclaimed.id), "platform": EcommercePlatform.SHOPIFY.value}
     if host:
         query.update(shop=shop, host=host)
     claim_url = f"{settings.FRONTEND_URL}/integrations/claim?{urlencode(query, quote_via=quote)}"
     return RedirectResponse(url=claim_url, status_code=status.HTTP_302_FOUND)
+
+
+def _is_an_unfinished_start(integration: Integration) -> bool:
+    """
+    True for a connection a user started (POST /oauth/init) that never got a token and
+    never failed: typed, then left. A completed code exchange records the scopes Shopify
+    granted, and they stay when an uninstall takes the token away; a failed one sets ERROR.
+    """
+    return (
+        integration.status == IntegrationStatus.DISCONNECTED and not holds_token(integration) and not integration.scopes
+    )
 
 
 def _same_shop(store_url: str, shop_host: str) -> bool:
@@ -303,6 +376,39 @@ def _same_shop(store_url: str, shop_host: str) -> bool:
 def _is_shopify_integration_of(integration: Integration, shop_host: str) -> bool:
     """True for a Shopify integration whose store URL names this shop host, in whichever form it was typed."""
     return integration.platform == EcommercePlatform.SHOPIFY and _same_shop(integration.store_url, shop_host)
+
+
+async def _may_have_the_token_without_a_session(db: AsyncSession, integration: Integration, shop_host: str) -> bool:
+    """
+    Whether `integration`, which a user owns, gets the shop's new token without that user's
+    signed-in browser: the app opened again, or reinstalled, by the merchant whose
+    connection it is. Both must hold:
+      * it links the shop to its owner's account: it holds a token and is not
+        DISCONNECTED (links_its_shop, the rule by which the embedded session finds the
+        shop's account, ShopifySessionService.link_for_shop). DISCONNECTED is the merchant
+        taking the link away: opening the app does not undo that;
+      * no integration of another account of the shop, however its address was typed and
+        whatever its status, holds a pair as new as its own (holds_newer_pair). Shopify
+        keeps one current pair per shop: an older one was retired by a connection made
+        after it, by whoever holds the newer one, and a disconnected integration may hold
+        it. Two non-expiring tokens cannot be told apart, so a shop that two accounts hold
+        such tokens for is decided by neither.
+    Integrations nobody owns do not count: they wait for a claim by the browser that
+    completed their OAuth.
+
+    Any other integration a user owns gets the token only in that user's signed-in
+    browser. Without this rule, the most recently changed integration holding a token got
+    it, whatever its account and status: one disconnected, or one in ERROR changed last
+    (any edit through PATCH changes it), took the shop's token from the merchant who opened
+    the app. Edits change no pair.
+    """
+    if not links_its_shop(integration):
+        return False
+    return all(
+        holds_newer_pair(integration, row)
+        for row in await shopify_integrations_of_shop(db, shop_host)
+        if row.user_id is not None and row.user_id != integration.user_id and holds_token(row)
+    )
 
 
 async def _register_webhooks_after_claim(db: AsyncSession, integration_id: UUID) -> None:
@@ -335,8 +441,14 @@ async def _own_integration_for_the_same_shop(
 ) -> Integration | None:
     """
     The claimer's own Shopify integration for the shop of `unowned`, however its store
-    URL was typed ("my-store", "https://my-store.myshopify.com", ...), or None. If there
-    are several: the one still waiting for a token first, then the most recently changed.
+    URL was typed ("my-store", "https://my-store.myshopify.com", ...), or None.
+
+    An account can have several, typed in different ways before BUG-807 was fixed. The one
+    choose_shop_integration ranks first gets the token, as when the app is opened: one that
+    links the shop, then one the merchant disconnected, then one that never got a token.
+    Until 2026-12-21 the last kind came first. A connection the merchant had once started
+    and left unfinished then became the ACTIVE one, while the product links stayed with the
+    disconnected one, which no sync and no price push reads.
     """
     if unowned.platform != EcommercePlatform.SHOPIFY:
         return None
@@ -344,27 +456,39 @@ async def _own_integration_for_the_same_shop(
         shop_host = normalize_shop_domain(unowned.store_url)
     except InvalidShopDomainError:
         return None
-    result = await db.execute(
-        select(Integration).where(
-            Integration.user_id == user_id,
-            Integration.platform == EcommercePlatform.SHOPIFY,
-        )
-    )
-    candidates = [row for row in result.scalars().all() if _same_shop(row.store_url, shop_host)]
-    candidates.sort(key=lambda row: row.updated_at, reverse=True)
-    candidates.sort(key=holds_token)  # stable: waiting for a token first, newest first within
-    return candidates[0] if candidates else None
+    return choose_shop_integration(await shopify_integrations_of_shop(db, shop_host, user_id=user_id))
 
 
 async def _unowned_integration(db: AsyncSession, integration_id: UUID) -> Integration | None:
-    """The integration with this id if nobody owns it: the first condition of a claim."""
+    """
+    The integration with this id if nobody owns it: the first condition of a claim. As it is
+    in the database now, also when this session has read it before (claim_integration).
+    """
     result = await db.execute(
-        select(Integration).where(
+        select(Integration)
+        .where(
             Integration.id == integration_id,
             Integration.user_id.is_(None),
         )
+        .execution_options(populate_existing=True)
     )
     return result.scalars().first()
+
+
+async def _take_the_lock_of_its_shop(db: AsyncSession, integration: Integration) -> None:
+    """
+    Wait for the advisory lock of a Shopify integration's shop, and hold it until this
+    transaction ends: the lock the callback, /oauth/init and the token manager take
+    (token_manager.shop_lock_key). An integration of another platform has none, and nor has
+    an address that names no shop, which no callback stores.
+    """
+    if integration.platform != EcommercePlatform.SHOPIFY:
+        return
+    try:
+        lock_key = shop_lock_key(integration.store_url)
+    except InvalidShopDomainError:
+        return
+    await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_key})
 
 
 def _shop_of(integration: Integration) -> str:
@@ -388,6 +512,25 @@ async def _delete_unowned_integration(db: AsyncSession, integration: Integration
         for child in children.scalars().all():
             await db.delete(child)
     await db.delete(integration)
+
+
+async def _delete_superseded_unowned_integrations(db: AsyncSession, shop_host: str, *, keep: Integration) -> None:
+    """
+    Delete the shop's integrations that nobody owns and that hold a token, except `keep`:
+    called when a code exchange has just given `keep` the shop's new pair, under the shop's
+    lock and in the transaction that stores it.
+
+    Shopify keeps one current pair per app and shop, so that exchange retired the tokens
+    these waited with. Left in place, one was added each time the app was opened while
+    another account's connection was in the way, and confirming the claim page of an earlier
+    opening put a retired pair into the merchant's integration (BUG-807 review).
+
+    Integrations a user owns are never touched, and neither are those without a token: an
+    install that has not been completed yet.
+    """
+    for row in await shopify_integrations_of_shop(db, shop_host):
+        if row.user_id is None and row.id != keep.id and holds_token(row):
+            await _delete_unowned_integration(db, row)
 
 
 def get_ecommerce_service(platform: EcommercePlatform):
@@ -417,6 +560,9 @@ async def init_oauth(
     Allows reconnect when the existing integration is in ERROR or
     DISCONNECTED state. Only blocks if status is ACTIVE (healthy token).
 
+    Starting a reconnect of a Shopify integration that holds a token changes nothing but its
+    state (and the spelling of its address): the merchant may never finish it.
+
     SECURITY (2026-11-30): an integration nobody owns is no longer taken over here.
     From 2026-03-21 this route adopted an unowned integration of the same store (an App
     Store install not claimed yet) and emptied its token, so that the merchant's next
@@ -426,23 +572,51 @@ async def init_oauth(
     completed its OAuth (POST /{id}/claim), and the claim merges it into the claimer's own
     integration of the shop, which avoids the duplicate instead.
     """
-    # A Shopify store_url was checked by OAuthInitRequest (it has to be a shop).
+    # A Shopify store_url was checked by OAuthInitRequest (it has to be a shop). The store
+    # is its shop host, however the address was typed (BUG-807).
+    shop_host = None
+    if data.platform == EcommercePlatform.SHOPIFY:
+        try:
+            shop_host = normalize_shop_domain(data.store_url)
+        except InvalidShopDomainError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_NOT_A_SHOP_DOMAIN) from exc
     if data.platform == EcommercePlatform.WOOCOMMERCE:
         await _refuse_unusable_woocommerce_url(data.store_url)
 
-    # Serialize concurrent OAuth flows for the same store to prevent duplicates
-    lock_key = crc32(f"{data.platform.value}:{data.store_url}".encode()) & 0x7FFFFFFF
+    # Serialize concurrent OAuth flows for the same store to prevent duplicates. A Shopify
+    # shop takes the lock of its host, whichever way it was typed: the lock the callback and
+    # the token manager take (token_manager.shop_lock_key).
+    if shop_host is not None:
+        lock_key = shop_lock_key(shop_host)
+    else:
+        lock_key = crc32(f"{data.platform.value}:{data.store_url}".encode()) & 0x7FFFFFFF
     await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_key})
 
     # An integration this user already has for the store is reconnected. Integrations of
     # other users, and integrations nobody owns, are left alone (see the docstring).
-    stmt = select(Integration).where(
-        Integration.user_id == current_user.id,
-        Integration.platform == data.platform,
-        Integration.store_url == data.store_url,
-    )
-    result = await db.execute(stmt)
-    existing = result.scalars().first()
+    if shop_host is not None:
+        # The user's integrations of the shop, however it was typed this time or before. The
+        # ones stored exactly as typed come first, as before BUG-807: the Reconnect button
+        # sends its integration's own store_url, and that integration is the one to
+        # reconnect even if another of the user's connections of the shop works. A start
+        # that was left unfinished does not come first: no button leads to it, and no
+        # product link hangs on it. Only if no other is stored that way do all of them count.
+        # Among the ones that count: if one is connected (ACTIVE or PAUSED), the store is
+        # already connected; otherwise the one choose_shop_integration ranks first is
+        # reconnected.
+        own = await shopify_integrations_of_shop(db, shop_host, user_id=current_user.id)
+        exact = [row for row in own if row.store_url == data.store_url and not _is_an_unfinished_start(row)]
+        candidates = exact or own
+        connected = [row for row in candidates if row.status not in _RECONNECTABLE_STATUSES]
+        existing = connected[0] if connected else choose_shop_integration(candidates)
+    else:
+        stmt = select(Integration).where(
+            Integration.user_id == current_user.id,
+            Integration.platform == data.platform,
+            Integration.store_url == data.store_url,
+        )
+        result = await db.execute(stmt)
+        existing = result.scalars().first()
 
     if existing and existing.status not in _RECONNECTABLE_STATUSES:
         raise HTTPException(
@@ -463,17 +637,20 @@ async def init_oauth(
     except InvalidShopDomainError as exc:
         # OAuthInitRequest already refuses such a value; this is the same rule applied
         # by the service, kept so that nothing is stored if the two ever disagree.
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Enter your Shopify store domain, for example my-store.myshopify.com",
-        ) from exc
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_NOT_A_SHOP_DOMAIN) from exc
 
     if existing:
         existing.oauth_state = state
-        existing.status = IntegrationStatus.DISCONNECTED
-        existing.error_message = None
         existing.store_url = data.store_url
-        existing.access_token_encrypted = b"pending"  # FIXED (2026-03-17): clear stale token
+        if shop_host is None or not holds_token(existing):
+            existing.status = IntegrationStatus.DISCONNECTED
+            existing.error_message = None
+            existing.access_token_encrypted = b"pending"  # FIXED (2026-03-17): clear stale token
+        # A Shopify integration that holds a token keeps it, with its status and message,
+        # until the callback or a claim stores the new one (BUG-807 review). The token's age
+        # is how the callback tells which account's connection of the shop is the current
+        # one: emptied here, a reconnect that was then left unfinished let another account's
+        # older connection have the shop's token when the app was next opened.
         db.add(existing)
     else:
         integration = Integration(
@@ -539,12 +716,23 @@ async def oauth_callback(
     without a state leaves the state of a connection in progress where it is.
 
     A signed request proves the token comes from the shop, not which of our accounts may
-    have it. An integration that a user started and that has never held a token (anyone
-    signed in can start one for any shop name) gets the token only if this browser is
-    signed in as that user. Otherwise the token is kept for a claim: a new integration
-    nobody owns, and a redirect to /integrations/claim?integration_id=... instead of the
-    three paths above (see _keep_token_for_a_claim). Integrations that already held a
-    token (the app opened again, a reinstall) and unowned ones are continued as before.
+    have it. An integration a user owns gets the token without that user's session only
+    when it holds the shop's link and the newest pair: it holds a token, is not
+    DISCONNECTED, and no other account's integration of the shop holds a pair as new (the
+    app opened again, a reinstall: see _may_have_the_token_without_a_session). Any other
+    one gets it only if this browser is signed in as its owner: one a user started that
+    has never held a token (anyone signed in can start one for any shop name), one its
+    owner disconnected, one whose pair another account's later connection retired.
+    Otherwise the token is kept for a claim: a new integration nobody owns, and a redirect
+    to /integrations/claim?integration_id=... instead of the three paths above (see
+    _keep_token_for_a_claim). So it is for an integration nobody owns that holds a token:
+    the app opened again before the claim. A first install is continued as before. A PAUSED
+    integration that held a token stays PAUSED: a new token does not resume its syncs and
+    price pushes.
+
+    A completed exchange retires every other token of the shop. The shop's other
+    integrations that nobody owns and that hold one are deleted with it
+    (_delete_superseded_unowned_integrations).
 
     The integration a state names must be a Shopify integration of the signed shop;
     anything else is refused (400) before anything is written or sent.
@@ -612,13 +800,9 @@ async def oauth_callback(
                 detail="Invalid OAuth state parameter",
             )
         # No state at all — App Store install path (Shopify doesn't send state).
-        # Several integrations can name the shop; the same choice as the install route's.
-        stmt = select(Integration).where(
-            Integration.platform == EcommercePlatform.SHOPIFY,
-            Integration.store_url == shop,
-        )
-        result = await db.execute(stmt)
-        integration = choose_shop_integration(result.scalars().all())
+        # Several integrations can name the shop, however their address was typed
+        # (BUG-807); the same choice as the install route's.
+        integration = choose_shop_integration(await shopify_integrations_of_shop(db, shop))
 
     # The integration continued here must be a Shopify integration of the shop Shopify
     # signed for. A state names an integration, and nothing else tied it to that shop: a
@@ -707,14 +891,23 @@ async def oauth_callback(
         error_url = f"{settings.FRONTEND_URL}/integrations?{error_query}"
         return RedirectResponse(url=error_url, status_code=status.HTTP_302_FOUND)
 
-    # A user started this integration and has never shown that they can act for the shop:
-    # typing its name into /oauth/init is all it takes. The token is theirs only if the
-    # browser that completed OAuth is signed in as them.
-    if (
-        integration.user_id is not None
-        and not already_held_a_token
-        and await _signed_in_user_id(request, db) != integration.user_id
-    ):
+    # An integration a user owns, unless it holds the shop's link and the newest pair: one
+    # a user started and that has never held a token (typing the shop's name into
+    # /oauth/init is all it takes), one its owner disconnected, one whose pair another
+    # account's later connection retired. The token is theirs only if the browser that
+    # completed OAuth is signed in as them. Nothing has been written to the integration yet.
+    #
+    # An integration nobody owns, when a token already waits in it for a claim: the app
+    # opened again before anyone claimed it. Nothing is connected yet, so this ends on the
+    # claim page too, not on "connected".
+    if integration.user_id is None:
+        keep_for_a_claim = already_held_a_token
+    else:
+        keep_for_a_claim = (
+            not await _may_have_the_token_without_a_session(db, integration, shop)
+            and await _signed_in_user_id(request, db) != integration.user_id
+        )
+    if keep_for_a_claim:
         return await _keep_token_for_a_claim(db, integration, oauth_result, shop=shop, host=host)
 
     # OAuth succeeded — store token and activate
@@ -724,12 +917,19 @@ async def oauth_callback(
     if oauth_result.scope:
         integration.scopes = oauth_result.scope.split(",")
 
-    integration.status = IntegrationStatus.ACTIVE if integration.user_id is not None else IntegrationStatus.DISCONNECTED
+    if integration.user_id is None:
+        integration.status = IntegrationStatus.DISCONNECTED  # until it is claimed
+    elif not (already_held_a_token and integration.status == IntegrationStatus.PAUSED):
+        # A PAUSED integration that held a token stays PAUSED: its merchant paused syncs
+        # and price pushes, and opening the app is no request to resume them (BUG-807
+        # review; this already happened to one stored as the shop host).
+        integration.status = IntegrationStatus.ACTIVE
     integration.oauth_state = None
     integration.error_message = None
     integration.updated_at = datetime.now(UTC)
 
     db.add(integration)
+    await _delete_superseded_unowned_integrations(db, shop, keep=integration)
     await db.commit()
 
     logger.info(
@@ -941,8 +1141,17 @@ async def claim_integration(
 
     SECURITY (2026-12-01): the claim page shows what GET /{id}/claim (preview_claim)
     answers and sends this request only when the merchant confirms it.
+
+    FIXED (2026-12-21, BUG-807 review): the claim takes the shop's lock and reads the
+    integration again under it. When the app was opened in another window at the same
+    moment, the callback retired the pair this claim was copying, and wrote to the
+    integration this claim was deleting. Now one waits for the other, and an integration the
+    callback has replaced is the 404 below.
     """
     integration = await _unowned_integration(db, integration_id)
+    if integration is not None:
+        await _take_the_lock_of_its_shop(db, integration)
+        integration = await _unowned_integration(db, integration_id)
 
     if not integration:
         raise HTTPException(
@@ -960,10 +1169,15 @@ async def claim_integration(
 
     own = await _own_integration_for_the_same_shop(db, current_user.id, integration)
     if own is not None:
-        own.access_token_encrypted = integration.access_token_encrypted
-        own.refresh_token_encrypted = integration.refresh_token_encrypted
-        own.token_expires_at = integration.token_expires_at
-        own.scopes = integration.scopes
+        # The claimed pair goes in unless the claimer's integration holds a newer one: the
+        # app was opened again after this token was kept for a claim, that exchange gave
+        # the newer pair to the claimer's integration, and it retired this one (BUG-807
+        # review). The claim still links the claimer's integration.
+        if not holds_newer_pair(own, integration):
+            own.access_token_encrypted = integration.access_token_encrypted
+            own.refresh_token_encrypted = integration.refresh_token_encrypted
+            own.token_expires_at = integration.token_expires_at
+            own.scopes = integration.scopes
         own.status = IntegrationStatus.ACTIVE
         own.error_message = None
         own.oauth_state = None
