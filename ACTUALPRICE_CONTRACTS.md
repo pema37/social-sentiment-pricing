@@ -31,7 +31,7 @@
 ### Products (`/api/v1/products`)
 | Method | Path | Request | Response | Notes |
 |--------|------|---------|----------|-------|
-| GET | / | `?page, page_size, search` | `PaginatedResponse<Product>` | |
+| GET | / | `?page, page_size, search, platform, sort_by, sort_order` | `PaginatedResponse<Product>` | `platform`: `shopify`, `woocommerce` or `unlinked` |
 | POST | / | `ProductCreate` | `Product` | |
 | GET | /{id} | - | `Product` | |
 | PUT | /{id} | `ProductUpdate` | `Product` | |
@@ -116,7 +116,7 @@
 | GET | / | - | `Integration[]` | |
 | GET | /{id} | - | `Integration` | |
 | DELETE | /{id} | - | `{ success }` | Disconnect |
-| POST | /{id}/sync | `{ sync_type }` | `SyncStatusResponse` | Trigger sync (PULL) |
+| POST | /{id}/sync | `{ sync_type, confirm_missing? }` | `SyncStatusResponse` | Trigger sync (PULL). `confirm_missing`: how many products the merchant confirms are gone from the store |
 | POST | /{id}/push-prices | - | `PushResult` | Push prices (PUSH) |
 | GET | /{id}/sync/status | - | `SyncStatusResponse` | |
 | GET | /{id}/sync/logs | `?page, page_size` | `PaginatedResponse<SyncLog>` | |
@@ -125,9 +125,10 @@
 ### Integration OAuth (`/api/v1/integrations`)
 | Method | Path | Request | Response | Notes |
 |--------|------|---------|----------|-------|
-| GET | /shopify/auth-url | `{ shop }` | `{ auth_url }` | |
-| GET | /shopify/callback | `?code, shop, state` | Redirect | |
-| POST | /woocommerce/connect | `{ store_url, consumer_key, consumer_secret }` | `Integration` | Direct credentials |
+| POST | /oauth/init | `{ platform, store_url }` | `{ authorization_url, state }` | Signed-in start of a connect or reconnect (oauth.py). Shopify only: `store_url` must name a shop; WooCommerce gets a 400 (it connects with keys, next rows) |
+| GET | /shopify/install | `?shop, hmac, timestamp` (Shopify also sends `host`: signed, covered by the HMAC check, not read) | Redirect | App Store install entry (shopify_install.py): checks the HMAC over the whole query, then redirects to Shopify's OAuth screen |
+| GET | /oauth/callback | `?code, shop, state, hmac, timestamp, host` | Redirect | Shopify's redirect_uri (`{BACKEND_URL}/api/v1/integrations/oauth/callback`, shopify.app.toml `redirect_urls`); HMAC-checked, then redirects to the frontend's /integrations (or /login → /integrations/claim) |
+| POST | /woocommerce/connect | `{ store_url, consumer_key, consumer_secret }` | `Integration` | Direct credentials. Updates the user's integration of the same store if there is one: the same host, port and path (the scheme and a trailing slash do not count) |
 
 ### Analytics (`/api/v1/analytics`)
 | Method | Path | Request | Response | Notes |
@@ -455,7 +456,7 @@ backend/api/v1/routes/
 |-------|----------|
 | Shopify OAuth | Requires app credentials in env vars |
 | WooCommerce | Direct API key connection, no OAuth |
-| Webhook verification | Shopify uses HMAC, WooCommerce uses secret header |
+| Webhook verification | Both sign the raw body with HMAC-SHA256: Shopify with the app's client secret, WooCommerce with the secret its webhook was registered with |
 | Rate limiting | Platform-specific. Circuit breaker prevents cascade failures. |
 
 ---

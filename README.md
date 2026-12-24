@@ -113,7 +113,8 @@ pip install -r requirements.txt -r requirements-dev.txt
 cp .env.example .env
 # Edit .env with your credentials
 
-# Run database migrations
+# Create the tables of a new database, then run the migrations
+python init_db.py
 alembic upgrade head
 
 # Start the server

@@ -102,15 +102,16 @@ docker run --name ssp-postgres -e POSTGRES_DB=ssp_dev -e POSTGRES_PASSWORD=devpa
 # DATABASE_URL=postgresql://postgres:devpassword@localhost:5432/ssp_dev
 ```
 
-### 2.5 Run Database Migrations
+### 2.5 Set Up the Database
 
-Run it from `backend/`, where `alembic.ini` is:
+Run both from `backend/`, where `alembic.ini` is:
 ```bash
 cd backend
+python init_db.py
 alembic upgrade head
 ```
 
-This creates all the tables in the database that `DATABASE_URL` in `backend/.env` names, so make sure it is your local one. If you get a connection error, check that `DATABASE_URL`.
+`init_db.py` creates all the tables in an empty database, and leaves every other database as it is. `alembic upgrade head` then applies the migrations that came later. On its own it stops on an empty database, because no migration creates the first tables. Both work on the database that `DATABASE_URL` in `backend/.env` names, so make sure it is your local one. If you get a connection error, check that `DATABASE_URL`.
 
 ### 2.6 Start the Backend
 
@@ -410,6 +411,7 @@ Run it from `backend/`, and check that your `DATABASE_URL` in `backend/.env` is 
 ```bash
 psql -l  # Lists all databases. Make sure ssp_dev is there.
 ```
+On an empty database, run `python init_db.py` first (section 2.5).
 
 ### Frontend shows blank page or API errors
 Make sure:
