@@ -17,12 +17,15 @@ Total: ~30 tests
 
 import sys
 from datetime import date
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 for mod in ["db.session"]:
     if mod not in sys.modules:
         sys.modules[mod] = MagicMock()
 
+
+import pytest
 
 from services.competitor_matching.providers.google_custom import GoogleCustomSearchProvider
 from services.competitor_matching.schemas import SearchProvider
@@ -223,6 +226,20 @@ class TestParseResults:
         products = self.p._parse_results(data)
         assert len(products) == 1
         assert products[0].merchant == "Amazon"
+
+    @pytest.mark.parametrize(
+        ("snippet", "price", "currency"),
+        [
+            ("Now €29.99, free shipping", "29.99", "EUR"),
+            ("Only $49.99 - Great widget", "49.99", ""),  # whose dollars, it does not say (BUG-625)
+            ("Widget, 6 Ft, $8.99", "8.99", ""),
+            ("A great widget", None, ""),
+        ],
+    )
+    def test_the_currency_is_the_one_the_snippet_names(self, snippet, price, currency):
+        item = {"title": "Widget", "link": "https://shop.example/widget", "snippet": snippet}
+        [product] = self.p._parse_results({"items": [item]})
+        assert (product.price, product.currency) == (price and Decimal(price), currency)
 
     def test_item_missing_title(self):
         data = {"items": [{"link": "https://amazon.com/test"}]}

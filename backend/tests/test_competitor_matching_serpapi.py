@@ -90,15 +90,38 @@ class TestExtractCurrency:
     def test_gbp(self):
         assert self.p._extract_currency({"price": "£29.99"}) == "GBP"
 
-    def test_cad_explicit(self):
-        # "CA$" contains "$" which matches USD first in source code
-        assert self.p._extract_currency({"price": "59.99 CAD"}) == "CAD"
+    @pytest.mark.parametrize(
+        ("price", "currency"),
+        [
+            ("59.99 CAD", "CAD"),
+            ("CA$59.99", "CAD"),
+            ("C$59.99", "CAD"),
+            ("$59.99 CAD", "CAD"),
+            ("AU$59.99", "AUD"),
+            ("A$59.99", "AUD"),
+            ("NZ$59.99", "NZD"),
+            ("US$59.99", "USD"),
+            ("29,99 €", "EUR"),
+            ("R$ 59,99", "BRL"),
+            # Several countries': it was "USD" (2026-12-24)
+            ("1 299 kr", ""),
+            ("¥2,980", ""),
+        ],
+    )
+    def test_dollars_that_say_whose_they_are(self, price, currency):
+        """BUG-624: "$" was looked for first, so "CA$59.99" was stored as US dollars."""
+        assert self.p._extract_currency({"price": price}) == currency
 
     def test_default_usd(self):
         assert self.p._extract_currency({"price": "49.99"}) == "USD"
 
-    def test_no_price_field(self):
-        assert self.p._extract_currency({}) == "USD"
+    @pytest.mark.parametrize("item", [{}, {"price": None}, {"price": 49.99}])
+    def test_no_price_text(self, item):
+        assert self.p._extract_currency(item) == "USD"
+
+    @pytest.mark.parametrize(("price", "currency"), [("$49.99", ""), ("49.99", ""), ("CA$49.99", "CAD")])
+    def test_a_dollar_is_the_united_states_only_in_a_search_there(self, price, currency):
+        assert SerpAPIProvider(api_key="key", country="ca")._extract_currency({"price": price}) == currency
 
 
 # ============================================================

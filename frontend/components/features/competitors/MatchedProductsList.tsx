@@ -367,6 +367,7 @@ export function MatchedProductsList({
               key={`${product.url}-${index}`}
               product={product}
               ourPrice={ourPrice}
+              ourCurrency={response.our_currency}
               onLink={onLinkProduct}
               isLinking={linkingProductUrl === product.url}
               isLinked={linkedUrls.includes(product.url)}

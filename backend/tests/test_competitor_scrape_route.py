@@ -272,6 +272,16 @@ async def test_an_internal_url_is_never_requested_and_a_fixed_error_is_stored(ro
 
 
 @pytest.mark.asyncio
+async def test_a_link_without_a_url_is_no_failure_of_the_competitor(stored, net, scrape):
+    response, rows = await scrape("")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "This competitor product has no URL to read its price from."}
+    assert (stored.competitor.consecutive_failures, stored.competitor.last_error, rows.commits) == (0, None, 0)
+    assert net.requests == []
+
+
+@pytest.mark.asyncio
 async def test_a_redirect_to_an_internal_address_is_not_followed(route, stored, dns, net, scrape):
     dns.answers("shop.example", [PUBLIC])
     net.handler = lambda request: redirect("http://10.0.0.5/admin")
@@ -380,3 +390,34 @@ async def test_an_ordinary_competitor_page_is_scraped_and_its_price_recorded(rou
     assert history[0].new_price == Decimal("45.00")
     assert history[0].scraped_url == "https://shop.example/products/widget"
     assert rows.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_a_product_sold_out_at_an_unchanged_price_is_no_longer_available(route, stored, dns, net, scrape):
+    """Only a changed price saved anything: the product stayed "available", its price as old as before."""
+    dns.answers("shop.example", [PUBLIC])
+    net.handler = lambda request: page('<span class="price">€39.99</span> Sold out')
+    stored.link.currency = "EUR"
+    before = stored.link.last_price_update
+
+    response, rows = await scrape("https://shop.example/products/widget")
+
+    body = response.json()
+    assert (body["change_type"], body["was_available"], body["is_available"]) == ("no_change", True, False)
+    assert stored.link.price_available is False
+    assert stored.link.last_price_update != before
+    assert not [row for row in rows.added if type(row).__name__ == "CompetitorPriceHistory"]
+
+
+@pytest.mark.asyncio
+async def test_the_currency_of_the_page_is_stored_with_the_price(route, stored, dns, net, scrape):
+    """BUG-625: "€39.99" was stored as US dollars, and 39.99 as an unchanged price."""
+    stored.link.currency = "USD"
+    dns.answers("shop.example", [PUBLIC])
+    net.handler = lambda request: page('<span class="price">€39.99</span>')
+
+    response, _rows = await scrape("https://shop.example/products/widget")
+
+    body = response.json()
+    assert (body["currency"], body["change_type"], body["change_percent"]) == ("EUR", "initial", None)
+    assert (stored.link.currency, stored.link.current_price) == ("EUR", Decimal("39.99"))

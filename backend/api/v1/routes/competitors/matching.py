@@ -15,6 +15,11 @@ Endpoints:
 FIX (2026-12-11, auth-rv-2): the 500s of search and product match, and a failed product of
 a bulk match, carried the exception's text (a provider's or the database's message), which
 the frontend shows. They log the exception and answer a fixed text now.
+
+FIX (2026-12-24, BUG-715): search, product and bulk had no limit of their own, and each search
+asks every provider that is set up, the paid ones too. Each one counts against the caller's
+budget now (core.rate_limit.charge_competitor_search: 429 when it is spent), an answer from the
+cache does not. A bulk match answers what the budget covers and says which products it left out.
 """
 
 import logging
@@ -26,6 +31,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.deps import get_current_user
+from core.rate_limit import charge_competitor_search
 from db.session import get_session as get_db  # Fixed: use get_session from db.session
 from models.competitor import Competitor
 from models.competitor_product import CompetitorProduct
@@ -37,6 +43,7 @@ from services.competitor_matching import (
     competitor_matching_service,
     get_available_providers,
 )
+from services.integration.store_currency import product_currencies
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/match", tags=["competitor-matching"])
@@ -58,6 +65,9 @@ class CompetitorSearchRequest(BaseModel):
         default=None, description="Whole domains to exclude (their subdomains included)"
     )
     preferred_merchants: list[str] | None = Field(default=None, description="Preferred merchants")
+    product_id: UUID | None = Field(
+        default=None, description="Your product that the search is for: the answer has its currency in `our_currency`"
+    )
     min_confidence: float | None = Field(default=0.3, ge=0, le=1, description="Minimum confidence score")
     use_cache: bool = Field(default=True, description="Use cached results if available")
 
@@ -154,9 +164,13 @@ class CompetitorSearchResponse(BaseModel):
     providers_failed: list[str]
     search_time_ms: int
     cached: bool
+    # Of your own price, when your store has said it: one in another currency is not compared (BUG-625)
+    our_currency: str | None = None
 
     @classmethod
-    def from_service_response(cls, response: MatchSearchResponse) -> "CompetitorSearchResponse":
+    def from_service_response(
+        cls, response: MatchSearchResponse, our_currency: str | None = None
+    ) -> "CompetitorSearchResponse":
         return cls(
             success=response.success,
             status=response.status.value,
@@ -167,6 +181,7 @@ class CompetitorSearchResponse(BaseModel):
             providers_failed=response.providers_failed,
             search_time_ms=response.search_time_ms,
             cached=response.cached,
+            our_currency=our_currency,
         )
 
 
@@ -209,6 +224,7 @@ class LinkResultResponse(BaseModel):
 async def search_competitors(
     request: CompetitorSearchRequest,
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> CompetitorSearchResponse:
     """
     Search for competitor products by name.
@@ -231,10 +247,14 @@ async def search_competitors(
             preferred_merchants=request.preferred_merchants,
             min_confidence=request.min_confidence,
             use_cache=request.use_cache,
+            before_search=lambda: charge_competitor_search(current_user.id),
         )
+        our_currency = await _own_currency(db, current_user.id, request.product_id)
 
-        return CompetitorSearchResponse.from_service_response(response)
+        return CompetitorSearchResponse.from_service_response(response, our_currency)
 
+    except HTTPException:  # the search budget is spent
+        raise
     except Exception as e:
         # The exception's text stays in the log (auth-rv-2): the frontend shows the detail.
         logger.exception("Competitor search failed for user %s", current_user.id)
@@ -292,6 +312,7 @@ async def match_product(
             max_results=request.max_results,
             exclude_domains=request.exclude_domains,
             preferred_merchants=request.preferred_merchants,
+            before_search=lambda: charge_competitor_search(current_user.id),
         )
 
         # Auto-link if requested
@@ -304,8 +325,11 @@ async def match_product(
                 threshold=request.auto_link_threshold,
             )
 
-        return CompetitorSearchResponse.from_service_response(response)
+        our_currency = await _own_currency(db, current_user.id, product.id)
+        return CompetitorSearchResponse.from_service_response(response, our_currency)
 
+    except HTTPException:  # the search budget is spent
+        raise
     except Exception as e:
         logger.exception("Product match failed for product %s", product.id)
         raise HTTPException(
@@ -348,6 +372,7 @@ async def bulk_match_products(
 
     # Match each product
     results = {}
+    refused: HTTPException | None = None  # the last one the search budget left out
     for product in products:
         keywords = []
         if product.keywords and isinstance(product.keywords, list):
@@ -359,6 +384,7 @@ async def bulk_match_products(
                 keywords=keywords,
                 our_price=product.current_price or product.base_price,
                 max_results=request.max_results_per_product,
+                before_search=lambda: charge_competitor_search(current_user.id),
             )
 
             results[str(product.id)] = {
@@ -387,6 +413,13 @@ async def bulk_match_products(
                     threshold=request.auto_link_threshold,
                 )
 
+        except HTTPException as e:
+            refused = e
+            results[str(product.id)] = {
+                "product_name": product.name,
+                "success": False,
+                "error": "Not searched: too many searches for now. Please try again later.",
+            }
         except Exception:
             logger.exception("Failed to match product %s", product.id)
             results[str(product.id)] = {
@@ -394,6 +427,9 @@ async def bulk_match_products(
                 "success": False,
                 "error": "Failed to find competitors for the product.",
             }
+
+    if refused and not any(result["success"] for result in results.values()):
+        raise refused
 
     return {
         "total_products": len(products),
@@ -448,6 +484,14 @@ async def clear_cache(
 # ─────────────────────────────────────────────────────────────────────────────
 # Helper Functions
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+async def _own_currency(db: AsyncSession, user_id: UUID, product_id: UUID | None) -> str | None:
+    """The currency of this merchant's product, or None when it is not known (or not theirs)."""
+    product = await db.get(Product, product_id) if product_id else None
+    if product is None or product.user_id != user_id:
+        return None
+    return (await product_currencies(db, {product.id})).get(product.id)
 
 
 async def _auto_link_competitors(
@@ -526,6 +570,8 @@ async def _auto_link_competitors(
                 if existing:
                     # Update existing
                     existing.current_price = match.price
+                    # One read on the page stays when the search result names none
+                    existing.currency = match.currency or existing.currency
                     existing.match_confidence = Decimal(str(match.confidence_score))
                 else:
                     # Create new link

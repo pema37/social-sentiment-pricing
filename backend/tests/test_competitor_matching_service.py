@@ -40,6 +40,7 @@ for mod in [
 import pytest
 
 from services.competitor_matching.providers import BaseSearchProvider
+from services.competitor_matching.providers.base import SEARCH_FAILED
 from services.competitor_matching.schemas import (
     MatchedProduct,
     MatchSearchRequest,
@@ -863,7 +864,7 @@ class TestGetAvailableProviders:
 
 class TestSearchAllProviders:
     @pytest.mark.asyncio
-    async def test_handles_provider_exception(self):
+    async def test_handles_provider_exception(self, caplog):
         svc = make_svc()
         mock_provider = MagicMock()
         mock_provider.provider_name = SearchProvider.DUCKDUCKGO
@@ -875,7 +876,9 @@ class TestSearchAllProviders:
         )
         assert len(results) == 1
         assert results[0].success is False
-        assert "API down" in results[0].error
+        # A fixed text, never the exception's: `error` reaches the page through providers_failed (R10-F).
+        assert results[0].error == SEARCH_FAILED
+        assert "API down" not in caplog.text
 
     @pytest.mark.asyncio
     async def test_concurrent_execution(self):

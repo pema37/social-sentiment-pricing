@@ -25,14 +25,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 # === Import isolation ===
-for mod in [
-    "db.session",
-    "models.product",
-    "models.price_recommendation",
-    "models.pricing_settings",
-]:
-    if mod not in sys.modules:
-        sys.modules[mod] = MagicMock()
+# Every table first (BUG-522). This file put stand-ins in sys.modules for models.product,
+# models.price_recommendation and models.pricing_settings, and the service's import then ran
+# the `models` package with a MagicMock as models.product: Product never reached SQLAlchemy's
+# registry, and a file collected after this one (test_sync_orchestrator_chord.py) failed to
+# configure the mappers ("expression 'Product' failed to locate a name"). The service now uses
+# the real models, as it already did in a full run, where an earlier file imports them first.
+import models  # noqa: F401
+
+if "db.session" not in sys.modules:
+    sys.modules["db.session"] = MagicMock()
 
 import pytest
 

@@ -4,7 +4,7 @@ Tests for competitor_matching/utils.py — pure utility functions.
 
 Covers:
 - extract_domain, get_merchant_name, get_merchant_reliability, is_marketplace, is_skip_domain
-- parse_price, extract_price_from_text, _is_valid_price
+- parse_price, extract_money_from_text, _is_valid_price
 - calculate_text_similarity, calculate_keyword_match, _tokenize
 - build_shopping_query, clean_product_title
 
@@ -14,6 +14,8 @@ Total: ~55 tests
 import sys
 from decimal import Decimal
 from unittest.mock import MagicMock
+
+import pytest
 
 for mod in ["db.session"]:
     if mod not in sys.modules:
@@ -28,7 +30,7 @@ from services.competitor_matching.utils import (
     calculate_text_similarity,
     clean_product_title,
     extract_domain,
-    extract_price_from_text,
+    extract_money_from_text,
     get_merchant_name,
     get_merchant_reliability,
     is_marketplace,
@@ -178,11 +180,32 @@ class TestParsePrice:
 
     def test_too_high_price_rejected(self):
         assert parse_price(200000) is None
+        assert parse_price("$200,000.00") is None
+
+    @pytest.mark.parametrize(
+        ("text", "price"),
+        [("29,99 €", "29.99"), ("1.299,00 €", "1299.00"), ("1 299,00 kr", "1299.00"), ("CHF 1'299.00", "1299.00")],
+    )
+    def test_prices_outside_the_us(self, text, price):
+        """BUG-624: they were 2999, 1.299 and 1 (and none for the last)."""
+        assert parse_price(text) == Decimal(price)
 
 
 # ============================================================
-# 7. extract_price_from_text
+# 7. extract_money_from_text
 # ============================================================
+
+
+def extract_price_from_text(text):
+    money = extract_money_from_text(text)
+    return money.amount if money else None
+
+
+def test_the_currency_comes_with_the_price():
+    texts = ("Now €29.99, was €35.00", "C$ 45 with shipping", "only $19.99", "no price here")
+    found = [extract_money_from_text(text) for text in texts]
+    assert [money and money.currency for money in found] == ["EUR", "CAD", None, None]
+    assert found[1].amount == 45
 
 
 class TestExtractPriceFromText:
@@ -216,6 +239,38 @@ class TestExtractPriceFromText:
 
     def test_no_price_found(self):
         assert extract_price_from_text("no price here") is None
+
+    @pytest.mark.parametrize(
+        ("snippet", "price"),
+        [
+            ("Widget Pro 3000 jetzt für 29,99 € kaufen. 14 Tage Rückgabe", "29.99"),
+            ("Widget für 1.299,00 €, inkl. 19 % MwSt.", "1299.00"),
+            ("Only $49.99 - save $10.00 on 3 widgets", "49.99"),
+            ("iPhone 15 €999", "999"),
+            ("Free shipping over $0.00. Now $24.50", "24.50"),
+        ],
+    )
+    def test_a_search_result(self, snippet, price):
+        """BUG-624: a decimal comma was taken for a thousands separator."""
+        assert extract_price_from_text(snippet) == Decimal(price)
+
+    @pytest.mark.parametrize("snippet", ["The 2026 edition, 1,50 m long", "4.5 stars from 1,234 reviews"])
+    def test_a_search_result_without_a_price(self, snippet):
+        assert extract_price_from_text(snippet) is None
+
+    @pytest.mark.parametrize(
+        "snippet",
+        [
+            "Widget 1 299,00 kr hos Elgiganten",
+            "Widget 1 299 zł",
+            "Widget 15 999 € delivered",
+            "Widget kr 1 299,- på lager",
+        ],
+    )
+    def test_a_price_split_by_a_plain_space_is_none(self, snippet):
+        """Review of BUG-624: the last group (299.00, 299, 999) or the first (1) was taken for the
+        price, 77 to 99 % too low. Whether the space stands between thousands is unknown."""
+        assert extract_price_from_text(snippet) is None
 
 
 # ============================================================

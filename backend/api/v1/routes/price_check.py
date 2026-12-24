@@ -19,6 +19,12 @@ SECURITY (2026-12-01), with the store scan behind core.safe_fetch
     (made from the host) cut to their own;
   * the stream carries fixed messages only, and nothing the caller typed reaches a log
     line raw (quoted with %r; the email is not logged).
+
+FIX (2026-12-23, BUG-713): the Redis client that counts the requests has a read timeout, and a
+Redis that failed is not asked again for REDIS_RETRY_SECONDS. One that took the connection and
+never answered held the event loop, and so the whole API process, for good. A count and its
+expiry are one transaction: a count that is not answered in time can still have been made, and
+one without an expiry refuses its client for good once it has reached ten.
 """
 
 from __future__ import annotations
@@ -26,13 +32,14 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import time
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy import text
 
-from core.rate_limit import get_client_ip
+from core.rate_limit import REDIS_RETRY_SECONDS, REDIS_TIMEOUT_SECONDS, get_client_ip
 from db.session import get_session
 from services.audit.audit_orchestrator import run_price_check
 from services.audit.client_address import address_hash, client_key
@@ -83,23 +90,39 @@ RATE_LIMIT_MAX = 10  # max requests
 RATE_LIMIT_WINDOW = 3600  # per hour (seconds)
 
 _redis_client = None
+_redis_retry_at = 0.0  # on time.monotonic()'s clock
 
 
 def _get_redis():
-    """Lazy-init a Redis client for rate limiting."""
+    """The Redis client that counts the requests, made on first use; None while Redis is not asked."""
     global _redis_client
-    if _redis_client is None:
+    if _redis_client is None and time.monotonic() >= _redis_retry_at:
         import redis
 
         from core.config import settings
 
         try:
-            _redis_client = redis.from_url(settings.REDIS_URL, socket_connect_timeout=2, decode_responses=True)
-            _redis_client.ping()
+            client = redis.from_url(
+                settings.REDIS_URL,
+                socket_connect_timeout=REDIS_TIMEOUT_SECONDS,
+                socket_timeout=REDIS_TIMEOUT_SECONDS,
+                decode_responses=True,
+            )
+            client.ping()
+            _redis_client = client
         except Exception:
             logger.warning("Redis unavailable for rate limiting, falling back to in-memory")
-            _redis_client = None
+            _leave_redis()
     return _redis_client
+
+
+def _leave_redis() -> None:
+    """Close the client, and count in memory until REDIS_RETRY_SECONDS from now."""
+    global _redis_client, _redis_retry_at
+    if _redis_client is not None:
+        _redis_client.close()
+        _redis_client = None
+    _redis_retry_at = time.monotonic() + REDIS_RETRY_SECONDS
 
 
 # In-memory fallback (single-process only, used when Redis is unavailable)
@@ -125,18 +148,18 @@ def _check_rate_limit(client: str) -> bool:
     `client` is the client's key (client_address.client_key): a hash, so no address is
     kept in Redis or in memory.
     """
-    import time
-
     r = _get_redis()
     if r is not None:
         try:
             key = f"price_check_rl:{client}"
-            current = r.incr(key)
-            if current == 1:
-                r.expire(key, RATE_LIMIT_WINDOW)
+            with r.pipeline() as transaction:
+                transaction.set(key, 0, ex=RATE_LIMIT_WINDOW, nx=True)
+                transaction.incr(key)
+                current = transaction.execute()[1]
             return current <= RATE_LIMIT_MAX
         except Exception:
             logger.warning("Redis rate limit check failed, falling back to in-memory")
+            _leave_redis()
 
     # Fallback: in-memory (per-process, best-effort)
     now = time.time()

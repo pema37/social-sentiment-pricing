@@ -78,7 +78,7 @@ export interface CompetitorProduct {
   competitor_product_name: string;
   competitor_product_url?: string;
   competitor_sku: string | null;
-  currency: string;                    // Default: "USD"
+  currency: string;                    // '' when nobody has said it
   match_confidence: string;            // Decimal as string, Default: "1.0"
   notes: string | null;
   is_active: boolean;                  // Default: true
@@ -87,6 +87,7 @@ export interface CompetitorProduct {
   price_available: boolean;            // Default: true
   created_at: string;
   updated_at: string;
+  store_currency?: string | null;      // Of your own price; null when your store has not said it
 }
 
 /**
@@ -122,7 +123,7 @@ export interface CreateCompetitorProductRequest {
   competitor_product_name: string;
   competitor_product_url?: string;
   competitor_sku?: string | null;
-  currency?: string;                         // Default: "USD"
+  currency?: string;                         // Default: '' (not known)
   match_confidence?: number | string;        // Default: 1.0
   notes?: string | null;
   is_active?: boolean;                       // Default: true

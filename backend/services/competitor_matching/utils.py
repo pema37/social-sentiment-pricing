@@ -10,6 +10,8 @@ import re
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlparse
 
+from services.price_text import Money, money_in_prose, price_in_label
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Known Merchants Registry
 # ─────────────────────────────────────────────────────────────────────────────
@@ -179,26 +181,6 @@ def is_skip_domain(domain: str) -> bool:
 # Price Parsing
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Price regex patterns (ordered by specificity)
-PRICE_PATTERNS = [
-    # $1,234.56 or $ 1,234.56
-    (r"\$\s*([\d,]+\.?\d*)", "USD"),
-    # 1,234.56 USD or 1234.56 dollars
-    (r"([\d,]+\.?\d*)\s*(?:USD|dollars?)", "USD"),
-    # USD 1,234.56
-    (r"USD\s*([\d,]+\.?\d*)", "USD"),
-    # €1.234,56 (European format)
-    (r"€\s*([\d.]+,?\d*)", "EUR"),
-    # £1,234.56
-    (r"£\s*([\d,]+\.?\d*)", "GBP"),
-    # CAD $1,234.56
-    (r"CAD\s*\$?\s*([\d,]+\.?\d*)", "CAD"),
-    # Price: 1234.56
-    (r"[Pp]rice:?\s*\$?\s*([\d,]+\.?\d*)", "USD"),
-    # Generic number (fallback)
-    (r"([\d,]+\.\d{2})\b", "USD"),
-]
-
 
 def parse_price(value) -> Decimal | None:
     """
@@ -233,7 +215,8 @@ def parse_price(value) -> Decimal | None:
 
     # Handle string
     if isinstance(value, str):
-        return extract_price_from_text(value)
+        price = price_in_label(value)
+        return price if price is not None and _is_valid_price(price) else None
 
     # Handle Decimal
     if isinstance(value, Decimal):
@@ -242,41 +225,17 @@ def parse_price(value) -> Decimal | None:
     return None
 
 
-def extract_price_from_text(text: str) -> Decimal | None:
+def extract_money_from_text(text: str | None) -> Money | None:
     """
-    Extract price from text string.
+    Extract price and currency from a sentence or a title (see services/price_text.py).
 
     Args:
         text: Text that may contain a price
 
     Returns:
-        First valid price found or None
+        The likeliest valid price, or None. Its currency is None when the text does not name one ("$5")
     """
-    if not text:
-        return None
-
-    text = text.strip()
-
-    for pattern, currency in PRICE_PATTERNS:
-        match = re.search(pattern, text, re.IGNORECASE)
-        if match:
-            price_str = match.group(1)
-
-            # Handle European format (1.234,56)
-            if currency == "EUR" and "," in price_str:
-                price_str = price_str.replace(".", "").replace(",", ".")
-            else:
-                # Standard format - remove thousands separator
-                price_str = price_str.replace(",", "")
-
-            try:
-                price = Decimal(price_str)
-                if _is_valid_price(price):
-                    return price
-            except InvalidOperation:
-                continue
-
-    return None
+    return next((money for money in money_in_prose(text or "") if _is_valid_price(money.amount)), None)
 
 
 def _is_valid_price(price: Decimal) -> bool:

@@ -59,7 +59,7 @@ function CompetitorMatchContent() {
         competitor_product_name: matchedProduct.title,
         competitor_product_url: matchedProduct.url,
         current_price: matchedProduct.price?.toString(),
-        currency: matchedProduct.currency || 'USD',
+        currency: matchedProduct.currency || undefined,
       });
 
       // Track as linked
@@ -130,8 +130,11 @@ function CompetitorMatchContent() {
         </div>
       </div>
 
-      {/* Main Search Component - pre-filled with product info */}
+      {/* Main Search Component - pre-filled with product info. It takes its first values only: the
+          key starts it anew when the product arrives, or its fields stay empty. */}
       <CompetitorMatchSearch
+        key={product?.id}
+        productId={productId}
         initialProductName={product?.name || ''}
         initialPrice={product?.current_price || product?.base_price}
         initialKeywords={product?.keywords || []}

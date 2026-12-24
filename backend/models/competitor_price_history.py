@@ -40,7 +40,7 @@ class CompetitorPriceHistory(SQLModel, table=True):
     # Price data
     old_price: Decimal | None = Field(default=None, max_digits=10, decimal_places=2)
     new_price: Decimal = Field(max_digits=10, decimal_places=2)
-    currency: str = Field(default="USD", max_length=3)
+    currency: str = Field(default="", max_length=3)  # as in CompetitorProduct
 
     # Calculated change
     change_amount: Decimal | None = Field(default=None, max_digits=10, decimal_places=2)

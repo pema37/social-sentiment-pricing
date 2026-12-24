@@ -20,6 +20,11 @@ from ..schemas import (
 
 logger = logging.getLogger(__name__)
 
+# ProviderResult.error for a failure no branch expected. CompetitorMatchingService puts `error`
+# into providers_failed, which the matching route returns and the page shows, so it is never an
+# exception's text; the log has the exception's type (2026-12-21).
+SEARCH_FAILED = "Search failed"
+
 
 class BaseSearchProvider(ABC):
     """
@@ -180,11 +185,11 @@ class BaseSearchProvider(ABC):
             return result
 
         except Exception as e:
-            logger.exception(f"[{self.provider_name.value}] Unexpected error: {e}")
+            logger.error("[%s] Search failed: %s", self.provider_name.value, type(e).__name__)
             return ProviderResult(
                 provider=self.provider_name,
                 success=False,
-                error=str(e),
+                error=SEARCH_FAILED,
                 response_time_ms=int((time.time() - start_time) * 1000),
             )
 

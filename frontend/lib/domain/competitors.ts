@@ -172,7 +172,7 @@ export const DEFAULT_COMPETITOR_PRODUCT_FORM: CompetitorProductFormData = {
   competitor_product_name: '',
   competitor_product_url: '',
   competitor_sku: '',
-  currency: 'USD',
+  currency: '',
   match_confidence: '1.0',
   notes: '',
   is_active: true,
@@ -186,7 +186,7 @@ export function competitorProductToFormData(cp: Partial<CompetitorProduct>): Com
     competitor_product_name: cp.competitor_product_name ?? '',
     competitor_product_url: cp.competitor_product_url ?? '',
     competitor_sku: cp.competitor_sku ?? '',
-    currency: cp.currency ?? 'USD',
+    currency: cp.currency ?? '',
     // Only a missing confidence (null/undefined) defaults to 1.0; zero and other values are kept.
     match_confidence: decimalToFormString(cp.match_confidence ?? '1.0'),
     notes: cp.notes ?? '',
@@ -226,17 +226,14 @@ export function formDataToCreateCompetitorProduct(form: CompetitorProductFormDat
 }
 
 export function formDataToUpdateCompetitorProduct(form: CompetitorProductFormData): UpdateCompetitorProductRequest {
-  let url: string | null = null;
-  if (form.competitor_product_url.trim()) {
-    url = form.competitor_product_url.trim();
-    if (!url.startsWith('http')) url = 'https://' + url;
-  }
+  let url = form.competitor_product_url.trim();
+  if (url && !url.startsWith('http')) url = 'https://' + url;
 
   return {
     competitor_product_name: form.competitor_product_name.trim() || null,
     competitor_product_url: url,
     competitor_sku: form.competitor_sku.trim() || null,
-    currency: form.currency.trim() || null,
+    currency: form.currency.trim(),
     match_confidence: normalizeDecimal(form.match_confidence) ?? null,
     notes: form.notes.trim() || null,
     is_active: form.is_active,

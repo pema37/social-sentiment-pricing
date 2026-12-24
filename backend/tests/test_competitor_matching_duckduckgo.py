@@ -13,6 +13,7 @@ Total: ~25 tests
 """
 
 import sys
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 for mod in ["db.session"]:
@@ -220,6 +221,23 @@ class TestDuckDuckGoSearch:
 
         assert result.success is True
 
+    @pytest.mark.parametrize(
+        ("snippet", "price", "currency"),
+        [
+            ("Now €29.99, free shipping", "29.99", "EUR"),
+            ("Only $49.99 - Great widget", "49.99", ""),  # whose dollars, it does not say (BUG-625)
+            ("Widget, 6 Ft, $8.99", "8.99", ""),
+            ("A great widget", None, ""),
+        ],
+    )
+    def test_the_currency_is_the_one_the_snippet_names(self, snippet, price, currency):
+        page = (
+            '<div class="result"><a class="result__a" href="https://shop.example/widget">Widget</a>'
+            f'<div class="result__snippet">{snippet}</div></div>'
+        )
+        [product] = DuckDuckGoProvider()._parse_html_results(page, 10)
+        assert (product.price, product.currency) == (price and Decimal(price), currency)
+
     @pytest.mark.asyncio
     async def test_timeout_error(self):
         import httpx as httpx_mod
@@ -254,7 +272,7 @@ class TestDuckDuckGoSearch:
             result = await p._search("Widget", max_results=5)
 
         assert result.success is False
-        assert "network down" in result.error
+        assert result.error == "Search failed"  # was the error's text ("network down"), 2026-12-21
 
 
 # ============================================================

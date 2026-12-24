@@ -6,7 +6,7 @@ from websites via CSS selectors, JSON-LD, meta tags, with price anomaly detectio
 Tests cover:
 - ScrapeResult dataclass
 - CompetitorScraperService initialization & constants
-- _parse_price (regex patterns)
+- _parse_price (more in test_price_text.py)
 - _validate_price (anomaly detection)
 - _check_availability (out-of-stock detection)
 - _extract_from_meta (OG/meta tag extraction)
@@ -249,11 +249,13 @@ def make_competitor_product(
     url="https://example.com/product",
     current_price=Decimal("39.99"),
     price_available=True,
+    currency="USD",
 ):
     cp = MagicMock()
     cp.id = uuid4()
     cp.competitor_product_url = url
     cp.current_price = current_price
+    cp.currency = currency
     cp.price_available = price_available
     return cp
 
@@ -273,7 +275,7 @@ class TestScrapeResult:
     def test_defaults(self):
         r = ScrapeResult(success=True)
         assert r.price is None
-        assert r.currency == "USD"
+        assert r.currency is None  # not known (BUG-625: it was "USD" for every price)
         assert r.is_available is True
         assert r.error is None
         assert r.scraped_at is not None
@@ -317,9 +319,6 @@ class TestCompetitorScraperServiceInit:
         assert CompetitorScraperService.MIN_PRICE_DECREASE_RATIO == Decimal("0.1")
         assert CompetitorScraperService.MAX_COMPETITOR_VS_OUR_PRICE_RATIO == Decimal("20.0")
 
-    def test_has_price_patterns(self):
-        assert len(CompetitorScraperService.PRICE_PATTERNS) >= 4
-
     def test_has_default_headers(self):
         assert "User-Agent" in CompetitorScraperService.DEFAULT_HEADERS
 
@@ -362,6 +361,18 @@ class TestParsePrice:
 
     def test_whole_number(self):
         assert self.svc._parse_price("$50") == Decimal("50")
+
+    @pytest.mark.parametrize(
+        ("text", "price"),
+        [("29,99 €", "29.99"), ("1.299,00 €", "1299.00"), ("1 299,00 kr", "1299.00"), ("CHF 1'299.00", "1299.00")],
+    )
+    def test_prices_outside_the_us(self, text, price):
+        """BUG-624: they were 2999, 1.299, 1 and 1."""
+        assert self.svc._parse_price(text) == Decimal(price)
+
+    def test_a_value_for_machines(self):
+        assert self.svc._parse_price("1.299") == Decimal("1299")
+        assert self.svc._parse_price("1.299", data=True) == Decimal("1.299")
 
 
 # ============================================================
@@ -547,6 +558,31 @@ class TestExtractFromMeta:
         price, _raw = self.svc._extract_from_meta(soup)
         assert price is None
 
+    @pytest.mark.parametrize(
+        ("amount", "currency", "price"),
+        [
+            # Shopify's money_without_currency, in the money formats a store can choose
+            ("1,299.00", "USD", "1299.00"),
+            ("29,99", "EUR", "29.99"),
+            ("1.299,00", "EUR", "1299.00"),
+            ("1 299,00", "SEK", "1299.00"),
+            ("1'299.00", "CHF", "1299.00"),
+            ("1.299", "CLP", "1299"),
+            ("12.500", "KWD", "12.500"),
+            # Whatever the currency says, the amount is the price
+            ("29.99", "", "29.99"),
+            ("29.99", "$", "29.99"),
+            ("29", "999", "29"),
+        ],
+    )
+    def test_the_amount_is_read_as_the_store_writes_it(self, amount, currency, price):
+        """BUG-624: "29,99" was read as 2999."""
+        soup = self._make_soup(
+            f'<meta property="og:price:amount" content="{amount}">'
+            f'<meta property="og:price:currency" content="{currency}">'
+        )
+        assert self.svc._extract_from_meta(soup) == (Decimal(price), amount)
+
 
 # ============================================================
 # 7. _extract_from_json_ld
@@ -592,6 +628,68 @@ class TestExtractFromJsonLd:
         soup = self._make_soup('[{"@type": "Product", "offers": {"price": "19.99"}}]')
         price, _raw = self.svc._extract_from_json_ld(soup)
         assert price == Decimal("19.99")
+
+    BREADCRUMBS = {"@type": "BreadcrumbList", "itemListElement": []}
+    SALE = {"@type": "UnitPriceSpecification", "price": "18.00", "priceCurrency": "USD"}
+    LIST = {**SALE, "price": "20.00", "priceType": "https://schema.org/ListPrice"}
+
+    @pytest.mark.parametrize(
+        ("data", "price"),
+        [
+            # WooCommerce (class-wc-structured-data.php): a "@graph", its first node the breadcrumbs
+            (
+                {"@graph": [BREADCRUMBS, {"@type": "Product", "offers": [{"@type": "Offer", "price": "18.00"}]}]},
+                "18.00",
+            ),
+            ({"@type": "Product", "offers": [{"@type": "Offer", "priceSpecification": [SALE, LIST]}]}, "18.00"),
+            ({"@type": "Product", "offers": [{"@type": "Offer", "priceSpecification": [LIST, SALE]}]}, "18.00"),
+            ({"@type": "Product", "offers": {"@type": "Offer", "priceSpecification": SALE}}, "18.00"),
+            (
+                {
+                    "@type": "Product",
+                    "offers": [{"@type": "AggregateOffer", "lowPrice": "15.00", "highPrice": "25.00"}],
+                },
+                "15.00",
+            ),
+            # Shopify: a product with variants
+            (
+                {
+                    "@type": "ProductGroup",
+                    "hasVariant": [
+                        {"@type": "Product", "offers": {"@type": "Offer", "price": "39.00"}},
+                        {"@type": "Product", "offers": {"@type": "Offer", "price": "29.00"}},
+                    ],
+                },
+                "29.00",
+            ),
+            # Other spellings of the same
+            ([BREADCRUMBS, {"@type": "https://schema.org/Product", "offers": {"price": 29.99}}], "29.99"),
+            ({"@type": ["Product", "Book"], "offers": {"price": "29,99"}}, "29.99"),
+            ({"@graph": [{"@graph": [{"@type": "Product", "offers": {"price": "12"}}]}]}, "12"),
+        ],
+    )
+    def test_the_shapes_the_store_platforms_write(self, data, price):
+        """BUG-626: only a Product at the top, or first in a list, with a `price` in its offers was read."""
+        found, raw = self.svc._extract_from_json_ld(self._make_soup(json.dumps(data)))
+        assert (found, self.svc._parse_price(raw, data=True)) == (Decimal(price), Decimal(price))
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            {"@graph": "text"},
+            {"@graph": [None, 5, "text", []]},
+            {"@type": "Product"},
+            {"@type": "Product", "offers": None},
+            {"@type": "Product", "offers": [None, "text", {}, {"price": None}, {"price": True}, {"price": 0}]},
+            {"@type": "Product", "offers": {"priceSpecification": LIST}},
+            {"@type": "Product", "offers": {"priceSpecification": ["text", None]}},
+            {"@type": "ProductGroup", "hasVariant": ["text", None, {"offers": "text"}]},
+            {"@type": [None, 5], "offers": {"price": "10"}},
+            {"@type": "ProductModel", "offers": {"price": "10"}},
+        ],
+    )
+    def test_data_without_a_price_asked_now_gives_none(self, data):
+        assert self.svc._extract_from_json_ld(self._make_soup(json.dumps(data))) == (None, None)
 
 
 # ============================================================
@@ -649,6 +747,53 @@ class TestExtractPrice:
         price, _raw = await self.svc._extract_price(soup, {})
         assert price == Decimal("24.99")
 
+    # WooCommerce's wc_format_sale_price(), as a page of it has it
+    WOO_SALE = (
+        '<p class="price"><del aria-hidden="true"><span class="amount"><bdi><span>$</span>20.00</bdi></span></del> '
+        '<span class="screen-reader-text">Original price was: $20.00.</span>'
+        '<ins aria-hidden="true"><span class="amount"><bdi><span>$</span>18.00</bdi></span></ins>'
+        '<span class="screen-reader-text">Current price is: $18.00.</span></p>'
+    )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("config", [{}, {"price_selector": "p.price"}], ids=["common", "configured"])
+    @pytest.mark.parametrize(
+        ("html", "price"),
+        [
+            (WOO_SALE, "18.00"),
+            ('<p class="price"><s>$50.00</s> $40.00</p>', "40.00"),
+            ('<p class="price"><span><strike>50,00 €</strike></span><b>40,00 €</b></p>', "40.00"),
+            ('<p class="price">$40.00 <del>$50.00</del></p>', "40.00"),
+            # Nothing but a crossed-out price, or an <ins> without one: the text as it is
+            ('<p class="price"><s>$50.00</s></p>', "50.00"),
+            ('<p class="price"><ins>New</ins> $40.00</p>', "40.00"),
+            ('<p class="price"><!-- $99.00 -->$40.00</p>', "40.00"),
+        ],
+        ids=["woocommerce", "s", "strike", "after", "only-crossed-out", "ins-without-a-price", "comment"],
+    )
+    async def test_the_price_asked_now_not_the_one_crossed_out(self, html, price, config):
+        """BUG-626: a product on sale got the price before the sale, which a page writes first."""
+        found, _raw = await self.svc._extract_price(scraper.parse_page(html), config)
+        assert found == Decimal(price)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("html", "price"),
+        [
+            ('<span data-price="2999">$29.99</span>', "29.99"),  # Shopify's {{ product.price }}: in cents
+            ('<span data-price="129900">€1.299,00</span>', "1299.00"),
+            ('<span data-price="2999">$2,999.00</span>', "2999"),
+            ('<span data-price="29.99">$29.99</span>', "29.99"),
+            ('<span data-price="29.99">From $35.00</span>', "29.99"),
+            ('<span itemprop="price" content="29.99">29,99 €</span>', "29.99"),
+            ('<span class="price" content="12.500">12.500 KWD</span>', "12.5"),
+        ],
+    )
+    async def test_a_value_for_scripts(self, html, price):
+        """BUG-626: a data-price in cents was read as dollars."""
+        found, _raw = await self.svc._extract_price(scraper.parse_page(html), {})
+        assert found == Decimal(price)
+
     @pytest.mark.asyncio
     async def test_no_price_found(self):
         from bs4 import BeautifulSoup
@@ -657,6 +802,64 @@ class TestExtractPrice:
         soup = BeautifulSoup(html, "html.parser")
         price, _raw = await self.svc._extract_price(soup, {})
         assert price is None
+
+
+def _json_ld(*offers, **more) -> str:
+    product = {"@type": "Product", "offers": list(offers), **more}
+    return f'<script type="application/ld+json">{json.dumps(product)}</script>'
+
+
+def _og_currency(code) -> str:
+    return f'<meta property="og:price:currency" content="{code}">'
+
+
+class TestTheCurrencyOfAPrice:
+    """BUG-625: every price was stored as US dollars, whatever the page said."""
+
+    @pytest.mark.parametrize(
+        ("html", "currency"),
+        [
+            # Beside the price
+            ('<span class="price">29,99 €</span>', "EUR"),
+            ('<span class="price">C$29.99</span>' + _og_currency("USD"), "CAD"),
+            # A "$" does not say whose: what the page declares
+            ('<span class="price">$29.99</span>', None),
+            ('<span class="price">$29.99</span>' + _og_currency("AUD"), "AUD"),
+            ('<span class="price">$29.99</span><meta itemprop="priceCurrency" content="CAD">', "CAD"),
+            ('<span class="price">$29.99</span><span itemprop="priceCurrency">nzd</span>', "NZD"),
+            # Structured data: of the offer at that price
+            (_json_ld({"price": "29.99", "priceCurrency": "GBP"}), "GBP"),
+            (_json_ld({"priceSpecification": [{"price": "29.99", "priceCurrency": "GBP"}]}), "GBP"),
+            (_json_ld({"price": "29.99", "priceCurrency": "GBP"}, {"price": "35", "priceCurrency": "EUR"}), "GBP"),
+            (_json_ld({"price": "29.99", "priceCurrency": "GBP"}, {"price": "29.99", "priceCurrency": "EUR"}), None),
+            (_json_ld({"price": "29.99"}) + _og_currency("CAD"), "CAD"),
+            (_json_ld({"price": "29.99", "priceCurrency": "pounds"}), None),
+            # Open Graph's own price
+            ('<meta property="og:price:amount" content="29,99">' + _og_currency("sek"), "SEK"),
+            # An offer at another price, when nothing else is declared
+            ('<b id="p">$25.00</b>' + _json_ld({"price": "29.99", "priceCurrency": "CAD"}), "CAD"),
+        ],
+    )
+    def test_it_is_read(self, html, currency):
+        config = {"price_selector": "#p"}
+        assert CompetitorScraperService()._read_page_now(html, config).currency == currency
+
+    async def test_the_competitors_configuration_says_it_when_the_page_does_not(self):
+        svc = CompetitorScraperService()
+        svc._fetch_page = AsyncMock(return_value=fetched('<span class="price">$45.00</span>'))
+        result = await svc.scrape_price(make_competitor_product(), make_competitor({"currency": "cad"}))
+        assert result.currency == "CAD"
+
+    async def test_the_last_price_is_no_measure_for_one_in_another_currency(self):
+        # 39.99 dollars, now 52,000 won: "1300x the last price", refused at every scrape.
+        svc = CompetitorScraperService()
+        svc._fetch_page = AsyncMock(return_value=fetched('<span class="price">₩52,000</span>'))
+        result = await svc.scrape_price(make_competitor_product(), make_competitor())
+        assert (result.success, result.price, result.currency) == (True, Decimal("52000"), "KRW")
+        # Of one whose currency was not known it is still the measure.
+        for last in ("KRW", ""):
+            again = await svc.scrape_price(make_competitor_product(currency=last), make_competitor())
+            assert again.error.startswith("Price anomaly")
 
 
 # ============================================================
@@ -815,6 +1018,34 @@ class TestCreatePriceHistoryRecord:
         record = self.svc.create_price_history_record(cp, sr)
         assert record is not None
         assert record.change_type == "restock"
+
+    def test_back_in_stock_at_the_same_price(self):
+        cp = make_competitor_product(price_available=False)
+        record = self.svc.create_price_history_record(cp, ScrapeResult(success=True, price=Decimal("39.99")))
+        assert (record.change_type, record.change_percent) == ("restock", 0)
+
+    @pytest.mark.parametrize("price", ["55.00", "50.00"])
+    def test_a_price_in_another_currency_starts_afresh(self, price):
+        # BUG-625: 50 dollars and 55 euros read "+10%"; 50 euros were no change at all.
+        cp = make_competitor_product(current_price=Decimal("50.00"))
+        record = self.svc.create_price_history_record(
+            cp, ScrapeResult(success=True, price=Decimal(price), currency="EUR")
+        )
+        assert (record.new_price, record.currency) == (Decimal(price), "EUR")
+        assert (record.old_price, record.change_percent, record.change_type) == (None, None, "initial")
+
+    def test_a_price_without_a_currency_is_in_the_last_ones(self):
+        cp = make_competitor_product(current_price=Decimal("50.00"), currency="EUR")
+        record = self.svc.create_price_history_record(cp, ScrapeResult(success=True, price=Decimal("55.00")))
+        assert (record.currency, record.change_type) == ("EUR", "increase")
+
+    def test_a_currency_that_is_read_for_the_first_time_starts_nothing_afresh(self):
+        cp = make_competitor_product(current_price=Decimal("50.00"), currency="")
+        record = self.svc.create_price_history_record(
+            cp, ScrapeResult(success=True, price=Decimal("55.00"), currency="CAD")
+        )
+        assert (record.old_price, record.currency, record.change_type) == (Decimal("50.00"), "CAD", "increase")
+        assert self.svc.create_price_history_record(cp, ScrapeResult(success=True, price=Decimal("50.00"))) is None
 
     def test_change_percent_calculated(self):
         cp = make_competitor_product(current_price=Decimal("100.00"))
@@ -1364,7 +1595,6 @@ class TestBoundsAndRetries:
         assert scraper.MAX_REDIRECTS == 5
         assert scraper.PAGE_READER_THREADS == 2
         assert scraper.SCRAPE_SLOTS == 4
-        assert scraper.MAX_PRICE_DIGITS == 32
         assert scraper.LARGEST_PRICE == Decimal("99999999.99")
 
 
@@ -1606,6 +1836,23 @@ def _html_parser_has_the_end_of_input_fix() -> bool:
     return comments == ["x"]
 
 
+def _html_parser_reads_a_reference_at_the_end() -> bool:
+    """
+    Whether the running html.parser reads "&#65" at the end of the input as a character reference
+    (gh-140875). Python 3.13.12 does; 3.11.18 has the fix above but not this one, and keeps text.
+    """
+    references = []
+
+    class Probe(HTMLParser):
+        def handle_charref(self, name):
+            references.append(name)
+
+    probe = Probe(convert_charrefs=False)
+    probe.feed("&#65")
+    probe.close()
+    return references == ["65"]
+
+
 # Pages that end inside an end tag cut short within quotes: the ">" in them is inside the
 # quotes, so the end tag is not whole. html.parser with CPython's fixes ends the element at
 # such an end tag and drops it (these trees); html.parser without them (3.13.0) ends a
@@ -1746,8 +1993,11 @@ class TestReadingPages:
         not _html_parser_has_the_end_of_input_fix(), reason="this Python's html.parser predates gh-135462"
     )
     def test_where_html_parser_has_the_fix_the_end_of_a_page_is_read_exactly_as_it_reads_it(self):
-        for html, _tree in END_OF_PAGE:
-            assert scraper.parse_page(html).decode() == BeautifulSoup(html, "html.parser").decode(), html
+        pages = [html for html, _tree in END_OF_PAGE]
+        if not _html_parser_reads_a_reference_at_the_end():
+            pages = [html for html in pages if not re.search(r"&#?\w+$", html)]
+        linear = {html: scraper.parse_page(html).decode() for html in pages}
+        assert linear == {html: BeautifulSoup(html, "html.parser").decode() for html in pages}
 
     @pytest.mark.parametrize(
         ("html", "tree"),
@@ -2142,6 +2392,7 @@ class TestReadingPages:
                 Decimal("1.00"),
                 "$1.00",
                 False,
+                None,
             )
             with pytest.raises(scraper.ScrapeError, match="selector"):
                 service._read_page_now(html, {"price_selector": "p:first-child"})
@@ -2205,8 +2456,6 @@ class TestReadingPages:
 # 17. Price text and JSON-LD from a hostile page
 # ============================================================
 
-OLD_PRICE_PATTERNS = [r"\$[\d,]+\.?\d*", r"[\d,]+\.?\d*\s*(?:USD|usd)", r"USD\s*[\d,]+\.?\d*", r"[\d,]+\.?\d*"]
-
 
 class TestPriceText:
     def setup_method(self):
@@ -2221,15 +2470,6 @@ class TestPriceText:
         started = time.thread_time()
         assert self.svc._parse_price(text) is None  # longer than a price
         assert time.thread_time() - started < 0.5
-
-    def test_the_patterns_match_what_the_earlier_patterns_matched(self):
-        generator = random.Random(20261201)
-        alphabet = "0123456789,.$ USDusdx-"
-        for _ in range(20_000):
-            text = "".join(generator.choice(alphabet) for _ in range(generator.randint(0, 24)))
-            for old, new in zip(OLD_PRICE_PATTERNS, CompetitorScraperService.PRICE_PATTERNS, strict=True):
-                old_match, new_match = re.search(old, text), re.search(new, text)
-                assert (old_match and old_match.span()) == (new_match and new_match.span()), (text, old)
 
     def test_a_number_longer_than_a_price_is_not_a_price(self):
         assert self.svc._parse_price("$" + "9" * 33) is None
@@ -2360,7 +2600,7 @@ class TestPriceText:
 # 18. CSS selectors matched in time linear in the page
 # ============================================================
 
-# soupsieve before 4.0 (the lock file pins 2.8.3) walks the ancestors of every candidate
+# soupsieve before 4.0 (measured with 2.8.3) walks the ancestors of every candidate
 # for a descendant combinator, and from each that matches, up again for the next one:
 # 4,000 nested <span> took 37 s for ".priceView-hero-price span", 2,000 nested
 # class="a-offscreen" 15 s for ".a-price .a-offscreen", 500 nested <span> 95 s for a
@@ -2488,7 +2728,7 @@ class TestSelectors:
     @pytest.mark.parametrize("name", list(DEEP_PAGES))
     def test_a_deep_page_is_read_quickly(self, name, config):
         started = time.thread_time()
-        price, _raw, _available = CompetitorScraperService()._read_page_now(DEEP_PAGES[name], config)
+        price, _raw, _available, _currency = CompetitorScraperService()._read_page_now(DEEP_PAGES[name], config)
         assert price is None
         assert time.thread_time() - started < 3.0  # about 0.5 s on a busy machine
 
@@ -2618,7 +2858,7 @@ class TestSelectors:
             return run
 
         with patch.object(Tag, "select", counted(select)), patch.object(Tag, "select_one", counted(select_one)):
-            price, raw, _available = CompetitorScraperService()._read_page_now(html, {})
+            price, raw, _available, _currency = CompetitorScraperService()._read_page_now(html, {})
 
         assert (price, raw) == (None, "none")
         assert made == [scraper._ITEMPROP_PRICE] * passes
@@ -3675,7 +3915,7 @@ class TestBoundedWork:
         html = one_class_list(PAGE_LIST_WORDS)
 
         started = time.thread_time()
-        price, raw, available = CompetitorScraperService()._read_page_now(html, config)
+        price, raw, available, _currency = CompetitorScraperService()._read_page_now(html, config)
 
         assert time.thread_time() - started < 10.0
         assert (price, raw, available) == (None, "m", True)  # the chains need nested elements
@@ -3915,7 +4155,7 @@ class TestBoundedWork:
         assert type(scraper.parse_page('<meta http-equiv="content-type" content="x">').meta["content"]) is str
 
         started = time.thread_time()
-        price, raw, available = CompetitorScraperService()._read_page_now(html, {})
+        price, raw, available, _currency = CompetitorScraperService()._read_page_now(html, {})
 
         assert time.thread_time() - started < 0.5
         assert (price, raw, available) == (Decimal("10.00"), "$10.00", True)
@@ -4004,7 +4244,7 @@ class TestBoundedWork:
             assert time.thread_time() - started < 2.0  # the page is parsed (0.03 s), no value lowered
 
         started = time.thread_time()
-        price, _raw, available = CompetitorScraperService()._read_page_now(html, one_each)
+        price, _raw, available, _currency = CompetitorScraperService()._read_page_now(html, one_each)
         assert time.thread_time() - started < 8.0
         assert (price, available) == (None, True)
 
@@ -4017,7 +4257,7 @@ class TestBoundedWork:
         html = one_element_with_attributes(PAGE_ATTRIBUTES - len(tested) - 1, " ".join(tested) + " itemprop=x")
 
         started = time.thread_time()
-        price, _raw, available = CompetitorScraperService()._read_page_now(html, ATTRIBUTE_CHAINS)
+        price, _raw, available, _currency = CompetitorScraperService()._read_page_now(html, ATTRIBUTE_CHAINS)
 
         assert time.thread_time() - started < 10.0
         assert (price, available) == (None, True)  # a chain of descendants needs more than one element
@@ -4031,7 +4271,7 @@ class TestBoundedWork:
         config = {"price_selector": classes, "out_of_stock_selector": classes.replace(".", "*.")}
 
         started = time.thread_time()
-        price, _raw, available = CompetitorScraperService()._read_page_now(html, config)
+        price, _raw, available, _currency = CompetitorScraperService()._read_page_now(html, config)
 
         assert time.thread_time() - started < 10.0
         assert (price, available) == (None, False)  # the availability selector finds an element
@@ -4047,7 +4287,7 @@ class TestBoundedWork:
         assert len(html.encode()) <= scraper.MAX_PAGE_BYTES
 
         started = time.thread_time()
-        price, raw, available = CompetitorScraperService()._read_page_now(html, config)
+        price, raw, available, _currency = CompetitorScraperService()._read_page_now(html, config)
 
         assert time.thread_time() - started < 20.0
         assert (price, raw, available) == (None, "m", True)  # read, within every bound

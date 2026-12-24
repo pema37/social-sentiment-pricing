@@ -19,13 +19,14 @@ from typing import Any
 import httpx
 
 from core.config import settings
+from services.price_text import currency_in_label
 
 from ..schemas import (
     MatchedProduct,
     ProviderResult,
     SearchProvider,
 )
-from .base import BaseSearchProvider
+from .base import SEARCH_FAILED, BaseSearchProvider
 
 logger = logging.getLogger(__name__)
 
@@ -183,11 +184,12 @@ class SerpAPIProvider(BaseSearchProvider):
             )
 
         except Exception as e:
-            logger.exception(f"SerpAPI error: {e}")
+            # Its type only: `error` reaches the merchant through providers_failed (see SEARCH_FAILED).
+            logger.error("SerpAPI search failed: %s", type(e).__name__)
             return ProviderResult(
                 provider=self.provider_name,
                 success=False,
-                error=str(e),
+                error=SEARCH_FAILED,
             )
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -279,20 +281,13 @@ class SerpAPIProvider(BaseSearchProvider):
         )
 
     def _extract_currency(self, item: dict[str, Any]) -> str:
-        """Extract currency from item."""
-        # SerpAPI usually returns USD for US searches
-        price_str = item.get("price", "")
-
-        if "$" in price_str or "USD" in price_str:
-            return "USD"
-        elif "€" in price_str or "EUR" in price_str:
-            return "EUR"
-        elif "£" in price_str or "GBP" in price_str:
-            return "GBP"
-        elif "CA$" in price_str or "CAD" in price_str:
-            return "CAD"
-
-        return "USD"  # Default
+        """
+        The currency of the item's price: the one its text names, else US dollars in a search of
+        Google in the United States, for a bare "$" or a bare number, else "" (not known).
+        """
+        price = str(item.get("price") or "")
+        in_dollars = self.country == "us" and ("$" in price or not price.strip(" 0123456789.,"))
+        return currency_in_label(price) or ("USD" if in_dollars else "")
 
     # ─────────────────────────────────────────────────────────────────────────
     # Public Utility Methods
@@ -336,8 +331,8 @@ class SerpAPIProvider(BaseSearchProvider):
                 "this_month": data.get("this_month_usage"),
             }
 
+        except httpx.HTTPStatusError as e:
+            # Never str(e): its text is the request URL, and the URL carries the api_key.
+            return {"status": "error", "error": f"HTTP {e.response.status_code}"}
         except Exception as e:
-            return {
-                "status": "error",
-                "error": str(e),
-            }
+            return {"status": "error", "error": type(e).__name__}

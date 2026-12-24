@@ -45,7 +45,7 @@ class MatchedProduct:
     title: str
     url: str
     price: Decimal | None = None
-    currency: str = "USD"
+    currency: str = ""  # ISO 4217; "" when the search result does not say ("$49.99")
     merchant: str = ""
     merchant_domain: str = ""
     image_url: str | None = None

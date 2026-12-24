@@ -50,7 +50,7 @@ class TestMatchedProduct:
     def test_defaults(self):
         p = MatchedProduct(title="Widget", url="https://example.com")
         assert p.price is None
-        assert p.currency == "USD"
+        assert p.currency == ""  # not known (BUG-625)
         assert p.merchant == ""
         assert p.confidence_score == 0.0
         assert p.in_stock is True

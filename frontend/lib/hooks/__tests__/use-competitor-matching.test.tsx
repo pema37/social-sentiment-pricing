@@ -58,8 +58,9 @@ import type {
 
 const MATCH_URL = '/api/v1/competitors/match/product';
 const BULK_URL = '/api/v1/competitors/match/bulk';
+// usePriceSuggestion asks without the AI explanation by default (review B3 / C7, 2026-12-21).
 const suggestionUrl = (productId: string) =>
-  `/api/v1/products/${productId}/price-suggestion?use_ai=true`;
+  `/api/v1/products/${productId}/price-suggestion?use_ai=false`;
 
 const match = (overrides: Partial<MatchedProduct> = {}): MatchedProduct => ({
   title: 'Blue Mug 350ml',

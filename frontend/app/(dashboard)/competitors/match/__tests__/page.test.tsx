@@ -24,11 +24,21 @@ vi.mock('next/navigation', () => ({
   usePathname: () => '/competitors/match',
 }));
 
-vi.mock('@/components/features/competitors', () => ({
-  CompetitorMatchSearch: ({ initialProductName }: { initialProductName?: string }) => (
-    <div data-testid="match-search">{initialProductName}</div>
-  ),
-}));
+// Like the real panel, the stub takes its first name only: rendered before the product had
+// arrived, the search stayed empty although the page says it was filled in.
+vi.mock('@/components/features/competitors', async () => {
+  const { useState } = await import('react');
+  return {
+    CompetitorMatchSearch: ({ initialProductName, productId }: { initialProductName?: string; productId?: string }) => {
+      const [name] = useState(initialProductName);
+      return (
+        <div data-testid="match-search" data-product={productId}>
+          {name}
+        </div>
+      );
+    },
+  };
+});
 
 import CompetitorMatchPage from '@/app/(dashboard)/competitors/match/page';
 
@@ -100,6 +110,7 @@ describe('CompetitorMatchPage with a product', () => {
     renderPage(`productId=${PRODUCT_ID}`);
 
     await waitFor(() => expect(screen.getByTestId('match-search').textContent).toBe('Blue Mug'));
+    expect(screen.getByTestId('match-search').dataset.product).toBe(PRODUCT_ID);
     expect(screen.queryByText('No Product Selected')).toBeNull();
     await settle();
     expect(requests).toEqual([{ method: 'GET', url: PRODUCT_URL }]);

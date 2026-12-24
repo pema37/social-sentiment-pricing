@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from core.deps import get_current_user
-from core.rate_limit import WRITE_RATE_LIMIT, limiter
+from core.rate_limit import LIST_RATE_LIMIT, WRITE_RATE_LIMIT, limiter
 from db.session import get_session
 from models.competitor import Competitor
 from models.competitor_price_history import CompetitorPriceHistory
@@ -47,6 +47,7 @@ async def create_competitor(
 
 
 @router.get("/", response_model=PaginatedResponse[CompetitorResponse])
+@limiter.limit(LIST_RATE_LIMIT)
 async def list_competitors(
     request: Request,
     is_active: bool | None = None,
@@ -64,6 +65,8 @@ async def list_competitors(
     count_result = await db.execute(count_query)
     total = count_result.scalar_one()
 
+    # A fixed order, or a competitor can be on two pages and another on none.
+    query = query.order_by(Competitor.created_at.desc(), Competitor.id)
     query = query.offset(pagination.offset).limit(pagination.page_size)
     result = await db.execute(query)
     competitors = list(result.scalars().all())

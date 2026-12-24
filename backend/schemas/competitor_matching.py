@@ -184,7 +184,7 @@ class MatchedProductSchema(BaseModel):
     title: str = Field(description="Product title")
     url: str = Field(description="Product URL")
     price: str | None = Field(description="Product price")
-    currency: str = Field(default="USD", description="Price currency")
+    currency: str = Field(default="", description="ISO 4217 code of the price's currency; empty when not known")
     merchant: str = Field(description="Merchant/retailer name")
     merchant_domain: str = Field(description="Merchant domain")
     image_url: str | None = Field(description="Product image URL")

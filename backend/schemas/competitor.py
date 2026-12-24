@@ -4,7 +4,9 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from schemas.product import MAX_PRICE  # competitor_products.current_price is NUMERIC(10, 2) too
 
 # ============================================================
 # Competitor Schemas
@@ -38,6 +40,14 @@ class CompetitorUpdate(BaseModel):
     is_active: bool | None = None
     scrape_frequency_minutes: int | None = Field(None, ge=5, le=1440)
 
+    @field_validator("name", "scraping_config", "is_active", "scrape_frequency_minutes")
+    @classmethod
+    def _every_competitor_has_one(cls, value):
+        """Runs for a value that was sent, not for the default: None is a null in the request."""
+        if value is None:
+            raise ValueError("This value cannot be null")
+        return value
+
 
 class CompetitorResponse(CompetitorBase):
     """Schema for competitor response."""
@@ -70,9 +80,11 @@ class CompetitorProductBase(BaseModel):
     """Base fields for competitor product mapping."""
 
     competitor_product_name: str = Field(..., min_length=1, max_length=500)
-    competitor_product_url: str = Field(..., max_length=1000)
+    # Empty when you have none: the price is then not read, only what you type (the form calls it optional)
+    competitor_product_url: str = Field(default="", max_length=1000)
     competitor_sku: str | None = Field(None, max_length=100)
-    currency: str = Field(default="USD", max_length=3)
+    # ISO 4217. Empty when it is not known: such a price is compared with yours as it is (BUG-625).
+    currency: str = Field(default="", max_length=3)
     match_confidence: Decimal = Field(default=Decimal("1.0"), ge=0, le=1)
     notes: str | None = None
     is_active: bool = True
@@ -83,7 +95,7 @@ class CompetitorProductCreate(CompetitorProductBase):
 
     product_id: uuid.UUID  # Your product
     competitor_id: uuid.UUID  # Which competitor
-    current_price: Decimal | None = Field(None, ge=0, description="Current competitor price")
+    current_price: Decimal | None = Field(None, ge=0, le=MAX_PRICE, description="Current competitor price")
 
 
 class CompetitorProductUpdate(BaseModel):
@@ -96,7 +108,15 @@ class CompetitorProductUpdate(BaseModel):
     match_confidence: Decimal | None = Field(None, ge=0, le=1)
     notes: str | None = None
     is_active: bool | None = None
-    current_price: Decimal | None = Field(None, ge=0, description="Current competitor price")
+    current_price: Decimal | None = Field(None, ge=0, le=MAX_PRICE, description="Current competitor price")
+
+    @field_validator("competitor_product_name", "competitor_product_url", "currency", "match_confidence", "is_active")
+    @classmethod
+    def _every_link_has_one(cls, value):
+        """Runs for a value that was sent, not for the default. An unknown currency or URL is ""."""
+        if value is None:
+            raise ValueError("This value cannot be null")
+        return value
 
 
 class CompetitorProductResponse(CompetitorProductBase):
@@ -111,6 +131,9 @@ class CompetitorProductResponse(CompetitorProductBase):
     price_available: bool = True
     created_at: datetime
     updated_at: datetime
+    # The currency of your own price, when your store has said it: a price in another one is not
+    # compared with it (BUG-625). Only the lists and the details have it.
+    store_currency: str | None = None
 
 
 class CompetitorProductWithDetails(CompetitorProductResponse):

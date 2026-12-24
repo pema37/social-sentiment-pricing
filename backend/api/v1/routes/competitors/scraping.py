@@ -43,6 +43,8 @@ async def scrape_competitor_price(
 
     if not cp:
         raise HTTPException(status_code=404, detail="Competitor product not found")
+    if not cp.competitor_product_url:
+        raise HTTPException(status_code=400, detail="This competitor product has no URL to read its price from.")
 
     comp_result = await db.execute(select(Competitor).where(Competitor.id == cp.competitor_id))
     competitor = comp_result.scalars().first()
@@ -61,15 +63,19 @@ async def scrape_competitor_price(
     competitor.last_scraped_at = datetime.now(UTC)
 
     history = competitor_scraper.create_price_history_record(cp, scrape_result)
+    was_available = cp.price_available
 
+    # Also for an unchanged price: when it was read, and whether the product can be bought. Only a
+    # changed price saved them, so a product sold out at the same price stayed "available".
     if history:
         db.add(history)
         cp.current_price = scrape_result.price
-        cp.last_price_update = scrape_result.scraped_at
-        cp.price_available = scrape_result.is_available
-        cp.updated_at = datetime.now(UTC)
-        db.add(cp)
+    cp.currency = scrape_result.currency or cp.currency
+    cp.last_price_update = scrape_result.scraped_at
+    cp.price_available = scrape_result.is_available
+    cp.updated_at = datetime.now(UTC)
 
+    db.add(cp)
     db.add(competitor)
     await db.commit()
 
@@ -87,7 +93,7 @@ async def scrape_competitor_price(
         change_percent=Decimal("0"),
         change_type="no_change",
         detected_promotion=False,
-        was_available=cp.price_available,
+        was_available=was_available,
         is_available=scrape_result.is_available,
         observed_at=scrape_result.scraped_at,
     )

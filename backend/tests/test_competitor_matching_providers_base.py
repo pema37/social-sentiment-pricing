@@ -117,7 +117,7 @@ class TestSearchTemplateMethod:
         request = MatchSearchRequest(product_name="Widget Pro")
         result = await p.search(request)
         assert result.success is False
-        assert "API exploded" in result.error
+        assert result.error == "Search failed"  # was the error's text ("API exploded"), 2026-12-21
         assert result.response_time_ms >= 0
 
     @pytest.mark.asyncio

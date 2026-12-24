@@ -3,6 +3,7 @@
 // Competitor product card component
 import { useState } from 'react';
 import { ExternalLink, Trash2, RefreshCw } from 'lucide-react';
+import { canBeCompared } from '@/lib/domain/currencies';
 import { formatTimeAgo } from '@/lib/domain/dates';
 import { 
   useDeleteCompetitorProduct, 
@@ -42,8 +43,12 @@ export function CompetitorProductCard({
     scrapePrice.mutate(competitorProduct.id);
   };
 
+  // Two prices in different currencies are not compared (BUG-625).
+  const { current_price: price, currency, store_currency: storeCurrency } = competitorProduct;
+  const inAnotherCurrency = Boolean(price) && !canBeCompared(currency, storeCurrency);
+
   // Calculate price difference if we have both prices
-  const priceDiff = yourPrice && competitorProduct.current_price
+  const priceDiff = yourPrice && competitorProduct.current_price && !inAnotherCurrency
     ? parseFloat(yourPrice) - parseFloat(competitorProduct.current_price)
     : null;
 
@@ -94,9 +99,7 @@ export function CompetitorProductCard({
             <div>
               <p className="text-xs text-gray-500">Competitor Price</p>
               <p className="font-semibold text-gray-900">
-                {competitorProduct.current_price
-                  ? `${competitorProduct.currency} ${(parseFloat(competitorProduct.current_price) || 0).toFixed(2)}`
-                  : 'No price'}
+                {price ? [currency, (parseFloat(price) || 0).toFixed(2)].filter(Boolean).join(' ') : 'No price'}
               </p>
             </div>
 
@@ -104,7 +107,8 @@ export function CompetitorProductCard({
               <div>
                 <p className="text-xs text-gray-500">Your Price</p>
                 <p className="font-semibold text-gray-900">
-                  ${(parseFloat(yourPrice) || 0).toFixed(2)}
+                  {storeCurrency ? `${storeCurrency} ` : '$'}
+                  {(parseFloat(yourPrice) || 0).toFixed(2)}
                 </p>
               </div>
             )}
@@ -125,6 +129,12 @@ export function CompetitorProductCard({
               </div>
             )}
           </div>
+
+          {inAnotherCurrency && (
+            <p className="text-xs text-gray-600 mt-2">
+              Not compared with your price: your store sells in {storeCurrency}.
+            </p>
+          )}
 
           {/* Last Updated: no line when never updated; a value that does not parse must not throw (BUG-481). */}
           {competitorProduct.last_price_update && (

@@ -5,6 +5,7 @@ import { useState, useEffect, useRef } from 'react';
 import { X, AlertCircle, RefreshCw } from 'lucide-react';
 import { useProducts } from '@/lib/hooks/use-products';
 import { useCompetitors } from '@/lib/hooks/use-competitors';
+import { CURRENCY_CODES } from '@/lib/domain/currencies';
 import type { CreateCompetitorProductRequest } from '@/types';
 
 interface LinkProductFormProps {
@@ -33,7 +34,7 @@ export function LinkProductForm({
   const [competitorProductName, setCompetitorProductName] = useState('');
   const [competitorProductUrl, setCompetitorProductUrl] = useState('');
   const [currentPrice, setCurrentPrice] = useState('');
-  const [currency, setCurrency] = useState('USD');
+  const [currency, setCurrency] = useState('');
   const [notes, setNotes] = useState('');
   // BUG-110: one link per submit. The ref is set synchronously, so it also stops a second submit
   // that arrives before React re-renders: the caller's isSubmitting (TanStack Query isPending)
@@ -47,14 +48,14 @@ export function LinkProductForm({
     isLoading: productsLoading,
     isError: productsError,
     refetch: refetchProducts,
-  } = useProducts();
+  } = useProducts('all');
   
   const { 
     data: competitorsData, 
     isLoading: competitorsLoading,
     isError: competitorsError,
     refetch: refetchCompetitors,
-  } = useCompetitors();
+  } = useCompetitors('all');
 
   // ═══════════════════════════════════════════════════════════════════
   // REFETCH DATA WHEN MODAL OPENS (David's bug fix)
@@ -80,7 +81,7 @@ export function LinkProductForm({
         competitor_product_name: competitorProductName.trim(),
         competitor_product_url: competitorProductUrl.trim() || undefined,
         current_price: currentPrice ? currentPrice : undefined,
-        currency,
+        currency: currency || undefined,
         notes: notes.trim() || undefined,
       });
     } catch {
@@ -264,11 +265,12 @@ export function LinkProductForm({
                   onChange={(e) => setCurrency(e.target.value)}
                   className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
                 >
-                  <option value="USD">USD</option>
-                  <option value="EUR">EUR</option>
-                  <option value="GBP">GBP</option>
-                  <option value="CAD">CAD</option>
-                  <option value="AUD">AUD</option>
+                  <option value="">My store&apos;s currency</option>
+                  {CURRENCY_CODES.map((code) => (
+                    <option key={code} value={code}>
+                      {code}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>

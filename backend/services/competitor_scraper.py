@@ -64,9 +64,14 @@ And what the remote sends is read at a bounded cost, off the event loop:
     fix; see MAX_TAG_CHARACTERS), and the tree is taken apart on the reader's thread once
     read (see take_apart). The event loop waits longer than that for its turns: up to about
     1.2 s at a time while two of the costliest pages were read (see PAGE_READER_THREADS);
-  * the price patterns are linear (the old ones took 9 s for 800 digits and 74 s for
-    1,600 on the event loop), a price is looked for in the first characters of a text
-    only, and a number longer than a price is not a price.
+  * a price is read in time linear in its text (services/price_text.py; the old patterns
+    took 9 s for 800 digits and 74 s for 1,600 on the event loop), in the first characters
+    of a text only, and a number longer than a price is not a price.
+
+FIX (2026-12-21, BUG-624, BUG-626): the price read was often not the page's. "29,99 €" was read
+as 2999 and "1 299,00 kr" as 1 (now services/price_text.py reads every price). A WooCommerce
+product on sale got its crossed-out price: the page writes that one first, and its JSON-LD, a
+"@graph", was not read. A data-price in cents, as many Shopify themes have it, was read as dollars.
 """
 
 import asyncio
@@ -77,13 +82,15 @@ import logging
 import re
 import threading
 import traceback
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+from typing import NamedTuple
 
 import soupsieve
-from bs4 import BeautifulSoup, ParserRejectedMarkup, Tag
+from bs4 import BeautifulSoup, NavigableString, ParserRejectedMarkup, Tag
 from bs4.builder import HTMLParserTreeBuilder
 from bs4.builder._htmlparser import BeautifulSoupHTMLParser
 
@@ -91,6 +98,7 @@ from core import safe_fetch
 from models.competitor import Competitor
 from models.competitor_price_history import CompetitorPriceHistory
 from models.competitor_product import CompetitorProduct
+from services.price_text import can_be_compared, currency_code, currency_in_label, price_in_data, price_in_label
 
 logger = logging.getLogger(__name__)
 
@@ -231,12 +239,10 @@ MAX_IDS_PER_COMPOUND = 1
 # four in each of the two configured selectors, the values of a 4 MiB page were lowered 8
 # times, 2.4 s of CPU more than its costliest page. soupsieve before 4.0 lowers no value.
 MAX_CASE_INSENSITIVE_ATTRIBUTE_SELECTORS = 1
-# A price as a page writes it has a few digits; the price columns hold 8 before the point.
-MAX_PRICE_DIGITS = 32
 # A price is looked for in the first characters of a text (an element's, an attribute's, a
-# JSON value's) and no further: each of the four patterns is one call that holds the GIL,
-# 0.1 s for 4 MiB of text, and one element can be what every common selector finds. The
-# text of a whole product page is some tens of KB.
+# JSON value's) and no further: services/price_text.py reads it in one pass that holds the
+# GIL, and one element can be what every common selector finds. The text of a whole product
+# page is some tens of KB.
 MAX_PRICE_TEXT_CHARACTERS = 64 * 1024
 LARGEST_PRICE = Decimal("99999999.99")  # NUMERIC(10, 2): competitor_products.current_price
 # Request headers a competitor's configuration may set (scraping_config["headers"]), for
@@ -735,9 +741,9 @@ def take_apart(soup: BeautifulSoup) -> None:
 # soupsieve before 4.0 matches a descendant combinator by walking up from every candidate
 # through its ancestors, and from every ancestor that matches, up again for the next one:
 # time quadratic in the depth of the page for ".a-price .a-offscreen", cubic for
-# "x span span" (500 nested <span>, 3 KB, took 95 s). The lock file pins soupsieve 2.8.3;
-# requirements.txt pins nothing. Selectors of the form below are therefore matched here,
-# in one pass, with soupsieve only matching compound selectors (linear in any version).
+# "x span span" (500 nested <span>, 3 KB, took 95 s with 2.8.3). requirements.txt pins no
+# version of it. Selectors of the form below are therefore matched here, in one pass, with
+# soupsieve only matching compound selectors (linear in any version).
 # A configured selector outside this form (pseudo-classes, sibling combinators...) is not
 # used, whatever soupsieve is installed: soupsieve 4 matches any selector in time linear
 # in the page, but also proportional to the selector, and a 350-character chain such as
@@ -1276,7 +1282,7 @@ def _soupsieve_skips_template_contents() -> bool:
     """
     Whether the installed soupsieve leaves the contents of a <template> out of what it
     matches, as browsers do (they are not part of the page; the <template> itself is
-    matched): soupsieve 4 does, 2.8.3 (requirements-lock.txt) matches them as any other
+    matched): soupsieve 4 does, 2.8.3 matches them as any other
     element. Asked of soupsieve, on a page of one <template>, whichever is installed.
     """
     soup = parse_page("<template><b></b></template>")
@@ -1372,20 +1378,9 @@ class _CommonMatches:
 
 # ── Prices ───────────────────────────────────────────────────────────────────
 
-# Possessive quantifiers (Python 3.11+): no pattern can backtrack into a run of digits,
-# and the "USD" suffix pattern starts only where a number starts, so each is linear in
-# the text. They match what the earlier patterns matched.
-_PRICE_REGEXES = [
-    re.compile(r"\$[\d,]++\.?+\d*+"),  # $1,234.56
-    re.compile(r"(?<![\d,])[\d,]++\.?+\d*+\s*+(?:USD|usd)"),  # 1234.56 USD
-    re.compile(r"USD\s*+[\d,]++\.?+\d*+"),  # USD 1234.56
-    re.compile(r"[\d,]++\.?+\d*+"),  # 1234.56 (fallback)
-]
-_NOT_PRICE_CHARACTERS = re.compile(r"[^\d.,]")
-
 
 def _of_a_number(character: str) -> bool:
-    return character.isdecimal() or character in ".,"  # what the patterns read as a number
+    return character.isdecimal() or character in ".,"
 
 
 def _price_text(text: str) -> str:
@@ -1404,13 +1399,102 @@ def _price_text(text: str) -> str:
     return text[:end]
 
 
+# What a page writes the earlier price in when it asks another one now.
+_CROSSED_OUT = ("del", "s", "strike")
+
+
+def _price_texts(element: Tag) -> Iterator[str]:
+    """
+    The texts to look for the price of `element` in, the best first. On sale: the <ins> of
+    WooCommerce's "<del>$20.00</del> <ins>$18.00</ins>", then what is not crossed out.
+    """
+    if element.find(["ins", *_CROSSED_OUT]):
+        now = element.find("ins")
+        if now:
+            yield now.get_text(strip=True)
+        left, waiting = [], [element]
+        while waiting:
+            node = waiting.pop()
+            if type(node) is NavigableString:  # not a comment, a script or a style sheet
+                left.append(node.strip())
+            elif isinstance(node, Tag) and (node is element or node.name not in _CROSSED_OUT):
+                waiting.extend(reversed(node.contents))
+        yield "".join(left)
+    yield element.get_text(strip=True)
+
+
+# ── JSON-LD ──────────────────────────────────────────────────────────────────
+
+
+def _types(node: dict) -> set[str]:
+    """The schema.org types of a node: "Product", "https://schema.org/Product", or a list of them."""
+    types = node.get("@type")
+    names = types if isinstance(types, list) else [types]
+    return {name.rpartition("/")[2] for name in names if isinstance(name, str)}
+
+
+def _nodes(data: object) -> Iterator[dict]:
+    """The nodes at the top of a JSON-LD document, its lists and "@graph"s (WooCommerce) opened."""
+    waiting = collections.deque([data])
+    while waiting:
+        node = waiting.popleft()
+        if isinstance(node, list):
+            waiting.extend(node)
+        elif isinstance(node, dict):
+            yield node
+            waiting.append(node.get("@graph"))
+
+
+def _as_list(value: object) -> list:
+    return value if isinstance(value, list) else [value]
+
+
+def _offers(product: dict) -> Iterator[dict]:
+    """The offers of a Product, or of the variants of a ProductGroup (Shopify)."""
+    for node in (product, *_as_list(product.get("hasVariant"))):
+        if isinstance(node, dict):
+            yield from (offer for offer in _as_list(node.get("offers")) if isinstance(offer, dict))
+
+
+def _currency_of_offer(offer: dict) -> str | None:
+    """The currency an offer names, itself or in a price specification (WooCommerce)."""
+    nodes = (node for node in (offer, *_as_list(offer.get("priceSpecification"))) if isinstance(node, dict))
+    return next(filter(None, (currency_code(node.get("priceCurrency")) for node in nodes)), None)
+
+
+def _meta(soup: BeautifulSoup, name: str) -> str | None:
+    meta = soup.find("meta", property=name) or soup.find("meta", attrs={"name": name})
+    return meta.get("content") if meta else None
+
+
+def _offered_at(offer: dict) -> Iterator[object]:
+    """
+    Where an offer says its price, the best first: `price`, an AggregateOffer's `lowPrice`, or a
+    price specification that is not of another price (a list price, one crossed out).
+    """
+    yield offer.get("price")
+    yield offer.get("lowPrice")
+    for specification in _as_list(offer.get("priceSpecification")):
+        if isinstance(specification, dict) and str(specification.get("priceType") or "SalePrice").endswith("SalePrice"):
+            yield specification.get("price")
+
+
+class PageReading(NamedTuple):
+    """What a page says about its product."""
+
+    price: Decimal | None
+    raw_text: str | None  # what the price was read from
+    is_available: bool
+    currency: str | None
+
+
 @dataclass
 class ScrapeResult:
     """Result of a price scrape attempt."""
 
     success: bool
     price: Decimal | None = None
-    currency: str = "USD"
+    currency: str | None = None  # ISO 4217; None when the page does not say whose "$" it is
     is_available: bool = True
     error: str | None = None
     raw_price_text: str | None = None
@@ -1479,9 +1563,6 @@ class CompetitorScraperService:
     - Open Graph meta tags
     """
 
-    # Common price patterns (compiled, linear forms in _PRICE_REGEXES)
-    PRICE_PATTERNS = [regex.pattern for regex in _PRICE_REGEXES]
-
     # Default request headers. User-Agent goes as safe_fetch's user_agent; encoding and
     # connection handling are safe_fetch's (identity encoding).
     DEFAULT_HEADERS = {
@@ -1536,14 +1617,20 @@ class CompetitorScraperService:
             page = await self._fetch_page(url, config)
 
             # Decode and parse it and look for the price and the availability, off the event loop
-            price, raw_text, is_available = await self._read_page(page, config)
+            price, raw_text, is_available, currency = await self._read_page(page, config)
+            currency = currency or currency_code(config.get("currency"))
 
             if price is None:
                 return ScrapeResult(success=False, error=NO_PRICE, raw_price_text=raw_text)
 
             # ========== NEW: Price anomaly detection ==========
+            # The last price is no measure for one in another currency (BUG-625).
+            comparable = can_be_compared(currency, competitor_product.currency)
             validation_result = self._validate_price(
-                price=price, last_price=competitor_product.current_price, our_product_price=our_product_price, url=url
+                price=price,
+                last_price=competitor_product.current_price if comparable else None,
+                our_product_price=our_product_price,
+                url=url,
             )
 
             if not validation_result["valid"]:
@@ -1562,15 +1649,17 @@ class CompetitorScraperService:
             return ScrapeResult(
                 success=True,
                 price=price,
-                currency=config.get("currency", "USD"),
+                currency=currency,
                 is_available=is_available,
                 raw_price_text=raw_text,
             )
 
         except ScrapeError as e:
             return ScrapeResult(success=False, error=str(e))
-        except Exception:
-            logger.exception("Scraping error for %r", str(url)[:200])
+        except Exception as e:
+            # The type only, no traceback (R10-F): a traceback ends with the exception's text,
+            # which can quote the page, and its frames hold the configured headers.
+            logger.error("Scraping error for %r: %s", str(url)[:200], type(e).__name__)
             return ScrapeResult(success=False, error=UNEXPECTED)
 
     # ========== NEW: Price validation method ==========
@@ -1696,7 +1785,8 @@ class CompetitorScraperService:
                 failure = TIMED_OUT
                 continue
             except safe_fetch.FetchFailedError as e:
-                logger.warning("Fetch attempt %d failed (%r): %r", attempt + 1, e.__cause__, url[:200])
+                # The cause's type only (R10-F): its text may come from the remote host.
+                logger.warning("Fetch attempt %d failed (%s): %r", attempt + 1, type(e.__cause__).__name__, url[:200])
                 failure = CONNECTION_FAILED
                 continue
             if 200 <= result.status_code < 300:
@@ -1707,11 +1797,11 @@ class CompetitorScraperService:
                 break
         raise ScrapeError(failure)
 
-    async def _read_page(self, page: safe_fetch.FetchResult, config: dict) -> tuple[Decimal | None, str | None, bool]:
+    async def _read_page(self, page: safe_fetch.FetchResult, config: dict) -> PageReading:
         """
-        (price, the text it was read from, whether the product is available), the page
-        decoded and parsed on this module's threads: decoding 4 MiB takes up to 0.14 s of
-        CPU (GB18030), a quarter of a MiB at a time (see safe_fetch.FetchResult.text).
+        What the page says, decoded and parsed on this module's threads: decoding 4 MiB takes
+        up to 0.14 s of CPU (GB18030), a quarter of a MiB at a time (see
+        safe_fetch.FetchResult.text).
         """
         loop = asyncio.get_running_loop()
         try:
@@ -1720,10 +1810,10 @@ class CompetitorScraperService:
         except TimeoutError:
             raise ScrapeError(TIMED_OUT) from None
 
-    def _read_answer_now(self, page: safe_fetch.FetchResult, config: dict) -> tuple[Decimal | None, str | None, bool]:
+    def _read_answer_now(self, page: safe_fetch.FetchResult, config: dict) -> PageReading:
         return self._read_page_now(page.text(), config)
 
-    def _read_page_now(self, html: str, config: dict) -> tuple[Decimal | None, str | None, bool]:
+    def _read_page_now(self, html: str, config: dict) -> PageReading:
         try:
             soup = parse_page(html)
         except _PageTooLargeError:
@@ -1734,7 +1824,8 @@ class CompetitorScraperService:
             raise ScrapeError(PAGE_UNREADABLE) from None
         try:
             price, raw_text = self._extract_price_now(soup, config)
-            return price, raw_text, self._check_availability(soup, config)
+            currency = self._currency_of(soup, price, raw_text) if price else None
+            return PageReading(price, raw_text, self._check_availability(soup, config), currency)
         finally:
             take_apart(soup)  # here, not in a collection on whatever thread (see take_apart)
 
@@ -1757,8 +1848,7 @@ class CompetitorScraperService:
         if config.get("price_selector"):
             element = _select_configured(soup, config["price_selector"])
             if element:
-                raw_text = element.get_text(strip=True)
-                price = self._parse_price(raw_text)
+                price, raw_text = self._price_shown_in(element)
                 if price:
                     return price, raw_text
 
@@ -1778,23 +1868,64 @@ class CompetitorScraperService:
             element = common.first(selector)
             if element:
                 # Check for data attribute first
-                if element.get("data-price"):
-                    raw_text = element.get("data-price")
-                elif element.get("content"):
-                    raw_text = element.get("content")
+                value = element.get("data-price") or element.get("content")
+                if value:
+                    price, raw_text = self._parse_price(value, data=True), value
+                    shown, shown_text = self._price_shown_in(element) if element.get("data-price") else (None, None)
+                    if price and shown and price == shown * 100:  # in cents, as Shopify's Liquid has prices
+                        price, raw_text = shown, shown_text
                 else:
-                    raw_text = element.get_text(strip=True)
-
-                price = self._parse_price(raw_text)
+                    price, raw_text = self._price_shown_in(element)
                 if price:
                     return price, raw_text
 
         return None, raw_text
 
-    def _extract_from_json_ld(self, soup: BeautifulSoup) -> tuple[Decimal | None, str | None]:
+    def _price_shown_in(self, element: Tag) -> tuple[Decimal | None, str]:
+        """The price a visitor reads in an element, and the text it was read from."""
+        text = ""
+        for text in _price_texts(element):
+            price = self._parse_price(text)
+            if price:
+                return price, text
+        return None, text
+
+    def _currency_of(self, soup: BeautifulSoup, price: Decimal, raw_text: str) -> str | None:
         """
-        Extract price from JSON-LD structured data. A script that is not a usable Product is
-        skipped, and so is one that would take the scripts read past MAX_JSON_LD_CHARS.
+        The currency of the price read from `raw_text` (BUG-625): the one written beside it, else
+        the one the page declares, for an offer at that price before any other. None when the page
+        names none ("$29.99") or several.
+        """
+        written = currency_in_label(_price_text(raw_text))
+        if written:
+            return written
+        offers = [offer for product in self._json_ld_offers(soup) for offer in product]
+        microdata = soup.find(itemprop="priceCurrency")
+        for declared in (
+            {currency for offered, _text, currency in offers if offered == price},
+            {currency_code(_meta(soup, "og:price:currency") or _meta(soup, "product:price:currency"))},
+            {currency for _offered, _text, currency in offers},
+            {currency_code(microdata.get("content") or microdata.get_text())} if microdata else set(),
+        ):
+            declared.discard(None)
+            if declared:
+                return declared.pop() if len(declared) == 1 else None
+        return None
+
+    def _extract_from_json_ld(self, soup: BeautifulSoup) -> tuple[Decimal | None, str | None]:
+        """Extract price from JSON-LD structured data."""
+        for found in self._json_ld_offers(soup):
+            # The LOWEST of several offers (most likely the single product, not a bundle)
+            logger.debug("JSON-LD had %d offers, using the lowest", len(found))
+            price, text, _currency = min(found, key=lambda offered: offered[0])
+            return price, text
+        return None, None
+
+    def _json_ld_offers(self, soup: BeautifulSoup) -> Iterator[list[tuple[Decimal, str, str | None]]]:
+        """
+        The offers with a price of each product in the page's JSON-LD: the price, its text there and
+        its currency. A script that is not a usable Product is skipped, and so is one that would
+        take the scripts read past MAX_JSON_LD_CHARS.
         """
         scripts = soup.find_all("script", type="application/ld+json")
         unread = MAX_JSON_LD_CHARS
@@ -1805,90 +1936,50 @@ class CompetitorScraperService:
                     continue
                 unread -= len(text)
             try:
-                data = json.loads(text)
-
-                # Handle array of items
-                if isinstance(data, list):
-                    data = data[0] if data else {}
-
-                # Look for Product schema
-                if data.get("@type") == "Product":
-                    offers = data.get("offers", {})
-
-                    # ========== CHANGED: Handle multiple offers - take LOWEST price ==========
-                    if isinstance(offers, list):
-                        prices = []
-                        for offer in offers:
-                            price_str = str(offer.get("price", ""))
-                            if price_str:
-                                parsed = self._parse_price(price_str)
-                                if parsed and parsed > 0:
-                                    prices.append(parsed)
-                        if prices:
-                            # Return LOWEST price (most likely single product, not bundle)
-                            min_price = min(prices)
-                            logger.debug(f"JSON-LD had {len(prices)} offers, using min: ${min_price}")
-                            return min_price, str(min_price)
-                    # ========== END CHANGED ==========
-                    else:
-                        price_str = str(offers.get("price", ""))
-                        if price_str:
-                            price = self._parse_price(price_str)
-                            if price:
-                                return price, price_str
+                for node in _nodes(json.loads(text)):
+                    if not _types(node) & {"Product", "ProductGroup"}:
+                        continue
+                    found = [offered for offered in map(self._price_of_offer, _offers(node)) if offered]
+                    if found:
+                        yield found
             # Not JSON (or no text), not the expected shapes (AttributeError, TypeError),
             # numbers too long for int(), nested too deeply: the page's other data may do.
             except (ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError):
                 continue
 
-        return None, None
+    def _price_of_offer(self, offer: dict) -> tuple[Decimal, str, str | None] | None:
+        """The price of a JSON-LD offer, with its text there and its currency; None when it has none above 0."""
+        for value in _offered_at(offer):
+            price = self._parse_price(str(value), data=True) if value else None
+            if price:
+                return price, str(value), _currency_of_offer(offer)
+        return None
 
     def _extract_from_meta(self, soup: BeautifulSoup) -> tuple[Decimal | None, str | None]:
-        """Extract price from meta tags."""
-        meta_properties = [
-            "og:price:amount",
-            "product:price:amount",
-            "price",
-        ]
-
-        for prop in meta_properties:
-            meta = soup.find("meta", property=prop) or soup.find("meta", attrs={"name": prop})
-            if meta and meta.get("content"):
-                raw_text = meta.get("content")
-                price = self._parse_price(raw_text)
+        """
+        Extract price from meta tags. The amount is written as the store writes its prices (Shopify's
+        money_without_currency: "29,99", "1.299"), so it is read with the page's currency beside it.
+        """
+        for name in ("og:price:amount", "product:price:amount", "price"):
+            raw_text = _meta(soup, name)
+            if raw_text:
+                currency = _meta(soup, "og:price:currency") or _meta(soup, "product:price:currency") or ""
+                price = self._parse_price(f"{raw_text} {currency}" if currency.isalpha() else raw_text)
                 if price:
                     return price, raw_text
 
         return None, None
 
-    def _parse_price(self, text: str) -> Decimal | None:
+    def _parse_price(self, text: str, *, data: bool = False) -> Decimal | None:
         """
-        Parse a price string into a Decimal: the first price in the first
-        MAX_PRICE_TEXT_CHARACTERS of the text (linear in them; a number of more than
-        MAX_PRICE_DIGITS is none).
+        The price in the first MAX_PRICE_TEXT_CHARACTERS of a text written for people, or with
+        `data` for machines (JSON-LD, an attribute): see services/price_text.py.
         """
         if not text or not isinstance(text, str):
             return None
 
         text = _price_text(text)
-
-        for regex in _PRICE_REGEXES:
-            match = regex.search(text)
-            if match:
-                price_str = match.group()
-                # Remove currency symbols and whitespace
-                price_str = _NOT_PRICE_CHARACTERS.sub("", price_str)
-                # Handle comma as thousands separator
-                price_str = price_str.replace(",", "")
-                if len(price_str) > MAX_PRICE_DIGITS:
-                    continue
-
-                try:
-                    return Decimal(price_str)
-                except InvalidOperation:
-                    continue
-
-        return None
+        return price_in_data(text) if data else price_in_label(text)
 
     def _check_availability(self, soup: BeautifulSoup, config: dict) -> bool:
         """Check if product is in stock."""
@@ -1914,18 +2005,22 @@ class CompetitorScraperService:
         scrape_result: ScrapeResult,
     ) -> CompetitorPriceHistory | None:
         """
-        Create a price history record if price changed.
+        Create a price history record if price changed, or the product is back in stock.
 
-        Returns None if price hasn't changed.
+        Returns None if price hasn't changed. A price in another currency than the last one starts
+        the history afresh: the difference between the two amounts means nothing (BUG-625).
         """
         if not scrape_result.success or scrape_result.price is None:
             return None
 
         old_price = competitor_product.current_price
         new_price = scrape_result.price
+        if not can_be_compared(scrape_result.currency, competitor_product.currency):
+            old_price = None
+        restocked = not competitor_product.price_available and scrape_result.is_available
 
         # Skip if price hasn't changed (within small tolerance)
-        if old_price is not None and abs(new_price - old_price) < Decimal("0.01"):
+        if old_price is not None and abs(new_price - old_price) < Decimal("0.01") and not restocked:
             return None
 
         # Calculate change
@@ -1948,14 +2043,14 @@ class CompetitorScraperService:
 
         # Detect restock
         was_available = competitor_product.price_available
-        if not was_available and scrape_result.is_available:
+        if restocked:
             change_type = "restock"
 
         return CompetitorPriceHistory(
             competitor_product_id=competitor_product.id,
             old_price=old_price,
             new_price=new_price,
-            currency=scrape_result.currency,
+            currency=scrape_result.currency or competitor_product.currency,
             change_amount=change_amount,
             change_percent=change_percent,
             change_type=change_type,

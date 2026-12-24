@@ -11,6 +11,8 @@ provider at all: it failed with providers_failed empty, and the merchants' page
 had no competitors. The answer now names the provider that is refusing searches, and the
 page shows it ("Errors: ...").
 
+Each search a provider is asked for counts against the user's budget (BUG-715, 2026-12-24).
+
 The route module is loaded from its file on freshly imported application modules and the
 real settings (tests/test_competitor_scrape_route.py does the same): run with test values in
 the environment and without backend/.env, as CI does. Replaced: who is signed in, and the
@@ -113,10 +115,12 @@ def deployment_without_paid_providers(route, monkeypatch):
     route.matching.competitor_matching_service.clear_cache()
 
 
-async def post(route, path: str, body: dict) -> httpx.Response:
+async def post(route, path: str, body: dict, user_id: uuid.UUID | None = None, db=None) -> httpx.Response:
     app = FastAPI()
     app.include_router(route.matching.router, prefix="/api/v1/competitors")
-    app.dependency_overrides[route.matching.get_current_user] = lambda: SimpleNamespace(id=uuid.uuid4())
+    app.dependency_overrides[route.matching.get_current_user] = lambda: SimpleNamespace(id=user_id or uuid.uuid4())
+    if db is not None:
+        app.dependency_overrides[route.matching.get_db] = lambda: db
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="https://api.actualprice.test"
     ) as client:
@@ -163,3 +167,126 @@ async def test_a_refusal_during_the_search_is_named_too(route, deployment_withou
     assert during_cooldown.json()["providers_failed"] == [REFUSING]
     assert len(requests) == 1  # nothing was sent during the cooldown
     assert deployment_without_paid_providers.is_blocked()
+
+
+# ───────────────────── The search budget (BUG-715) ──────────────────
+
+SEARCH = "/api/v1/competitors/match/search"
+PRODUCT = "/api/v1/competitors/match/product"
+BULK = "/api/v1/competitors/match/bulk"
+NOT_SEARCHED = "Not searched: too many searches for now. Please try again later."
+
+
+class Catalog:
+    """The session of a merchant with these products: db.get, and the bulk route's one SELECT."""
+
+    def __init__(self, user_id, *names):
+        self.products = {
+            product_id: SimpleNamespace(
+                id=product_id,
+                user_id=user_id,
+                name=name,
+                keywords=None,
+                category=None,
+                current_price=None,
+                base_price=None,
+            )
+            for product_id, name in ((uuid.uuid4(), name) for name in names)
+        }
+
+    async def get(self, _model, product_id):
+        return self.products.get(product_id)
+
+    async def execute(self, _statement):
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: list(self.products.values())))
+
+
+@pytest.fixture
+def searches(route, deployment_without_paid_providers, monkeypatch):
+    """The names the providers are asked for. Each search finds one offer; a user has two a minute."""
+    asked: list[str] = []
+
+    async def search(request, providers):
+        asked.append(request.product_name)
+        offer = route.schemas.MatchedProduct(
+            title=request.product_name, url="https://mart.example/item", merchant_domain="mart.example"
+        )
+        return [route.schemas.ProviderResult(provider=providers[0].provider_name, success=True, products=[offer])]
+
+    async def no_currency(_db, _user_id, _product_id):
+        return None
+
+    monkeypatch.setattr(route.matching.competitor_matching_service, "_search_all_providers", search)
+    monkeypatch.setattr(route.matching, "_own_currency", no_currency)
+    rate_limit = importlib.import_module("core.rate_limit")
+    assert rate_limit.charge_competitor_search is route.matching.charge_competitor_search
+    monkeypatch.setattr(rate_limit, "COMPETITOR_SEARCH_RATE_LIMIT", "2/minute;50/day")
+    return asked
+
+
+@pytest.mark.asyncio
+async def test_a_search_over_the_budget_is_refused_before_a_provider_is_asked(route, searches):
+    user, other = uuid.uuid4(), uuid.uuid4()
+
+    answers = [await post(route, SEARCH, {"product_name": name}, user) for name in ("Mug one", "Mug two", "Mug three")]
+    of_another = await post(route, SEARCH, {"product_name": "Mug four"}, other)
+
+    assert [answer.status_code for answer in answers] == [200, 200, 429]
+    assert answers[2].json() == {"detail": "Too many requests. Please try again later."}
+    assert 1 <= int(answers[2].headers["Retry-After"]) <= 60
+    assert of_another.status_code == 200
+    assert searches == ["Mug one", "Mug two", "Mug four"]
+
+
+@pytest.mark.asyncio
+async def test_an_answer_from_the_cache_costs_nothing(route, searches):
+    user = uuid.uuid4()
+    bodies = [{"product_name": "Mug one"}] * 4 + [{"product_name": "Mug one", "use_cache": False}] * 2
+
+    answers = [await post(route, SEARCH, body, user) for body in bodies]
+
+    assert [answer.status_code for answer in answers] == [200] * 5 + [429]
+    assert [answer.json().get("cached") for answer in answers] == [False, True, True, True, False, None]
+    assert searches == ["Mug one", "Mug one"]
+
+
+@pytest.mark.asyncio
+async def test_a_product_match_counts_too(route, searches):
+    user = uuid.uuid4()
+    catalog = Catalog(user, "Mug one", "Mug two", "Mug three")
+
+    answers = [await post(route, PRODUCT, {"product_id": str(key)}, user, catalog) for key in catalog.products]
+
+    assert [answer.status_code for answer in answers] == [200, 200, 429]
+    assert searches == ["Mug one", "Mug two"]
+
+
+@pytest.mark.asyncio
+async def test_a_bulk_match_answers_what_the_budget_covers_and_names_the_rest(route, searches):
+    user = uuid.uuid4()
+    catalog = Catalog(user, "Mug one", "Mug two", "Mug three", "Mug four")
+    body = {"product_ids": [str(key) for key in catalog.products]}
+
+    first = await post(route, BULK, body, user, catalog)
+    again = await post(route, BULK, body, user, catalog)  # the first two from the cache
+
+    for answer in (first, again):
+        results = list(answer.json()["results"].values())
+        assert (answer.status_code, answer.json()["total_products"]) == (200, 4)
+        assert [result["success"] for result in results] == [True, True, False, False]
+        assert [result.get("error") for result in results] == [None, None, NOT_SEARCHED, NOT_SEARCHED]
+    assert searches == ["Mug one", "Mug two"]
+
+
+@pytest.mark.asyncio
+async def test_a_bulk_match_with_nothing_left_is_a_429(route, searches):
+    user = uuid.uuid4()
+    for name in ("Mug one", "Mug two"):
+        await post(route, SEARCH, {"product_name": name}, user)
+    catalog = Catalog(user, "Mug three", "Mug four")
+
+    answer = await post(route, BULK, {"product_ids": [str(key) for key in catalog.products]}, user, catalog)
+
+    assert answer.status_code == 429
+    assert int(answer.headers["Retry-After"]) >= 1
+    assert searches == ["Mug one", "Mug two"]

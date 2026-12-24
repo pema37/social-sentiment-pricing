@@ -33,6 +33,7 @@ const mocks = vi.hoisted(() => {
     createPending: false,
     createLink: vi.fn<CreateLink>(),
     refetch: vi.fn(),
+    linked: { data: { items: [] }, isLoading: false, isError: false } as object,
   };
 });
 
@@ -42,7 +43,7 @@ vi.mock('next/navigation', () => ({
 
 vi.mock('@/lib/hooks/use-competitors', () => ({
   useCompetitor: () => ({ data: mocks.competitor, isLoading: false, error: null }),
-  useCompetitorProducts: () => ({ data: { items: [] }, isLoading: false }),
+  useCompetitorProducts: () => mocks.linked,
   useUpdateCompetitor: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useCreateCompetitorProduct: () => ({
     mutateAsync: mocks.createLink,
@@ -111,6 +112,33 @@ const recordUnhandledRejection = (reason: unknown) => {
   unhandledRejections.push(reason);
 };
 
+describe('CompetitorDetailPage: the linked products', () => {
+  const nothingLinked = mocks.linked;
+
+  afterEach(() => {
+    mocks.linked = nothingLinked;
+  });
+
+  it('are not said to be none when they could not be loaded', () => {
+    const refetch = vi.fn();
+    mocks.linked = { data: undefined, isLoading: false, isError: true, refetch };
+    render(<CompetitorDetailPage />);
+
+    const message = screen.getByRole('alert');
+    expect(message.textContent).toBe('The linked products could not be loaded. Try again');
+    expect(screen.queryByText('No products linked yet')).toBeNull();
+    fireEvent.click(within(message).getByRole('button', { name: 'Try again' }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('are said to be none when there are none', () => {
+    render(<CompetitorDetailPage />);
+
+    expect(screen.getByText('No products linked yet')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
 describe('CompetitorDetailPage Link Product (BUG-110)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -158,7 +186,7 @@ describe('CompetitorDetailPage Link Product (BUG-110)', () => {
       competitor_product_name: 'Acme Widget XL',
       competitor_product_url: undefined,
       current_price: undefined,
-      currency: 'USD',
+      currency: undefined, // the store's own (BUG-625)
       notes: undefined,
     });
   });

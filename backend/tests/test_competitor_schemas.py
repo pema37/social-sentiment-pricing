@@ -132,6 +132,16 @@ class TestCompetitorUpdate:
         u = CompetitorUpdate(scraping_config={"new": "config"})
         assert u.scraping_config == {"new": "config"}
 
+    @pytest.mark.parametrize("field", ["name", "scraping_config", "is_active", "scrape_frequency_minutes"])
+    def test_a_null_for_what_every_competitor_has_is_refused(self, field):
+        """It was the database's error, a 500; a null scraping_config was stored and broke the list."""
+        with pytest.raises(ValidationError, match="cannot be null"):
+            CompetitorUpdate(**{field: None})
+        assert CompetitorUpdate(website=None, description=None).model_dump(exclude_unset=True) == {
+            "website": None,
+            "description": None,
+        }
+
 
 # =====================================================================
 # CompetitorResponse
@@ -201,7 +211,7 @@ class TestCompetitorProductCreate:
             competitor_id=uuid.uuid4(),
         )
         assert p.competitor_product_name == "BT Headphones"
-        assert p.currency == "USD"
+        assert p.currency == ""  # not known (BUG-625: it was "USD")
         assert p.match_confidence == Decimal("1.0")
         assert p.is_active is True
         assert p.current_price is None
@@ -224,13 +234,10 @@ class TestCompetitorProductCreate:
                 competitor_id=uuid.uuid4(),
             )
 
-    def test_missing_url_raises(self):
-        with pytest.raises(ValidationError):
-            CompetitorProductCreate(
-                competitor_product_name="Test",
-                product_id=uuid.uuid4(),
-                competitor_id=uuid.uuid4(),
-            )
+    def test_the_url_is_optional(self):
+        """The link form calls it optional; every link without one was refused ("Field required")."""
+        p = CompetitorProductCreate(competitor_product_name="Test", product_id=uuid.uuid4(), competitor_id=uuid.uuid4())
+        assert p.competitor_product_url == ""
 
     def test_missing_product_id_raises(self):
         with pytest.raises(ValidationError):
@@ -340,6 +347,19 @@ class TestCompetitorProductUpdate:
     def test_current_price_negative_raises(self):
         with pytest.raises(ValidationError):
             CompetitorProductUpdate(current_price=Decimal("-5"))
+
+    @pytest.mark.parametrize(
+        "field",
+        ["competitor_product_name", "competitor_product_url", "currency", "match_confidence", "is_active"],
+    )
+    def test_a_null_for_what_every_link_has_is_refused(self, field):
+        """It was the database's error, a 500."""
+        with pytest.raises(ValidationError, match="cannot be null"):
+            CompetitorProductUpdate(**{field: None})
+
+    def test_an_unknown_currency_and_url_are_empty(self):
+        sent = {"competitor_product_url": "", "currency": "", "competitor_sku": None, "current_price": None}
+        assert CompetitorProductUpdate(**sent).model_dump(exclude_unset=True) == sent
 
 
 # =====================================================================

@@ -30,8 +30,8 @@ from ..schemas import (
     ProviderResult,
     SearchProvider,
 )
-from ..utils import extract_price_from_text
-from .base import BaseSearchProvider
+from ..utils import extract_money_from_text
+from .base import SEARCH_FAILED, BaseSearchProvider
 
 logger = logging.getLogger(__name__)
 
@@ -221,11 +221,12 @@ class GoogleCustomSearchProvider(BaseSearchProvider):
             )
 
         except Exception as e:
-            logger.exception(f"Google Custom Search error: {e}")
+            # Its type only: `error` reaches the merchant through providers_failed (see SEARCH_FAILED).
+            logger.error("Google Custom Search search failed: %s", type(e).__name__)
             return ProviderResult(
                 provider=self.provider_name,
                 success=False,
-                error=str(e),
+                error=SEARCH_FAILED,
             )
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -270,13 +271,8 @@ class GoogleCustomSearchProvider(BaseSearchProvider):
             return None
 
         # Try to extract price from snippet
-        snippet = item.get("snippet", "")
-        price = extract_price_from_text(snippet)
-
         # Also check HTML snippet for price
-        if not price:
-            html_snippet = item.get("htmlSnippet", "")
-            price = extract_price_from_text(html_snippet)
+        money = extract_money_from_text(item.get("snippet")) or extract_money_from_text(item.get("htmlSnippet"))
 
         # Try to get image from pagemap
         image_url = self._extract_image(item)
@@ -288,7 +284,8 @@ class GoogleCustomSearchProvider(BaseSearchProvider):
         return self._create_product(
             title=title,
             url=url,
-            price=price,
+            price=money.amount if money else None,
+            currency=(money and money.currency) or "",
             image_url=image_url,
             rating=rating,
             raw_data=item,

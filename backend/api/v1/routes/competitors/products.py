@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from core.deps import get_current_user
-from core.rate_limit import WRITE_RATE_LIMIT, limiter
+from core.rate_limit import LIST_RATE_LIMIT, WRITE_RATE_LIMIT, limiter
 from db.session import get_session
 from models.competitor import Competitor
 from models.competitor_price_history import CompetitorPriceHistory
@@ -25,6 +25,7 @@ from schemas.competitor import (
     CompetitorProductUpdate,
     CompetitorProductWithDetails,
 )
+from services.integration.store_currency import can_be_compared, product_currencies
 
 router = APIRouter()
 
@@ -75,6 +76,7 @@ async def create_competitor_product(
 
 
 @router.get("/products/", response_model=PaginatedResponse[CompetitorProductResponse])
+@limiter.limit(LIST_RATE_LIMIT)
 async def list_competitor_products(
     request: Request,
     product_id: uuid_lib.UUID | None = None,
@@ -98,9 +100,13 @@ async def list_competitor_products(
     count_result = await db.execute(count_query)
     total = count_result.scalar_one()
 
+    # A fixed order, or a product can be on two pages and another on none.
+    query = query.order_by(CompetitorProduct.created_at.desc(), CompetitorProduct.id)
     query = query.offset(pagination.offset).limit(pagination.page_size)
     result = await db.execute(query)
-    items = list(result.scalars().all())
+    rows = result.scalars().all()
+    own = await product_currencies(db, {cp.product_id for cp in rows})
+    items = [CompetitorProductResponse(**cp.model_dump(), store_currency=own.get(cp.product_id)) for cp in rows]
 
     total_pages = (total + pagination.page_size - 1) // pagination.page_size
 
@@ -138,15 +144,17 @@ async def get_competitor_product(
     comp_result = await db.execute(select(Competitor).where(Competitor.id == cp.competitor_id))
     competitor = comp_result.scalars().first()
 
+    store_currency = (await product_currencies(db, [product.id])).get(product.id)
     price_diff = None
     price_diff_percent = None
-    if cp.current_price and product.current_price:
+    if cp.current_price and product.current_price and can_be_compared(cp.currency, store_currency):
         price_diff = product.current_price - cp.current_price
         if cp.current_price > 0:
             price_diff_percent = (price_diff / cp.current_price * 100).quantize(Decimal("0.01"))
 
     return CompetitorProductWithDetails(
         **cp.model_dump(),
+        store_currency=store_currency,
         competitor_name=competitor.name,
         your_product_name=product.name,
         your_current_price=product.current_price,

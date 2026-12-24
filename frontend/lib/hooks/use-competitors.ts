@@ -3,6 +3,7 @@
 // Competitor hooks
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { competitorsApi } from '@/lib/api';
+import { allPages } from '@/lib/api/all-pages';
 import { toast } from '@/lib/hooks/use-toast';
 import { competitorKeys, productKeys } from '@/lib/api/query-keys';
 import type { 
@@ -18,10 +19,11 @@ export { competitorKeys };
 // ============== Competitor Hooks ==============
 
 // Get paginated competitors
-export function useCompetitors(params?: { page?: number; page_size?: number; is_active?: boolean }) {
+// Every competitor with 'all' (BUG-658), else one page of them.
+export function useCompetitors(params?: { page?: number; page_size?: number; is_active?: boolean } | 'all') {
   return useQuery({
     queryKey: competitorKeys.list(params),
-    queryFn: () => competitorsApi.getAll(params),
+    queryFn: () => (params === 'all' ? allPages((page) => competitorsApi.getAll(page)) : competitorsApi.getAll(params)),
     staleTime: 30 * 1000,
   });
 }
@@ -78,6 +80,7 @@ export function useDeleteCompetitor() {
     mutationFn: (id: string) => competitorsApi.delete(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: competitorKeys.all });
+      queryClient.invalidateQueries({ queryKey: productKeys.all }); // price suggestions use its price
       toast.success({ title: 'Competitor deleted', message: 'Competitor has been removed' });
     },
     onError: (error: Error) => {
@@ -88,17 +91,15 @@ export function useDeleteCompetitor() {
 
 // ============== Competitor Product Hooks ==============
 
-// Get competitor products
+// Get competitor products: all that match, the page that lists them has no pages (BUG-658).
 export function useCompetitorProducts(params?: { 
   product_id?: string; 
   competitor_id?: string; 
   is_active?: boolean;
-  page?: number;
-  page_size?: number;
 }) {
   return useQuery({
     queryKey: [...competitorKeys.products(params?.competitor_id), params] as const,
-    queryFn: () => competitorsApi.getProducts(params),
+    queryFn: () => allPages((page) => competitorsApi.getProducts({ ...params, ...page })),
     staleTime: 30 * 1000,
   });
 }
@@ -139,6 +140,7 @@ export function useUpdateCompetitorProduct() {
       competitorsApi.updateProduct(id, data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: competitorKeys.all });
+      queryClient.invalidateQueries({ queryKey: productKeys.all }); // price suggestions use its price
       toast.success({ title: 'Product updated', message: 'Competitor product has been updated' });
     },
     onError: (error: Error) => {
@@ -155,6 +157,7 @@ export function useDeleteCompetitorProduct() {
     mutationFn: (id: string) => competitorsApi.deleteProduct(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: competitorKeys.all });
+      queryClient.invalidateQueries({ queryKey: productKeys.all }); // price suggestions use its price
       toast.success({ title: 'Product unlinked', message: 'Competitor product has been removed' });
     },
     onError: (error: Error) => {
@@ -186,6 +189,7 @@ export function useScrapeCompetitorPrice() {
     mutationFn: (competitorProductId: string) => competitorsApi.scrapePrice(competitorProductId),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: competitorKeys.all });
+      queryClient.invalidateQueries({ queryKey: productKeys.all }); // price suggestions use its price
       toast.success({ title: 'Price updated', message: 'Latest competitor price has been fetched' });
     },
     onError: (error: Error) => {

@@ -50,7 +50,7 @@ const expectedLink: CreateCompetitorProductRequest = {
   competitor_product_name: 'Acme Widget XL',
   competitor_product_url: undefined,
   current_price: undefined,
-  currency: 'USD',
+  currency: undefined,
   notes: undefined,
 };
 
@@ -115,6 +115,20 @@ describe('LinkProductForm double submission (BUG-110)', () => {
 
     expect(onSubmit).toHaveBeenCalledTimes(1);
     expect(onSubmit).toHaveBeenCalledWith(expectedLink);
+  });
+
+  it("takes the store's currency unless another one is chosen", () => {
+    // The form said "USD" for every store, and offered five currencies (BUG-625).
+    const onSubmit = vi.fn<SubmitLink>().mockReturnValue(deferred().promise);
+    render(<LinkProductForm onSubmit={onSubmit} onCancel={vi.fn()} />);
+    fillRequiredFields();
+    const currency = screen.getAllByRole<HTMLSelectElement>('combobox')[2];
+    expect(currency.selectedOptions[0].textContent).toBe("My store's currency");
+
+    fireEvent.change(currency, { target: { value: 'JPY' } });
+    fireEvent.click(submitButton());
+
+    expect(onSubmit).toHaveBeenCalledWith({ ...expectedLink, currency: 'JPY' });
   });
 
   it('refuses a second click that lands before React re-renders (fast double click)', () => {

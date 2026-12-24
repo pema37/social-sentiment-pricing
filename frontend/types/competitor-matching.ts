@@ -29,7 +29,7 @@ export interface MatchedProduct {
   title: string;
   url: string;
   price: string | null;
-  currency: string;
+  currency: string; // '' when the search result does not say ("$49.99")
   merchant: string;
   merchant_domain: string;
   image_url: string | null;
@@ -50,6 +50,7 @@ export interface MatchedProduct {
  */
 export interface CompetitorSearchRequest {
   product_name: string;
+  product_id?: string; // your product, when the search is for one
   keywords?: string[];
   our_price?: string | number;
   max_results?: number;
@@ -98,6 +99,7 @@ export interface CompetitorSearchResponse {
   providers_failed: string[];
   search_time_ms: number;
   cached: boolean;
+  our_currency?: string | null; // of the product_id's price; null when its store has not said it
 }
 
 /**

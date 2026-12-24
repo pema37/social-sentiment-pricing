@@ -19,7 +19,7 @@ export default function CompetitorsPage() {
   const [showForm, setShowForm] = useState(false);
   const [editingCompetitor, setEditingCompetitor] = useState<Competitor | null>(null);
 
-  const { data, isLoading, error, refetch } = useCompetitors();
+  const { data, isLoading, error, refetch } = useCompetitors('all');
   const createCompetitor = useCreateCompetitor();
   const updateCompetitor = useUpdateCompetitor();
 

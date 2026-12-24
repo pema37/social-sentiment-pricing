@@ -33,6 +33,7 @@ import asyncio
 import hashlib
 import ipaddress
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -46,6 +47,7 @@ from .providers import (
     provider_registry,
     setup_providers,
 )
+from .providers.base import SEARCH_FAILED
 from .schemas import (
     MatchedProduct,
     MatchSearchRequest,
@@ -186,6 +188,7 @@ class CompetitorMatchingService:
         providers: list[SearchProvider] | None = None,
         use_cache: bool = True,
         min_confidence: float | None = None,
+        before_search: Callable[[], None] | None = None,
     ) -> MatchSearchResponse:
         """
         Find competitor products matching the given product.
@@ -210,6 +213,9 @@ class CompetitorMatchingService:
             providers: Specific providers to use (None = all available)
             use_cache: Whether to use/update cache
             min_confidence: Override default minimum confidence
+            before_search: Called right before the providers are asked, so not for an answer
+                from the cache; what it raises ends the search. The routes count the search
+                against the user's budget there (BUG-715).
 
         Returns:
             MatchSearchResponse with found products
@@ -257,6 +263,9 @@ class CompetitorMatchingService:
                 providers_failed=self._refusing_providers(providers),
                 search_time_ms=int((time.time() - start_time) * 1000),
             )
+
+        if before_search is not None:
+            before_search()
 
         logger.info(f"Searching for competitors: '{product_name}' using {len(providers_to_use)} provider(s)")
 
@@ -431,13 +440,14 @@ class CompetitorMatchingService:
         provider_results = []
         for i, result in enumerate(results):
             if isinstance(result, Exception):
-                # Provider raised an exception
-                logger.error(f"Provider {providers[i].provider_name.value} failed: {result}")
+                # Provider raised an exception. Its type only, and a fixed text: `error` reaches
+                # the merchant through providers_failed (see SEARCH_FAILED; R10-F, 2026-12-21).
+                logger.error("Provider %s failed: %s", providers[i].provider_name.value, type(result).__name__)
                 provider_results.append(
                     ProviderResult(
                         provider=providers[i].provider_name,
                         success=False,
-                        error=str(result),
+                        error=SEARCH_FAILED,
                     )
                 )
             else:

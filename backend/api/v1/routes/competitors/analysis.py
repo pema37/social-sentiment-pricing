@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from core.deps import get_current_user
+from core.rate_limit import grant_ai_calls
 from db.session import get_session
 from models.competitor import Competitor
 from models.competitor_price_history import CompetitorPriceHistory
@@ -19,6 +20,7 @@ from models.competitor_product import CompetitorProduct
 from models.product import Product
 from models.user import User
 from schemas.competitor import CompetitorAlert, CompetitorPriceComparison
+from services.integration.store_currency import comparable_prices
 
 router = APIRouter()
 
@@ -30,7 +32,10 @@ async def compare_prices(
     db: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
-    """Compare your product price against all tracked competitors."""
+    """
+    Compare your product price against all tracked competitors. A price in another currency than
+    your store's is left out, and the recommendation says so (BUG-625).
+    """
     result = await db.execute(select(Product).where(Product.id == product_id).where(Product.user_id == current_user.id))
     product = result.scalars().first()
 
@@ -43,7 +48,13 @@ async def compare_prices(
         .where(CompetitorProduct.is_active)
         .where(CompetitorProduct.current_price.is_not(None))
     )
-    competitor_products = cp_result.scalars().all()
+    tracked = cp_result.scalars().all()
+    competitor_products = await comparable_prices(db, tracked)
+    foreign = sorted({cp.currency for cp in tracked if cp not in competitor_products})
+    left_out = (
+        f"{len(tracked) - len(competitor_products)} of {len(tracked)} competitor prices left out: they are in another "
+        f"currency than your store ({', '.join(foreign)})."
+    )
 
     if not competitor_products:
         return CompetitorPriceComparison(
@@ -52,7 +63,7 @@ async def compare_prices(
             your_price=product.current_price,
             competitor_prices=[],
             your_position="no_data",
-            recommendation="Add competitor product links to enable price comparison.",
+            recommendation=left_out if tracked else "Add competitor product links to enable price comparison.",
         )
 
     # Batch-fetch all competitors in one query instead of N+1
@@ -96,6 +107,8 @@ async def compare_prices(
         recommendation = f"You're the price leader at {((average - product.current_price) / average * 100):.1f}% below average. Opportunity to increase margins."
     else:
         recommendation = "Competitively positioned. Monitor for competitor changes."
+    if foreign:
+        recommendation = f"{recommendation} {left_out}"
 
     return CompetitorPriceComparison(
         product_id=product_id,
@@ -244,6 +257,10 @@ async def get_ai_competitor_analysis(
                     }
                 )
 
+    # Whether the model wrote the analysis. It was reported as written by the model whenever a
+    # provider was configured, also when the answer was the non-AI analysis.
+    ai_powered = False
+
     # Detect strategy based on patterns
     if not price_changes:
         strategy = "unknown"
@@ -269,8 +286,11 @@ async def get_ai_competitor_analysis(
 
         confidence = min(0.9, 0.3 + len(price_changes) * 0.03)
 
-        # Use AI for deeper analysis if available
-        if ai_generator.is_available():
+        # Use AI for deeper analysis if available. It is one model call of the caller's AI call
+        # budget (core/rate_limit.py): nothing counted these requests before. With the budget
+        # spent, the answer is the non-AI analysis.
+        await db.commit()  # the connection goes back to the pool while the model works (BUG-722)
+        if ai_generator.is_available() and grant_ai_calls(current_user.id) == 1:
             try:
                 ai_result = await _generate_ai_analysis(
                     ai_generator,
@@ -282,6 +302,7 @@ async def get_ai_competitor_analysis(
                 analysis = ai_result["analysis"]
                 recommendation = ai_result["recommendation"]
                 confidence = min(0.95, confidence + 0.1)
+                ai_powered = True
             except Exception:
                 analysis, recommendation = _generate_basic_analysis(
                     competitor.name, strategy, avg_change, len(price_changes)
@@ -298,7 +319,7 @@ async def get_ai_competitor_analysis(
         analysis=analysis,
         recommended_response=recommendation,
         confidence=confidence,
-        ai_powered=ai_generator.is_available() if price_changes else False,
+        ai_powered=ai_powered,
     )
 
 
@@ -331,7 +352,7 @@ def _generate_basic_analysis(name: str, strategy: str, avg_change: float, data_p
 
 async def _generate_ai_analysis(ai_generator, name: str, strategy: str, changes: list, avg_change: float) -> dict:
     """Generate AI-powered analysis: services/ai_generator.py's generate_text, Gemini first and
-    OpenAI (gpt-4o-mini) when Gemini fails (BUG-076). Raises when no provider answers."""
+    OpenAI when Gemini fails (BUG-076). Raises when no provider answers."""
     import json
 
     prompt = f"""Analyze this competitor's pricing behavior:

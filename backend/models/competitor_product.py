@@ -52,7 +52,7 @@ class CompetitorProduct(SQLModel, table=True):
 
     # Current tracked price (updated by scraper)
     current_price: Decimal | None = Field(default=None, max_digits=10, decimal_places=2)
-    currency: str = Field(default="USD", max_length=3)
+    currency: str = Field(default="", max_length=3)  # ISO 4217; "" when nobody has said it (BUG-625)
 
     # Price tracking metadata
     last_price_update: datetime | None = Field(

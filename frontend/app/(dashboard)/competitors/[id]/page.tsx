@@ -27,9 +27,12 @@ export default function CompetitorDetailPage() {
   const [showLinkForm, setShowLinkForm] = useState(false);
 
   const { data: competitor, isLoading, error } = useCompetitor(competitorId);
-  const { data: productsData, isLoading: productsLoading } = useCompetitorProducts({ 
-    competitor_id: competitorId 
-  });
+  const {
+    data: productsData,
+    isLoading: productsLoading,
+    isError: productsError,
+    refetch: refetchProducts,
+  } = useCompetitorProducts({ competitor_id: competitorId });
   const updateCompetitor = useUpdateCompetitor();
   const createCompetitorProduct = useCreateCompetitorProduct();
 
@@ -58,7 +61,7 @@ export default function CompetitorDetailPage() {
     );
   }
 
-  if (error || !competitor) {
+  if (!competitor) {
     return (
       <div className="p-6 max-w-4xl mx-auto">
         <Link
@@ -182,6 +185,13 @@ export default function CompetitorDetailPage() {
                 competitorName={competitor.name}
               />
             ))}
+          </div>
+        ) : productsError ? (
+          <div role="alert" className="p-8 text-center text-gray-600">
+            The linked products could not be loaded.{' '}
+            <button type="button" onClick={() => void refetchProducts()} className="font-medium text-blue-600 underline">
+              Try again
+            </button>
           </div>
         ) : (
           <div className="p-8 text-center">

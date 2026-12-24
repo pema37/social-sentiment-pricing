@@ -5,6 +5,7 @@ import {
   formDataToUpdateCompetitor,
   competitorProductToFormData,
   formDataToCreateCompetitorProduct,
+  formDataToUpdateCompetitorProduct,
   validateCompetitorForm,
   validateCompetitorProductForm,
   validateAndCreateCompetitor,
@@ -262,11 +263,22 @@ describe('formDataToCreateCompetitorProduct', () => {
   });
 });
 
+describe('formDataToUpdateCompetitorProduct', () => {
+  it('sends an empty URL and currency as they are: the backend refuses a null for them', () => {
+    const form = { ...DEFAULT_COMPETITOR_PRODUCT_FORM, competitor_product_name: 'Mug' };
+    const request = formDataToUpdateCompetitorProduct(form);
+    expect([request.competitor_product_url, request.currency]).toEqual(['', '']);
+    expect(
+      formDataToUpdateCompetitorProduct({ ...form, competitor_product_url: 'acme.example/mug', currency: 'CAD' })
+    ).toMatchObject({ competitor_product_url: 'https://acme.example/mug', currency: 'CAD' });
+  });
+});
+
 describe('competitorProductToFormData', () => {
   it('handles empty/partial data', () => {
     const form = competitorProductToFormData({});
     expect(form.product_id).toBe('');
-    expect(form.currency).toBe('USD');
+    expect(form.currency).toBe('');
     expect(form.match_confidence).toBe('1.0');
     expect(form.is_active).toBe(true);
   });

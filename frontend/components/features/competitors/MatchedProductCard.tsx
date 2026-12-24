@@ -16,6 +16,7 @@ import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { MatchConfidenceBadge, ConfidenceBar } from './MatchConfidenceBadge';
+import { canBeCompared } from '@/lib/domain/currencies';
 import type { MatchedProduct } from '@/types';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -25,6 +26,8 @@ import type { MatchedProduct } from '@/types';
 interface MatchedProductCardProps {
   product: MatchedProduct;
   ourPrice?: string | number | null;
+  /** The currency of ourPrice, when the merchant's store has said it. */
+  ourCurrency?: string | null;
   onLink?: (product: MatchedProduct) => void;
   isLinking?: boolean;
   isLinked?: boolean;
@@ -35,12 +38,14 @@ interface MatchedProductCardProps {
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-function formatPrice(price: string | null, currency: string = 'USD'): string {
+function formatPrice(price: string | null, currency: string): string {
   if (!price) return 'Price N/A';
   
   const num = parseFloat(price);
   if (isNaN(num)) return 'Price N/A';
-  
+  // The search result does not say whose "$" it is.
+  if (!currency) return num.toFixed(2);
+
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
     currency: currency,
@@ -151,12 +156,15 @@ function RatingDisplay({ rating, reviews }: { rating: number | null; reviews: nu
 export function MatchedProductCard({
   product,
   ourPrice,
+  ourCurrency,
   onLink,
   isLinking = false,
   isLinked = false,
   showConfidenceBar = false,
 }: MatchedProductCardProps) {
-  const priceDiff = getPriceDifference(product.price, ourPrice);
+  // "40% lower" of a price in euros beside one in Canadian dollars says nothing (BUG-625).
+  const comparable = canBeCompared(product.currency, ourCurrency);
+  const priceDiff = comparable ? getPriceDifference(product.price, ourPrice) : null;
 
   return (
     <Card className="p-4 hover:shadow-md transition-shadow">
@@ -203,6 +211,12 @@ export function MatchedProductCard({
             {/* Rating */}
             <RatingDisplay rating={product.rating} reviews={product.reviews_count} />
           </div>
+
+          {product.price && !comparable && (
+            <p className="text-xs text-gray-600 mb-2">
+              Not compared with your price: your store sells in {ourCurrency}.
+            </p>
+          )}
 
           {/* Stock Status */}
           {!product.in_stock && (

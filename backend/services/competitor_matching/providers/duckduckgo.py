@@ -63,8 +63,8 @@ from ..schemas import (
     ProviderResult,
     SearchProvider,
 )
-from ..utils import extract_price_from_text
-from .base import BaseSearchProvider
+from ..utils import extract_money_from_text
+from .base import SEARCH_FAILED, BaseSearchProvider
 
 logger = logging.getLogger(__name__)
 
@@ -294,11 +294,12 @@ class DuckDuckGoProvider(BaseSearchProvider):
             )
 
         except Exception as e:
-            logger.exception(f"DuckDuckGo error: {e}")
+            # Its type only: `error` reaches the merchant through providers_failed (see SEARCH_FAILED).
+            logger.error("DuckDuckGo search failed: %s", type(e).__name__)
             return ProviderResult(
                 provider=self.provider_name,
                 success=False,
-                error=str(e),
+                error=SEARCH_FAILED,
             )
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -393,18 +394,15 @@ class DuckDuckGoProvider(BaseSearchProvider):
         if snippet_elem:
             snippet = snippet_elem.get_text(strip=True)
 
-        # Try to extract price from snippet
-        price = extract_price_from_text(snippet)
-
-        # Also try from title
-        if not price:
-            price = extract_price_from_text(title)
+        # Try to extract price from snippet, also try from title
+        money = extract_money_from_text(snippet) or extract_money_from_text(title)
 
         # Use helper from base class
         return self._create_product(
             title=title,
             url=url,
-            price=price,
+            price=money.amount if money else None,
+            currency=(money and money.currency) or "",
             raw_data={"snippet": snippet},
         )
 
@@ -448,7 +446,7 @@ class DuckDuckGoProvider(BaseSearchProvider):
                     real_url = params["uddg"][0]
                     return real_url if self._is_web_url(real_url) else None
             except Exception as e:
-                self._log_debug(f"Failed to parse DDG URL: {e}")
+                self._log_debug(f"Failed to parse DDG URL: {type(e).__name__}")  # not its text (R10-F)
                 return None
 
         # Handle relative URLs (shouldn't happen but just in case)

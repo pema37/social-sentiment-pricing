@@ -25,6 +25,8 @@ import type { MatchedProduct, CompetitorSearchRequest } from '@/types';
 // ─────────────────────────────────────────────────────────────────────────────
 
 interface CompetitorMatchSearchProps {
+  /** The merchant's product that competitors are searched for: the answer says its currency. */
+  productId?: string;
   initialProductName?: string;
   initialPrice?: string | number;
   initialKeywords?: string[];
@@ -171,6 +173,7 @@ function ProvidersInfo() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export function CompetitorMatchSearch({
+  productId,
   initialProductName = '',
   initialPrice,
   initialKeywords = [],
@@ -206,6 +209,10 @@ export function CompetitorMatchSearch({
       max_results: maxResults,
     };
 
+    if (productId) {
+      request.product_id = productId;
+    }
+
     if (keywords.length > 0) {
       request.keywords = keywords;
     }
@@ -219,7 +226,7 @@ export function CompetitorMatchSearch({
     }
 
     search(request);
-  }, [productName, keywords, ourPrice, preferredMerchants, maxResults, search]);
+  }, [productId, productName, keywords, ourPrice, preferredMerchants, maxResults, search]);
 
   // Handle keyword management
   const addKeyword = (keyword: string) => {
