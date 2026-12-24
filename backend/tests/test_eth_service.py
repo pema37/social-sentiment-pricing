@@ -5,6 +5,7 @@ EthereumPaymentService — Etherscan-based MNEE ERC-20 verification.
 """
 
 import sys
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -50,8 +51,9 @@ sys.modules["schemas.payment"] = _schema_mod
 # eth_service built on *its* stand-ins (e.g. a MagicMock base class) in sys.modules.
 sys.modules.pop("services.payment.eth_service", None)
 from services.payment.eth_service import (
-    ETH_TX_AMOUNT_TOO_LOW,
+    ETH_TX_NOT_FINAL_YET,
     ETH_TX_UNCHECKED,
+    ETH_TX_WRONG_AMOUNT,
     ETH_TX_WRONG_RECIPIENT,
     MNEE_CONTRACT_ADDRESS,
     TOKEN_UNITS_PER_PRICE_UNIT,
@@ -226,6 +228,7 @@ class TestParseTransferLogs:
 TX_HASH = "0x" + "ab" * 32
 SSP = "0x" + "5b" * 20
 PRICE = 2_900_000  # 29 MNEE as Payment.amount_raw stores it (10**-5 MNEE)
+MADE = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)  # when the transaction's block was made
 
 
 def _receipt(*transfers):
@@ -244,11 +247,11 @@ def _receipt(*transfers):
     }
 
 
-def _service_reading(receipt):
+def _service_reading(receipt, confirmations=12):
     svc = _make_service()
     svc._successful_receipt = AsyncMock(return_value=(receipt, None))
-    svc._get_confirmations = AsyncMock(return_value=10)
-    svc._get_block_timestamp = AsyncMock(return_value=None)
+    svc._get_confirmations = AsyncMock(return_value=confirmations)
+    svc._get_block_timestamp = AsyncMock(return_value=MADE)
     return svc
 
 
@@ -257,7 +260,8 @@ class TestVerifyTransaction:
     Until 2026-12-11 (auth-rv-1) verify_transaction took get_transaction_status's first MNEE
     transfer and compared its amount, when it was not 0, within 1% of the price, in another unit;
     these tests pinned that (with "0xabc" as the hash). Now: the receipt's MNEE transfers to the
-    recipient must add up to at least the price in the token's units (10**13 per price unit).
+    recipient must add up to the price in the token's units (10**13 per price unit): exactly, and
+    with 12 confirmations, since 2026-12-23 (BUG-554).
     """
 
     @pytest.mark.asyncio
@@ -279,14 +283,14 @@ class TestVerifyTransaction:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "amount",
-        [0, PRICE, PRICE * TOKEN_UNITS_PER_PRICE_UNIT - 1],
-        ids=["zero", "the-price-in-price-units", "one-token-unit-short"],
+        [0, PRICE, PRICE * TOKEN_UNITS_PER_PRICE_UNIT - 1, PRICE * TOKEN_UNITS_PER_PRICE_UNIT + 1],
+        ids=["zero", "the-price-in-price-units", "one-token-unit-short", "one-token-unit-more"],
     )
     async def test_amount_mismatch(self, amount):
         svc = _service_reading(_receipt((SSP, amount)))
 
         result = await svc.verify_transaction(TX_HASH, PRICE, SSP)
-        assert (result.verified, result.error) == (False, ETH_TX_AMOUNT_TOO_LOW)
+        assert (result.verified, result.error) == (False, ETH_TX_WRONG_AMOUNT)
 
     @pytest.mark.asyncio
     async def test_the_price_in_token_units_is_verified(self):
@@ -294,7 +298,15 @@ class TestVerifyTransaction:
 
         result = await svc.verify_transaction(TX_HASH, PRICE, SSP)
         assert (result.verified, result.amount, result.amount_raw) == (True, "29.00", 29 * 10**18)
-        assert (result.to_address, result.confirmations, result.block_height) == (SSP, 10, 100)
+        assert (result.to_address, result.confirmations, result.block_height, result.timestamp) == (SSP, 12, 100, MADE)
+
+    @pytest.mark.asyncio
+    async def test_eleven_confirmations_are_too_few(self):
+        svc = _service_reading(_receipt((SSP, PRICE * TOKEN_UNITS_PER_PRICE_UNIT)), confirmations=11)
+
+        result = await svc.verify_transaction(TX_HASH, PRICE, SSP)
+        assert (result.verified, result.error, result.retryable) == (False, ETH_TX_NOT_FINAL_YET, True)
+        assert (result.confirmations, result.timestamp) == (11, MADE)
 
     @pytest.mark.asyncio
     async def test_exception_returns_unverified(self):

@@ -50,4 +50,21 @@ describe('CurrentPlan', () => {
     expect(screen.getByText('Payment Past Due')).toBeTruthy();
     expect(screen.queryByText('Subscription On Hold')).toBeNull();
   });
+
+  it.each([
+    // Noon UTC: the same day from UTC-11 to UTC+11.
+    ['readable', '2026-12-20T12:00:00Z', 'Dec 10, 2026 - Dec 20, 2026'],
+    ['unreadable', 'not a date', 'Dec 10, 2026 - Date unknown'],
+  ])('prints a %s period end as BUG-505 says', (_label, end, shown) => {
+    renderWithStatus('active');
+    mocks.subscription = {
+      ...(mocks.subscription as Subscription),
+      current_period_start: '2026-12-10T12:00:00Z',
+      current_period_end: end,
+    };
+    const { container } = render(<CurrentPlan />);
+
+    expect(container.textContent).toContain(shown);
+    expect(container.textContent).not.toMatch(/Invalid Date|1969/);
+  });
 });

@@ -14,18 +14,20 @@ The answers of the confirm route (HTTP 200 unless stated):
   * 404 {"detail": "Payment not found"}: no such payment for this merchant.
   * success true, payment_status "confirmed", subscription_tier/_status: verified now, plan active;
     or confirmed earlier with the same transaction (ALREADY_CONFIRMED_WITH_IT).
-  * success false, payment_status "processing", message PENDING: not verified yet; confirm again
-    later with the same transaction hash.
+  * success false, payment_status "processing", message PENDING (or that the transaction is not
+    final yet): not verified yet; confirm again later with the same transaction hash.
   * success false, payment_status "failed": the transaction it waited for was refused, or
     Etherscan still did not show it 24 hours after the payment began to wait for it.
   * success false, payment_status "pending": the transaction given cannot pay it (refused, used
-    or awaited by another payment, malformed, another network); nothing changed, another
-    transaction may still pay it.
+    by another payment, malformed, another network); nothing changed, another transaction may
+    still pay it.
   * success false, payment_status "confirmed", "Payment already confirmed": confirmed with
     another transaction; nothing changes.
 
 Real routes (subscription.py loaded from its file), real services, a real AsyncSession on SQLite,
-main.py's HTTPException handler; Etherscan is replaced (conftest.network).
+main.py's HTTPException handler; Etherscan is replaced (conftest.network). Which transfer pays a
+request (its amount, its time, its confirmations; since 2026-12-23) is tested in
+test_payments_one_transfer_one_request.py, with the fixtures and helpers of this file.
 """
 
 import importlib
@@ -72,11 +74,18 @@ NOT_VERIFIED_IN_TIME = (
     "If you sent MNEE for it, contact support with the transaction hash."
 )
 ALREADY_USED = "This transaction has already been used to confirm another payment."
-IN_USE = "This transaction is already being used to confirm another payment."
 ALREADY_CONFIRMED_WITH_IT = "This payment is already confirmed with this transaction."
-WAITS_FOR_ANOTHER = "This payment is being verified with another transaction. Confirm it with that transaction's hash."
+NOT_FINAL_YET = (
+    "The transaction is on Ethereum, but not final yet. Ethereum needs about three minutes for that. Try again then."
+)
+WAITS_FOR_ANOTHER = (
+    "This payment waits for another transaction, and this one cannot be checked yet. Try again in a few minutes."
+)
 NETWORK_NOT_ACCEPTED = "Payments are accepted on Ethereum only."
-AMOUNT_TOO_LOW = "The transaction sends less MNEE than the plan's price."
+WRONG_AMOUNT = (
+    "This payment asks for exactly 29.00000 MNEE, and the transaction sends another amount. "
+    "If you sent MNEE for it, contact support with the transaction hash."
+)
 WRONG_RECIPIENT = "The transaction does not send MNEE to ActualPrice's payment address."
 HASH_INVALID = "This is not an Ethereum transaction hash: 0x followed by 64 hexadecimal characters."
 BSV_REFUSAL = (
@@ -141,6 +150,7 @@ async def shop(subscription_routes, payments, session_factory, db, tables, setti
     app.dependency_overrides[importlib.import_module("db.session").get_session] = _get_session
     app.dependency_overrides[importlib.import_module("core.deps").get_current_user] = _get_current_user
 
+    importlib.import_module("core.rate_limit").limiter.reset()  # another test's requests do not count
     client = _REAL_ASYNC_CLIENT(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url=BACKEND)
     yield SimpleNamespace(client=client, merchant=merchant, other=other, app=app)
     await client.aclose()
@@ -163,11 +173,13 @@ async def a_payment(
     updated=None,
     waiting=None,
     txid=None,
+    amount_raw=STARTER_PRICE,
     **meta,
 ):
     """
-    A Starter payment as POST /subscribe stored it, `age` ago, last updated `updated` ago (default:
-    when it was stored); `waiting`: it began to wait for its transaction that long ago (metadata
+    A Starter payment as POST /subscribe stored it before 2026-12-23 (it asks for the plan's price;
+    `amount_raw`: for another amount), `age` ago, last updated `updated` ago (default: when it was
+    stored); `waiting`: it began to wait for its transaction that long ago (metadata
     "awaiting_since", as a confirmation that could not check the transaction writes it). `meta`
     adds to its metadata_json. Returned detached: what was stored, whatever `stored` reads
     afterwards (expire_all).
@@ -179,7 +191,7 @@ async def a_payment(
         id=uuid4(),
         user_id=owner.id,
         amount="29",
-        amount_raw=STARTER_PRICE,
+        amount_raw=amount_raw,
         payment_type="subscription",
         status=status,
         txid=txid,
@@ -243,9 +255,17 @@ NOT_SHOWN_YET = {"jsonrpc": "2.0", "id": 1, "result": None}
 RATE_LIMITED = {"status": "0", "message": "NOTOK", "result": "Max calls per sec rate limit reached (5/sec)"}
 
 
-def etherscan_answers(network, *receipts, tx: str = TX) -> None:
-    """Etherscan answers the receipt of `tx` with each of `receipts` in turn (the last one repeats)."""
+HEIGHT_URL = etherscan(module="proxy", action="eth_blockNumber")
+BLOCK_URL = etherscan(module="proxy", action="eth_getBlockByNumber", tag=hex(BLOCK), boolean="false")
+
+
+def etherscan_answers(network, *receipts, tx: str = TX, mined_at: datetime | None = None, confirmations=12) -> None:
+    """
+    Etherscan answers the receipt of `tx` with each of `receipts` in turn (the last one repeats);
+    its block was made at `mined_at` (default: now) and has `confirmations` blocks after it.
+    """
     answers = list(receipts)
+    mined_at = mined_at or datetime.now(UTC)
 
     def next_answer(_request):
         body = answers.pop(0) if len(answers) > 1 else answers[0]
@@ -253,15 +273,10 @@ def etherscan_answers(network, *receipts, tx: str = TX) -> None:
 
     network.answer("GET", receipt_url(tx), next_answer)
     network.answer(
-        "GET",
-        etherscan(module="proxy", action="eth_blockNumber"),
-        httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": hex(BLOCK + 12)}),
+        "GET", HEIGHT_URL, httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": hex(BLOCK + confirmations)})
     )
-    network.answer(
-        "GET",
-        etherscan(module="proxy", action="eth_getBlockByNumber", tag=hex(BLOCK), boolean="false"),
-        httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"timestamp": hex(1_765_400_000)}}),
-    )
+    block = {"timestamp": hex(int(mined_at.timestamp()))}
+    network.answer("GET", BLOCK_URL, httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": block}))
 
 
 def receipt_lookups(network, tx: str = TX) -> int:
@@ -361,17 +376,47 @@ class TestATransactionNotVerifiedYet:
         assert network.sent == []
         assert await plans_of(db, tables, shop.merchant) == []
 
-    async def test_another_hash_is_refused_while_it_waits(self, shop, db, payments, network):
-        payment = await a_payment(db, payments, shop.merchant)
-        etherscan_answers(network, NOT_SHOWN_YET)
-        await confirm(shop, payment.id)
+    async def test_another_hash_that_pays_it_confirms_it(self, shop, db, payments, tables, network):
+        """The wallet sped the transfer up: it was mined under a new hash, and the old one never will be."""
+        payment = await a_payment(db, payments, shop.merchant, status="processing", transaction_hash=TX)
+        etherscan_answers(network, receipt(), tx=OTHER_TX)
 
         body = await confirm(shop, payment.id, tx=OTHER_TX)
 
-        assert body == answer(False, WAITS_FOR_ANOTHER, payment, "processing")
-        assert receipt_lookups(network, OTHER_TX) == 0
+        assert (body["success"], body["payment_status"]) == (True, "confirmed")
+        assert (await stored(db, payments, payment.id)).txid == OTHER_TX
+        assert len(await plans_of(db, tables, shop.merchant)) == 1
+
+    async def test_it_waits_for_another_hash_once_that_one_is_on_ethereum(self, shop, db, payments, network):
+        payment = await a_payment(db, payments, shop.merchant, status="processing", transaction_hash=TX)
+        etherscan_answers(network, receipt(), tx=OTHER_TX, confirmations=3)
+
+        body = await confirm(shop, payment.id, tx=OTHER_TX)
+
+        assert (body["message"], body["payment_status"]) == (NOT_FINAL_YET, "processing")
+        assert (await stored(db, payments, payment.id)).get_metadata()["transaction_hash"] == OTHER_TX
+
+    @pytest.mark.parametrize(
+        ("shown", "message"), [(NOT_SHOWN_YET, WAITS_FOR_ANOTHER), (receipt(28 * 10**18), WRONG_AMOUNT)]
+    )
+    async def test_another_hash_that_does_not_pay_it_changes_nothing(self, shop, db, payments, network, shown, message):
+        payment = await a_payment(db, payments, shop.merchant, status="processing", transaction_hash=TX)
+        etherscan_answers(network, shown, tx=OTHER_TX)
+
+        body = await confirm(shop, payment.id, tx=OTHER_TX)
+
+        assert body == answer(False, message, payment, "processing")
         row = await stored(db, payments, payment.id)
-        assert (row.status, row.get_metadata()["transaction_hash"]) == ("processing", TX)
+        assert (row.status, row.get_metadata()) == ("processing", payment.get_metadata())
+
+    async def test_another_hash_that_paid_another_payment_changes_nothing(self, shop, db, payments, network):
+        await a_payment(db, payments, shop.merchant, status="confirmed", txid=OTHER_TX)
+        payment = await a_payment(db, payments, shop.merchant, status="processing", transaction_hash=TX)
+
+        body = await confirm(shop, payment.id, tx=OTHER_TX)
+
+        assert body == answer(False, ALREADY_USED, payment, "processing")
+        assert (await stored(db, payments, payment.id)).status == "processing"
 
     async def test_the_payment_shows_the_transaction_it_waits_for(self, shop, db, payments, network):
         payment = await a_payment(db, payments, shop.merchant)
@@ -451,17 +496,36 @@ class TestTheTwentyFourHourBound:
         assert row.get_metadata()["transaction_hash"] == TX
         assert await plans_of(db, tables, shop.merchant) == []
 
-        after = await confirm(shop, payment.id)
+        assert await confirm(shop, payment.id) == answer(False, PENDING, payment, "failed")
+        assert (await stored(db, payments, payment.id)).status == "failed"
 
-        assert after == answer(False, "Cannot confirm payment with status: failed", payment, "failed")
-        assert receipt_lookups(network) == 1
+    async def test_a_failed_payment_takes_the_transaction_that_did_pay_it(self, shop, db, payments, tables, network):
+        """
+        The wallet sped the transfer up (a new hash) after the page was closed. The payment waited
+        for the old hash, which never arrives, and failed.
+        """
+        payment = await a_payment(
+            db, payments, shop.merchant, status="failed", age=timedelta(days=2), transaction_hash=OTHER_TX
+        )
+        etherscan_answers(network, receipt(to=SOMEONE_ELSE))
+        assert await confirm(shop, payment.id) == answer(False, WRONG_RECIPIENT, payment, "failed")
+
+        in_time = payment.created_at + timedelta(minutes=10)
+        etherscan_answers(network, receipt(), mined_at=in_time, confirmations=3)
+        assert await confirm(shop, payment.id) == answer(False, NOT_FINAL_YET, payment, "processing")
+
+        etherscan_answers(network, receipt(), mined_at=in_time)
+        assert (await confirm(shop, payment.id))["payment_status"] == "confirmed"
+        row = await stored(db, payments, payment.id)
+        assert (row.status, row.txid, row.error_message) == ("confirmed", TX, None)
+        assert [plan.tier for plan in await plans_of(db, tables, shop.merchant)] == ["starter"]
 
     async def test_the_24_hours_count_from_the_first_confirmation_not_from_the_request(
         self, shop, db, payments, tables, network
     ):
-        """Requested 25 hours ago, paid just now: Etherscan does not show the transaction yet."""
+        """Requested 25 hours ago, paid in time, confirmed only now: Etherscan does not show the transaction yet."""
         payment = await a_payment(db, payments, shop.merchant, age=timedelta(hours=25))
-        etherscan_answers(network, NOT_SHOWN_YET, receipt())
+        etherscan_answers(network, NOT_SHOWN_YET, receipt(), mined_at=payment.created_at)
 
         assert await confirm(shop, payment.id) == answer(False, PENDING, payment, "processing")
         row = await stored(db, payments, payment.id)
@@ -507,7 +571,7 @@ class TestTheTwentyFourHourBound:
         assert (row.status, row.error_message, row.get_metadata()["transaction_hash"]) == ("processing", None, TX)
         assert str(payment.id) in logged(caplog)
 
-        etherscan_answers(network, receipt())
+        etherscan_answers(network, receipt(), mined_at=payment.created_at)
         assert (await confirm(shop, payment.id))["success"] is True
         assert [plan.tier for plan in await plans_of(db, tables, shop.merchant)] == ["starter"]
 
@@ -586,7 +650,7 @@ class TestTheTwentyFourHourBound:
             waiting=timedelta(days=3),
             transaction_hash=TX,
         )
-        etherscan_answers(network, receipt())
+        etherscan_answers(network, receipt(), mined_at=payment.created_at)
 
         body = await confirm(shop, payment.id)
 
@@ -606,7 +670,7 @@ class TestRefusedTransactions:
 
         body = await confirm(shop, payment.id)
 
-        assert body == answer(False, AMOUNT_TOO_LOW, payment, "pending")
+        assert body == answer(False, WRONG_AMOUNT, payment, "pending")
         row = await stored(db, payments, payment.id)
         assert (row.status, row.txid, row.error_message) == ("pending", None, None)
         assert "transaction_hash" not in row.get_metadata()
@@ -646,35 +710,6 @@ class TestRefusedTransactions:
         assert network.sent == []
         assert await plans_of(db, tables, shop.merchant) == []
 
-    async def test_the_transaction_another_merchants_payment_waits_for(
-        self, shop, db, payments, tables, network, caplog
-    ):
-        """
-        A transaction hash is public. Until 2026-12-14 a payment kept the transaction it waited for
-        only in its metadata: another merchant could confirm their own payment with it once
-        Etherscan showed it, and the payer's payment then failed as "already used".
-        """
-        caplog.set_level(logging.INFO, logger="services.payment.subscription_service")
-        theirs = await a_payment(
-            db, payments, shop.other, status="processing", waiting=timedelta(minutes=5), transaction_hash=TX
-        )
-        payment = await a_payment(db, payments, shop.merchant)
-        etherscan_answers(network, receipt())
-
-        body = await confirm(shop, payment.id)
-
-        assert body == answer(False, IN_USE, payment, "pending")
-        assert receipt_lookups(network) == 0
-        assert str(payment.id) in logged(caplog) and str(theirs.id) in logged(caplog)
-
-        # The payer confirms again: their payment gets the plan.
-        shop.app.dependency_overrides[importlib.import_module("core.deps").get_current_user] = lambda: shop.other
-        payer = await confirm(shop, theirs.id)
-
-        assert (payer["success"], payer["payment_status"], payer["subscription_tier"]) == (True, "confirmed", "starter")
-        assert (await stored(db, payments, payment.id)).status == "pending"
-        assert await plans_of(db, tables, shop.merchant) == []
-
     async def test_a_waiting_payment_whose_transaction_another_merchant_used(self, shop, db, payments, network, caplog):
         """It fails, and the error log names both payments, so that support can look into it."""
         caplog.set_level(logging.INFO, logger="services.payment.subscription_service")
@@ -691,7 +726,7 @@ class TestRefusedTransactions:
         assert str(payment.id) in errors and str(theirs.id) in errors
 
     async def test_two_payments_waiting_for_one_transaction(self, shop, db, payments, tables, network):
-        """Both began to wait for it at once (two confirmations at the same moment): the first verified gets it."""
+        """Requests from before 2026-12-23 ask for the same amount: the first one it is verified for gets it."""
         theirs = await a_payment(
             db, payments, shop.other, status="processing", waiting=timedelta(minutes=5), transaction_hash=TX
         )
@@ -764,11 +799,10 @@ class TestNetworks:
 
         assert response.status_code == 200, response.text
         body = response.json()
-        assert (body["network"], body["network_options"], body["recipient_address"], body["amount_raw"]) == (
+        assert (body["network"], body["network_options"], body["recipient_address"]) == (
             "ethereum",
             ["ethereum"],
             SSP_ETH_ADDRESS,
-            STARTER_PRICE,
         )
         db.expire_all()
         [row] = (await db.execute(select(payments))).scalars().all()
@@ -814,6 +848,11 @@ class TestTheRoute:
 
         assert (response.status_code, response.json()["detail"]) == (404, "Payment not found")
         assert network.sent == []
+
+    @pytest.mark.parametrize("asked", ["limit=-1", "limit=0", "offset=-1", f"offset={10**30}"])
+    async def test_a_history_the_database_cannot_count_out_is_422(self, shop, asked):
+        """PostgreSQL refuses a negative or too large LIMIT or OFFSET: that was a 500."""
+        assert (await shop.client.get(f"/api/v1/payments/history?{asked}")).status_code == 422
 
     async def test_the_payment_row_is_locked_while_it_is_confirmed(self, shop, session_factory):
         """SELECT ... FOR UPDATE: a second confirmation of the payment waits for the first to finish."""

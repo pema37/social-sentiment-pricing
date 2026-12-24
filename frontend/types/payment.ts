@@ -40,24 +40,6 @@ export type SubscriptionStatus =
 // ============================================
 
 /**
- * Wallet info response
- * Matches: components["schemas"]["WalletInfo"]
- */
-export interface WalletInfo {
-  bsv_wallet_address: string | null;
-  balance: string | null;
-  balance_raw: number | null;
-}
-
-/**
- * Wallet update request
- * Matches: components["schemas"]["WalletUpdateRequest"]
- */
-export interface WalletUpdateRequest {
-  bsv_wallet_address: string | null;
-}
-
-/**
  * Balance info response
  * Matches: components["schemas"]["BalanceInfo"]
  */
@@ -126,36 +108,22 @@ export interface PaymentRequest {
   payment_id: string;
   status: string;
   tier: SubscriptionTier;
+  /** What to pay, with all its decimals: they identify the payment. */
   amount: string;
+  /** The same amount in 10**-5 MNEE. */
+  amount_raw: number;
   currency: string;
   payment_address: string;
   memo: string;
   expires_at: string;
+  /** Frontend only: when this browser received the request (its own clock, in ms). */
+  received_at: number;
   instructions: {
     step1: string;
     step2: string;
     step3: string;
     step4: string;
   };
-}
-
-/**
- * Confirm payment request
- * Matches: components["schemas"]["ConfirmPaymentRequest"]
- */
-export interface ConfirmPaymentRequest {
-  txid: string;
-}
-
-/**
- * Confirm payment response
- * Matches: components["schemas"]["ConfirmPaymentResponse"]
- */
-export interface ConfirmPaymentResponse {
-  success: boolean;
-  message: string;
-  payment_id: string;
-  new_tier: SubscriptionTier | null;
 }
 
 // ============================================
@@ -171,7 +139,6 @@ export interface Payment {
   user_id: string;
   subscription_id: string | null;
   amount: string;
-  amount_raw: number;
   currency: string;
   status: PaymentStatus;
   payment_type: PaymentType;

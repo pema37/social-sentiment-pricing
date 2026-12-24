@@ -8,8 +8,6 @@
 
 import { api } from './client';
 import type {
-  WalletInfo,
-  WalletUpdateRequest,
   BalanceInfo,
   PlansResponse,
   SubscriptionPlan,
@@ -91,31 +89,16 @@ export interface ConfirmPaymentResult {
 export type ConfirmationOutcome = 'activated' | 'confirmed-by-another' | 'pending' | 'refused';
 
 /**
- * The backend's refusals that leave a "processing" payment as it is (texts of
- * backend/services/payment/subscription_service.py). Confirming the same transaction again cannot
- * change them, unlike its "not confirmed yet" answer, which has the same payment_status. Only the
- * refusal this page can meet is listed: the payment waits for another transaction (one sent from
- * another tab for the same payment request). An answer not listed stays 'pending', so a changed
- * text still lets the merchant confirm again (and dismiss).
- */
-const REFUSALS_OF_A_PROCESSING_PAYMENT: ReadonlySet<string> = new Set([
-  "This payment is being verified with another transaction. Confirm it with that transaction's hash.",
-]);
-
-/**
  * What the confirmation's answer `result` means for the transaction it was asked about
  * (see ConfirmationOutcome).
  *
  * FIXED (2026-12-14, FE-R2-3 follow-up): a payment confirmed with another transaction (success
- * false, "confirmed") read "Payment not confirmed", and a refusal of a "processing" payment was
- * shown as pending, with a "check again" that could only repeat it.
+ * false, "confirmed") read "Payment not confirmed".
  */
 export function confirmationOutcome(result: ConfirmPaymentResult): ConfirmationOutcome {
   if (result.success) return 'activated';
   if (result.payment_status === 'confirmed') return 'confirmed-by-another';
-  if (result.payment_status === 'processing' && !REFUSALS_OF_A_PROCESSING_PAYMENT.has(result.message)) {
-    return 'pending';
-  }
+  if (result.payment_status === 'processing') return 'pending';
   return 'refused';
 }
 
@@ -193,29 +176,8 @@ function transformApiSubscription(apiSub: ApiSubscription): Subscription {
 }
 
 // =============================================================================
-// Wallet Endpoints
+// Balance Endpoint
 // =============================================================================
-
-/**
- * Get current user's wallet info and balance
- */
-export async function getWallet(): Promise<WalletInfo> {
-  return api.get<WalletInfo>('/api/v1/payments/wallet');
-}
-
-/**
- * Update user's BSV wallet address
- */
-export async function updateWallet(data: WalletUpdateRequest): Promise<WalletInfo> {
-  return api.put<WalletInfo>('/api/v1/payments/wallet', data);
-}
-
-/**
- * Remove user's wallet address
- */
-export async function removeWallet(): Promise<void> {
-  return api.delete<void>('/api/v1/payments/wallet');
-}
 
 /**
  * Check balance for any BSV address
@@ -280,6 +242,7 @@ export async function subscribe(data: SubscribeRequest): Promise<PaymentRequest>
   const response = await api.post<{
     payment_id: string;
     amount: string;
+    amount_raw: number;
     recipient_address: string;
     memo: string;
     expires_at: string;
@@ -295,10 +258,12 @@ export async function subscribe(data: SubscribeRequest): Promise<PaymentRequest>
     status: 'pending',
     tier: data.tier,
     amount: response.amount,
+    amount_raw: response.amount_raw,
     currency: 'MNEE',
     payment_address: response.recipient_address,
     memo: response.memo,
     expires_at: response.expires_at,
+    received_at: Date.now(),
     instructions: {
       step1: 'Click "Pay" to open MetaMask',
       step2: `Confirm sending ${response.amount} MNEE`,
@@ -358,7 +323,6 @@ function transformApiPayment(p: ApiPayment): PaymentRecord {
     user_id: '',
     subscription_id: null,
     amount: p.amount,
-    amount_raw: parseFloat(p.amount) * 100000,
     currency: 'MNEE',
     status: p.status as PaymentStatus,
     payment_type: p.payment_type as PaymentType,
@@ -378,7 +342,7 @@ function transformApiPayment(p: ApiPayment): PaymentRecord {
  * Get payment status by ID
  */
 export async function getPayment(paymentId: string): Promise<Payment> {
-  const apiPayment = await api.get<ApiPayment>(`/api/v1/payments/payments/${paymentId}`);
+  const apiPayment = await api.get<ApiPayment>(`/api/v1/payments/${paymentId}`);
   return transformApiPayment(apiPayment);
 }
 
@@ -415,30 +379,8 @@ export async function confirmPayment(
 }
 
 // =============================================================================
-// Validation Helpers
+// Display Helpers
 // =============================================================================
-
-/**
- * Validate BSV address format (client-side)
- */
-export function isValidBsvAddress(address: string): boolean {
-  if (!address) return false;
-  if (address.startsWith('0x')) return false;
-  if (!address.startsWith('1') && !address.startsWith('3')) return false;
-  if (address.length < 25 || address.length > 34) return false;
-  
-  const base58Regex = /^[123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz]+$/;
-  return base58Regex.test(address);
-}
-
-/**
- * Format MNEE amount for display
- */
-export function formatMneeAmount(amount: string | number): string {
-  const num = typeof amount === 'string' ? parseFloat(amount) : amount;
-  if (isNaN(num)) return '0.00 MNEE';
-  return `${num.toFixed(2)} MNEE`;
-}
 
 /**
  * Format USD equivalent

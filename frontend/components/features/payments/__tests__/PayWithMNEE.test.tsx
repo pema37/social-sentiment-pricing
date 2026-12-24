@@ -1,150 +1,109 @@
 // frontend/components/features/payments/__tests__/PayWithMNEE.test.tsx
 
-import { StrictMode, type ComponentProps } from 'react';
+/**
+ * The amount a merchant sees and agrees to is the request's, with all its decimals. What the wallet
+ * is asked for: lib/web3/__tests__/mneePayment.test.ts; what follows: SubscriptionPlans-confirm.test.tsx.
+ */
+
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render } from '@testing-library/react';
-import type { UseMNEEReturn } from '@/lib/web3';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import type { PaymentRequest } from '@/types/payment';
 
-type MneeState = Pick<
-  UseMNEEReturn,
-  'balance' | 'transfer' | 'isTransferring' | 'transferHash' | 'isTransferConfirmed' | 'transferError'
->;
+const UNITS = BigInt('29000370000000000000');
 
-const mocks = vi.hoisted(() => {
-  const mnee: MneeState = {
-    balance: '100',
-    transfer: () => {},
-    isTransferring: false,
-    transferHash: undefined,
-    isTransferConfirmed: false,
-    transferError: null,
-  };
-  return { mnee };
-});
+const mocks = vi.hoisted(() => ({
+  account: { isConnected: true, chainId: 1 },
+  mnee: { balance: '100', balanceRaw: BigInt(0), isLoadingBalance: false, balanceError: null as Error | null },
+  balanceChain: vi.fn(),
+  send: vi.fn(),
+}));
 
-vi.mock('wagmi', () => ({ useAccount: () => ({ isConnected: true }) }));
-vi.mock('@/lib/web3', () => ({ useMNEE: () => mocks.mnee }));
+vi.mock('wagmi', async (original) => ({
+  ...(await original<typeof import('wagmi')>()),
+  useAccount: () => mocks.account,
+  useConfig: () => ({}),
+}));
+vi.mock('@/lib/web3/useMNEE', () => ({
+  useMNEE: (chainId?: number) => {
+    mocks.balanceChain(chainId);
+    return mocks.mnee;
+  },
+}));
+vi.mock('@/lib/web3/mneePayment', async (original) => ({
+  ...(await original<typeof import('@/lib/web3/mneePayment')>()),
+  sendMneePayment: mocks.send,
+}));
 
 import { PayWithMNEE } from '@/components/features/payments/PayWithMNEE';
 
-type Callbacks = Pick<ComponentProps<typeof PayWithMNEE>, 'onSuccess' | 'onError'>;
+const REQUEST: PaymentRequest = {
+  payment_id: 'pay-1',
+  status: 'pending',
+  tier: 'starter',
+  amount: '29.00037',
+  amount_raw: 2900037,
+  currency: 'MNEE',
+  payment_address: '0x1111111111111111111111111111111111111111',
+  memo: 'SSP-pay-1',
+  expires_at: '2026-12-24T10:00:00Z',
+  received_at: 0,
+  instructions: { step1: '', step2: '', step3: '', step4: '' },
+};
 
-const HASH = '0xabc' as const;
-const RECIPIENT = '0x0000000000000000000000000000000000000001';
+const payButton = () => screen.getByRole('button', { name: 'Pay 29.00037 MNEE' }) as HTMLButtonElement;
 
-function setMnee(patch: Partial<MneeState>) {
-  Object.assign(mocks.mnee, patch);
-}
-
-function pay({ onSuccess, onError }: Callbacks) {
-  return <PayWithMNEE amount="10" recipients={RECIPIENT} onSuccess={onSuccess} onError={onError} />;
-}
-
-describe('PayWithMNEE payment callbacks', () => {
+describe('PayWithMNEE', () => {
   beforeEach(() => {
-    setMnee({ isTransferring: false, transferHash: undefined, isTransferConfirmed: false, transferError: null });
+    mocks.account = { isConnected: true, chainId: 1 };
+    mocks.mnee = { balance: '100', balanceRaw: UNITS, isLoadingBalance: false, balanceError: null };
+    mocks.balanceChain.mockReset();
+    mocks.send.mockReset();
   });
 
-  it('does not fire before the transfer is confirmed', () => {
-    const onSuccess = vi.fn();
-    const onError = vi.fn();
-    const view = render(pay({ onSuccess, onError }));
+  it('shows the exact amount at every step, and asks the wallet once for a double click', async () => {
+    let answer: (reason: string | null) => void = () => {};
+    mocks.send.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const onSending = vi.fn();
+    render(<PayWithMNEE request={REQUEST} owner="user-1" onSending={onSending} />);
 
-    setMnee({ isTransferring: true });
-    view.rerender(pay({ onSuccess, onError }));
-    // The wallet returned a hash but the receipt is not confirmed yet.
-    setMnee({ isTransferring: false, transferHash: HASH });
-    view.rerender(pay({ onSuccess, onError }));
+    fireEvent.click(payButton());
+    expect(screen.getByText('29.00037 MNEE')).toBeTruthy();
+    const confirm = screen.getByRole('button', { name: 'Confirm Payment' });
+    act(() => {
+      confirm.click();
+      confirm.click();
+    });
 
-    expect(onSuccess).not.toHaveBeenCalled();
-    expect(onError).not.toHaveBeenCalled();
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+    expect(mocks.send).toHaveBeenCalledWith({}, REQUEST, 'user-1');
+    expect(screen.queryByRole('button')).toBeNull();
+    await act(async () => answer('Your wallet did not send the payment. Nothing was paid.'));
+    expect(screen.getByRole('alert').textContent).toBe('Your wallet did not send the payment. Nothing was paid.');
+    expect(payButton().disabled).toBe(false);
+    expect(onSending.mock.calls).toEqual([[true], [false]]);
   });
 
-  it('fires onSuccess exactly once when the transfer confirms', () => {
-    const onSuccess = vi.fn();
-    const onError = vi.fn();
-    const view = render(pay({ onSuccess, onError }));
+  it('reads the balance on mainnet and compares it exactly', () => {
+    mocks.mnee = { ...mocks.mnee, balance: '29.000369999999999999', balanceRaw: UNITS - BigInt(1) };
+    render(<PayWithMNEE request={REQUEST} owner="user-1" onSending={() => {}} />);
 
-    setMnee({ transferHash: HASH, isTransferConfirmed: true });
-    view.rerender(pay({ onSuccess, onError }));
-    expect(onSuccess).toHaveBeenCalledTimes(1);
-    expect(onSuccess).toHaveBeenCalledWith(HASH);
-
-    // Parent re-renders hand down new inline callbacks; nothing may fire again.
-    const nextOnSuccess = vi.fn();
-    view.rerender(pay({ onSuccess: nextOnSuccess, onError }));
-    view.rerender(pay({ onSuccess: nextOnSuccess, onError: vi.fn() }));
-
-    expect(onSuccess).toHaveBeenCalledTimes(1);
-    expect(nextOnSuccess).not.toHaveBeenCalled();
-    expect(onError).not.toHaveBeenCalled();
+    expect(mocks.balanceChain).toHaveBeenCalledWith(1);
+    expect(payButton().disabled).toBe(true);
+    expect(screen.getByText(/Insufficient balance: you have 29.000369999999999999 MNEE/)).toBeTruthy();
   });
 
-  it('fires onError exactly once when the transfer fails', () => {
-    const onSuccess = vi.fn();
-    const onError = vi.fn();
-    const view = render(pay({ onSuccess, onError }));
+  it('does not call a balance that could not be read too small', () => {
+    mocks.mnee = { balance: '0', balanceRaw: BigInt(0), isLoadingBalance: false, balanceError: new Error('no node') };
+    render(<PayWithMNEE request={REQUEST} owner="user-1" onSending={() => {}} />);
 
-    const failure = new Error('User rejected the request');
-    setMnee({ transferError: failure });
-    view.rerender(pay({ onSuccess, onError }));
-    expect(onError).toHaveBeenCalledTimes(1);
-    expect(onError).toHaveBeenCalledWith(failure);
-
-    const nextOnError = vi.fn();
-    view.rerender(pay({ onSuccess, onError: nextOnError }));
-
-    expect(onError).toHaveBeenCalledTimes(1);
-    expect(nextOnError).not.toHaveBeenCalled();
-    expect(onSuccess).not.toHaveBeenCalled();
+    expect(payButton().disabled).toBe(false);
+    expect(screen.queryByText(/Insufficient/)).toBeNull();
   });
 
-  it('never fires a second callback from the same mounted instance', () => {
-    const onSuccess = vi.fn();
-    const onError = vi.fn();
-    const view = render(pay({ onSuccess, onError }));
+  it('says that a wallet on another network will be asked to switch', () => {
+    mocks.account = { isConnected: true, chainId: 11155111 };
+    render(<PayWithMNEE request={REQUEST} owner="user-1" onSending={() => {}} />);
 
-    setMnee({ transferError: new Error('rejected') });
-    view.rerender(pay({ onSuccess, onError }));
-    // Wallet state moving on in place (processing, then confirmed) stays latched.
-    setMnee({ transferError: null, isTransferring: true });
-    view.rerender(pay({ onSuccess, onError }));
-    setMnee({ isTransferring: false, transferHash: HASH, isTransferConfirmed: true });
-    view.rerender(pay({ onSuccess, onError }));
-
-    expect(onError).toHaveBeenCalledTimes(1);
-    expect(onSuccess).not.toHaveBeenCalled();
-  });
-
-  it('fires again for a later attempt once the component is remounted', () => {
-    const first = vi.fn();
-    const firstView = render(pay({ onSuccess: first }));
-    setMnee({ transferHash: HASH, isTransferConfirmed: true });
-    firstView.rerender(pay({ onSuccess: first }));
-    firstView.unmount();
-
-    setMnee({ transferHash: undefined, isTransferConfirmed: false });
-    const second = vi.fn();
-    const secondView = render(pay({ onSuccess: second }));
-    setMnee({ transferHash: '0xdef', isTransferConfirmed: true });
-    secondView.rerender(pay({ onSuccess: second }));
-
-    expect(first).toHaveBeenCalledTimes(1);
-    expect(second).toHaveBeenCalledTimes(1);
-    expect(second).toHaveBeenCalledWith('0xdef');
-  });
-
-  it('fires once under StrictMode, including when effects are double-invoked', () => {
-    const onSuccess = vi.fn();
-    const view = render(<StrictMode>{pay({ onSuccess })}</StrictMode>);
-    setMnee({ transferHash: HASH, isTransferConfirmed: true });
-    view.rerender(<StrictMode>{pay({ onSuccess })}</StrictMode>);
-    expect(onSuccess).toHaveBeenCalledTimes(1);
-    view.unmount();
-
-    // Mounting straight into a terminal state makes StrictMode run the effect twice.
-    const onMount = vi.fn();
-    render(<StrictMode>{pay({ onSuccess: onMount })}</StrictMode>);
-    expect(onMount).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/asks you to switch to Ethereum Mainnet/)).toBeTruthy();
   });
 });

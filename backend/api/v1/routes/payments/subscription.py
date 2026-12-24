@@ -7,14 +7,27 @@ Following single responsibility principle - routes only handle:
 - Authentication
 - Response formatting
 - HTTP error mapping
+
+FIX (2026-12-21, round 3b small-b): POST /subscribe answered with the text of any ValueError of the
+service (one named a setting) and, without an Etherscan key, made a payment request no transaction
+could confirm. When payments cannot work (_payment_setting_faults), a paid plan answers 503
+PAYMENTS_NOT_AVAILABLE and makes nothing. The refusals written for the merchant keep their texts
+(MERCHANT_REFUSALS); any other answers UNKNOWN_PLAN, which does not echo the request.
+
+FIX (2026-12-23, BUG-554): every payment request asks for an amount of its own, and only a transfer
+of exactly that amount confirms it (services/payment/subscription_service.py). When no amount is
+free, POST /subscribe answers 503 NO_PAYMENT_AMOUNT_FREE and makes nothing.
 """
 
+import re
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.deps import get_current_user
+from core.logging import get_logger
+from core.rate_limit import WRITE_RATE_LIMIT, limiter
 from db.session import get_session
 from models.user import User
 from schemas.payment import (
@@ -27,9 +40,38 @@ from schemas.payment import (
     SubscribeRequest,
     SubscriptionInfo,
 )
-from services.payment import PLANS, SubscriptionService
+from services.payment import PLANS, SubscriptionService, ethereum_payment_service
+from services.payment.bsv_service import BSV_PAYMENTS_UNAVAILABLE
+from services.payment.subscription_service import NO_PAYMENT_AMOUNT_FREE
+
+logger = get_logger(__name__)
 
 router = APIRouter(tags=["subscriptions"])
+
+# 503 when payments cannot work at all (see the module docstring).
+PAYMENTS_NOT_AVAILABLE = "Payments are not available right now. Please contact support."
+# The service's refusals written for the merchant: fixed texts, answered as they are.
+MERCHANT_REFUSALS = frozenset({"Free tier doesn't require payment", BSV_PAYMENTS_UNAVAILABLE})
+PAID_TIERS = tuple(plan.tier for plan in PLANS if plan.price_monthly > 0)
+# 400 for any other refusal (in practice a tier that is not a plan).
+UNKNOWN_PLAN = f"Unknown plan. Choose one of: {', '.join(PAID_TIERS)}."
+
+# An address the payments page can pay (viem's isAddress; it also checks the case of the letters).
+_ETHEREUM_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
+
+
+def _payment_setting_faults(service: SubscriptionService) -> dict[str, list[str]]:
+    """Why no Ethereum payment can be made or confirmed: names of settings, never values ({}: it can)."""
+    missing, invalid = [], []
+    wallet, etherscan_key = service.eth_recipient or "", ethereum_payment_service.api_key or ""
+    if not wallet.strip():
+        missing.append("SSP_ETH_WALLET_ADDRESS")
+    elif not _ETHEREUM_ADDRESS.fullmatch(wallet):  # a space or a line end around the address counts
+        invalid.append("SSP_ETH_WALLET_ADDRESS")
+    if not etherscan_key.strip():
+        missing.append("ETHERSCAN_API_KEY")
+    faults = {"missing_settings": missing, "invalid_settings": invalid}
+    return {kind: names for kind, names in faults.items() if names}
 
 
 # =============================================================================
@@ -84,7 +126,9 @@ async def downgrade_to_free(
 
 
 @router.post("/subscribe", response_model=PaymentRequest)
+@limiter.limit(WRITE_RATE_LIMIT)
 async def subscribe(
+    request: Request,
     data: SubscribeRequest,
     current_user: User = Depends(get_current_user),
     service: SubscriptionService = Depends(get_subscription_service),
@@ -93,11 +137,24 @@ async def subscribe(
     Create a subscription payment request.
 
     Returns payment details for the user to complete via MNEE on Ethereum: the
-    recipient_address is SSP's Ethereum wallet (0x...). The network defaults to 'ethereum'.
+    recipient_address is SSP's Ethereum wallet (0x...), and the wallet must send exactly `amount`
+    (the plan's price plus a few last digits that belong to this request alone, "29.00037").
+    The network defaults to 'ethereum'.
 
     'bsv' answers 400 with BSV_PAYMENTS_UNAVAILABLE: no BSV payment could be verified
     (BUG-337, services/payment/bsv_service.py).
+
+    A paid plan on Ethereum answers 503 PAYMENTS_NOT_AVAILABLE, and makes nothing, when payments
+    are not configured. Configured or not, "free" answers 400 "Free tier doesn't require payment"
+    and a tier that is not a plan 400 UNKNOWN_PLAN. 503 NO_PAYMENT_AMOUNT_FREE, which also makes
+    nothing: no amount is free for the plan now, or the merchant made too many requests for it.
     """
+    if data.network == "ethereum" and data.tier in PAID_TIERS:
+        faults = _payment_setting_faults(service)
+        if faults:
+            logger.error("Payment request refused: payments are not configured", **faults)
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=PAYMENTS_NOT_AVAILABLE)
+
     try:
         payment_request, _ = await service.create_subscription_payment(
             user=current_user,
@@ -107,9 +164,15 @@ async def subscribe(
         )
         return payment_request
     except ValueError as e:
+        detail = str(e)
+        if detail == NO_PAYMENT_AMOUNT_FREE:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=NO_PAYMENT_AMOUNT_FREE) from e
+        if detail not in MERCHANT_REFUSALS:
+            logger.warning("Payment request refused", error_type=type(e).__name__)
+            detail = UNKNOWN_PLAN
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e),
+            detail=detail,
         ) from e
 
 
@@ -122,8 +185,8 @@ async def subscribe(
 async def get_payment_history(
     current_user: User = Depends(get_current_user),
     service: SubscriptionService = Depends(get_subscription_service),
-    limit: int = 20,
-    offset: int = 0,
+    limit: int = Query(default=20, ge=1),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
 ):
     """Get user's payment history."""
     capped_limit = min(limit, 100)
@@ -167,7 +230,9 @@ async def get_payment(
 
 
 @router.post("/{payment_id}/confirm", response_model=ConfirmPaymentResponse)
+@limiter.limit(WRITE_RATE_LIMIT)  # each asks Etherscan, whose quota all merchants' payments share
 async def confirm_payment(
+    request: Request,
     payment_id: str,
     data: ConfirmPaymentRequest,
     current_user: User = Depends(get_current_user),
@@ -181,13 +246,16 @@ async def confirm_payment(
     unless the payment is not the merchant's (404 "Payment not found"); in the body:
       * success true, payment_status "confirmed": the plan is active (subscription_tier/_status);
         also when the payment was confirmed earlier by the same transaction.
-      * success false, payment_status "processing", "Payment not confirmed yet. Try again in a
-        few minutes.": the transaction cannot be checked yet; confirm again later with it.
+      * success false, payment_status "processing": the transaction cannot be checked yet ("Payment
+        not confirmed yet. Try again in a few minutes."), or it is on Ethereum with too few
+        confirmations ("... Ethereum needs about three minutes for that. ..."); confirm again
+        later with it.
       * success false, payment_status "failed": the transaction it waited for cannot pay it, or
         Etherscan still did not show it 24 hours after the payment began to wait for it
         (message: why).
-      * success false, payment_status unchanged ("pending", "processing", "confirmed", ...):
-        nothing was changed, message: why (e.g. a BSV transaction, BUG-337).
+      * success false, payment_status unchanged ("pending", "processing", "failed", "confirmed", ...):
+        nothing was changed, message: why (e.g. another amount than the payment's, which the
+        message names; or a BSV transaction, BUG-337).
     """
     try:
         payment_uuid = UUID(payment_id)

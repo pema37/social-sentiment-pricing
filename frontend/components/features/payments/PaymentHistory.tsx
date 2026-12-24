@@ -2,11 +2,13 @@
 
 'use client';
 
+import { useState } from 'react';
 import { Receipt, ExternalLink, Clock, CheckCircle, XCircle, AlertCircle, CircleHelp } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
-import { usePaymentHistory } from '@/lib/hooks/use-payments';
-import { formatMneeAmount, paymentNetworkOf, transactionExplorerUrl } from '@/lib/api/payments';
-import type { PaymentStatus } from '@/types/payment';
+import { useConfirmPayment, usePaymentHistory } from '@/lib/hooks/use-payments';
+import { DEFAULT_PAYMENT_NETWORK, paymentNetworkOf, transactionExplorerUrl } from '@/lib/api/payments';
+import type { Payment, PaymentStatus } from '@/types/payment';
+import { formatLocaleDate } from '@/lib/domain/dates';
 
 interface StatusDisplay {
   icon: React.ReactNode;
@@ -65,11 +67,58 @@ function statusDisplayFor(status: unknown): StatusDisplay {
   };
 }
 
-export function PaymentHistory() {
-  const { data, isLoading } = usePaymentHistory({ limit: 10 });
+/**
+ * Asks the server once more to confirm a payment that waits for its transaction. The answer stays
+ * after the payment is no longer processing: it may say why it failed.
+ */
+function CheckAgain({ payment, txHash }: { payment: Payment; txHash: string }) {
+  const confirmPayment = useConfirmPayment();
+  const [message, setMessage] = useState<string | null>(null);
 
+  const check = async () => {
+    setMessage(null);
+    try {
+      const result = await confirmPayment.mutateAsync({
+        paymentId: payment.id,
+        data: { transaction_hash: txHash, network: DEFAULT_PAYMENT_NETWORK },
+      });
+      setMessage(result.message);
+    } catch (error) {
+      setMessage(error instanceof Error && error.message.trim() ? error.message : 'The payment could not be checked.');
+    }
+  };
+
+  if (!message && payment.status !== 'processing') return null;
+
+  return (
+    <div className="mt-2 flex items-center justify-between gap-3 text-sm">
+      <p role="status" className="text-gray-600">
+        {message}
+      </p>
+      {payment.status === 'processing' && (
+        <button
+          onClick={() => void check()}
+          disabled={confirmPayment.isPending}
+          className="shrink-0 text-blue-600 hover:underline disabled:opacity-50"
+        >
+          {confirmPayment.isPending ? 'Checking...' : 'Check again'}
+        </button>
+      )}
+    </div>
+  );
+}
+
+const PAGE_SIZE = 10;
+/** The most payments the server gives at once. */
+const MOST_SHOWN = 100;
+
+export function PaymentHistory() {
+  const [limit, setLimit] = useState(PAGE_SIZE);
+  const { data, isLoading, isPlaceholderData } = usePaymentHistory({ limit });
+
+  // BUG-505: a date that cannot be read, or none, is "Date unknown", not "Invalid Date" or 1969.
   const formatDate = (dateStr: string) => {
-    return new Date(dateStr).toLocaleDateString('en-US', {
+    return formatLocaleDate(dateStr, 'Date unknown', 'en-US', {
       year: 'numeric',
       month: 'short',
       day: 'numeric',
@@ -148,7 +197,7 @@ export function PaymentHistory() {
 
                   <div className="text-right">
                     <p className="font-bold text-lg">
-                      {formatMneeAmount(payment.amount)}
+                      {payment.amount} MNEE
                     </p>
                     <p className="text-sm text-gray-500">
                       ≈ ${payment.amount} USD
@@ -176,6 +225,9 @@ export function PaymentHistory() {
                         </span>
                       )}
                     </div>
+                    {paymentNetworkOf(payment) === DEFAULT_PAYMENT_NETWORK && (
+                      <CheckAgain payment={payment} txHash={payment.txid} />
+                    )}
                   </div>
                 )}
 
@@ -191,10 +243,18 @@ export function PaymentHistory() {
       )}
 
       {data && data.total > payments.length && (
-        <div className="mt-4 text-center">
-          <button className="text-sm text-blue-600 hover:underline">
-            Load more ({data.total - payments.length} remaining)
-          </button>
+        <div className="mt-4 text-center text-sm">
+          {limit < MOST_SHOWN ? (
+            <button
+              onClick={() => setLimit(limit + PAGE_SIZE)}
+              disabled={isPlaceholderData}
+              className="text-blue-600 hover:underline disabled:opacity-50"
+            >
+              Load more ({data.total - payments.length} remaining)
+            </button>
+          ) : (
+            <p className="text-gray-500">The newest {payments.length} payments are shown.</p>
+          )}
         </div>
       )}
     </Card>

@@ -17,8 +17,8 @@ export const MNEE_CONTRACT_ADDRESSES: Record<number, `0x${string}`> = {
   [sepolia.id]: '0x0e19B3fDa7336373DFeaCB6F945a72d39bFe2dB9',
 }
 
-// Default contract address (Sepolia for demo)
-export const MNEE_CONTRACT_ADDRESS = MNEE_CONTRACT_ADDRESSES[sepolia.id]
+// Payments are made on mainnet, so an unknown chain is never taken for Sepolia
+export const MNEE_CONTRACT_ADDRESS = MNEE_CONTRACT_ADDRESSES[mainnet.id]
 
 // Get contract address for a specific chain
 export function getMneeContractAddress(chainId: number | undefined): `0x${string}` {
@@ -30,8 +30,7 @@ export function getMneeContractAddress(chainId: number | undefined): `0x${string
 export function getEtherscanUrl(chainId: number | undefined): string {
   switch (chainId) {
     case sepolia.id: return 'https://sepolia.etherscan.io'
-    case mainnet.id: return 'https://etherscan.io'
-    default: return 'https://sepolia.etherscan.io'
+    default: return 'https://etherscan.io'
   }
 }
 

@@ -108,7 +108,7 @@ class PaymentHistoryResponse(BaseModel):
 
 
 class ConfirmPaymentRequest(BaseModel):
-    """Request to confirm a payment with transaction details."""
+    """Request to confirm a payment with its transaction. Any other field (older pages send from_address) is ignored."""
 
     transaction_hash: str = Field(
         ..., description="Ethereum transaction hash: 0x followed by 64 hexadecimal characters (any case)"
@@ -117,7 +117,6 @@ class ConfirmPaymentRequest(BaseModel):
         default=None,
         description="Network: ethereum. Omitted: the network the payment was requested on. 'bsv' is refused.",
     )
-    from_address: str | None = Field(default=None, description="Sender wallet address")
 
 
 class ConfirmPaymentResponse(BaseModel):

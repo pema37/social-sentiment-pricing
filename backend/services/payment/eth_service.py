@@ -4,7 +4,7 @@ Ethereum Payment Verification Service
 Verifies MNEE ERC-20 token payments on Ethereum mainnet using Etherscan API.
 
 FIX (2026-12-11, auth-rv-1): a payment is verified only by a transaction that succeeded and whose
-Transfer events of the MNEE contract send SSP's address at least the plan's price. Before:
+Transfer events of the MNEE contract send SSP's address the payment's amount. Before:
   * the amount was checked only when it was not 0 (`if tx_info.amount_raw:`), so a 0-MNEE
     transfer to SSP's address (an ERC-20 accepts one) confirmed any plan;
   * it was compared in plan-price units (10**-5 MNEE) with the token's (10**-18 MNEE), within 1%
@@ -17,6 +17,11 @@ Transfer events of the MNEE contract send SSP's address at least the plan's pric
   * Etherscan's V1 endpoint, which it asked, is retired; exception text went into `error`.
 `error` now holds one of the fixed texts below, and `retryable` tells a transaction that cannot
 be checked yet (not shown by Etherscan yet, Etherscan unreachable) from one that cannot pay.
+
+FIX (2026-12-23, BUG-554): the transfer must send exactly the payment's amount (before: at least
+that), which is what ties it to one payment request, and its block needs REQUIRED_CONFIRMATIONS.
+A block whose time cannot be read is not checked yet: SubscriptionService compares that time with
+the request's.
 """
 
 import logging
@@ -48,16 +53,21 @@ TOKEN_UNITS_PER_PRICE_UNIT = 10 ** (MNEE_TOKEN_DECIMALS - MNEE_PRICE_DECIMALS)
 ETHERSCAN_API_URL = "https://api.etherscan.io/v2/api"
 ETHEREUM_MAINNET_CHAIN_ID = "1"
 
+# How many blocks must follow a transaction's block before it confirms a payment (about three
+# minutes): until then a reorganisation of the chain may still drop the transaction.
+REQUIRED_CONFIRMATIONS = 12
+
 # keccak256("Transfer(address,address,uint256)"): topic 0 of an ERC-20 Transfer event
 TRANSFER_TOPIC = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 
-# What verify_transaction answers in `error` (merchants are shown these texts as they are).
+# What verify_transaction answers in `error` (merchants are shown these texts as they are; for
+# ETH_TX_WRONG_AMOUNT, one that names the amount).
 # The transaction cannot pay the payment; checking it again changes nothing:
 ETH_TX_HASH_INVALID = "This is not an Ethereum transaction hash: 0x followed by 64 hexadecimal characters."
 ETH_TX_FAILED = "The transaction failed on Ethereum, so it transferred no MNEE."
 ETH_TX_NOT_MNEE = "The transaction is not a transfer of the MNEE token."
 ETH_TX_WRONG_RECIPIENT = "The transaction does not send MNEE to ActualPrice's payment address."
-ETH_TX_AMOUNT_TOO_LOW = "The transaction sends less MNEE than the plan's price."
+ETH_TX_WRONG_AMOUNT = "The transaction does not send exactly the MNEE amount of this payment."
 ETH_PRICE_MISSING = "This payment has no price to check a transaction against."
 ETH_REFUSALS = frozenset(
     {
@@ -65,13 +75,16 @@ ETH_REFUSALS = frozenset(
         ETH_TX_FAILED,
         ETH_TX_NOT_MNEE,
         ETH_TX_WRONG_RECIPIENT,
-        ETH_TX_AMOUNT_TOO_LOW,
+        ETH_TX_WRONG_AMOUNT,
         ETH_PRICE_MISSING,
     }
 )
 # Not checked yet (retryable=True): checking the same transaction again later may verify it.
 ETH_TX_NOT_FOUND_YET = "The transaction is not on Ethereum yet, or Etherscan does not show it yet."
 ETH_TX_UNCHECKED = "Etherscan could not be asked about the transaction."
+ETH_TX_NOT_FINAL_YET = (
+    "The transaction is on Ethereum, but not final yet. Ethereum needs about three minutes for that. Try again then."
+)
 ETH_NOT_CONFIGURED = "Ethereum payments are not configured: no Etherscan API key or payment address."
 
 _TX_HASH = re.compile(r"0x[0-9a-f]{64}")
@@ -148,19 +161,20 @@ class EthereumPaymentService(PaymentVerificationService):
         expected_memo: str | None = None,
     ) -> TransactionVerification:
         """
-        Verify that a transaction paid `expected_amount` of MNEE to `expected_recipient`.
+        Verify that a transaction paid exactly `expected_amount` of MNEE to `expected_recipient`.
 
         Args:
             transaction_hash: Ethereum transaction hash (0x and 64 hex digits, any case)
-            expected_amount: the plan's price in 10**-5 MNEE (Payment.amount_raw: 29 MNEE = 2900000)
+            expected_amount: the payment's amount in 10**-5 MNEE (Payment.amount_raw: 29 MNEE = 2900000)
             expected_recipient: SSP's Ethereum address
             expected_memo: Not used for Ethereum (no memo field)
 
-        Verified only when the transaction succeeded and its Transfer events of the MNEE contract
-        to `expected_recipient` add up to at least `expected_amount` in the token's units
-        (amount_raw: what they add up to, in token units; from_address: the first one's sender).
-        Otherwise `error` is one of this module's fixed texts, and `retryable` says whether
-        checking the same transaction again later may verify it.
+        Verified only when the transaction succeeded, its Transfer events of the MNEE contract to
+        `expected_recipient` add up to exactly `expected_amount` (amount_raw: what they add up to,
+        in token units; from_address: the first one's sender), the time of its block could be read
+        (timestamp) and REQUIRED_CONFIRMATIONS blocks follow that block. Otherwise `error` is one
+        of this module's fixed texts, and `retryable` says whether checking the same transaction
+        again later may verify it; with ETH_TX_NOT_FINAL_YET, timestamp is set too.
         """
         tx_hash = normalize_transaction_hash(transaction_hash)
         if tx_hash is None:
@@ -192,21 +206,25 @@ class EthereumPaymentService(PaymentVerificationService):
 
         paid = sum(transfer["amount_raw"] for transfer in to_ssp)
         details = {"from_address": to_ssp[0]["from"], "to_address": recipient, "amount_raw": paid}
-        if paid < required:
+        if paid != required:
             logger.warning(
                 "Ethereum payment %s refused: %s MNEE token units sent to SSP, %s required", tx_hash, paid, required
             )
-            return self._unverified(tx_hash, ETH_TX_AMOUNT_TOO_LOW, **details)
+            return self._unverified(tx_hash, ETH_TX_WRONG_AMOUNT, **details)
 
         block_number = _hex_int(receipt.get("blockNumber"))
+        block_time = await self._get_block_timestamp(block_number) if block_number is not None else None
+        if block_time is None:
+            return self._unverified(tx_hash, ETH_TX_UNCHECKED, retryable=True)
+
+        # 0 when the number cannot be read: not final yet, as far as we know.
+        confirmations = await self._get_confirmations(block_number)
+        details |= {"confirmations": confirmations, "block_height": block_number, "timestamp": block_time}
+        if confirmations < REQUIRED_CONFIRMATIONS:
+            return self._unverified(tx_hash, ETH_TX_NOT_FINAL_YET, retryable=True, **details)
+
         return self._create_verification_result(
-            verified=True,
-            transaction_hash=tx_hash,
-            amount=_mnee_text(paid),
-            confirmations=await self._get_confirmations(block_number) if block_number is not None else 0,
-            block_height=block_number,
-            timestamp=await self._get_block_timestamp(block_number) if block_number is not None else None,
-            **details,
+            verified=True, transaction_hash=tx_hash, amount=_mnee_text(paid), **details
         )
 
     async def get_transaction_status(
@@ -278,8 +296,8 @@ class EthereumPaymentService(PaymentVerificationService):
             logger.warning("Etherscan could not be asked for the receipt of %s (%s)", tx_hash, type(exc).__name__)
             return None, unchecked
 
-        if not isinstance(answer, dict) or "error" in answer:
-            self._log_no_receipt(tx_hash, answer.get("error") if isinstance(answer, dict) else answer)
+        if not isinstance(answer, dict) or "error" in answer or "result" not in answer:
+            self._log_no_receipt(tx_hash, answer.get("error", answer) if isinstance(answer, dict) else answer)
             return None, unchecked
         receipt = answer.get("result")
         if receipt is None:

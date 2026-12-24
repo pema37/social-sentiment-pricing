@@ -3,11 +3,10 @@
 /**
  * Payment Components
  * 
- * BSV-compatible components for MNEE payment integration.
+ * MNEE payments on Ethereum.
 **/
 
 
-export { BsvWalletCard } from './BsvWalletCard';
 export { EthWalletCard } from './EthWalletCard';
 export { CurrentPlan } from './CurrentPlan';
 export { PaymentHistory } from './PaymentHistory';

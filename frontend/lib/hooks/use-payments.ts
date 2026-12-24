@@ -1,11 +1,8 @@
 'use client';
 
 // frontend/lib/hooks/use-payments.ts
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
-  getWallet,
-  updateWallet,
-  removeWallet,
   checkBalance,
   getPlans,
   getSubscription,
@@ -19,14 +16,18 @@ import { paymentKeys } from '@/lib/api/query-keys';
 export { paymentKeys };
 import type {
   Subscription,
-  WalletInfo,
   BalanceInfo,
   Payment,
   PaymentRequest,
   SubscribeRequest,
-  WalletUpdateRequest,
   PlansResponse,
 } from '@/types/payment';
+
+/**
+ * The payment history with any limit and offset. (paymentKeys.history() matches only one asked for
+ * without them, which no page does: a confirmed payment stayed "Processing" in the list.)
+ */
+const EVERY_HISTORY = [...paymentKeys.all, 'history'] as const;
 
 // ============================================
 // SUBSCRIPTION HOOKS
@@ -61,19 +62,8 @@ export function usePlans() {
 }
 
 // ============================================
-// WALLET HOOKS
+// BALANCE HOOK
 // ============================================
-
-/**
- * Fetch user wallet info
- */
-export function useWallet() {
-  return useQuery<WalletInfo>({
-    queryKey: paymentKeys.wallet(),
-    queryFn: () => getWallet(),
-    staleTime: 1000 * 60, // 1 minute
-  });
-}
 
 /**
  * Fetch balance for a specific address
@@ -88,34 +78,6 @@ export function useBalance(address: string | null | undefined) {
   });
 }
 
-/**
- * Update wallet address mutation
- */
-export function useUpdateWallet() {
-  const queryClient = useQueryClient();
-  
-  return useMutation({
-    mutationFn: (data: WalletUpdateRequest) => updateWallet(data),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: paymentKeys.wallet() });
-    },
-  });
-}
-
-/**
- * Remove wallet address mutation
- */
-export function useRemoveWallet() {
-  const queryClient = useQueryClient();
-  
-  return useMutation({
-    mutationFn: () => removeWallet(),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: paymentKeys.wallet() });
-    },
-  });
-}
-
 // ============================================
 // PAYMENT HOOKS
 // ============================================
@@ -127,6 +89,7 @@ export function usePaymentHistory(params?: { limit?: number; offset?: number }) 
   return useQuery<{ payments: Payment[]; total: number }>({
     queryKey: paymentKeys.history(params),
     queryFn: () => getPaymentHistory(params?.limit, params?.offset),
+    placeholderData: keepPreviousData, // the list stays while more of it is loaded
     staleTime: 1000 * 60, // 1 minute
   });
 }
@@ -153,7 +116,7 @@ export function useSubscribe() {
     mutationFn: (data) => subscribe(data),
     onSuccess: () => {
       // Invalidate history since a new pending payment was created
-      queryClient.invalidateQueries({ queryKey: paymentKeys.history() });
+      queryClient.invalidateQueries({ queryKey: EVERY_HISTORY });
     },
   });
 }
@@ -169,7 +132,7 @@ export function useConfirmPayment() {
       confirmPayment(paymentId, data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: paymentKeys.subscription() });
-      queryClient.invalidateQueries({ queryKey: paymentKeys.history() });
+      queryClient.invalidateQueries({ queryKey: EVERY_HISTORY });
     },
   });
 }
@@ -184,7 +147,7 @@ export function useDowngradeToFree() {
     mutationFn: () => downgradeToFree(),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: paymentKeys.subscription() });
-      queryClient.invalidateQueries({ queryKey: paymentKeys.history() });
+      queryClient.invalidateQueries({ queryKey: EVERY_HISTORY });
     },
   });
 }

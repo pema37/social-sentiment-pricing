@@ -2,7 +2,7 @@
 
 'use client';
 
-import { useChainId } from 'wagmi';
+import { mainnet } from 'wagmi/chains';
 import { SectionHeader } from '@/components/ui/SectionHeader';
 import { CurrentPlan } from './CurrentPlan';
 import { EthWalletCard } from './EthWalletCard';
@@ -20,10 +20,9 @@ import { getMneeContractAddress, getNetworkName } from '@/lib/web3/config';
  * refuses BSV payments (BUG-337), so that choice could only fail.
  */
 export function MneePayments() {
-  const chainId = useChainId();
-
-  const mneeContract = getMneeContractAddress(chainId);
-  const networkName = getNetworkName(chainId);
+  // Payments go to this contract, whatever chain the wallet is on.
+  const mneeContract = getMneeContractAddress(mainnet.id);
+  const networkName = getNetworkName(mainnet.id);
 
   return (
     <div className="space-y-8">

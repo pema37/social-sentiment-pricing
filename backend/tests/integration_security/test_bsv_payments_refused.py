@@ -14,7 +14,7 @@ Now no BSV payment request is made (POST /payments/subscribe with network "bsv" 
 "bsv" was also the schema's default until 2026-12-11, now "ethereum": auth-rv-6), no BSV
 transaction is verified or even looked up, and the MNEE webhook, which only ever reports BSV
 transfers, confirms no payment. Payments on Ethereum are verified on Etherscan: Transfer events
-of the MNEE contract to SSP's address adding up to the plan's price (auth-rv-1, 2026-12-11; see
+of the MNEE contract to SSP's address adding up to the payment's amount (auth-rv-1, 2026-12-11; see
 test_r2b_payments_eth_verification.py).
 
 Real routes (subscription.py and webhook.py, loaded from their files and mounted where the
@@ -28,6 +28,8 @@ import hmac
 import importlib
 import importlib.util
 import json
+import logging
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -51,6 +53,7 @@ REFUSAL = (
     "MNEE payments on the BSV network are not accepted: ActualPrice cannot yet check how much "
     "MNEE a BSV transaction transfers. Please pay with MNEE on Ethereum."
 )
+WEBHOOK_NOT_AVAILABLE = "The MNEE webhook is not available."
 
 SSP_BSV_ADDRESS = "1SspMneeWalletForTheTests7Kq"
 SSP_ETH_ADDRESS = "0x" + "5" * 40
@@ -137,6 +140,7 @@ async def shop(payment_routes, payments, session_factory, db, tables, settings, 
     app.dependency_overrides[importlib.import_module("db.session").get_session] = _get_session
     app.dependency_overrides[importlib.import_module("core.deps").get_current_user] = _get_current_user
 
+    importlib.import_module("core.rate_limit").limiter.reset()  # another test's requests do not count
     client = _REAL_ASYNC_CLIENT(transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url=BACKEND)
     yield SimpleNamespace(client=client, merchant=merchant)
     await client.aclose()
@@ -213,9 +217,9 @@ def etherscan(**params) -> str:
     return str(httpx.URL(ETHERSCAN, params={"chainid": "1", **params, "apikey": ETHERSCAN_KEY}))
 
 
-def signed(document: dict) -> tuple[bytes, dict]:
+def signed(document: dict, secret: str = WEBHOOK_SECRET) -> tuple[bytes, dict]:
     body = json.dumps(document).encode()
-    return body, {"X-MNEE-Signature": hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()}
+    return body, {"X-MNEE-Signature": hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()}
 
 
 # ---------------------------------------------------------------------------
@@ -241,12 +245,9 @@ class TestNoBsvPaymentRequestIsMade:
 
         assert response.status_code == 200, response.text
         body = response.json()
-        assert (body["network"], body["recipient_address"], body["amount_raw"], body["currency"]) == (
-            "ethereum",
-            SSP_ETH_ADDRESS,
-            STARTER_PRICE,
-            "MNEE",
-        )
+        assert (body["network"], body["recipient_address"], body["currency"]) == ("ethereum", SSP_ETH_ADDRESS, "MNEE")
+        # The plan's price and a reference of the request's own (2026-12-23)
+        assert STARTER_PRICE < body["amount_raw"] < STARTER_PRICE + 1000
         assert body["network_options"] == ["ethereum"]
         stored = await stored_payments(db, payments)
         assert [(str(row.id), row.status, row.get_metadata()["network"]) for row in stored] == [
@@ -339,7 +340,7 @@ class TestNoBsvPaymentIsConfirmed:
         network.answer(
             "GET",
             etherscan(module="proxy", action="eth_getBlockByNumber", tag=hex(BLOCK), boolean="false"),
-            httpx.Response(200, json={"result": {"timestamp": hex(1_765_400_000)}}),
+            httpx.Response(200, json={"result": {"timestamp": hex(int(time.time()))}}),
         )
 
         response = await shop.client.post(
@@ -391,23 +392,35 @@ class TestTheMneeWebhookConfirmsNothing:
         assert (stored.status, stored.txid, stored.subscription_id) == ("pending", None, None)
         assert await plans_of(db, tables, shop.merchant) == []
 
-    async def test_an_unsigned_report_where_no_secret_is_configured(
-        self, shop, db, payments, tables, settings, monkeypatch
+    @pytest.mark.parametrize("secret", ["", "  "], ids=["empty", "blank"])
+    async def test_every_report_is_refused_while_no_secret_is_configured(
+        self, shop, db, payments, settings, monkeypatch, caplog, secret
     ):
-        monkeypatch.setattr(settings, "MNEE_WEBHOOK_SECRET", "")
+        """
+        Until 2026-12-23 a report was then read without a signature. Anybody can sign with an empty
+        secret, so not even a signed one is read; the log names the setting, and nothing of the report.
+        """
+        monkeypatch.setattr(settings, "MNEE_WEBHOOK_SECRET", secret)
         payment = await pending_payment(db, payments, shop.merchant, network="bsv")
+        body, headers = signed(self.report(payment), secret)
+        caplog.set_level(logging.WARNING)
 
-        response = await shop.client.post(WEBHOOK, json=self.report(payment, amount_raw=10 * STARTER_PRICE))
+        unsigned = await shop.client.post(WEBHOOK, content=body)
+        response = await shop.client.post(WEBHOOK, content=body, headers=headers)
 
-        assert (response.status_code, response.json()) == (200, {"success": False, "message": REFUSAL})
+        for answered in (unsigned, response):
+            assert (answered.status_code, answered.json()) == (503, {"detail": WEBHOOK_NOT_AVAILABLE})
+        assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+            ("WARNING", "Refused an MNEE webhook report: MNEE_WEBHOOK_SECRET is not set (answered 503)")
+        ] * 2
         assert (await stored_payment(db, payments, payment.id)).status == "pending"
-        assert await plans_of(db, tables, shop.merchant) == []
 
-    async def test_a_report_with_a_wrong_signature_is_still_refused(self, shop, db, payments):
+    @pytest.mark.parametrize("signature", ["0" * 64, "é".encode() * 32], ids=["wrong", "not ascii"])
+    async def test_a_report_with_a_wrong_signature_is_still_refused(self, shop, db, payments, signature):
         payment = await pending_payment(db, payments, shop.merchant, network="bsv")
         body, _ = signed(self.report(payment))
 
-        response = await shop.client.post(WEBHOOK, content=body, headers={"X-MNEE-Signature": "0" * 64})
+        response = await shop.client.post(WEBHOOK, content=body, headers={"X-MNEE-Signature": signature})
 
         assert api_error(response) == (
             401,

@@ -7,7 +7,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/lib/testing';
@@ -102,5 +102,82 @@ describe('PaymentHistory payment statuses', () => {
     expect(badge('Failed').className).toContain('bg-red-100');
     expect(badge('Expired').className).toContain('bg-gray-100');
     expect(badge('Refunded').className).toContain('bg-purple-100');
+  });
+
+});
+
+describe('PaymentHistory dates (BUG-505)', () => {
+  beforeEach(() => {
+    vi.stubEnv('NEXT_PUBLIC_API_URL', 'http://localhost:8000');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('shows a date it cannot read, or none, as "Date unknown", and a readable one as before', async () => {
+    serveHistory([
+      { ...apiPayment('pay-1', 'confirmed'), created_at: 'not a date' },
+      { ...apiPayment('pay-2', 'confirmed'), created_at: null as unknown as string },
+      apiPayment('pay-3', 'confirmed'),
+    ]);
+    renderHistory();
+
+    expect(await screen.findAllByText('Date unknown')).toHaveLength(2);
+    expect(screen.getByText(/Dec 1, 2026/)).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/Invalid Date|1969|1970/);
+  });
+});
+
+describe('PaymentHistory "Load more"', () => {
+  /** A server with `total` payments, the newest first; it gives at most 100 at once. */
+  function serveMany(total: number) {
+    const asked: number[] = [];
+    server.use(
+      http.get('http://localhost:8000/api/v1/payments/history', ({ request }) => {
+        const limit = Math.min(Number(new URL(request.url).searchParams.get('limit')), 100);
+        asked.push(limit);
+        const payments = Array.from({ length: Math.min(limit, total) }, (_, i) => ({
+          ...apiPayment(`pay-${i}`, 'confirmed'),
+          amount: `29.${String(i).padStart(5, '0')}`,
+        }));
+        return HttpResponse.json({ payments, total, limit, offset: 0 });
+      })
+    );
+    return asked;
+  }
+
+  beforeEach(() => {
+    vi.stubEnv('NEXT_PUBLIC_API_URL', 'http://localhost:8000');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('shows the older payments, and keeps the list on screen meanwhile', async () => {
+    const asked = serveMany(12);
+    renderHistory();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Load more (2 remaining)' }));
+    expect(screen.getByText('29.00000 MNEE')).toBeTruthy();
+
+    expect(await screen.findByText('29.00011 MNEE')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Load more/ })).toBeNull();
+    expect(asked).toEqual([10, 20]);
+  });
+
+  it('says how many are shown when the server gives no more at once', async () => {
+    serveMany(130);
+    renderHistory();
+
+    for (let shown = 10; shown < 100; shown += 10) {
+      const button = await screen.findByRole('button', { name: `Load more (${130 - shown} remaining)` });
+      await waitFor(() => expect(button).toHaveProperty('disabled', false));
+      fireEvent.click(button);
+    }
+
+    expect(await screen.findByText('The newest 100 payments are shown.')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Load more/ })).toBeNull();
   });
 });

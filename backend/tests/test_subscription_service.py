@@ -20,6 +20,7 @@ _MOCKED = [
     "sqlalchemy.ext.asyncio",
     "sqlmodel",
     "models.user",
+    "models.product",
     "models.subscription",
     "models.payment",
     "services.payment.base",
@@ -172,6 +173,15 @@ def _pending_payment(tier="starter", billing_cycle="monthly", network="bsv"):
     return payment
 
 
+def _service_for_a_new_request():
+    """No recent request for the plan is found; the new one asks for the price plus 37 price units (BUG-554)."""
+    svc = _make_service()
+    svc.eth_recipient = "0xaddr"
+    svc._find_pending_payment = AsyncMock(return_value=None)
+    svc._amount_of_its_own = AsyncMock(side_effect=lambda price_raw, user_id: price_raw + 37)
+    return svc
+
+
 def _service_with_pending(*payments):
     """Service whose session returns `payments` for the pending-payment query."""
     svc = _make_service()
@@ -310,14 +320,10 @@ class TestCreateSubscriptionPayment:
 
     @pytest.mark.asyncio
     async def test_returns_tuple(self):
-        svc = _make_service()
-        svc.eth_recipient = "0xaddr"
-        # No recent pending payment for these params -> a new Payment is created
-        svc._find_pending_payment = AsyncMock(return_value=None)
+        svc = _service_for_a_new_request()
 
         with patch(f"{SVC_MOD}.Payment") as MockPayment:
-            mock_payment = MagicMock()
-            mock_payment.id = uuid4()
+            mock_payment = MagicMock(id=uuid4(), amount_raw=2_900_037)
             MockPayment.return_value = mock_payment
 
             with patch(f"{SVC_MOD}.PaymentRequest") as MockReq:
@@ -334,48 +340,31 @@ class TestCreateSubscriptionPayment:
 
     @pytest.mark.asyncio
     async def test_yearly_uses_yearly_price(self):
-        svc = _make_service()
-        svc.eth_recipient = "0xaddr"
-        svc._find_pending_payment = AsyncMock(return_value=None)
+        svc = _service_for_a_new_request()
         user = _make_user()
 
         with patch(f"{SVC_MOD}.Payment") as MockPayment:
-            mock_payment = MagicMock()
-            mock_payment.id = uuid4()
-            MockPayment.return_value = mock_payment
+            MockPayment.return_value = MagicMock(id=uuid4(), amount_raw=29_000_037)
+            await svc.create_subscription_payment(user, "starter", billing_cycle="yearly", network="ethereum")
 
-            with patch(f"{SVC_MOD}.PaymentRequest") as MockReq:
-                MockReq.return_value = MagicMock()
-                _, _payment = await svc.create_subscription_payment(
-                    user, "starter", billing_cycle="yearly", network="ethereum"
-                )
-
-        # starter yearly = 290 (stored as float by Pydantic)
+        # starter yearly = 290 MNEE, and a reference of its own (2026-12-23)
+        svc._amount_of_its_own.assert_awaited_once_with(29_000_000, user.id)
         pay_call = MockPayment.call_args[1]
-        assert float(pay_call["amount"]) == 290.0
+        assert (pay_call["amount"], pay_call["amount_raw"]) == ("290.00037", 29_000_037)
         # The idempotency lookup is keyed on the same user / tier / billing cycle / network
         svc._find_pending_payment.assert_awaited_once_with(user.id, "starter", "yearly", "ethereum")
 
     @pytest.mark.asyncio
     async def test_monthly_uses_monthly_price(self):
-        svc = _make_service()
-        svc.eth_recipient = "0xaddr"
-        svc._find_pending_payment = AsyncMock(return_value=None)
+        svc = _service_for_a_new_request()
 
         with patch(f"{SVC_MOD}.Payment") as MockPayment:
-            mock_payment = MagicMock()
-            mock_payment.id = uuid4()
-            MockPayment.return_value = mock_payment
+            MockPayment.return_value = MagicMock(id=uuid4(), amount_raw=2_900_037)
+            await svc.create_subscription_payment(_make_user(), "starter", billing_cycle="monthly", network="ethereum")
 
-            with patch(f"{SVC_MOD}.PaymentRequest") as MockReq:
-                MockReq.return_value = MagicMock()
-                await svc.create_subscription_payment(
-                    _make_user(), "starter", billing_cycle="monthly", network="ethereum"
-                )
-
-        # starter monthly = 29 (stored as float by Pydantic)
+        # starter monthly = 29 MNEE, and a reference of its own (2026-12-23)
         pay_call = MockPayment.call_args[1]
-        assert float(pay_call["amount"]) == 29.0
+        assert (pay_call["amount"], pay_call["amount_raw"]) == ("29.00037", 2_900_037)
 
     @pytest.mark.asyncio
     async def test_reuses_recent_pending_payment(self):
@@ -383,6 +372,7 @@ class TestCreateSubscriptionPayment:
         svc = _make_service()
         svc.eth_recipient = "0xaddr"
         existing = _pending_payment(tier="starter", billing_cycle="yearly", network="ethereum")
+        existing.amount_raw = 29_000_512
         svc._find_pending_payment = AsyncMock(return_value=existing)
         user = _make_user()
 
@@ -400,34 +390,31 @@ class TestCreateSubscriptionPayment:
         # The payment request points at the existing record
         assert request.payment_id == str(existing.id)
         assert request.memo == f"SSP-{str(existing.id)[:8]}"
-        assert request.amount == "290.00"
-        assert request.amount_raw == 29_000_000
+        # Its own amount, not the plan's price (2026-12-23): the merchant may have paid it already
+        assert request.amount == "290.00512"
+        assert request.amount_raw == 29_000_512
         assert request.recipient_address == "0xaddr"
         assert request.network == "ethereum"
         assert request.network_options == ["ethereum"]
 
     @pytest.mark.asyncio
     async def test_a_new_request_offers_only_ethereum(self):
-        svc = _make_service()
-        svc.eth_recipient = "0xaddr"
-        svc._find_pending_payment = AsyncMock(return_value=None)
+        svc = _service_for_a_new_request()
 
         with patch(f"{SVC_MOD}.Payment") as MockPayment:
-            MockPayment.return_value = MagicMock(id=uuid4())
+            MockPayment.return_value = MagicMock(id=uuid4(), amount_raw=2_900_037)
             request, _ = await svc.create_subscription_payment(_make_user(), "starter", network="ethereum")
 
-        assert (request.network, request.recipient_address, request.amount_raw) == ("ethereum", "0xaddr", 2_900_000)
+        assert (request.network, request.recipient_address, request.amount_raw) == ("ethereum", "0xaddr", 2_900_037)
         assert request.network_options == ["ethereum"]
 
     @pytest.mark.asyncio
     async def test_the_default_network_is_ethereum(self):
         """auth-rv-6 (2026-12-11): the default was "bsv", which is always refused (BUG-337)."""
-        svc = _make_service()
-        svc.eth_recipient = "0xaddr"
-        svc._find_pending_payment = AsyncMock(return_value=None)
+        svc = _service_for_a_new_request()
 
         with patch(f"{SVC_MOD}.Payment") as MockPayment:
-            MockPayment.return_value = MagicMock(id=uuid4())
+            MockPayment.return_value = MagicMock(id=uuid4(), amount_raw=2_900_037)
             request, _ = await svc.create_subscription_payment(_make_user(), "starter")
 
         assert (request.network, request.recipient_address, request.network_options) == (
@@ -609,11 +596,12 @@ class TestConfirmPayment:
         """
         tx_hash = "0x" + "ab" * 32
         svc = _make_service()
-        payment = MagicMock(status="pending", id=uuid4(), txid=None, amount_raw=2_900_000)
+        now = datetime.now(UTC)
+        payment = MagicMock(status="pending", id=uuid4(), txid=None, amount_raw=2_900_000, created_at=now)
         payment.get_metadata.return_value = {"tier": "starter", "billing_cycle": "monthly", "network": "ethereum"}
         svc._get_user_payment = AsyncMock(return_value=payment)
         svc._transaction_used_elsewhere = AsyncMock(return_value=False)
-        verified = _FakeVerification(verified=True, from_address="0xpayer", error=None)
+        verified = _FakeVerification(verified=True, from_address="0xpayer", error=None, timestamp=now)
         svc._verify_blockchain_payment = AsyncMock(return_value=verified)
         svc._activate_subscription = AsyncMock(return_value=MagicMock(tier="starter", status="active"))
         user = _make_user()
@@ -634,6 +622,22 @@ class TestConfirmPayment:
         assert (result.success, result.subscription_tier, result.verified_on_chain) == (True, "starter", True)
         assert (payment.status, payment.txid, payment.from_address) == ("confirmed", tx_hash, "0xpayer")
         svc.session.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_transaction_whose_time_is_not_known_confirms_nothing(self):
+        """The time ties a transfer to its request (BUG-554); a verifier that leaves it out is not believed."""
+        svc = _make_service()
+        payment = MagicMock(status="pending", id=uuid4(), txid=None, amount_raw=2_900_000, created_at=datetime.now(UTC))
+        payment.get_metadata.return_value = {"tier": "starter", "billing_cycle": "monthly", "network": "ethereum"}
+        svc._get_user_payment = AsyncMock(return_value=payment)
+        svc._transaction_used_elsewhere = AsyncMock(return_value=None)
+        verified = _FakeVerification(verified=True, from_address="0xpayer", error=None, timestamp=None)
+        svc._verify_blockchain_payment = AsyncMock(return_value=verified)
+        svc._activate_subscription = AsyncMock(side_effect=AssertionError("activated"))
+
+        result = await svc.confirm_payment(payment.id, _make_user(), "0x" + "ab" * 32)
+
+        assert (result.success, result.payment_status, payment.txid) == (False, "pending", None)
 
     @pytest.mark.asyncio
     async def test_a_malformed_hash_is_refused_before_any_lookup(self):

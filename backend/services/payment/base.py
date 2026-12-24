@@ -48,7 +48,8 @@ class PaymentVerificationService(ABC):
             expected_memo: Optional memo/reference to match
 
         Returns:
-            TransactionVerification with verification results
+            TransactionVerification with verification results; a verified one needs `timestamp` (when
+            the transaction's block was made), or SubscriptionService does not confirm the payment
         """
         pass
 

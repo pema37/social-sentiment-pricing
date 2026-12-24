@@ -6,10 +6,13 @@ import { useAccount } from 'wagmi';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { PayWithMNEE } from './PayWithMNEE';
-import { usePlans, useSubscription, useSubscribe, useConfirmPayment, useDowngradeToFree } from '@/lib/hooks/use-payments';
+import { SentPaymentPanel } from './SentPaymentPanel';
+import { usePlans, useSubscription, useSubscribe, useDowngradeToFree } from '@/lib/hooks/use-payments';
 import { useToast } from '@/lib/hooks/use-toast';
-import { DEFAULT_PAYMENT_NETWORK, confirmationOutcome } from '@/lib/api/payments';
-import type { SubscriptionPlan, SubscriptionTier } from '@/types/payment';
+import { DEFAULT_PAYMENT_NETWORK } from '@/lib/api/payments';
+import { useAuthStore } from '@/lib/stores/auth-store';
+import { mayBePaid, sentPayments, updateSentPayment, useSentPayments } from '@/lib/web3/sentPayments';
+import type { PaymentRequest, SubscriptionPlan, SubscriptionTier } from '@/types/payment';
 
 // =============================================================================
 // Constants
@@ -38,27 +41,12 @@ interface PlanCardProps {
   currentTier: SubscriptionTier;
   onSelect: (tier: SubscriptionTier) => void;
   isLoading: boolean;
-  /** No plan can be chosen meanwhile (a sent transaction waits for its confirmation). */
+  /** No plan can be chosen meanwhile (a payment is being sent or checked). */
   disabled?: boolean;
 }
 
-/** A transaction that was sent and that the backend has not confirmed yet: it can be confirmed again. */
-interface UnconfirmedTransaction {
-  txHash: string;
-  /** 'pending': the backend cannot check it yet; 'error': the confirmation request failed. */
-  kind: 'pending' | 'error';
-  message: string;
-}
-
-interface PaymentInfo {
-  status: string;
-  amount: string;
-  payment_address: string;
-  payment_id: string;  // Added for confirm call
-  network: string;
-  memo: string;
-  tier: SubscriptionTier;
-}
+/** The server hands a request out again for an hour. */
+const REQUEST_REUSED_MS = 60 * 60 * 1000;
 
 // =============================================================================
 // Plan Card Component
@@ -173,15 +161,17 @@ function PlanCard({ plan, currentTier, onSelect, isLoading, disabled = false }: 
 // =============================================================================
 
 interface EthereumPaymentProps {
-  paymentInfo: PaymentInfo;
-  onSuccess: (txHash: string) => void;
+  request: PaymentRequest;
+  owner: string;
+  sending: boolean;
+  onSending: (sending: boolean) => void;
   onCancel: () => void;
 }
 
-function EthereumPayment({ paymentInfo, onSuccess, onCancel }: EthereumPaymentProps) {
+function EthereumPayment({ request, owner, sending, onSending, onCancel }: EthereumPaymentProps) {
   const { isConnected } = useAccount();
   
-  if (!paymentInfo.payment_address) {
+  if (!request.payment_address) {
     return (
       <Card className="p-6 bg-red-50 border-red-200">
         <h3 className="text-lg font-semibold text-red-800 mb-2">Configuration Error</h3>
@@ -218,92 +208,35 @@ function EthereumPayment({ paymentInfo, onSuccess, onCancel }: EthereumPaymentPr
       <div className="space-y-4 mb-6">
         <div>
           <span className="text-sm text-gray-600">Plan:</span>
-          <p className="font-semibold capitalize">{paymentInfo.tier}</p>
+          <p className="font-semibold capitalize">{request.tier}</p>
         </div>
         <div>
           <span className="text-sm text-gray-600">Amount:</span>
-          <p className="font-bold text-2xl text-purple-700">{paymentInfo.amount} MNEE</p>
-          <p className="text-sm text-gray-500">≈ ${paymentInfo.amount} USD</p>
+          <p className="font-bold text-2xl text-purple-700">{request.amount} MNEE</p>
+          <p className="text-sm text-gray-500">≈ ${request.amount} USD</p>
+          <p className="text-sm text-gray-600 mt-1">
+            Pay exactly this amount: its last digits identify your payment.
+          </p>
         </div>
         <div>
           <span className="text-sm text-gray-600">Sending to:</span>
           <p className="font-mono text-xs bg-white p-2 rounded border break-all">
-            {paymentInfo.payment_address}
+            {request.payment_address}
           </p>
         </div>
       </div>
 
       {/* PayWithMNEE triggers MetaMask! */}
-      <PayWithMNEE
-        amount={paymentInfo.amount}
-        recipients={paymentInfo.payment_address}
-        orderId={paymentInfo.memo}
-        onSuccess={onSuccess}
-        onError={(error) => {
-          console.error('Payment failed:', error);
-        }}
-        buttonText={`Pay ${paymentInfo.amount} MNEE`}
-      />
+      <PayWithMNEE request={request} owner={owner} onSending={onSending} />
 
       <Button 
         onClick={onCancel} 
+        disabled={sending}
         variant="secondary" 
         className="w-full mt-3"
       >
         Cancel
       </Button>
-    </Card>
-  );
-}
-
-// =============================================================================
-// Unconfirmed Payment Component
-// =============================================================================
-
-interface UnconfirmedPaymentProps {
-  transaction: UnconfirmedTransaction;
-  onRetry: () => void;
-  /** Drops the payment request, so a plan can be chosen again. */
-  onDismiss: () => void;
-}
-
-/**
- * A sent transaction the backend has not confirmed: pending (it cannot be checked yet) or not
- * confirmed because the request failed. Either way the transaction was sent, so it is shown
- * with an action that confirms the same transaction again (no second payment is offered), and
- * one that dismisses it (a request that keeps failing left only a page reload).
- */
-function UnconfirmedPayment({ transaction, onRetry, onDismiss }: UnconfirmedPaymentProps) {
-  const pending = transaction.kind === 'pending';
-
-  return (
-    <Card className={`p-6 ${pending ? 'bg-yellow-50 border-yellow-200' : 'bg-red-50 border-red-200'}`}>
-      <h3 className={`text-lg font-semibold mb-2 ${pending ? 'text-yellow-800' : 'text-red-800'}`}>
-        {pending ? 'Payment pending' : 'Could not confirm payment'}
-      </h3>
-      <p className={`text-sm ${pending ? 'text-yellow-700' : 'text-red-700'}`}>{transaction.message}</p>
-      {!pending && (
-        <p className="text-sm text-red-700 mt-1">
-          Your transaction was sent: check it again to activate your plan.
-        </p>
-      )}
-
-      <div className="mt-4">
-        <span className="text-sm text-gray-600">Transaction:</span>
-        <p className="font-mono text-xs bg-white p-2 rounded border break-all">{transaction.txHash}</p>
-        <p className="text-xs text-gray-600 mt-1">
-          If you dismiss this, keep the transaction hash: support can confirm the payment with it.
-        </p>
-      </div>
-
-      <div className="mt-4 flex gap-3">
-        <Button onClick={onRetry} variant="primary">
-          Check payment again
-        </Button>
-        <Button onClick={onDismiss} variant="secondary">
-          Dismiss
-        </Button>
-      </div>
     </Card>
   );
 }
@@ -316,14 +249,18 @@ export function SubscriptionPlans() {
   const { data: plansData, isLoading: plansLoading } = usePlans();
   const { data: subscription, isLoading: subLoading, refetch: refetchSubscription } = useSubscription();
   const subscribeMutation = useSubscribe();
-  const confirmMutation = useConfirmPayment();
   const downgradeToFreeMutation = useDowngradeToFree();
   const toast = useToast();
 
   const [selectedTier, setSelectedTier] = useState<SubscriptionTier | null>(null);
-  const [paymentInfo, setPaymentInfo] = useState<PaymentInfo | null>(null);
-  const [isConfirming, setIsConfirming] = useState(false);
-  const [unconfirmed, setUnconfirmed] = useState<UnconfirmedTransaction | null>(null);
+  const [request, setRequest] = useState<PaymentRequest | null>(null);
+  const [isSending, setIsSending] = useState(false);
+  const owner = useAuthStore((state) => state.user?.id) ?? '';
+  // The payment to look after, also one from before a reload. While the wallet is still being
+  // asked, what it did is not known yet.
+  const allSent = useSentPayments();
+  const openPayment = allSent.findLast((sent) => sent.owner === owner && !sent.confirmed && !sent.dismissed);
+  const sentPayment = isSending ? undefined : openPayment;
   const refetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Cleanup timeout on unmount
@@ -339,7 +276,23 @@ export function SubscriptionPlans() {
   // request no longer has to be dropped when the network changes (BUG-328): it cannot change.
 
   const handleSelectPlan = async (tier: SubscriptionTier) => {
+    // A payment for this plan that may still be confirmed comes first: no second one is asked for.
+    const earlier = sentPayments().findLast(
+      (sent) =>
+        sent.owner === owner &&
+        sent.tier === tier &&
+        !sent.confirmed &&
+        !sent.refused &&
+        !sent.movedNothing &&
+        (sent.txHash !== null || Date.now() - sent.askedAt < REQUEST_REUSED_MS)
+    );
+    if (earlier) {
+      updateSentPayment(earlier.paymentId, { dismissed: false });
+      return;
+    }
+
     setSelectedTier(tier);
+    setRequest(null); // the request of the plan chosen before is not to be paid any more
 
     try {
       // Handle downgrade to free separately (no payment needed)
@@ -360,15 +313,12 @@ export function SubscriptionPlans() {
         network: DEFAULT_PAYMENT_NETWORK
       });
       
-      setPaymentInfo({
-        status: 'pending',
-        amount: result.amount,
-        payment_address: result.payment_address,
-        payment_id: result.payment_id,
-        network: DEFAULT_PAYMENT_NETWORK,
-        memo: result.memo,
-        tier: tier,
-      });
+      if (!mayBePaid(result.payment_id)) {
+        updateSentPayment(result.payment_id, { dismissed: false });
+        setSelectedTier(null);
+        return;
+      }
+      setRequest(result);
 
       toast.info({
         title: 'Payment Required',
@@ -378,19 +328,16 @@ export function SubscriptionPlans() {
       console.error('Subscribe error:', error);
       toast.error({
         title: 'Error',
-        message: 'Failed to process subscription. Please try again.',
+        message:
+          error instanceof Error && error.message.trim()
+            ? error.message
+            : 'Failed to process subscription. Please try again.',
       });
       setSelectedTier(null);
     }
   };
 
-  // The payment is over (its plan is active, it was refused, or the merchant dismissed it): a
-  // new one can be started.
-  const finishPayment = () => {
-    setPaymentInfo(null);
-    setSelectedTier(null);
-    setUnconfirmed(null);
-    // Refetch subscription to get updated tier
+  const refetchSubscriptionSoon = () => {
     if (refetchTimerRef.current) {
       clearTimeout(refetchTimerRef.current);
     }
@@ -399,106 +346,21 @@ export function SubscriptionPlans() {
     }, 2000);
   };
 
-  /**
-   * Ask the backend to confirm the payment with the transaction `txHash` (sent by the wallet,
-   * or sent earlier and not confirmed yet).
-   *
-   * FIXED (2026-12-11, FE-R2-3): an answer with success false showed a green "Payment
-   * Received!", a failed request "Transaction confirmed. Subscription will activate shortly.",
-   * and the payment was dropped either way, with no way to confirm the transaction again.
-   * Success is shown only for success true. "processing" (the transaction cannot be checked
-   * yet) is shown as pending, with the server's message and an action that confirms the same
-   * transaction again; so is a request that failed (the transaction was sent). Any other answer
-   * is a refusal: the server's message, as an error.
-   *
-   * FIXED (2026-12-14, follow-up): a payment confirmed before, but not with this transaction
-   * (success false, "confirmed"), read "Payment not confirmed": it is a warning now. A refusal
-   * that leaves a "processing" payment as it is (it waits for another transaction) is a refusal,
-   * not pending (confirmationOutcome).
-   */
-  const confirmTransaction = async (txHash: string) => {
-    if (!paymentInfo?.payment_id) {
-      toast.error({
-        title: 'Error',
-        message: 'Payment ID not found. Please try again.',
-      });
-      return;
-    }
-
-    setIsConfirming(true);
-
-    try {
-      const response = await confirmMutation.mutateAsync({
-        paymentId: paymentInfo.payment_id,
-        data: {
-          transaction_hash: txHash,
-          network: paymentInfo.network,
-        },
-      });
-
-      const outcome = confirmationOutcome(response);
-      if (outcome === 'activated') {
-        toast.success({
-          title: 'Subscription Activated!',
-          message: `You are now on the ${response.subscription_tier || paymentInfo.tier} plan.`,
-        });
-        finishPayment();
-      } else if (outcome === 'confirmed-by-another') {
-        // Its plan was activated by that confirmation (the subscription is fetched again); this
-        // transaction confirmed nothing.
-        toast.warning({
-          title: 'Payment already confirmed',
-          message:
-            'This payment is already confirmed, but not with this transaction. ' +
-            'If you sent MNEE for it twice, contact support.',
-        });
-        finishPayment();
-      } else if (outcome === 'pending') {
-        setUnconfirmed({
-          txHash,
-          kind: 'pending',
-          message: response.message || 'Payment not confirmed yet. Try again in a few minutes.',
-        });
-      } else {
-        toast.error({
-          title: 'Payment not confirmed',
-          message: response.message || 'The payment could not be confirmed.',
-        });
-        finishPayment();
-      }
-    } catch (error) {
-      console.error('Confirm error:', error);
-      const message =
-        error instanceof Error && error.message.trim()
-          ? error.message
-          : 'The payment could not be confirmed. Please try again.';
-      toast.error({ title: 'Could not confirm payment', message });
-      setUnconfirmed({ txHash, kind: 'error', message });
-    } finally {
-      setIsConfirming(false);
-    }
-  };
-
-  const handleCancelPayment = () => {
-    setPaymentInfo(null);
+  const closeRequest = () => {
+    setRequest(null);
     setSelectedTier(null);
   };
 
-  // Loading state
-  if (plansLoading || subLoading) {
-    return (
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-        {[1, 2, 3, 4].map((i) => (
-          <Card key={i} className="p-6 animate-pulse">
-            <div className="h-32 bg-gray-200 rounded mb-4"></div>
-            <div className="h-4 bg-gray-200 rounded w-3/4 mb-2"></div>
-            <div className="h-4 bg-gray-200 rounded w-1/2"></div>
-          </Card>
-        ))}
-      </div>
-    );
-  }
+  // Once the wallet was asked, the request is over here: what was sent is looked after instead.
+  const handleSending = (sending: boolean) => {
+    setIsSending(sending);
+    if (!sending && request && !mayBePaid(request.payment_id)) closeRequest();
+  };
 
+  // Loads again after every check when the subscription could not be read: only the cards wait
+  // for it, not the payment below them, whose check would begin anew each time.
+  const isLoading = plansLoading || subLoading;
+  const isChoosing = subscribeMutation.isPending || downgradeToFreeMutation.isPending;
   const plans = plansData?.plans || [];
   const currentTier = subscription?.tier || 'free';
 
@@ -506,43 +368,35 @@ export function SubscriptionPlans() {
     <div className="space-y-6">
       {/* Plan Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-        {plans.map((plan) => (
+        {isLoading && [1, 2, 3, 4].map((i) => (
+          <Card key={i} className="p-6 animate-pulse">
+            <div className="h-32 bg-gray-200 rounded mb-4"></div>
+            <div className="h-4 bg-gray-200 rounded w-3/4 mb-2"></div>
+            <div className="h-4 bg-gray-200 rounded w-1/2"></div>
+          </Card>
+        ))}
+        {!isLoading && plans.map((plan) => (
           <PlanCard
             key={plan.id}
             plan={plan}
             currentTier={currentTier}
             onSelect={handleSelectPlan}
-            isLoading={(subscribeMutation.isPending || downgradeToFreeMutation.isPending) && selectedTier === plan.id}
-            disabled={isConfirming || unconfirmed !== null}
+            isLoading={isChoosing && selectedTier === plan.id}
+            disabled={isChoosing || isSending || sentPayment !== undefined}
           />
         ))}
       </div>
 
-      {/* Confirming State */}
-      {isConfirming && (
-        <Card className="p-6 bg-blue-50 border-blue-200">
-          <div className="flex items-center justify-center gap-3">
-            <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-blue-600"></div>
-            <span className="text-blue-800 font-medium">Confirming payment...</span>
-          </div>
-        </Card>
-      )}
-
-      {/* A sent transaction the backend has not confirmed yet */}
-      {unconfirmed && !isConfirming && (
-        <UnconfirmedPayment
-          transaction={unconfirmed}
-          onRetry={() => void confirmTransaction(unconfirmed.txHash)}
-          onDismiss={finishPayment}
-        />
-      )}
+      {sentPayment && <SentPaymentPanel payment={sentPayment} onConfirmed={refetchSubscriptionSoon} />}
 
       {/* Payment Section (MNEE on Ethereum) */}
-      {paymentInfo && paymentInfo.status === 'pending' && !isConfirming && !unconfirmed && (
+      {request && !sentPayment && (isSending || mayBePaid(request.payment_id, allSent)) && (
         <EthereumPayment
-          paymentInfo={paymentInfo}
-          onSuccess={confirmTransaction}
-          onCancel={handleCancelPayment}
+          request={request}
+          owner={owner}
+          sending={isSending}
+          onSending={handleSending}
+          onCancel={closeRequest}
         />
       )}
     </div>

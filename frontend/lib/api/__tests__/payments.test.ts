@@ -17,6 +17,7 @@ import { http, HttpResponse } from 'msw';
 import { server } from '@/lib/testing';
 import {
   confirmationOutcome,
+  getPayment,
   getPaymentHistory,
   paymentNetworkOf,
   subscribe,
@@ -40,7 +41,8 @@ beforeEach(() => {
       subscribeBodies.push(await request.json());
       return HttpResponse.json({
         payment_id: 'pay-1',
-        amount: '29.00',
+        amount: '29.00037',
+        amount_raw: 2900037,
         recipient_address: '0x1111111111111111111111111111111111111111',
         memo: 'SSP-pay-1',
         expires_at: '2026-12-12T10:00:00Z',
@@ -68,6 +70,28 @@ describe('subscribe', () => {
 
     expect(subscribeBodies).toEqual([{ tier: 'professional', billing_cycle: 'monthly', network: 'ethereum' }]);
   });
+});
+
+it('gives the amount of a payment request as the server sent it, in both forms', async () => {
+  expect(await subscribe({ tier: 'starter' })).toMatchObject({ amount: '29.00037', amount_raw: 2900037 });
+});
+
+it('reads a payment from its own path (it asked /payments/payments/{id}, a 404)', async () => {
+  server.use(
+    http.get(`${API}/api/v1/payments/pay-1`, () =>
+      HttpResponse.json({
+        id: 'pay-1',
+        amount: '29.00037',
+        status: 'processing',
+        payment_type: 'subscription',
+        created_at: '2026-12-01T10:00:00Z',
+        transaction_hash: ETH_TX,
+        network: 'ethereum',
+      })
+    )
+  );
+
+  expect(await getPayment('pay-1')).toMatchObject({ id: 'pay-1', amount: '29.00037', txid: ETH_TX });
 });
 
 describe('the network of a payment in the history', () => {
@@ -179,10 +203,11 @@ describe('confirmationOutcome', () => {
       'a transaction other than the one a processing payment waits for',
       answer({
         success: false,
-        message: "This payment is being verified with another transaction. Confirm it with that transaction's hash.",
+        message:
+          'This payment waits for another transaction, and this one cannot be checked yet. Try again in a few minutes.',
         payment_status: 'processing',
       }),
-      'refused',
+      'pending',
     ],
     [
       'a transaction that cannot pay the payment it waited for',

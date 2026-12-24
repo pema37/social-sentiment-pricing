@@ -1,6 +1,7 @@
 """
 An MNEE payment on Ethereum is verified only by a transaction that succeeded and whose Transfer
-events of the MNEE contract pay SSP's address at least the plan's price (auth-rv-1).
+events of the MNEE contract pay SSP's address the payment's amount (auth-rv-1): exactly that amount
+and with 12 confirmations since 2026-12-23 (BUG-554), at least the plan's price before.
 
 Until 2026-12-11 EthereumPaymentService.verify_transaction
   * checked the amount only when it was not 0 (`if tx_info.amount_raw:`), so a 0-MNEE transfer to
@@ -19,6 +20,7 @@ is recorded, and one nothing was prepared for fails the test.
 
 import importlib
 import logging
+from datetime import UTC, datetime
 
 import httpx
 import pytest
@@ -38,20 +40,24 @@ PAYER = "0x" + "a" * 40
 SOMEONE_ELSE = "0x" + "c" * 40
 TX = "0x" + "e7" * 32
 BLOCK = 21_000_000
+BLOCK_TIME = 1_765_400_000
 
 MNEE_IN_TOKEN_UNITS = 10**18  # the ERC-20's decimals: 18
 STARTER_PRICE = 2_900_000  # 29 MNEE as Payment.amount_raw stores it (10**-5 MNEE)
 STARTER_IN_TOKEN_UNITS = 29 * MNEE_IN_TOKEN_UNITS
 
-# The fixed texts verify_transaction answers in `error` (sent to merchants as they are).
+# The fixed texts verify_transaction answers in `error`.
 HASH_INVALID = "This is not an Ethereum transaction hash: 0x followed by 64 hexadecimal characters."
 FAILED = "The transaction failed on Ethereum, so it transferred no MNEE."
 NOT_MNEE = "The transaction is not a transfer of the MNEE token."
 WRONG_RECIPIENT = "The transaction does not send MNEE to ActualPrice's payment address."
-AMOUNT_TOO_LOW = "The transaction sends less MNEE than the plan's price."
+WRONG_AMOUNT = "The transaction does not send exactly the MNEE amount of this payment."
 NO_PRICE = "This payment has no price to check a transaction against."
 NOT_FOUND_YET = "The transaction is not on Ethereum yet, or Etherscan does not show it yet."
 UNCHECKED = "Etherscan could not be asked about the transaction."
+NOT_FINAL_YET = (
+    "The transaction is on Ethereum, but not final yet. Ethereum needs about three minutes for that. Try again then."
+)
 NOT_CONFIGURED = "Ethereum payments are not configured: no Etherscan API key or payment address."
 
 
@@ -108,7 +114,7 @@ def answer_receipt(network, response, tx: str = TX) -> None:
 
 
 def answer_block(network) -> None:
-    """What a verified payment also asks: the chain's height (confirmations) and the block's time."""
+    """What a transfer of the right amount also asks: the block's time and the chain's height (confirmations)."""
     network.answer(
         "GET",
         etherscan(module="proxy", action="eth_blockNumber"),
@@ -117,7 +123,7 @@ def answer_block(network) -> None:
     network.answer(
         "GET",
         etherscan(module="proxy", action="eth_getBlockByNumber", tag=hex(BLOCK), boolean="false"),
-        httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"timestamp": hex(1_765_400_000)}}),
+        httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"timestamp": hex(BLOCK_TIME)}}),
     )
 
 
@@ -152,18 +158,18 @@ class TestTheAmount:
     async def test_a_zero_value_transfer_is_refused(self, eth, network):
         answer_receipt(network, receipt(transfer(0)))
 
-        assert outcome(await verify(eth)) == (False, AMOUNT_TOO_LOW, False)
+        assert outcome(await verify(eth)) == (False, WRONG_AMOUNT, False)
 
     async def test_one_unit_less_than_the_price_is_refused(self, eth, network):
         answer_receipt(network, receipt(transfer(STARTER_IN_TOKEN_UNITS - 1)))
 
-        assert outcome(await verify(eth)) == (False, AMOUNT_TOO_LOW, False)
+        assert outcome(await verify(eth)) == (False, WRONG_AMOUNT, False)
 
     async def test_the_price_in_price_units_is_dust_and_is_refused(self, eth, network):
         """2,900,000 token units is 0.0000000000029 MNEE: the price must be read in the token's units."""
         answer_receipt(network, receipt(transfer(STARTER_PRICE)))
 
-        assert outcome(await verify(eth)) == (False, AMOUNT_TOO_LOW, False)
+        assert outcome(await verify(eth)) == (False, WRONG_AMOUNT, False)
 
     async def test_the_exact_price_is_verified(self, eth, network):
         answer_receipt(network, receipt(transfer(STARTER_IN_TOKEN_UNITS)))
@@ -184,16 +190,14 @@ class TestTheAmount:
             BLOCK,
             12,
         )
-        assert result.timestamp is not None and result.timestamp.utcoffset() is not None
+        assert result.timestamp == datetime.fromtimestamp(BLOCK_TIME, tz=UTC)
 
-    async def test_more_than_the_price_is_verified(self, eth, network):
-        answer_receipt(network, receipt(transfer(30 * MNEE_IN_TOKEN_UNITS)))
-        answer_block(network)
+    @pytest.mark.parametrize("more", [1, MNEE_IN_TOKEN_UNITS], ids=["a-token-unit", "an-mnee"])
+    async def test_more_than_the_price_is_refused(self, eth, network, more):
+        """Verified until 2026-12-23: any transfer of the price or more paid any payment (BUG-554)."""
+        answer_receipt(network, receipt(transfer(STARTER_IN_TOKEN_UNITS + more)))
 
-        result = await verify(eth)
-
-        assert outcome(result) == (True, None, False)
-        assert result.amount_raw == 30 * MNEE_IN_TOKEN_UNITS
+        assert outcome(await verify(eth)) == (False, WRONG_AMOUNT, False)
 
     async def test_the_transfers_to_ssp_in_one_transaction_are_added_up(self, eth, network):
         half = STARTER_IN_TOKEN_UNITS // 2
@@ -211,11 +215,11 @@ class TestTheAmount:
             receipt(transfer(20 * MNEE_IN_TOKEN_UNITS, to=SOMEONE_ELSE), transfer(9 * MNEE_IN_TOKEN_UNITS)),
         )
 
-        assert outcome(await verify(eth)) == (False, AMOUNT_TOO_LOW, False)
+        assert outcome(await verify(eth)) == (False, WRONG_AMOUNT, False)
 
     @pytest.mark.parametrize("price", [0, -1], ids=["zero", "negative"])
     async def test_a_payment_without_a_price_never_verifies(self, eth, network, price):
-        """A 0-MNEE transfer is "at least" a price of 0: such a payment is refused before any lookup."""
+        """A 0-MNEE transfer sends a price of 0: such a payment is refused before any lookup."""
         assert outcome(await verify(eth, price=price)) == (False, NO_PRICE, False)
         assert network.sent == []
 
@@ -338,8 +342,9 @@ class TestNotCheckedYet:
             {"status": "0", "message": "NOTOK", "result": "Missing/Invalid API Key"},
             {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "header not found"}},
             ["not", "an", "object"],
+            {"status": "0", "message": "NOTOK"},
         ],
-        ids=["rate-limited", "key-refused", "json-rpc-error", "unexpected-json"],
+        ids=["rate-limited", "key-refused", "json-rpc-error", "unexpected-json", "no-result"],
     )
     async def test_an_answer_that_is_not_a_receipt(self, eth, network, answer):
         answer_receipt(network, httpx.Response(200, json=answer))
@@ -408,22 +413,27 @@ class TestNotCheckedYet:
         assert network.sent == []
 
     async def test_the_block_lookups_failing_does_not_refuse_a_payment(self, eth, network):
+        """Nor does it verify one, as it did until 2026-12-23: without the block's time and height it waits."""
         answer_receipt(network, receipt(transfer(STARTER_IN_TOKEN_UNITS)))
+        answer_block(network)
         network.answer(
             "GET",
             etherscan(module="proxy", action="eth_blockNumber"),
             httpx.Response(200, json={"status": "0", "message": "NOTOK", "result": "rate limit"}),
         )
+
+        without_height = await verify(eth)
+
+        assert outcome(without_height) == (False, NOT_FINAL_YET, True)
+        assert without_height.timestamp == datetime.fromtimestamp(BLOCK_TIME, tz=UTC)
+
         network.answer(
             "GET",
             etherscan(module="proxy", action="eth_getBlockByNumber", tag=hex(BLOCK), boolean="false"),
             httpx.ConnectError("refused"),
         )
 
-        result = await verify(eth)
-
-        assert outcome(result) == (True, None, False)
-        assert (result.confirmations, result.timestamp) == (0, None)
+        assert outcome(await verify(eth)) == (False, UNCHECKED, True)
 
 
 # ---------------------------------------------------------------------------

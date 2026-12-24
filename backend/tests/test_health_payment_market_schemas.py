@@ -195,15 +195,15 @@ class TestPaymentConfirmation:
         r = ConfirmPaymentRequest(transaction_hash="0xabc123")
         # auth-rv-6 (2026-12-11): not named -> the network the payment was requested on (was "bsv")
         assert r.network is None
-        assert r.from_address is None
 
     def test_confirm_request_full(self):
+        # 2026-12-23: from_address was never read and is gone; an older page that sends it is not refused
         r = ConfirmPaymentRequest(
             transaction_hash="0xabc123",
             network="ethereum",
             from_address="0x742d35Cc6634C0532925a3b844Bc9e7595f2bD18",
         )
-        assert r.network == "ethereum"
+        assert r.model_dump() == {"transaction_hash": "0xabc123", "network": "ethereum"}
 
     def test_confirm_response_defaults(self):
         r = ConfirmPaymentResponse(success=True, message="Payment confirmed")

@@ -5,6 +5,7 @@
 import { CreditCard, Calendar, CheckCircle2, AlertCircle } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
 import { useSubscription } from '@/lib/hooks/use-payments';
+import { formatLocaleDate } from '@/lib/domain/dates';
 
 export function CurrentPlan() {
   const { data: subscription, isLoading } = useSubscription();
@@ -22,9 +23,10 @@ export function CurrentPlan() {
     return null;
   }
 
+  // BUG-505: a date that cannot be read is "Date unknown", not "Invalid Date"; none is "N/A".
   const formatDate = (dateStr: string | null) => {
     if (!dateStr) return 'N/A';
-    return new Date(dateStr).toLocaleDateString('en-US', {
+    return formatLocaleDate(dateStr, 'Date unknown', 'en-US', {
       year: 'numeric',
       month: 'short',
       day: 'numeric',
