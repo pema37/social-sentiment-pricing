@@ -113,7 +113,8 @@ class TrendPredictionResponse(BaseModel):
     category: TrendCategory
     confidence: ConfidenceLevel
     confidence_score: float = Field(ge=0, le=100)
-    predicted_change: float
+    # json reads NaN and Infinity in a model's answer, and no JSON response can carry them.
+    predicted_change: float = Field(allow_inf_nan=False)
     timeframe_days: int
     reasoning: str
     supporting_signals: list[TrendSignalResponse] = []
@@ -197,23 +198,23 @@ class RiskDetectionResponse(BaseModel):
 
 
 class QuickStatsResponse(BaseModel):
-    """Quick stats for the trends dashboard."""
+    """Quick stats for the trends dashboard (services/ai_trend_analysis/quick_stats.py)."""
 
-    # Sentiment
+    # Sentiment: the mean score of the last 7 days (-1 to 1), and its change against the 7 days
+    # before, in points; None without mentions in either
     current_sentiment: float
     sentiment_trend: TrendDirection
-    sentiment_change_7d: float
+    sentiment_change_7d: float | None
 
-    # Volume
+    # Volume; the change is None without mentions in the 7 days before
     mentions_today: int
     mentions_7d: int
-    volume_change_percent: float
+    volume_change_percent: float | None
 
-    # Opportunities
+    # Opportunities: price recommendations that wait for a decision
     active_opportunities: int
-    potential_revenue_impact: str
 
-    # Risks
+    # Risks: alerts nobody has acknowledged
     active_risks: int
     highest_risk_level: RiskLevel
 

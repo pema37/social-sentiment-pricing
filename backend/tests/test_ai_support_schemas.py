@@ -166,20 +166,25 @@ class TestSupportHealthResponse:
         r = SupportHealthResponse(
             status="ok",
             openai_configured=True,
+            model="gemini-3.6-flash",
             features=["chat", "topic_detection"],
         )
         assert r.service == "ai_support"
-        assert r.model == "gpt-4o-mini"
+
+    def test_the_model_has_no_default(self):
+        """2026-12-23 (BUG-945): it was "gpt-4o-mini". The route always says which model answers, or "none"."""
+        with pytest.raises(ValidationError):
+            SupportHealthResponse(status="ok", openai_configured=True, features=[])
 
     def test_valid_custom(self):
         r = SupportHealthResponse(
             status="degraded",
             service="ai_support_v2",
             openai_configured=False,
-            model="gpt-4o",
+            model="none",
             features=[],
         )
-        assert r.model == "gpt-4o"
+        assert r.model == "none"
         assert r.openai_configured is False
 
     def test_missing_status_raises(self):

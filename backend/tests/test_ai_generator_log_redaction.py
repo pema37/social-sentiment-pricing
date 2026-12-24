@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from services.ai_generator import GEMINI_MODEL, AIGeneratorService, _error_summary, error_summary
+from services.ai_generator import GEMINI_MODEL, OPENAI_MODEL, AIGeneratorService, _error_summary, error_summary
 
 SECRET = "SECRET-PROMPT-TEXT"
 
@@ -28,7 +28,7 @@ def _service():
     svc._using_new_api = True
     svc.gemini_model_name = GEMINI_MODEL
     svc.openai_client = MagicMock()
-    svc.openai_model = "gpt-4o-mini"
+    svc.openai_model = OPENAI_MODEL
     return svc
 
 

@@ -6,7 +6,8 @@ Covers:
   generate_text (Gemini first, OpenAI fallback), with the prompts unchanged
 - Gemini model (BUG-465): the request asks for services.ai_generator.GEMINI_MODEL, and
   get_health reports it
-- get_trends: Gemini answer parsed, OpenAI fallback, sample trends when no provider answers
+- get_trends: Gemini answer parsed, OpenAI fallback; no trends and an "unavailable" summary
+  when no provider answers (R9-E: no invented sample trends)
 - get_health: the shape the /market-trends/health route returns
 
 The provider tests run the real AIGeneratorService with stand-in SDK clients, installed as
@@ -38,7 +39,7 @@ for _m in ("google", "google.genai", "google.generativeai", "openai"):
 # ---------------------------------------------------------------------------
 # 2. Import module under test
 # ---------------------------------------------------------------------------
-from services.ai_generator import GEMINI_MODEL
+from services.ai_generator import GEMINI_MODEL, OPENAI_MODEL
 from services.market_trends_service import CATEGORIES, SOURCES, SYSTEM_PROMPT, MarketTrendsService
 
 # ---------------------------------------------------------------------------
@@ -106,7 +107,7 @@ def ai(monkeypatch):
         svc._using_new_api = new_api and gemini is not None
         svc.gemini_model_name = GEMINI_MODEL
         svc.openai_client = openai
-        svc.openai_model = "gpt-4o-mini"
+        svc.openai_model = OPENAI_MODEL
         monkeypatch.setattr(module, "ai_generator", svc)
         return svc
 
@@ -145,10 +146,11 @@ class TestRequests:
         await MarketTrendsService().get_trends(category="home", source="tiktok", limit=5)
 
         openai.chat.completions.create.assert_awaited_once_with(
-            model="gpt-4o-mini",
+            model=OPENAI_MODEL,
             messages=[{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": EXPECTED_PROMPT}],
+            reasoning_effort="none",
             temperature=0.7,
-            max_tokens=1500,
+            max_completion_tokens=1500,
         )
 
 
@@ -196,39 +198,62 @@ class TestGetTrends:
         assert result["ai_provider"] == "openai"
         assert result["trends"][0]["name"] == "Insulated Tumbler"
 
+    # R9-E (2026-12-16): these four asserted the old behaviour, ten hard-coded products
+    # presented as "currently trending ... based on social media activity". With no model
+    # answer there is no analysis: no trends, and a summary that says so.
     @pytest.mark.asyncio
-    async def test_no_provider_answer_gives_sample_trends(self, ai):
+    async def test_no_provider_answer_gives_no_trends(self, ai):
         ai(gemini=_gemini(error=RuntimeError("404 model not found")))
 
         result = await MarketTrendsService().get_trends(limit=3)
 
-        assert result["ai_provider"] == "fallback"
-        assert len(result["trends"]) == 3
+        _assert_unavailable(result)
 
     @pytest.mark.asyncio
-    async def test_both_providers_failing_gives_sample_trends(self, ai):
+    async def test_both_providers_failing_gives_no_trends(self, ai):
         ai(gemini=_gemini(error=RuntimeError("500")), openai=_openai(error=RuntimeError("429")))
 
         result = await MarketTrendsService().get_trends(category="beauty")
 
-        assert result["ai_provider"] == "fallback"
-        assert [t["name"] for t in result["trends"]] == ["Skincare Fridge"]
+        _assert_unavailable(result, category="beauty")
 
     @pytest.mark.asyncio
-    async def test_unparseable_answer_gives_sample_trends(self, ai):
+    async def test_unparseable_answer_gives_no_trends(self, ai):
         ai(gemini=_gemini(text="Sorry, here are some trends: tumblers."))
 
         result = await MarketTrendsService().get_trends(limit=2)
 
-        assert result["ai_provider"] == "fallback"
-        assert len(result["trends"]) == 2
+        _assert_unavailable(result)
 
     @pytest.mark.asyncio
-    async def test_no_ai_configured_gives_sample_trends_without_a_request(self, ai):
+    async def test_no_ai_configured_gives_no_trends_without_a_request(self, ai):
         result = await MarketTrendsService().get_trends(limit=4)
 
-        assert result["ai_provider"] == "fallback"
-        assert len(result["trends"]) == 4
+        _assert_unavailable(result)
+
+    @pytest.mark.asyncio
+    async def test_unparseable_answer_logs_the_error_type_not_the_answer(self, ai, caplog):
+        ai(gemini=_gemini(text="secret-ish model text that is not JSON"))
+
+        with caplog.at_level("ERROR", logger="services.market_trends_service"):
+            await MarketTrendsService().get_trends()
+
+        logged = " ".join(r.getMessage() for r in caplog.records)
+        assert "JSONDecodeError" in logged
+        assert "secret-ish" not in logged
+
+
+def _assert_unavailable(result, category=None):
+    """The unavailable answer: no trends, a summary that says so and names no source."""
+    assert result["trends"] == []
+    assert result["ai_provider"] == "none"
+    assert result["category"] == category
+    assert result["source"] is None
+    summary = result["ai_summary"]
+    assert summary == "Market trend analysis is unavailable right now, so no trends are shown. Please try again later."
+    for claim in ("social media", "e-commerce data", "currently trending"):
+        assert claim not in summary
+    assert result["generated_at"]
 
 
 # ===========================================================================
@@ -248,7 +273,7 @@ class TestGetHealth:
             "primary_provider": "gemini",
             "available_providers": ["gemini", "openai"],
             "gemini_model": GEMINI_MODEL,
-            "openai_model": "gpt-4o-mini",
+            "openai_model": OPENAI_MODEL,
             "categories_count": len(CATEGORIES),
             "sources_count": len(SOURCES),
         }

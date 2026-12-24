@@ -53,22 +53,69 @@ class TrendCalculators:
         variance = sum((s - mean) ** 2 for s in scores) / len(scores)
         return variance**0.5
 
+    @staticmethod
+    def product_signals(mentions: list[tuple[datetime, float]], days: int, now: datetime | None = None) -> dict:
+        """
+        What the opportunity prompt says about one product's mentions: (when, score) pairs of the
+        last `days` days. None stands for what the mentions cannot tell.
+
+        BUG-659 (2026-12-23): the "7-day average" was the mean of the newest seven mentions, a
+        week's mentions were stated as "current daily mentions" beside a daily average, and the
+        change of the volume was always 0.
+        """
+
+        def mean(scores: list[float]) -> float | None:
+            return sum(scores) / len(scores) if scores else None
+
+        now = now or datetime.now(UTC)
+        week_ago = now - timedelta(days=7)
+        week = [score for when, score in mentions if when >= week_ago]
+        before = [score for when, score in mentions if when < week_ago]
+        newest = max((when for when, _score in mentions), default=None)
+        current = [score for when, score in mentions if newest and when > newest - timedelta(days=1)]
+
+        trend = "unknown"
+        if len(week) >= 3 and len(before) >= 3:
+            change = mean(week) - mean(before)
+            trend = "rising" if change > 0.1 else "falling" if change < -0.1 else "stable"
+
+        daily_volume = len(week) / 7
+        avg_volume = volume_change = None
+        if before:
+            # From the first mention on: a product collected for ten days has no thirty days' average.
+            oldest = min(when for when, _score in mentions)
+            avg_volume = len(before) / min(max((week_ago - oldest).total_seconds() / 86400, 1), max(days - 7, 1))
+            volume_change = (daily_volume - avg_volume) / avg_volume * 100
+
+        return {
+            "current": mean(current),
+            "avg_7d": mean(week),
+            "avg_30d": mean(week + before),
+            "trend": trend,
+            "daily_volume": daily_volume,
+            "avg_volume": avg_volume,
+            "volume_change": volume_change,
+        }
+
     # ==========================================
     # Volume Calculations
     # ==========================================
 
     @staticmethod
-    def calculate_volume_change(mentions_data: list[dict], days: int) -> float:
-        """Calculate mention volume change percentage."""
+    def calculate_volume_change(mentions_data: list[dict], days: int) -> float | None:
+        """
+        The change of the mention volume in percent, the newer half of the days against the older
+        one. None when there is nothing to compare with; it was 0, "no change", to the model.
+        """
         if not mentions_data or days < 14:
-            return 0.0
+            return None
 
         mid_date = datetime.now(UTC) - timedelta(days=days // 2)
         recent = [m for m in mentions_data if m["created_at"] >= mid_date]
         older = [m for m in mentions_data if m["created_at"] < mid_date]
 
         if not older:
-            return 0.0
+            return None
 
         recent_daily = len(recent) / (days // 2)
         older_daily = len(older) / (days // 2)
@@ -83,11 +130,16 @@ class TrendCalculators:
     # ==========================================
 
     @staticmethod
-    def summarize_competitor_changes(competitor_data: list[dict]) -> str:
-        """Summarize recent competitor price changes."""
-        if not competitor_data:
-            return "No competitor data available"
-        return f"{len(competitor_data)} competitors tracked"
+    def summarize_competitor_changes(activities: list[dict]) -> str:
+        """The price changes of DataCollector.get_recent_competitor_activities in one line."""
+        changes = [a["change_percent"] for a in activities if a.get("change_percent")]
+        if not changes:
+            return "none observed"
+        parts = []
+        for word, some in (("down", [c for c in changes if c < 0]), ("up", [c for c in changes if c > 0])):
+            if some:
+                parts.append(f"{len(some)} {word} ({sum(some) / len(some):+.1f}% on average)")
+        return ", ".join(parts)
 
     # ==========================================
     # Product Performance

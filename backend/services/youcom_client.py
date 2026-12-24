@@ -5,6 +5,11 @@ Integrates You.com Search, News, and Contents APIs to provide
 live web data for the multi-agent pricing pipeline.
 
 DeveloperWeek 2026 Hackathon - You.com Challenge Track
+
+FIX (2026-12-23, BUG-651): a failed request was logged with the exception's text, and the error
+raised after the last attempt quoted it. The HTTP client refuses a key with a line break at its end
+(one pasted into the environment that way) and quotes the header, so each search wrote the API key
+to the log. Both name the exception's type now, and the key is used without the blanks around it.
 """
 
 import asyncio
@@ -197,6 +202,7 @@ class YouComClient:
         cache_ttl: float = CACHE_TTL_SECONDS,
         max_retries: int = MAX_RETRIES,
     ):
+        api_key = (api_key or "").strip()
         if not api_key:
             raise ValueError("You.com API key is required. Get one at api.you.com")
         self._api_key = api_key
@@ -262,12 +268,13 @@ class YouComClient:
                 raise  # 4xx (non-429) errors are not retryable
             except httpx.RequestError as exc:
                 last_exc = exc
-                logger.warning("You.com request error: %s", exc)
+                logger.warning("You.com request error: %s", type(exc).__name__)
 
             if attempt < self._max_retries:
                 await asyncio.sleep(RETRY_BACKOFF_BASE**attempt)
 
-        raise ConnectionError(f"You.com API failed after {self._max_retries + 1} attempts: {last_exc}")
+        reason = type(last_exc).__name__ if last_exc else "rate limited"
+        raise ConnectionError(f"You.com API failed after {self._max_retries + 1} attempts: {reason}")
 
     # ----- Public API -----
 

@@ -161,6 +161,7 @@ async def get_product_sentiment_summary(
 
     return SentimentSummary(
         product_id=product_id,
+        total_mentions=len(records),  # one record for each mention
         total_records=len(records),
         average_compound=avg_score,
         average_score=avg_score,

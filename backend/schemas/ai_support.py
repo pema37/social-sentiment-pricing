@@ -7,6 +7,11 @@ from datetime import UTC, datetime
 
 from pydantic import BaseModel, Field
 
+# The support page sends the last 10 messages and the service reads the last 20; a longer
+# history is only a larger request to parse.
+CONVERSATION_HISTORY_MAX_ITEMS = 50
+TOPIC_MAX_LENGTH = 100
+
 
 class ChatMessageSchema(BaseModel):
     """A single message in the conversation history."""
@@ -19,8 +24,10 @@ class SupportChatRequest(BaseModel):
     """Request body for POST /api/v1/support/chat"""
 
     message: str = Field(..., min_length=1, max_length=2000)
-    conversation_history: list[ChatMessageSchema] = Field(default_factory=list)
-    topic: str | None = Field(default=None)
+    conversation_history: list[ChatMessageSchema] = Field(
+        default_factory=list, max_length=CONVERSATION_HISTORY_MAX_ITEMS
+    )
+    topic: str | None = Field(default=None, max_length=TOPIC_MAX_LENGTH)
 
 
 class SupportChatResponse(BaseModel):
@@ -54,5 +61,5 @@ class SupportHealthResponse(BaseModel):
     status: str
     service: str = "ai_support"
     openai_configured: bool
-    model: str = "gpt-4o-mini"
+    model: str
     features: list[str]

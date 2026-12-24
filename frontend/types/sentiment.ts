@@ -91,7 +91,7 @@ export interface AnalyzeRequest {
   source?: SentimentSource;
   author?: string | null;
   url?: string | null;
-  use_ai?: boolean;  // Use Gemini 2.0 Flash for analysis
+  use_ai?: boolean;  // Use Gemini for analysis
 }
 
 /**

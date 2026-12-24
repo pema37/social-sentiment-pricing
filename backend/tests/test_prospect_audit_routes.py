@@ -474,7 +474,7 @@ class TestStoreAddress:
         httpx reads the Location of a redirect and converts the host it names with the idna
         package, on the event loop, in time quadratic in a label's length. A store answering
         302 to 5,000 different CJK characters (15 KB) held the loop for 17 s through this
-        endpoint, with idna 3.11 as requirements-lock.txt pins it (newer releases bound the
+        endpoint, with idna 3.11 (newer releases bound the
         cost, so the CPU time alone proves nothing there: what reaches idna is recorded too).
         """
         long_host = "".join(chr(0x4E00 + i) for i in range(5000)) + ".example"

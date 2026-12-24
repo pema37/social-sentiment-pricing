@@ -243,13 +243,13 @@ class TestBuildOpportunityPrompt:
             min_price="59.99",
             max_price="149.99",
         )
-        assert "$99.99" in result
-        assert "$59.99" in result
-        assert "$149.99" in result
+        assert "Current Price: 99.99" in result
+        assert "Min Price: 59.99" in result
+        assert "Max Price: 149.99" in result
 
     def test_contains_cost(self):
         result = self._call(cost="45.00")
-        assert "$45.00" in result
+        assert "Cost: 45.00" in result
 
     def test_cost_none_shows_na(self):
         result = self._call(cost=None)

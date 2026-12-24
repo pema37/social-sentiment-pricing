@@ -293,6 +293,26 @@ class TestWhichResultsBecomePricePoints:
             ("Red Widget", 21.0),
         ]
 
+    async def test_a_price_in_another_currency_is_none_when_both_are_known(self, catalogue, searches):
+        """BUG-625: 45 euros beside 50 dollars read "11% above the market"."""
+        in_dollars, unknown = product("Blue Widget", 50.0), product("Red Widget", 50.0)
+        in_dollars.currency = "USD"
+        catalogue.extend([in_dollars, unknown])
+        for title in ("Blue Widget", "Red Widget"):
+            searches.answers[title] = [
+                found(Decimal(price), url=f"https://rival{price}.example/p") for price in ("45", "46", "47")
+            ]
+            for result, currency in zip(searches.answers[title], ("EUR", "USD", ""), strict=True):
+                result.currency = currency
+
+        matches = report(await run_scan())["competitor_matches"]
+
+        assert [(m["product_name"], m["competitor_price"]) for m in matches] == [
+            ("Blue Widget", 46.0),
+            ("Blue Widget", 47.0),
+            *[("Red Widget", price) for price in (45.0, 46.0, 47.0)],
+        ]
+
     async def test_the_three_are_counted_among_the_results_with_a_usable_price(self, catalogue, searches):
         """A result without a price, or with one too far from the product's, takes none of the three places."""
         catalogue.append(product("Blue Widget", 50.0))

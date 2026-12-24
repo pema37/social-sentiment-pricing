@@ -9,11 +9,12 @@ Covers:
 - AutonomousOrchestrator: _run_scout, _run_analyst, _run_strategist, _sse_event
 - AutonomousOrchestrator: agent configs valid for gemini-3.6-flash (thinking levels, removed parameters)
 - AutonomousOrchestrator: run_pipeline, run_pipeline_streaming
-- AutonomousTrigger: start_monitoring, stop_monitoring
 """
 
 import asyncio
+import gc
 import json
+import logging
 import re
 import sys
 
@@ -25,6 +26,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
+from pydantic import ValidationError
 
 _google = _types.ModuleType("google")
 _genai = _types.ModuleType("google.genai")
@@ -34,6 +36,7 @@ _genai_types.Tool = MagicMock()
 _genai_types.GoogleSearch = MagicMock()
 _genai_types.GenerateContentConfig = MagicMock()
 _genai_types.ThinkingConfig = MagicMock()
+_genai_types.ToolConfig = MagicMock()
 # Also used by the orchestrator: per-request timeouts, and the turns of a tool round. In a full
 # run the orchestrator module may stay bound to this stand-in for the files collected after it.
 _genai_types.HttpOptions = MagicMock()
@@ -56,7 +59,6 @@ from services.ai_trend_analysis.autonomous_orchestrator import (
     AgentResponseError,
     AgentStreamEvent,
     AutonomousOrchestrator,
-    AutonomousTrigger,
     GeminiUnavailableError,
     MarketAssessment,
     MarketSignal,
@@ -68,6 +70,7 @@ from services.ai_trend_analysis.autonomous_orchestrator import (
     _handle_detect_price_change,
     _handle_fetch_competitor_price,
     _handle_write_price_to_chain,
+    error_origin,
     handle_tool_call,
 )
 
@@ -101,6 +104,7 @@ def _recording_types(built: list) -> _types.SimpleNamespace:
         GoogleSearch=MagicMock(name="GoogleSearch"),
         GenerateContentConfig=generate_content_config,
         ThinkingConfig=record,
+        ToolConfig=record,
         HttpOptions=record,
         Content=record,
         Part=record,
@@ -142,6 +146,9 @@ STRATEGIST_STOPPED = (
     "No price was changed."
 )
 PIPELINE_FAILED = "The pipeline failed before completing. No price was changed."
+# Where the failure of a stand-in model call came from, as its log line names it (error_origin): the
+# orchestrator's own call, and the mock that raised it.
+MODEL_CALL = r"ai_trend_analysis/autonomous_orchestrator\.py:\d+ in _generate, raised at unittest/mock\.py:\d+ in \w+"
 
 # What the decision's reasoning starts with: fixed notices, then the model's own text.
 SIMULATED_DATA = "Based on simulated demo data."
@@ -730,11 +737,6 @@ class TestOneAIEntryPoint:
         assert call.kwargs["purpose"] == f"autonomous.{agent}"
         assert isinstance(call.kwargs["contents"], str)
 
-    def test_the_trigger_can_be_handed_its_orchestrator(self):
-        orch = AutonomousOrchestrator(ai=_fake_ai())
-
-        assert AutonomousTrigger(orch).orchestrator is orch
-
 
 class TestSSEEvent:
     def test_format(self):
@@ -1178,6 +1180,7 @@ class _FinishReason(StrEnum):
     SAFETY = "SAFETY"
     OTHER = "OTHER"
     MALFORMED_FUNCTION_CALL = "MALFORMED_FUNCTION_CALL"
+    TOO_MANY_TOOL_CALLS = "TOO_MANY_TOOL_CALLS"
 
 
 def _answer_of(*parts, text: str | None = None, finish_reason=_FinishReason.STOP) -> _types.SimpleNamespace:
@@ -1345,6 +1348,37 @@ class TestStrategistEmptyAnswer:
         assert decision.action == "execute"
         # No text of the model's own: the decision explains itself from the agents' data.
         assert decision.reasoning.startswith(f"{_written(87.99)} Competitor X changed price by -15.0%.")
+
+
+class TestHowAnUnusableAnswerEnded:
+    """
+    The log names the finish reason of an unusable answer that did not end normally. Without it,
+    a search loop that Google stopped (TOO_MANY_TOOL_CALLS) looks like an answer with no text.
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("agent", ["scout", "analyst"])
+    @pytest.mark.parametrize(
+        ("text", "finish_reason", "ended"),
+        [
+            pytest.param(None, _FinishReason.TOO_MANY_TOOL_CALLS, "TOO_MANY_TOOL_CALLS", id="search-loop-stopped"),
+            pytest.param('{"competitor_name": "Acme-7f3a', _FinishReason.MAX_TOKENS, "MAX_TOKENS", id="cut-off"),
+            pytest.param(None, _FinishReason.STOP, None, id="ended-normally"),
+        ],
+    )
+    async def test_the_log_names_the_finish_reason(self, agent, text, finish_reason, ended):
+        orch, _generate = _orchestrator_with_replies([_answer_of(text=text, finish_reason=finish_reason)])
+
+        with pytest.raises(AgentResponseError, match=f"{agent.capitalize()} agent produced unparseable") as raised:
+            if agent == "scout":
+                await orch._run_scout("prod-1", "electronics")
+            else:
+                await orch._run_analyst(_price_drop_signal(confidence=0.8))
+
+        logged = str(raised.value)  # the error's text is the log line; the merchant gets public_message
+        assert logged.endswith(f"; the answer ended early (finish reason {ended})") if ended else "ended" not in logged
+        assert "Acme-7f3a" not in logged
+        assert raised.value.public_message == (SCOUT_STOPPED if agent == "scout" else ANALYST_STOPPED)
 
 
 class TestStrategistPrice:
@@ -1633,6 +1667,34 @@ class TestStrategistPrice:
             f"{_refused('the simulated on-chain write did not complete')} Executing the decision."
         )
         assert decision.confidence_score == 0.95  # nothing was written: the Scout signal's
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "returned",
+        [
+            pytest.param({"executed_at": "2026-12-15T00:00:00+00:00"}, id="time-without-a-hash"),
+            pytest.param({"tx_hash": None, "executed_at": "2026-12-15T00:00:00+00:00"}, id="time-with-a-null-hash"),
+        ],
+    )
+    async def test_executed_at_is_cleared_when_the_write_returns_no_transaction_hash(self, returned):
+        """
+        The write answered with a time but no transaction hash. Nothing counts as written, so the
+        decision carries no executed_at either: a time next to "Not executed" would read as a write.
+        (The cases above return no time at all, so they pass whether or not the time is cleared.)
+        """
+        orch, _generate = _orchestrator_with_replies(
+            [_write_call_response(product_id="prod-1", new_price=87.99, confidence=0.8)]
+        )
+        write_price = AsyncMock(return_value=returned)
+
+        with patch.dict(AutonomousOrchestrator._run_scout.__globals__, {"_handle_write_price_to_chain": write_price}):
+            decision = await orch._run_strategist(
+                _price_drop_signal(confidence=0.95), _decrease_assessment(15.0), 99.99, 45.0, 20.0, "prod-1"
+            )
+
+        write_price.assert_awaited_once()
+        assert (decision.action, decision.tx_hash, decision.executed_at) == ("escalate", None, None)
+        assert decision.reasoning.startswith(_refused("the simulated on-chain write did not complete"))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2287,8 +2349,10 @@ class TestRunPipeline:
             product_category="toys",
             cost_basis=20.0,
             margin_floor_pct=30.0,
+            product_name="Wooden train",
         )
         assert orch._run_scout.await_args.args == ("prod-2", "toys")
+        assert orch._run_scout.await_args.kwargs["product_name"] == "Wooden train"
         assert orch._run_strategist.await_args.args[2:] == (50.0, 20.0, 30.0, "prod-2")
         # The three agents of a run share that run's own state; the orchestrator itself is shared.
         run = orch._run_scout.await_args.kwargs["run"]
@@ -2297,6 +2361,7 @@ class TestRunPipeline:
 
         await orch.run_pipeline(product_id="prod-3")
         assert orch._run_scout.await_args.kwargs["run"] is not run
+        assert orch._run_scout.await_args.kwargs["product_name"] is None
 
     @pytest.mark.asyncio
     async def test_unparseable_scout_response_halts_pipeline(self):
@@ -2469,6 +2534,117 @@ class TestStreamHeartbeats:
         await asyncio.wait_for(cancelled.wait(), timeout=1)
         orch._run_analyst.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_closing_the_stream_as_its_agent_call_fails_logs_the_failure_without_its_text(
+        self, short_interval, caplog
+    ):
+        """
+        FIX (2026-12-23): the client went away while a heartbeat was on its way to it, and the
+        agent call failed meanwhile. Nobody asked the call for its exception, so asyncio logged
+        it with its text and traceback ("Task exception was never retrieved"), and a provider's
+        text can quote the prompt. The run's own line names its type and place, as for any failure.
+        """
+        secret = 'provider said: "quota exceeded" for key sk-live-7c1e on prompt <merchant data>'
+        orch = self._orchestrator()
+        fail, failed = asyncio.Event(), asyncio.Event()
+
+        async def failing_scout(*_args, **_kwargs):
+            await fail.wait()
+            failed.set()
+            raise RuntimeError(secret)
+
+        orch._run_scout = failing_scout
+        caplog.set_level(logging.DEBUG)
+        stream = orch.run_pipeline_streaming("prod-1")
+        assert (await anext(stream)).startswith("data: ")  # the Scout starts
+        assert await asyncio.wait_for(anext(stream), timeout=2) == KEEP_ALIVE
+
+        fail.set()
+        await failed.wait()
+        await asyncio.sleep(0)  # the call has ended, with its exception, before the stream is closed
+        await stream.aclose()
+        del stream
+        for _ in range(10):  # asyncio closes the heartbeats' own generator, which still holds the call
+            await asyncio.sleep(0)
+        gc.collect()  # asyncio logs an exception nobody asked for when its task is collected
+
+        assert "never retrieved" not in caplog.text
+        assert "sk-live-7c1e" not in caplog.text
+        errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+        assert len(errors) == 1, errors
+        assert re.fullmatch(
+            r"\[AUTONOMOUS\] Pipeline error \(RuntimeError\)"
+            r" at tests/test_autonomous_orchestrator\.py:\d+ in failing_scout, as the client left",
+            errors[0],
+        ), errors[0]
+        orch._run_analyst.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_failure_the_stream_reported_is_logged_once(self, short_interval, caplog):
+        """The client reads the error event, then goes away: the line above is not written a second time."""
+        orch = self._orchestrator()
+        orch._run_scout = AsyncMock(side_effect=RuntimeError("a text that stays out"))
+        stream = orch.run_pipeline_streaming("prod-1")
+        events = [await anext(stream), await anext(stream)]
+        await stream.aclose()
+
+        assert _sse_events(events)[-1]["content"] == PIPELINE_FAILED
+        errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+        assert len(errors) == 1, errors
+        assert "as the client left" not in errors[0]
+
+
+class TestErrorOrigin:
+    """What a log line has of a failure besides its type: the place it came from."""
+
+    def test_it_is_where_the_error_was_raised_not_where_it_was_caught(self):
+        def raises():
+            raise RuntimeError("a text that stays out")
+
+        def calls():
+            raises()
+
+        with pytest.raises(RuntimeError) as caught:
+            calls()
+
+        line = raises.__code__.co_firstlineno + 1
+        assert error_origin(caught.value) == f"tests/test_autonomous_orchestrator.py:{line} in raises"
+
+    def test_a_fault_a_library_notices_is_found_by_the_line_of_ours_that_called_it(self):
+        """pydantic/main.py alone would lead nowhere, or to our own main.py."""
+
+        def asks_too_much():
+            PricingDecision.model_validate({"recommended_price": "a text that stays out"})
+
+        with pytest.raises(ValidationError) as caught:
+            asks_too_much()
+
+        line = asks_too_much.__code__.co_firstlineno + 1
+        place = error_origin(caught.value)
+        assert re.fullmatch(
+            rf"tests/test_autonomous_orchestrator\.py:{line} in asks_too_much, raised at pydantic/main\.py:\d+ in \w+",
+            place,
+        ), place
+
+    def test_an_error_that_was_never_raised_has_no_place(self):
+        assert error_origin(RuntimeError("a text that stays out")) == "an unknown place"
+
+    @pytest.mark.asyncio
+    async def test_a_fault_of_our_own_is_found_by_its_log_line(self, caplog):
+        orch = AutonomousOrchestrator(ai=_fake_ai())
+        orch._run_scout = AsyncMock(return_value=None)  # no signal: reading one of its fields fails
+
+        events = _sse_events([event async for event in orch.run_pipeline_streaming("prod-1")])
+
+        assert events[-1]["content"] == PIPELINE_FAILED
+        errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+        assert len(errors) == 1
+        assert re.fullmatch(
+            r"\[AUTONOMOUS\] Pipeline error \(AttributeError\)"
+            r" at ai_trend_analysis/autonomous_orchestrator\.py:\d+ in run_pipeline_streaming",
+            errors[0],
+        ), errors[0]
+
 
 class TestRunPipelineStreaming:
     @pytest.mark.asyncio
@@ -2526,6 +2702,18 @@ class TestRunPipelineStreaming:
         assert "strategist" in all_text
 
     @pytest.mark.asyncio
+    async def test_the_scout_is_given_the_products_category_and_name(self):
+        orch = AutonomousOrchestrator(ai=_fake_ai())
+        orch._run_scout = AsyncMock(side_effect=RuntimeError("the run may stop here"))
+
+        async for _event in orch.run_pipeline_streaming("prod-2", product_category="", product_name="Wooden train"):
+            pass
+
+        (call,) = orch._run_scout.await_args_list
+        assert call.args == ("prod-2", "")
+        assert call.kwargs["product_name"] == "Wooden train"
+
+    @pytest.mark.asyncio
     async def test_error_yields_error_event(self):
         orch = AutonomousOrchestrator(ai=_fake_ai())
         orch._run_scout = AsyncMock(side_effect=Exception("API timeout"))
@@ -2538,7 +2726,10 @@ class TestRunPipelineStreaming:
 
     @pytest.mark.asyncio
     async def test_unexpected_error_is_reported_with_fixed_text(self):
-        """BUG-326: the merchant sees fixed text; what the exception says stays in the server log."""
+        """
+        BUG-326: the merchant sees fixed text. The server log names the exception's class only
+        (2026-12-21: test_a_failed_model_call_is_logged_by_its_class_only).
+        """
         orch = AutonomousOrchestrator(ai=_fake_ai())
         orch._run_scout = AsyncMock(side_effect=RuntimeError("upstream said: request id 4f2c-detail"))
 
@@ -2547,6 +2738,58 @@ class TestRunPipelineStreaming:
         assert [event["agent"] for event in events] == ["scout", "error"]
         assert events[-1]["content"] == PIPELINE_FAILED
         assert "4f2c-detail" not in json.dumps(events)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_model_call_is_logged_by_its_class_only(self, caplog):
+        """
+        FIX (2026-12-21): the stream's failure was logged with logger.exception, whose traceback
+        prints the exception's text, and a provider's error text can quote the prompt. The log
+        line names the exception's class; no line carries a traceback or the text.
+        """
+        secret = 'provider said: "quota exceeded" for key sk-live-7c1e on prompt <merchant data>'
+        ai = _fake_ai([RuntimeError(secret)])  # the Scout's first model call raises it
+        orch = AutonomousOrchestrator(ai=ai)
+        caplog.set_level(logging.DEBUG)
+
+        events = _sse_events([event async for event in orch.run_pipeline_streaming("prod-1")])
+
+        assert [event["agent"] for event in events] == ["scout", "error"]
+        assert (events[-1]["phase"], events[-1]["content"]) == ("failed", PIPELINE_FAILED)
+        assert ai.generate_content_with_config.await_count == 1
+        assert [record.name for record in caplog.records if record.exc_info or record.exc_text] == []
+        for leak in ("sk-live-7c1e", "quota exceeded", "merchant data"):
+            assert leak not in json.dumps(events)
+            assert not any(leak in record.getMessage() for record in caplog.records)
+            assert leak not in caplog.text
+        errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+        assert len(errors) == 1
+        assert re.fullmatch(rf"\[AUTONOMOUS\] Pipeline error \(RuntimeError\) at {MODEL_CALL}", errors[0]), errors[0]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_model_calls_status_code_stays_in_its_log_line(self, caplog):
+        """The line has what services.ai_generator's error_summary keeps, type, code and status, and the place."""
+
+        class ProviderError(Exception):
+            code = 429
+            status = "RESOURCE_EXHAUSTED"
+
+        secret = 'provider said: "quota exceeded" for key sk-live-7c1e on prompt <merchant data>'
+        orch = AutonomousOrchestrator(ai=_fake_ai([ProviderError(secret)]))
+        caplog.set_level(logging.DEBUG)
+
+        events = _sse_events([event async for event in orch.run_pipeline_streaming("prod-1")])
+
+        assert events[-1]["content"] == PIPELINE_FAILED
+        errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+        assert len(errors) == 1
+        assert re.fullmatch(
+            r"\[AUTONOMOUS\] Pipeline error \(ProviderError\(code=429, status=RESOURCE_EXHAUSTED\)\)"
+            rf" at {MODEL_CALL}",
+            errors[0],
+        ), errors[0]
+        assert [record.name for record in caplog.records if record.exc_info or record.exc_text] == []
+        for leak in ("sk-live-7c1e", "quota exceeded", "merchant data"):
+            assert leak not in caplog.text
 
     @pytest.mark.asyncio
     async def test_unusable_analyst_answer_ends_the_stream_with_a_fixed_error(self):
@@ -2627,7 +2870,7 @@ class TestRunPipelineStreaming:
         assert events[-1]["content"] == last_event
 
     @pytest.mark.asyncio
-    async def test_unusable_scout_answer_ends_the_stream_before_the_analyst(self):
+    async def test_unusable_scout_answer_ends_the_stream_before_the_analyst(self, caplog):
         orch, _generate = _orchestrator_with_replies([_text_only_response("not json")])
         orch._run_analyst = AsyncMock()
 
@@ -2637,6 +2880,8 @@ class TestRunPipelineStreaming:
         assert events[-1]["content"] == SCOUT_STOPPED
         assert events[-1]["data"] == {"failed_agent": "scout", "reason": "unreadable_response"}
         orch._run_analyst.assert_not_awaited()
+        ends = [record.getMessage() for record in caplog.records if "Pipeline" in record.getMessage()]
+        assert ends == ["[AUTONOMOUS] Pipeline stopped: the scout agent's answer could not be used"]
 
 
 def _calling_response(name: str, args: dict) -> _types.SimpleNamespace:
@@ -2767,8 +3012,8 @@ class TestWhatIsSimulatedIsSaidToBe:
     @pytest.mark.asyncio
     async def test_runs_on_one_orchestrator_do_not_share_what_they_learned(self):
         """
-        The orchestrator (and the trigger) are shared: two runs at the same time, one of them on
-        simulated data. Only that one says so.
+        The orchestrator is shared: two runs at the same time, one of them on simulated data.
+        Only that one says so.
         """
         built = []
 
@@ -2819,209 +3064,3 @@ class TestWhatIsSimulatedIsSaidToBe:
         sent = "".join(stream)
         for claim in ("bscscan", "explorer", "BNB Chain Testnet", "logged on-chain"):
             assert claim not in sent
-
-
-# ==================================================================
-# AutonomousTrigger
-# ==================================================================
-
-
-class TestAutonomousTrigger:
-    def test_init(self):
-        trigger = AutonomousTrigger(AutonomousOrchestrator(ai=_fake_ai()))
-        assert trigger.orchestrator is not None
-        assert trigger._is_running is False
-
-    def test_stop_monitoring(self):
-        trigger = AutonomousTrigger(AutonomousOrchestrator(ai=_fake_ai()))
-        trigger._is_running = True
-        trigger.stop_monitoring()
-        assert trigger._is_running is False
-
-    @pytest.mark.asyncio
-    async def test_start_monitoring_runs_pipeline(self):
-        trigger = AutonomousTrigger(AutonomousOrchestrator(ai=_fake_ai()))
-        call_count = 0
-
-        async def mock_pipeline(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            trigger.stop_monitoring()  # Stop after first iteration
-            return PricingDecision(
-                recommended_price=87.99,
-                current_price=99.99,
-                change_pct=-12.0,
-                confidence_score=0.87,
-                reasoning="Test",
-                action="execute",
-                risk_acknowledgment="None",
-                expected_revenue_impact="Positive",
-                tx_hash="0xabc",
-                executed_at="2026-02-08T12:00:00Z",
-            )
-
-        trigger.orchestrator.run_pipeline = mock_pipeline
-
-        # Use very short interval and stop quickly
-        with patch("asyncio.sleep", new_callable=AsyncMock):
-            await trigger.start_monitoring(
-                "prod-1",
-                check_interval_seconds=0,
-                current_price=99.99,
-            )
-
-        assert call_count == 1
-
-    @pytest.mark.asyncio
-    async def test_updates_price_on_execute(self):
-        trigger = AutonomousTrigger(AutonomousOrchestrator(ai=_fake_ai()))
-        prices_seen = []
-        call_count = 0
-
-        async def mock_pipeline(product_id, current_price=99.99, **kwargs):
-            nonlocal call_count
-            prices_seen.append(current_price)
-            call_count += 1
-            if call_count >= 2:
-                trigger.stop_monitoring()
-            return PricingDecision(
-                recommended_price=87.99,
-                current_price=current_price,
-                change_pct=-12.0,
-                confidence_score=0.87,
-                reasoning="Test",
-                action="execute",
-                risk_acknowledgment="None",
-                expected_revenue_impact="Positive",
-                tx_hash="0xabc",
-                executed_at="2026-02-08T12:00:00Z",
-            )
-
-        trigger.orchestrator.run_pipeline = mock_pipeline
-
-        with patch("asyncio.sleep", new_callable=AsyncMock):
-            await trigger.start_monitoring(
-                "prod-1",
-                check_interval_seconds=0,
-                current_price=99.99,
-            )
-
-        assert prices_seen[0] == 99.99
-        assert prices_seen[1] == 87.99  # Updated after first execution
-
-    @pytest.mark.asyncio
-    async def test_the_log_calls_the_write_simulated(self, caplog):
-        """It logged "Price updated ... | TX: 0x...", a price change and a transaction that never happened."""
-        trigger = AutonomousTrigger(AutonomousOrchestrator(ai=_fake_ai()))
-        written = _hold_decision().model_copy(
-            update={
-                "action": "execute",
-                "recommended_price": 87.99,
-                "change_pct": -12.0,
-                "tx_hash": "0xabc",
-                "executed_at": "2026-12-11T00:00:00Z",
-            }
-        )
-
-        async def run_once(**kwargs):
-            trigger.stop_monitoring()
-            return written
-
-        trigger.orchestrator.run_pipeline = AsyncMock(side_effect=run_once)
-
-        with (
-            caplog.at_level("INFO", logger="services.ai_trend_analysis.autonomous_orchestrator"),
-            patch("asyncio.sleep", new_callable=AsyncMock),
-        ):
-            await trigger.start_monitoring("prod-1", check_interval_seconds=60)
-
-        assert "Price updated" not in caplog.text
-        assert "Simulated on-chain price write for prod-1" in caplog.text
-        assert "simulated TX 0xabc; no store price was changed" in caplog.text
-
-    @pytest.mark.asyncio
-    async def test_monitoring_prices_with_the_cost_basis_and_margin_floor_it_was_given(self):
-        """
-        The minimum price of a monitored product is its own: the loop used to call run_pipeline
-        without them, so every product got the demo default, 45.00 * 1.2 = 54.00.
-        """
-        trigger = AutonomousTrigger(AutonomousOrchestrator(ai=_fake_ai()))
-
-        async def run_once(**kwargs):
-            trigger.stop_monitoring()
-            return _hold_decision()
-
-        trigger.orchestrator.run_pipeline = AsyncMock(side_effect=run_once)
-
-        with patch("asyncio.sleep", new_callable=AsyncMock):
-            await trigger.start_monitoring(
-                "prod-1", check_interval_seconds=60, current_price=120.0, cost_basis=80.0, margin_floor_pct=25.0
-            )
-
-        trigger.orchestrator.run_pipeline.assert_awaited_once_with(
-            product_id="prod-1", current_price=120.0, cost_basis=80.0, margin_floor_pct=25.0
-        )
-
-    @pytest.mark.asyncio
-    async def test_recovers_from_error(self):
-        trigger = AutonomousTrigger(AutonomousOrchestrator(ai=_fake_ai()))
-        call_count = 0
-
-        async def mock_pipeline(*args, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise Exception("Transient error")
-            trigger.stop_monitoring()
-            return PricingDecision(
-                recommended_price=99.99,
-                current_price=99.99,
-                change_pct=0,
-                confidence_score=0.5,
-                reasoning="Hold",
-                action="hold",
-                risk_acknowledgment="None",
-                expected_revenue_impact="None",
-            )
-
-        trigger.orchestrator.run_pipeline = mock_pipeline
-
-        with patch("asyncio.sleep", new_callable=AsyncMock):
-            await trigger.start_monitoring(
-                "prod-1",
-                check_interval_seconds=0,
-                current_price=99.99,
-            )
-
-        assert call_count == 2  # Recovered and ran again
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(("interval", "expected_wait"), [(300, 300), (0, 60)])
-    async def test_unusable_answer_holds_the_price_and_waits_at_least_the_interval(self, interval, expected_wait):
-        """BUG-326: a systematic failure does not call the model every minute; the price never moves."""
-        trigger = AutonomousTrigger(AutonomousOrchestrator(ai=_fake_ai()))
-        prices_seen = []
-
-        async def mock_pipeline(product_id, current_price=99.99, **kwargs):
-            prices_seen.append(current_price)
-            if len(prices_seen) == 1:
-                raise AgentResponseError("analyst", "Analyst agent produced unparseable response: not JSON")
-            trigger.stop_monitoring()
-            return PricingDecision(
-                recommended_price=current_price,
-                current_price=current_price,
-                change_pct=0,
-                confidence_score=0.5,
-                reasoning="Hold",
-                action="hold",
-                risk_acknowledgment="None",
-                expected_revenue_impact="None",
-            )
-
-        trigger.orchestrator.run_pipeline = mock_pipeline
-
-        with patch("asyncio.sleep", new_callable=AsyncMock) as sleep:
-            await trigger.start_monitoring("prod-1", check_interval_seconds=interval, current_price=99.99)
-
-        assert prices_seen == [99.99, 99.99]
-        assert sleep.await_args_list[0].args == (expected_wait,)

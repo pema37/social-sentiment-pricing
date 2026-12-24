@@ -1,8 +1,9 @@
 "use client";
 
 import { useState, useRef } from "react";
-import { API_BASE, CRISIS_AGENTS, THOUGHT_LABELS } from "./constants";
-import type { CrisisAgent, StreamEvent } from "./types";
+import { CRISIS_ANALYSIS_FAILED, crisisApi } from "@/lib/api/crisis";
+import { CRISIS_AGENTS, THOUGHT_LABELS } from "./constants";
+import type { CrisisAgent } from "./types";
 
 interface AgentOutput {
   agent: CrisisAgent;
@@ -16,66 +17,49 @@ export default function CrisisDetectorDemo() {
   const [outputs, setOutputs] = useState<AgentOutput[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const [activeAgent, setActiveAgent] = useState<CrisisAgent | null>(null);
+  // Why the last run failed. Shown on the page: it went to the console only.
+  const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   const runAnalysis = async () => {
+    if (!product.trim()) return;
     setIsRunning(true);
     setOutputs([]);
-    abortRef.current = new AbortController();
+    setError(null);
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     try {
-      const url = `${API_BASE}/crisis/analyze/stream?product=${encodeURIComponent(product)}&simulate_crisis=${simulateCrisis}`;
-      const response = await fetch(url, { signal: abortRef.current.signal });
-      const reader = response.body?.getReader();
-      const decoder = new TextDecoder();
-
-      if (!reader) throw new Error("No reader");
-
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n\n");
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          if (!line.startsWith("data: ")) continue;
-
-          try {
-            const event: StreamEvent = JSON.parse(line.slice(6));
-            if (event.done) break;
-            if (event.error) throw new Error(event.error);
-
-            if (event.agent && event.content) {
-              setActiveAgent(event.agent);
-              setOutputs((prev) => [
-                ...prev,
-                {
-                  agent: event.agent!,
-                  content: event.content!,
-                  thoughtType: event.thought_type || undefined,
-                },
-              ]);
+      // Signed in like every other API call (lib/api/crisis.ts); a refused request rejects.
+      await crisisApi.streamAnalysis(
+        { product, simulateCrisis },
+        {
+          signal: controller.signal,
+          onEvent: (event) => {
+            if (event.type === "error") {
+              setError(event.message);
+              return;
             }
-          } catch (e) {
-            if (e instanceof SyntaxError) {
-              console.error("SSE parse error:", e);
-            } else {
-              throw e;
-            }
-          }
+            if (event.type !== "message") return;
+            setActiveAgent(event.agent);
+            setOutputs((prev) => [
+              ...prev,
+              { agent: event.agent, content: event.content, thoughtType: event.thoughtType },
+            ]);
+          },
         }
-      }
+      );
     } catch (e) {
-      if ((e as Error).name !== "AbortError") {
-        console.error("Analysis failed:", e);
+      // Stopped with the button: not a failure.
+      if (!controller.signal.aborted) {
+        setError(e instanceof Error && e.message ? e.message : CRISIS_ANALYSIS_FAILED);
       }
     } finally {
-      setIsRunning(false);
-      setActiveAgent(null);
+      // A run stopped and started again: the newer run owns the state.
+      if (abortRef.current === controller) {
+        setIsRunning(false);
+        setActiveAgent(null);
+      }
     }
   };
 
@@ -123,7 +107,8 @@ export default function CrisisDetectorDemo() {
             </label>
             <button
               onClick={isRunning ? stopAnalysis : runAnalysis}
-              className={`px-6 py-2 rounded font-medium ${
+              disabled={!isRunning && !product.trim()}
+              className={`px-6 py-2 rounded font-medium disabled:opacity-50 disabled:cursor-not-allowed ${
                 isRunning
                   ? "bg-red-600 hover:bg-red-700"
                   : "bg-blue-600 hover:bg-blue-700"
@@ -133,6 +118,15 @@ export default function CrisisDetectorDemo() {
             </button>
           </div>
         </div>
+
+        {error && (
+          <div
+            role="alert"
+            className="mb-8 rounded-lg border border-red-800 bg-red-950/50 px-4 py-3 text-sm text-red-300"
+          >
+            {error}
+          </div>
+        )}
 
         {/* Agent Cards */}
         <div className="grid grid-cols-3 gap-4 mb-8">

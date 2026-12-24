@@ -1,5 +1,23 @@
 # backend/api/v1/routes/alerts/crisis_detection.py
-"""AI-powered crisis detection endpoint."""
+"""
+AI-powered crisis detection endpoint.
+
+FIX (2026-12-15): a scan asked the model once for every product in crisis, with no bound: a
+store with hundreds of products made hundreds of model calls on one request, and nothing
+counted the requests. A scan now asks the model for at most AI_SUMMARIES_MAX products, the
+most severe first, and each of those is one call of the signed-in user's AI call budget
+(core/rate_limit.py). Every other alert carries the non-AI summary, as it does when no
+provider answers.
+
+FIX (2026-12-21): the scan's own ai_powered (the AI Powered badge of the alerts page's card)
+says whether the model wrote at least one of its summaries. It said whether a provider was
+configured, so a scan whose summaries were all written without the model (over
+AI_SUMMARIES_MAX, or with the budget spent) still showed the badge.
+
+SECURITY (2026-12-23): the posts reach the model as data, between markers no post can close
+(services/prompt_data.py). A post could end its quotation and add instructions of its own to
+the prompt, and the merchant would have read the answer as the scan's summary.
+"""
 
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
@@ -11,12 +29,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from core.deps import get_current_user
+from core.rate_limit import grant_ai_calls
 from db.session import get_session
 from models.product import Product
 from models.sentiment import Sentiment
 from models.user import User
+from services.prompt_data import as_data
 
 router = APIRouter()
+
+# The most alerts of one scan that the model writes the summary of.
+AI_SUMMARIES_MAX = 5
+
+# How alerts are ordered: by severity, then by the size of the drop.
+_SEVERITY_ORDER = {"critical": 0, "warning": 1, "watch": 2}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -83,7 +109,7 @@ def _generate_basic_crisis_summary(name: str, severity: str, drop: float, count:
 
 async def _generate_crisis_summary(ai_generator, name: str, severity: str, drop: float, texts: list) -> dict:
     """Generate AI-powered crisis summary: services/ai_generator.py's generate_text, Gemini first
-    and OpenAI (gpt-4o-mini) when Gemini fails (BUG-076). Raises when no provider answers."""
+    and OpenAI when Gemini fails (BUG-076). Raises when no provider answers."""
 
     prompt = f"""Analyze this potential PR/sentiment crisis:
 
@@ -91,7 +117,7 @@ Product: {name}
 Severity: {severity}
 Sentiment Drop: {drop * 100:.1f}%
 Sample negative feedback:
-{chr(10).join(f'- "{t}"' for t in texts[:5])}
+{as_data(chr(10).join(f'- "{t}"' for t in texts[:5]))}
 
 Provide:
 1. A 2-3 sentence summary of what's happening
@@ -139,9 +165,7 @@ async def detect_sentiment_crises(
     products = products_result.scalars().all()
 
     if not products:
-        return CrisisDetectionResponse(
-            crises_detected=0, alerts=[], scan_period_hours=hours, ai_powered=ai_generator.is_available()
-        )
+        return CrisisDetectionResponse(crises_detected=0, alerts=[], scan_period_hours=hours, ai_powered=False)
 
     product_ids = [p.id for p in products]
 
@@ -197,29 +221,10 @@ async def detect_sentiment_crises(
             else:
                 severity = "watch"
 
-            # Generate AI summary if available
-            if ai_generator.is_available() and sample_texts:
-                try:
-                    ai_result = await _generate_crisis_summary(
-                        ai_generator,
-                        product.name,
-                        severity,
-                        sentiment_drop,
-                        sample_texts,
-                    )
-                    summary = ai_result["summary"]
-                    actions = ai_result["actions"]
-                    is_ai = True
-                except Exception:
-                    summary, actions = _generate_basic_crisis_summary(
-                        product.name, severity, sentiment_drop, len(negative_mentions)
-                    )
-                    is_ai = False
-            else:
-                summary, actions = _generate_basic_crisis_summary(
-                    product.name, severity, sentiment_drop, len(negative_mentions)
-                )
-                is_ai = False
+            # The non-AI summary. The model's replaces it below, for the most severe alerts.
+            summary, actions = _generate_basic_crisis_summary(
+                product.name, severity, sentiment_drop, len(negative_mentions)
+            )
 
             crises.append(
                 CrisisAlert(
@@ -234,17 +239,47 @@ async def detect_sentiment_crises(
                     sample_texts=sample_texts,
                     ai_summary=summary,
                     recommended_actions=actions,
-                    ai_powered=is_ai,
+                    ai_powered=False,
                 )
             )
 
     # Sort by severity
-    severity_order = {"critical": 0, "warning": 1, "watch": 2}
-    crises.sort(key=lambda x: (severity_order.get(x.severity, 3), -x.sentiment_drop))
+    crises.sort(key=lambda x: (_SEVERITY_ORDER.get(x.severity, 3), -x.sentiment_drop))
+
+    # AI summaries, most severe alerts first: at most AI_SUMMARIES_MAX a scan, and no more
+    # than the caller's AI call budget grants. An alert without sample texts has nothing for
+    # the model to read.
+    if ai_generator.is_available():
+        to_summarize = [index for index, alert in enumerate(crises) if alert.sample_texts][:AI_SUMMARIES_MAX]
+        await session.commit()  # the connection goes back to the pool while the model works (BUG-722)
+        granted = grant_ai_calls(current_user.id, len(to_summarize))
+        for index in to_summarize[:granted]:
+            alert = crises[index]
+            try:
+                ai_result = await _generate_crisis_summary(
+                    ai_generator,
+                    alert.product_name,
+                    alert.severity,
+                    alert.sentiment_drop / 100,
+                    alert.sample_texts,
+                )
+                # Validated: an answer of another shape leaves the alert as it is.
+                crises[index] = CrisisAlert.model_validate(
+                    {
+                        **alert.model_dump(),
+                        "ai_summary": ai_result["summary"],
+                        "recommended_actions": ai_result["actions"],
+                        "ai_powered": True,
+                    }
+                )
+            except Exception:
+                # No provider answered, or not with what was asked for: the alert keeps its
+                # non-AI summary.
+                continue
 
     return CrisisDetectionResponse(
         crises_detected=len(crises),
         alerts=crises,
         scan_period_hours=hours,
-        ai_powered=ai_generator.is_available(),
+        ai_powered=any(alert.ai_powered for alert in crises),
     )

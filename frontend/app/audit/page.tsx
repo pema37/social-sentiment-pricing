@@ -11,16 +11,11 @@
  * 3. "Get Full Report" requires email → downloads PDF
  */
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { api } from '@/lib/api/client';
+import { readProductLines } from '@/lib/domain/product-lines';
 
 // ── Types ────────────────────────────────────────────────────
-
-interface ProspectProduct {
-  name: string;
-  price: number;
-  sku?: string;
-}
 
 interface ProductResult {
   name: string;
@@ -236,6 +231,8 @@ export default function FreeAuditPage() {
   const [mode, setMode] = useState<InputMode>('url');
   const [storeUrl, setStoreUrl] = useState('');
   const [csvText, setCsvText] = useState('');
+  // The products of the pasted list, and the lines of it the audit cannot take (BUG-624 review).
+  const pasted = useMemo(() => readProductLines(csvText), [csvText]);
   const [loading, setLoading] = useState(false);
   const [teaser, setTeaser] = useState<AuditTeaser | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -271,9 +268,9 @@ export default function FreeAuditPage() {
         }
         body = { store_url: storeUrl.trim() };
       } else {
-        const products = parseCsv(csvText);
+        const { products } = pasted;
         if (products.length === 0) {
-          setError('Please paste at least one product (name, price per line).');
+          setError(['Please paste at least one product (name, price per line).', ...pasted.notes].join(' '));
           setLoading(false);
           return;
         }
@@ -330,7 +327,7 @@ export default function FreeAuditPage() {
       if (mode === 'url') {
         body.store_url = storeUrl.trim();
       } else {
-        body.products = parseCsv(csvText);
+        body.products = pasted.products;
       }
 
       const resp = await fetch(`${API_BASE}/api/v1/prospect/audit/pdf`, {
@@ -367,25 +364,6 @@ export default function FreeAuditPage() {
     } finally {
       setPdfLoading(false);
     }
-  }
-
-  // ── CSV Parser ───────────────────────────────────────────
-
-  function parseCsv(text: string): ProspectProduct[] {
-    const lines = text.trim().split('\n').filter(Boolean);
-    const products: ProspectProduct[] = [];
-
-    for (const line of lines) {
-      const parts = line.split(/[,\t]+/).map((s) => s.trim());
-      if (parts.length < 2) continue;
-
-      const name = parts[0];
-      const price = parseFloat(parts[1]);
-      if (!name || isNaN(price) || price <= 0) continue;
-
-      products.push({ name, price, sku: parts[2] || undefined });
-    }
-    return products;
   }
 
   // ── Render ───────────────────────────────────────────────
@@ -456,6 +434,11 @@ export default function FreeAuditPage() {
                     className="w-full px-4 py-3 border border-gray-300 rounded-lg text-gray-900 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500 font-mono text-sm"
                   />
                   <p className="text-xs text-gray-500 mt-1">One product per line: Name, Price (optional: , SKU)</p>
+                  <div aria-live="polite">
+                    {pasted.notes.map((note) => (
+                      <p key={note} className="text-xs text-amber-700 mt-1">{note}</p>
+                    ))}
+                  </div>
                 </div>
               )}
 

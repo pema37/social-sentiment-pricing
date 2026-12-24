@@ -63,7 +63,7 @@ export function AIInsightPanel({ insight, isLoading }: AIInsightPanelProps) {
           <h3 className="text-lg font-semibold">{insight.title}</h3>
         </div>
         <Badge variant="info">
-          Gemini 2.0 Flash
+          Gemini
         </Badge>
       </div>
 

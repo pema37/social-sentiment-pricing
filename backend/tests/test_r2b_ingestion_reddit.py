@@ -189,8 +189,11 @@ class TestRedditConfigured:
 
 
 class TestAFailedSearch:
+    # Since 2026-12-21 a refusal (401, 403, 429) ends the search: the other terms are not asked
+    # (tests/test_r3b_small_a_reddit_limits.py). The failures here are not refusals (5xx), after
+    # which the other terms are still searched; they were 401 and 429 before.
     async def test_it_is_logged_with_its_type_and_status_only_and_never_printed(self, reddit_service, caplog, capsys):
-        client = FakeReddit({"bad term": Refused(401), "good term": [Submission("g1", "A good post")]})
+        client = FakeReddit({"bad term": Refused(503), "good term": [Submission("g1", "A good post")]})
         collector = collector_with(reddit_service, client)
 
         with caplog.at_level(logging.DEBUG, logger=LOGGER):
@@ -199,12 +202,12 @@ class TestAFailedSearch:
         assert [mention.source_id for mention in collected] == ["g1"]  # the other search's mentions are kept
         assert capsys.readouterr().out == ""  # nothing on stdout
         [line] = messages(caplog)
-        assert "Refused" in line and "401" in line
+        assert "Refused" in line and "503" in line
         assert "SECRET" not in line and "bad term" not in line
         assert [record.levelno for record in caplog.records if record.name == LOGGER] == [logging.WARNING]
 
     async def test_when_every_search_fails_collect_raises(self, reddit_service, caplog):
-        client = FakeReddit({"first": Refused(429), "second": Refused(401)})
+        client = FakeReddit({"first": Refused(503), "second": Refused(500)})
         collector = collector_with(reddit_service, client)
 
         with caplog.at_level(logging.DEBUG, logger=LOGGER), pytest.raises(Exception) as raised:
@@ -212,9 +215,9 @@ class TestAFailedSearch:
 
         error = raised.value
         assert type(error).__name__ == "RedditSearchError"
-        assert (error.failed, error.error_type, error.status) == (2, "Refused", 401)  # the last one's
+        assert (error.failed, error.error_type, error.status) == (2, "Refused", 500)  # the last one's
         assert "SECRET" not in str(error) and "SECRET" not in repr(error)
-        assert "Refused" in str(error) and "401" in str(error)
+        assert "Refused" in str(error) and "500" in str(error)
         assert client.searches == ["first", "second"]
         assert len(messages(caplog)) == 2
 
@@ -222,13 +225,14 @@ class TestAFailedSearch:
         "answers",
         [
             {"quiet term": [], "bad term": Refused(503), "another quiet term": []},
-            {"quiet term": Refused(429), "bad term": Refused(429), "another quiet term": []},
+            {"quiet term": Refused(502), "bad term": Refused(503), "another quiet term": []},
         ],
     )
     async def test_a_failed_search_while_the_others_find_nothing_raises(self, reddit_service, caplog, answers):
         """
         Not "no mentions" either: the failed search might have found some (the review's
-        second pass of pricecheck-r2rev-2, fixed 2026-12-14). Every term is still searched.
+        second pass of pricecheck-r2rev-2, fixed 2026-12-14). Every term is still searched
+        after a failure that is not a refusal.
         """
         client = FakeReddit(answers)
         collector = collector_with(reddit_service, client)

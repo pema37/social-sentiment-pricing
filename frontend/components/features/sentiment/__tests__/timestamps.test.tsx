@@ -63,9 +63,18 @@ function fromApi(points: PointFromApi[]): Point[] {
   return points as Point[];
 }
 
-/** Noon UTC: the same calendar day in every time zone from UTC-11 to UTC+11. */
-const DEC_10 = '2026-12-10T12:00:00Z';
-const DEC_12 = '2026-12-12T12:00:00.123456+00:00';
+/**
+ * Noon on the given 2026 day in the runner's time zone, as the API sends a timestamp (UTC ISO
+ * 8601). Its local day is that day in every zone (UTC-12 to UTC+14), so the literal labels below
+ * hold wherever the tests run; a fixed instant such as noon UTC is the next day east of UTC+11.
+ */
+function localNoon(month: number, day: number): string {
+  return new Date(2026, month - 1, day, 12).toISOString();
+}
+
+const DEC_10 = localNoon(12, 10);
+/** As Pydantic sends it: microseconds and a "+00:00" offset. */
+const DEC_12 = localNoon(12, 12).replace(/\.\d{3}Z$/, '.123456+00:00');
 const DAY = { month: 'short', day: 'numeric' } as const;
 
 /** A timeline with two valid points around every kind of unreadable timestamp. */
@@ -176,7 +185,7 @@ describe('MentionCard', () => {
   });
 
   it('shows the day of a valid timestamp a week or more ago, exactly as before', () => {
-    const old = '2026-11-20T12:00:00Z';
+    const old = localNoon(11, 20);
     expect(shownTime(old)).toBe(new Date(old).toLocaleDateString('en-US', DAY));
     expect(shownTime(old)).toBe('Nov 20');
   });

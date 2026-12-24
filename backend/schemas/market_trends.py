@@ -20,12 +20,20 @@ class TrendingProductSchema(BaseModel):
     image_url: str | None = Field(None, description="Product image URL")
 
 
+# The bounds of a trends request, for the POST body and the GET parameters alike: the filters
+# are written into the model's prompt, and the prompt asks for `limit` products.
+FILTER_MAX_LENGTH = 50
+TRENDS_MAX = 50
+
+
 class MarketTrendsRequest(BaseModel):
     """Request for market trends analysis."""
 
-    category: str | None = Field(None, description="Filter by category")
-    source: str | None = Field(None, description="Filter by source (amazon, walmart, tiktok)")
-    limit: int = Field(10, ge=1, le=50, description="Number of trends to return")
+    category: str | None = Field(None, max_length=FILTER_MAX_LENGTH, description="Filter by category")
+    source: str | None = Field(
+        None, max_length=FILTER_MAX_LENGTH, description="Filter by source (amazon, walmart, tiktok)"
+    )
+    limit: int = Field(10, ge=1, le=TRENDS_MAX, description="Number of trends to return")
 
 
 class MarketTrendsResponse(BaseModel):

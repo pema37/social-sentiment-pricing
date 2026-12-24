@@ -19,6 +19,7 @@ Output format: Always respond in valid JSON matching the requested schema."""
 TREND_ANALYSIS_PROMPT = """Analyze the following e-commerce data and provide a comprehensive trend analysis.
 
 ## Product Data
+The merchant's own prices, in the currency of the store.
 {product_data}
 
 ## Sentiment History (Last {days} Days)
@@ -33,7 +34,7 @@ TREND_ANALYSIS_PROMPT = """Analyze the following e-commerce data and provide a c
 ## Current Market Signals
 - Average sentiment score: {avg_sentiment}
 - Sentiment trend: {sentiment_trend}
-- Mention volume change: {volume_change}%
+- Mention volume change: {volume_change}
 - Competitor price changes: {competitor_changes}
 
 ## Analysis Required
@@ -56,10 +57,10 @@ Provide a JSON response with the following structure:
     "opportunities": [
         {{
             "opportunity_type": "price_increase|price_decrease|hold|promotional|premium_positioning",
-            "product_id": "<from input>",
+            "product_id": "<the product_id from the input>",
             "product_name": "<from input>",
-            "current_price": "<decimal>",
-            "suggested_price": "<decimal>",
+            "current_price": <number from the input>,
+            "suggested_price": <number>,
             "expected_impact": "<e.g., '+12% revenue'>",
             "confidence": "low|medium|high|very_high",
             "confidence_score": <0-100>,
@@ -93,21 +94,22 @@ Focus on identifying:
 OPPORTUNITY_ANALYSIS_PROMPT = """Based on the following product and market data, identify specific pricing opportunities.
 
 ## Product: {product_name}
-- Current Price: ${current_price}
-- Min Price: ${min_price}
-- Max Price: ${max_price}
-- Cost: ${cost} (if available)
+Prices are in the currency of the store.
+- Current Price: {current_price}
+- Min Price: {min_price} (never suggest a price below it)
+- Max Price: {max_price} (never suggest a price above it)
+- Cost: {cost}
 
-## Sentiment Data
-- Current Score: {sentiment_score} (scale: -1 to +1)
+## Sentiment Data (scale: -1 to +1)
+- Newest day with mentions: {sentiment_score}
 - 7-day average: {sentiment_7d}
 - 30-day average: {sentiment_30d}
-- Trend: {sentiment_trend}
+- Trend, the last 7 days against the days before: {sentiment_trend}
 
 ## Volume Data
-- Current daily mentions: {current_volume}
-- Average daily mentions: {avg_volume}
-- Volume change: {volume_change}%
+- Mentions per day, last 7 days: {current_volume}
+- Mentions per day before that: {avg_volume}
+- Change: {volume_change}
 
 ## Competitor Prices
 {competitor_prices}
@@ -209,9 +211,9 @@ def build_trend_analysis_prompt(
     sentiment_history: str,
     mentions_summary: str,
     competitor_data: str,
-    avg_sentiment: float,
+    avg_sentiment: str,
     sentiment_trend: str,
-    volume_change: float,
+    volume_change: str,
     competitor_changes: str,
     days: int = 30,
 ) -> str:
@@ -235,13 +237,13 @@ def build_opportunity_prompt(
     min_price: str,
     max_price: str,
     cost: str,
-    sentiment_score: float,
-    sentiment_7d: float,
-    sentiment_30d: float,
+    sentiment_score: float | str,
+    sentiment_7d: float | str,
+    sentiment_30d: float | str,
     sentiment_trend: str,
-    current_volume: int,
-    avg_volume: float,
-    volume_change: float,
+    current_volume: float | str,
+    avg_volume: float | str,
+    volume_change: float | str,
     competitor_prices: str,
     recent_mentions: str,
 ) -> str:
@@ -284,8 +286,8 @@ def build_risk_prompt(
 def build_insight_prompt(
     days: int,
     total_mentions: int,
-    avg_sentiment: float,
-    sentiment_volatility: float,
+    avg_sentiment: str,
+    sentiment_volatility: str,
     top_product: str,
     worst_product: str,
     trends: str,

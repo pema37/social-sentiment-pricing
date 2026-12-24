@@ -41,6 +41,7 @@ from schemas.retrospective_audit import (
     RetrospectiveAuditResponse,
     SKUAuditResult,
 )
+from services.integration.store_currency import comparable_prices
 
 # ── Constants ─────────────────────────────────────────────────
 ALIGNMENT_THRESHOLD = Decimal("0.02")  # ±2% = aligned
@@ -160,7 +161,8 @@ class RetrospectiveAuditService:
                 )
             )
         )
-        comp_products = list(cp_result.scalars().all())
+        # Without those in another currency than the merchant's store (BUG-625).
+        comp_products = await comparable_prices(self.session, cp_result.scalars().all())
 
         if not comp_products:
             return None

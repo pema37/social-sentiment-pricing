@@ -100,7 +100,7 @@ export function TrendAnalysisCard({
         <div className="mt-4 flex items-center gap-2 text-xs text-gray-500">
           <Brain className="h-4 w-4" />
           <span>
-            Analysis uses Gemini 2.0 Flash for fast, accurate insights
+            Analysis uses Gemini for fast, accurate insights
           </span>
         </div>
       </Card>

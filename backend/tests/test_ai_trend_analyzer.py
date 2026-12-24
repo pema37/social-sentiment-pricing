@@ -21,7 +21,7 @@ for mod in ["db.session", "google.genai"]:
     if mod not in sys.modules:
         sys.modules[mod] = MagicMock()
 
-from services.ai_trend_analysis.analyzer import AITrendAnalyzer
+from services.ai_trend_analysis.analyzer import AITrendAnalyzer, AnalysisUnavailableError
 
 # ── Helpers ───────────────────────────────────────────────────────
 
@@ -37,18 +37,8 @@ def _make_analyzer():
     analyzer.collector.get_sentiment_history = AsyncMock(return_value=[])
     analyzer.collector.get_mentions_summary = AsyncMock(return_value=[])
     analyzer.collector.get_competitor_data = AsyncMock(return_value=[])
-    analyzer.collector.get_product_sentiment = AsyncMock(
-        return_value={
-            "current": 0.5,
-            "avg_7d": 0.5,
-            "avg_30d": 0.5,
-            "trend": "stable",
-            "avg_volume": 5,
-            "volume_change": 0,
-        }
-    )
+    analyzer.collector.get_product_scores = AsyncMock(return_value=[])
     analyzer.collector.get_product_mentions = AsyncMock(return_value=[])
-    analyzer.collector.get_product_competitors = AsyncMock(return_value=[])
     analyzer.collector.get_negative_mentions = AsyncMock(return_value=[])
     analyzer.collector.get_sentiment_drops = AsyncMock(return_value=[])
     analyzer.collector.get_recent_competitor_activities = AsyncMock(return_value=[])
@@ -60,7 +50,6 @@ def _make_analyzer():
     analyzer.formatter.format_sentiment_history.return_value = "No data"
     analyzer.formatter.format_mentions_summary.return_value = "No mentions"
     analyzer.formatter.format_competitor_data.return_value = "No competitors"
-    analyzer.formatter.format_competitor_prices.return_value = "No prices"
     analyzer.formatter.format_recent_mentions.return_value = "No mentions"
     analyzer.formatter.format_negative_mentions.return_value = "No negatives"
     analyzer.formatter.format_sentiment_drops.return_value = "No drops"
@@ -185,18 +174,19 @@ class TestAnalyze:
         analyzer.collector.get_sentiment_history.assert_awaited_once_with("user-1", 14, ["prod-1"])
         analyzer.collector.get_mentions_summary.assert_awaited_once_with("user-1", 14, ["prod-1"])
         analyzer.collector.get_competitor_data.assert_awaited_once_with("user-1", ["prod-1"])
+        analyzer.collector.get_recent_competitor_activities.assert_awaited_once_with("user-1", 14, ["prod-1"])
 
     @pytest.mark.asyncio
     async def test_calls_calculator_with_collected_data(self):
         analyzer = _make_analyzer()
         products = [_make_product()]
-        sentiment = [{"score": 0.5}]
+        sentiment = [{"product_id": "prod-1", "score": 0.5}]
         mentions = [{"platform": "reddit"}]
-        competitors = [{"competitor_name": "Amazon"}]
+        price_changes = [{"competitor_name": "Amazon"}]
         analyzer.collector.get_products.return_value = products
         analyzer.collector.get_sentiment_history.return_value = sentiment
         analyzer.collector.get_mentions_summary.return_value = mentions
-        analyzer.collector.get_competitor_data.return_value = competitors
+        analyzer.collector.get_recent_competitor_activities.return_value = price_changes
 
         with patch("services.ai_trend_analysis.analyzer.ai_clients") as mock_ai:
             mock_ai.call = AsyncMock(return_value=({}, "openai"))
@@ -205,7 +195,21 @@ class TestAnalyze:
         analyzer.calculator.calculate_avg_sentiment.assert_called_once_with(sentiment)
         analyzer.calculator.calculate_sentiment_trend.assert_called_once_with(sentiment)
         analyzer.calculator.calculate_volume_change.assert_called_once_with(mentions, 30)
-        analyzer.calculator.summarize_competitor_changes.assert_called_once_with(competitors)
+        analyzer.calculator.summarize_competitor_changes.assert_called_once_with(price_changes)
+
+    @pytest.mark.asyncio
+    async def test_lists_the_products_people_talk_about_first(self):
+        analyzer = _make_analyzer()
+        quiet, talked_about = _make_product(name="Quiet"), _make_product(name="Talked about")
+        quiet.id, talked_about.id = "prod-1", "prod-2"
+        analyzer.collector.get_products.return_value = [quiet, talked_about]
+        analyzer.collector.get_sentiment_history.return_value = [{"product_id": "prod-2", "score": 0.5}]
+
+        with patch("services.ai_trend_analysis.analyzer.ai_clients") as mock_ai:
+            mock_ai.call = AsyncMock(return_value=({}, "gemini"))
+            await analyzer.analyze(user_id="user-1")
+
+        analyzer.formatter.format_products.assert_called_once_with([talked_about, quiet])
 
     @pytest.mark.asyncio
     async def test_calls_ai_with_correct_model(self):
@@ -287,9 +291,9 @@ class TestGetProductOpportunity:
             await analyzer.get_product_opportunity(user_id="user-1", product_id="prod-1")
 
         analyzer.collector.get_products.assert_awaited_once_with("user-1", ["prod-1"])
-        analyzer.collector.get_product_sentiment.assert_awaited_once_with("prod-1", days=30)
-        analyzer.collector.get_product_mentions.assert_awaited_once_with("prod-1", days=7)
-        analyzer.collector.get_product_competitors.assert_awaited_once_with("prod-1")
+        analyzer.collector.get_product_scores.assert_awaited_once_with("prod-1", days=30)
+        analyzer.collector.get_product_mentions.assert_awaited_once_with("prod-1", days=30)
+        analyzer.collector.get_competitor_data.assert_awaited_once_with("user-1", ["prod-1"])
 
     @pytest.mark.asyncio
     async def test_calls_ai_and_parser(self):
@@ -323,20 +327,29 @@ class TestGetProductOpportunity:
         assert call_args[0][0] is p1
 
     @pytest.mark.asyncio
-    async def test_product_without_base_price_uses_current_price(self):
-        """When product doesn't have base_price, falls back to current_price."""
+    async def test_states_the_current_price_not_the_base_price(self):
         analyzer = _make_analyzer()
-        product = MagicMock(spec=["name", "current_price", "min_price", "max_price"])
-        product.name = "Widget"
+        product = _make_product(base_price=29.99)
         product.current_price = 39.99
-        product.min_price = 19.99
-        product.max_price = 59.99
         analyzer.collector.get_products.return_value = [product]
 
         with patch("services.ai_trend_analysis.analyzer.ai_clients") as mock_ai:
             mock_ai.call = AsyncMock(return_value=({}, "openai"))
-            # Should not raise even without base_price
             await analyzer.get_product_opportunity(user_id="user-1", product_id="prod-1")
+
+        prompt = mock_ai.call.call_args[0][1]
+        assert "Current Price: 39.99" in prompt
+        assert "29.99" not in prompt
+
+    @pytest.mark.asyncio
+    async def test_a_model_without_an_answer_is_an_error(self):
+        analyzer = _make_analyzer()
+        analyzer.collector.get_products.return_value = [_make_product()]
+
+        with patch("services.ai_trend_analysis.analyzer.ai_clients") as mock_ai:
+            mock_ai.call = AsyncMock(return_value=({}, "fallback"))
+            with pytest.raises(AnalysisUnavailableError):
+                await analyzer.get_product_opportunity(user_id="user-1", product_id="prod-1")
 
 
 # ==================================================================
@@ -394,15 +407,15 @@ class TestDetectRisks:
         analyzer.formatter.format_negative_mentions.assert_called_once_with(neg_mentions)
 
     @pytest.mark.asyncio
-    async def test_ai_failure_returns_empty(self):
+    async def test_a_model_without_an_answer_is_an_error(self):
+        """It was an empty list, which the route calls "No significant risks detected"."""
         analyzer = _make_analyzer()
         analyzer.collector.get_products.return_value = [_make_product()]
 
         with patch("services.ai_trend_analysis.analyzer.ai_clients") as mock_ai:
-            mock_ai.call = AsyncMock(side_effect=Exception("API error"))
-            result = await analyzer.detect_risks(user_id="user-1")
-
-        assert result == []
+            mock_ai.call = AsyncMock(return_value=({"risks": []}, "fallback"))
+            with pytest.raises(AnalysisUnavailableError):
+                await analyzer.detect_risks(user_id="user-1")
 
     @pytest.mark.asyncio
     async def test_returns_parsed_risks(self):
@@ -498,7 +511,7 @@ class TestGenerateInsight:
         analyzer.collector.get_products.return_value = [_make_product()]
 
         with patch("services.ai_trend_analysis.analyzer.ai_clients") as mock_ai:
-            mock_ai.call = AsyncMock(side_effect=Exception("API timeout"))
+            mock_ai.call = AsyncMock(return_value=({}, "fallback"))
             await analyzer.generate_insight(user_id="user-1")
 
         # Parser should be called with fallback

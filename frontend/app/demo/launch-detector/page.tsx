@@ -2,14 +2,19 @@
 
 import { useState, useRef } from "react";
 import Image from "next/image";
-import { API_BASE, LAUNCH_AGENTS, THOUGHT_LABELS, THREAT_STYLES } from "./constants";
-import type { LaunchAgent, StreamEvent, ThreatLevel } from "./types";
-
-interface AgentOutput {
-  agent: LaunchAgent;
-  content: string;
-  thoughtType?: string;
-}
+import type { LaunchAnalysisRequest } from "@/lib/api/launch";
+import {
+  LAUNCH_SAMPLE_DATA_NOTE,
+  LAUNCH_SAMPLE_DATA_TITLE,
+  LAUNCH_SIMULATE_LABEL,
+  LAUNCH_SOURCES_NOTE,
+  isLaunchFormComplete,
+  launchFormError,
+  launchThreatLabel,
+} from "@/lib/domain/launch-detector";
+import { useLaunchDetector } from "@/lib/hooks/use-launch-detector";
+import { LAUNCH_AGENTS, THOUGHT_LABELS, THREAT_STYLES } from "./constants";
+import type { LaunchAgent } from "./types";
 
 export default function LaunchDetectorDemo() {
   const [competitor, setCompetitor] = useState("Apple");
@@ -17,12 +22,16 @@ export default function LaunchDetectorDemo() {
   const [simulateLaunch, setSimulateLaunch] = useState(true);
   const [imageFile, setImageFile] = useState<File | null>(null);
   const [imagePreview, setImagePreview] = useState<string | null>(null);
-  const [outputs, setOutputs] = useState<AgentOutput[]>([]);
-  const [isRunning, setIsRunning] = useState(false);
-  const [activeAgent, setActiveAgent] = useState<LaunchAgent | null>(null);
-  const [threatLevel, setThreatLevel] = useState<ThreatLevel | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  // The run of the dashboard's Launch Detector: signed in, and a refused run says why. The page
+  // asked with a fetch() of its own, without credentials, and showed nothing (BUG-714).
+  const { outputs, activeAgent, threatLevel, isUnconfirmed, isSimulated, isRunning, error, run, stop } =
+    useLaunchDetector();
+
+  const request: LaunchAnalysisRequest = { competitor, yourProduct, simulateLaunch, image: imageFile };
+  const formError = launchFormError(request);
+  const canRun = isLaunchFormComplete(request) && formError === null;
+  const failure = formError ?? error;
 
   const handleImageChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -40,97 +49,6 @@ export default function LaunchDetectorDemo() {
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
 
-  const runAnalysis = async () => {
-    setIsRunning(true);
-    setOutputs([]);
-    setThreatLevel(null);
-    abortRef.current = new AbortController();
-
-    try {
-      let response: Response;
-
-      if (imageFile) {
-        const formData = new FormData();
-        formData.append("competitor", competitor);
-        formData.append("your_product", yourProduct);
-        formData.append("simulate_launch", String(simulateLaunch));
-        formData.append("image", imageFile);
-
-        response = await fetch(`${API_BASE}/launch/analyze/stream`, {
-          method: "POST",
-          body: formData,
-          signal: abortRef.current.signal,
-        });
-      } else {
-        const url = `${API_BASE}/launch/analyze/stream?competitor=${encodeURIComponent(competitor)}&your_product=${encodeURIComponent(yourProduct)}&simulate_launch=${simulateLaunch}`;
-        response = await fetch(url, { signal: abortRef.current.signal });
-      }
-
-      const reader = response.body?.getReader();
-      const decoder = new TextDecoder();
-
-      if (!reader) throw new Error("No reader");
-
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n\n");
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          if (!line.startsWith("data: ")) continue;
-
-          try {
-            const event: StreamEvent = JSON.parse(line.slice(6));
-            if (event.done) break;
-            if (event.error) throw new Error(event.error);
-
-            if (event.agent && event.content) {
-              setActiveAgent(event.agent);
-              setOutputs((prev) => [
-                ...prev,
-                {
-                  agent: event.agent!,
-                  content: event.content!,
-                  thoughtType: event.thought_type || undefined,
-                },
-              ]);
-            }
-
-            if (event.metadata?.assessment) {
-              const assessment = event.metadata.assessment as { threat_level?: ThreatLevel };
-              if (assessment.threat_level) {
-                setThreatLevel(assessment.threat_level);
-              }
-            }
-          } catch (e) {
-            if (e instanceof SyntaxError) {
-              console.error("SSE parse error:", e);
-            } else {
-              throw e;
-            }
-          }
-        }
-      }
-    } catch (e) {
-      if ((e as Error).name !== "AbortError") {
-        console.error("Analysis failed:", e);
-      }
-    } finally {
-      setIsRunning(false);
-      setActiveAgent(null);
-    }
-  };
-
-  const stopAnalysis = () => {
-    abortRef.current?.abort();
-    setIsRunning(false);
-  };
-
   const threatStyle = threatLevel ? THREAT_STYLES[threatLevel] || THREAT_STYLES.medium : null;
 
   return (
@@ -145,7 +63,8 @@ export default function LaunchDetectorDemo() {
             ← Back to Demo Hub
           </a>
         </div>
-        <p className="text-gray-400 mb-8">AI-powered competitor product launch detection</p>
+        <p className="text-gray-400 mb-2">AI-powered competitor product launch detection</p>
+        <p className="text-sm text-gray-500 mb-8">{LAUNCH_SOURCES_NOTE}</p>
 
         {/* Controls */}
         <div className="bg-gray-900 rounded-lg p-6 mb-8">
@@ -216,12 +135,13 @@ export default function LaunchDetectorDemo() {
                 disabled={isRunning}
                 className="w-4 h-4"
               />
-              <span className="text-sm text-gray-400">Simulate Launch</span>
+              <span className="text-sm text-gray-400">{LAUNCH_SIMULATE_LABEL}</span>
             </label>
             <div className="flex-1" />
             <button
-              onClick={isRunning ? stopAnalysis : runAnalysis}
-              className={`px-6 py-2 rounded font-medium ${
+              onClick={isRunning ? stop : () => run(request)}
+              disabled={!isRunning && !canRun}
+              className={`px-6 py-2 rounded font-medium disabled:opacity-50 disabled:cursor-not-allowed ${
                 isRunning
                   ? "bg-red-600 hover:bg-red-700"
                   : "bg-blue-600 hover:bg-blue-700"
@@ -231,6 +151,26 @@ export default function LaunchDetectorDemo() {
             </button>
           </div>
         </div>
+
+        {failure && (
+          <div
+            role="alert"
+            className="mb-8 rounded-lg border border-red-800 bg-red-950/50 px-4 py-3 text-sm text-red-300"
+          >
+            {failure}
+          </div>
+        )}
+
+        {/* A simulated run (ticked at first on this demo page): its posts are made up (BUG-545) */}
+        {isSimulated && (
+          <aside
+            aria-label={LAUNCH_SAMPLE_DATA_TITLE}
+            className="mb-8 rounded-lg border border-amber-500/50 bg-amber-500/10 px-4 py-3 text-sm"
+          >
+            <p className="font-semibold text-amber-400">{LAUNCH_SAMPLE_DATA_TITLE}</p>
+            <p className="mt-1 text-gray-400">{LAUNCH_SAMPLE_DATA_NOTE}</p>
+          </aside>
+        )}
 
         {/* Agent Cards */}
         <div className="grid grid-cols-3 gap-4 mb-8">
@@ -264,7 +204,7 @@ export default function LaunchDetectorDemo() {
         {/* Threat Level Badge */}
         {threatLevel && threatStyle && (
           <div className={`mb-4 p-4 rounded-lg border ${threatStyle.bg} ${threatStyle.border}`}>
-            <span className="text-sm text-gray-400">Threat Level: </span>
+            <span className="text-sm text-gray-400">{launchThreatLabel({ isSimulated, isUnconfirmed })}</span>
             <span className={`font-bold ${threatStyle.text} uppercase`}>
               {threatLevel}
             </span>

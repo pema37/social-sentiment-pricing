@@ -11,15 +11,27 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 # row whose source is "gemini" or "openai" as AI-powered (api/v1/routes/sentiment/retrieval.py).
 _ANALYZER_SOURCES = frozenset({"gemini", "openai", "vader"})
 
+# FIX (2026-12-15): the analyze routes took a text of any length and the bulk route any number
+# of texts, each of which can be one model call (use_ai=true), so a single request could make
+# the AI providers work without bound.
+# The longest text one analysis takes: the limit of the analyze form (analyze-modal.tsx).
+TEXT_MAX_LENGTH = 5000
+# The most texts one bulk request takes.
+BULK_MAX_ITEMS = 50
+# What the sentiments table holds for a source and an author; a longer one failed at the INSERT.
+SOURCE_MAX_LENGTH = 50
+AUTHOR_MAX_LENGTH = 255
+URL_MAX_LENGTH = 2048
+
 
 class SentimentAnalyzeRequest(BaseModel):
     """Analyze a single piece of text"""
 
-    text: str = Field(..., min_length=1)
+    text: str = Field(..., min_length=1, max_length=TEXT_MAX_LENGTH)
     # Where the text came from: "manual", "reddit", "twitter", ... (the frontend's SentimentSource).
-    source: str = Field(default="manual", max_length=50)
-    author: str | None = None
-    url: str | None = None
+    source: str = Field(default="manual", max_length=SOURCE_MAX_LENGTH)
+    author: str | None = Field(default=None, max_length=AUTHOR_MAX_LENGTH)
+    url: str | None = Field(default=None, max_length=URL_MAX_LENGTH)
 
     @field_validator("source")
     @classmethod
@@ -37,16 +49,16 @@ class SentimentAnalyzeRequest(BaseModel):
 class SentimentBulkItem(BaseModel):
     """Single item for bulk analysis"""
 
-    text: str = Field(..., min_length=1)
-    source: str | None = None
-    author: str | None = None
-    url: str | None = None
+    text: str = Field(..., min_length=1, max_length=TEXT_MAX_LENGTH)
+    source: str | None = Field(default=None, max_length=SOURCE_MAX_LENGTH)
+    author: str | None = Field(default=None, max_length=AUTHOR_MAX_LENGTH)
+    url: str | None = Field(default=None, max_length=URL_MAX_LENGTH)
 
 
 class SentimentBulkRequest(BaseModel):
     """Analyze multiple texts at once"""
 
-    items: list[SentimentBulkItem]
+    items: list[SentimentBulkItem] = Field(..., max_length=BULK_MAX_ITEMS)
 
 
 # ============== Response Schemas ==============

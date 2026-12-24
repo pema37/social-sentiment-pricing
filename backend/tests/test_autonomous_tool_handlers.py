@@ -29,6 +29,7 @@ _genai_types.Tool = MagicMock()
 _genai_types.GoogleSearch = MagicMock()
 _genai_types.GenerateContentConfig = MagicMock()
 _genai_types.ThinkingConfig = MagicMock()
+_genai_types.ToolConfig = MagicMock()
 # Also used by the orchestrator: per-request timeouts, and the turns of a tool round. In a run
 # where this file imports the orchestrator first, the module stays bound to this stand-in.
 _genai_types.HttpOptions = MagicMock()

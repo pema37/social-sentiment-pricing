@@ -19,6 +19,7 @@ import {
 } from '@/components/features/sentiment';
 import { useSentimentTrend, useDashboardOverview } from '@/lib/hooks';
 import { useProducts, useMentions } from '@/lib/hooks';
+import { readableTimeline } from '@/lib/domain/sentiment-timeline';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -47,10 +48,7 @@ export default function SentimentPage() {
   const [analyzeModalOpen, setAnalyzeModalOpen] = useState(false);
 
   // Fetch products for dropdown
-  const { data: productsData, isLoading: productsLoading } = useProducts({
-    page: 1,
-    page_size: 100,
-  });
+  const { data: productsData, isLoading: productsLoading } = useProducts('all');
 
   // Fetch sentiment trend data
   const {
@@ -88,9 +86,12 @@ export default function SentimentPage() {
     );
   }, [mentionsData, selectedPlatform]);
 
-  // Chart data - pass raw timeline to charts (they format internally)
-  const chartData = trendData?.timeline || [];
-  const totalMentions = chartData.reduce((sum, d) => sum + d.mention_count, 0);
+  // The points the charts can draw and their mentions; with none, the empty state shows (BUG-492).
+  // Memoized: the charts are memo() components, and a new array on every render would redraw them.
+  const { points: chartData, totalMentions } = useMemo(
+    () => readableTimeline(trendData?.timeline),
+    [trendData?.timeline]
+  );
 
   return (
     <div className="space-y-6">

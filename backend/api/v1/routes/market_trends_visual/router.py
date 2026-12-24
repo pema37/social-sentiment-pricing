@@ -12,6 +12,13 @@ Follows FastAPI best practices with clear separation from business logic.
 FIX (2026-12-11, auth-rv-2): a failure answered 500, or ended a stream with an
 {"error": ...} event, carrying the exception's text (the AI provider's or SDK's message),
 which the frontend shows. It is logged with its traceback, and the client gets a fixed text.
+
+FIX (2026-12-15): the four analysis routes ask the model three times a request (four with a
+chart, once for a chart alone) and had no limit. A run of the three agents counts against the
+signed-in user's AI pipeline budget, a chart alone against the AI call budget
+(core/rate_limit.py): 429 with Retry-After when it is spent. The texts of a request, which
+are written into the prompts, have a length bound (schemas.py), and a chart is at most
+core.uploads.MAX_IMAGE_BYTES: an upload of any size was read into memory and sent on.
 """
 
 import json
@@ -19,11 +26,20 @@ import json
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 
-from core.deps import get_current_user
+from core.deps import get_current_user, get_user_and_release_connection
 from core.logging import get_logger
+from core.rate_limit import charge_ai_call, charge_ai_pipeline
+from core.uploads import read_image_upload
 from models.user import User
+from services.ai_generator import AI_UNAVAILABLE, no_ai_answer
 
-from .schemas import MarketDataInput, TrendHealthResponse, VisualTrendAnalysisResponse
+from .schemas import (
+    LABEL_MAX_LENGTH,
+    NAME_MAX_LENGTH,
+    MarketDataInput,
+    TrendHealthResponse,
+    VisualTrendAnalysisResponse,
+)
 from .service import market_trends_analyzer
 
 logger = get_logger(__name__)
@@ -41,13 +57,15 @@ IMAGE_ANALYSIS_FAILED = "Failed to analyze the chart image."
 
 
 @router.post("/analyze", response_model=VisualTrendAnalysisResponse)
-async def analyze_trends(data: MarketDataInput, current_user: User = Depends(get_current_user)):
+async def analyze_trends(data: MarketDataInput, current_user: User = Depends(get_user_and_release_connection)):
     """
     Analyze market trends for a product (non-streaming).
 
     Runs all three agents (Observer → Analyst → Forecaster) and returns
     a summary of the analysis.
     """
+    # Outside the try: a refused request answers 429, not the 500 of a failed analysis.
+    charge_ai_pipeline(current_user.id)
     try:
         market_data = data.to_dict()
 
@@ -68,11 +86,13 @@ async def analyze_trends(data: MarketDataInput, current_user: User = Depends(get
 
     except Exception as e:
         logger.exception("Trend analysis failed")
+        if no_ai_answer(e):
+            raise HTTPException(status_code=503, detail=AI_UNAVAILABLE) from None
         raise HTTPException(status_code=500, detail=ANALYSIS_FAILED) from e
 
 
 @router.post("/analyze/stream")
-async def analyze_trends_stream(data: MarketDataInput, current_user: User = Depends(get_current_user)):
+async def analyze_trends_stream(data: MarketDataInput, current_user: User = Depends(get_user_and_release_connection)):
     """
     Analyze market trends with streaming response.
 
@@ -84,6 +104,7 @@ async def analyze_trends_stream(data: MarketDataInput, current_user: User = Depe
     data: {"agent": "observer", "thought_type": "observation", "content": "...", "is_final": false}
     ```
     """
+    charge_ai_pipeline(current_user.id)
     market_data = data.to_dict()
 
     async def generate():
@@ -112,38 +133,36 @@ async def analyze_trends_stream(data: MarketDataInput, current_user: User = Depe
 
 @router.post("/analyze/with-image")
 async def analyze_trends_with_image(
-    product: str = Form(..., description="Product name"),
-    category: str = Form(..., description="Product category"),
+    product: str = Form(..., max_length=NAME_MAX_LENGTH, description="Product name"),
+    category: str = Form(..., max_length=NAME_MAX_LENGTH, description="Product category"),
     sentiment_score: float = Form(0.0),
-    sentiment_trend: str = Form("stable"),
+    sentiment_trend: str = Form("stable", max_length=LABEL_MAX_LENGTH),
     volume_24h: int = Form(0),
-    volume_trend: str = Form("stable"),
+    volume_trend: str = Form("stable", max_length=LABEL_MAX_LENGTH),
     price_change_7d: float = Form(0.0),
     price_change_30d: float = Form(0.0),
     social_mentions: int = Form(0),
-    social_trend: str = Form("stable"),
-    competitor_activity: str = Form("normal"),
-    market_position: str = Form("mid"),
-    seasonality: str = Form("normal"),
+    social_trend: str = Form("stable", max_length=LABEL_MAX_LENGTH),
+    competitor_activity: str = Form("normal", max_length=LABEL_MAX_LENGTH),
+    market_position: str = Form("mid", max_length=LABEL_MAX_LENGTH),
+    seasonality: str = Form("normal", max_length=LABEL_MAX_LENGTH),
     image: UploadFile = File(..., description="Chart/graph image for visual analysis"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_user_and_release_connection),
 ):
     """
     Analyze market trends including visual chart analysis.
 
     Accepts an image file (chart/graph) for multimodal analysis.
     The Observer agent will analyze the chart patterns in addition
-    to the numerical market data.
+    to the numerical market data. A chart that cannot be read is
+    reported in the stream, which goes on with the numbers alone.
 
     Returns streaming SSE response.
     """
-    # Validate image
-    if not image.content_type or not image.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="File must be an image")
+    # 400 when the file is not an image of a type we take, or is too large.
+    image_bytes, image_type = await read_image_upload(image)
 
-    # Read image
-    image_bytes = await image.read()
-    image_type = image.content_type.split("/")[1] if image.content_type else "png"
+    charge_ai_pipeline(current_user.id)
 
     market_data = {
         "sentiment_score": sentiment_score,
@@ -189,22 +208,22 @@ async def analyze_trends_with_image(
 
 @router.post("/analyze/image-only")
 async def analyze_image_only(
-    product: str = Form(...),
-    category: str = Form(...),
+    product: str = Form(..., max_length=NAME_MAX_LENGTH),
+    category: str = Form(..., max_length=NAME_MAX_LENGTH),
     image: UploadFile = File(...),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_user_and_release_connection),
 ):
     """
     Analyze just a chart image without additional market data.
 
     Useful for quick visual pattern recognition on uploaded charts.
-    Returns the visual analysis as plain text.
+    Returns the visual analysis as plain text; 500 when the chart cannot be read.
     """
-    if not image.content_type or not image.content_type.startswith("image/"):
-        raise HTTPException(status_code=400, detail="File must be an image")
+    # 400 when the file is not an image of a type we take, or is too large.
+    image_bytes, image_type = await read_image_upload(image)
 
-    image_bytes = await image.read()
-    image_type = image.content_type.split("/")[1] if image.content_type else "png"
+    # One model call, not a run of the three agents.
+    charge_ai_call(current_user.id)
 
     try:
         analysis = await market_trends_analyzer.analyze_image(

@@ -13,6 +13,19 @@ property, which handed out ai_generator's SDK client for that check, was removed
 its last outside reader, api/v1/routes/visual_pricing.py's health check, asks ai_generator now.
 
 Every Gemini request here asks for services.ai_generator.GEMINI_MODEL (BUG-465).
+
+FIX (2026-12-16, BUG-499): a failed Gemini 3 request ended its stream with a final chunk
+"Error: <the error's text>" / "Error analyzing image: <the error's text>", and analyze_image
+returned the text as ImageAnalysisResult.raw_text. The provider's text can quote the prompt,
+and services/ai_trend_analysis/market_trends_visual.py adds final chunks to the next agent's
+prompt. The final chunk is now STREAM_FAILED_TEXT / IMAGE_ANALYSIS_FAILED_TEXT, and raw_text
+is empty; the log has the error's type and status (error_summary).
+
+FIX (2026-12-21, BUG-475 follow-up): two failures were still logged with the error's own text:
+call() ("AI call via ai_generator failed: {e}"; ai_generator's errors can carry a provider's
+text) and analyze_image's unreadable JSON. Both log error_summary now. When the JSON error came
+from the request itself, before any answer, raw_text was that error's text; it is empty now, and
+otherwise the model's own answer, as before.
 """
 
 import base64
@@ -41,6 +54,11 @@ def _ai():
 GEMINI3_FLASH = GEMINI_MODEL
 GEMINI3_PRO = GEMINI_MODEL
 DEFAULT_MODEL = GEMINI3_FLASH  # Fast streaming for demos
+
+# The final chunk of a Gemini 3 stream whose request failed (BUG-499): fixed texts, never the
+# error's own.
+STREAM_FAILED_TEXT = "Error: the AI request failed"
+IMAGE_ANALYSIS_FAILED_TEXT = "Error analyzing image: the AI request failed"
 
 
 class ThoughtType(StrEnum):
@@ -73,7 +91,7 @@ class ImageAnalysisResult:
     features: list[str] = None
     reviews_summary: str | None = None
     promo_signals: list[str] = None
-    confidence: float = 0.0
+    confidence: float | None = 0.0  # as the model gave it; None when it gave none
     raw_text: str = ""
 
     def __post_init__(self):
@@ -148,7 +166,8 @@ class AIClients:
                 text = text.split("```")[1].split("```")[0]
             return json.loads(text.strip()), provider
         except Exception as e:
-            logger.error(f"AI call via ai_generator failed: {e}")
+            # Type and status only: ai_generator's errors can carry a provider's text (BUG-475).
+            logger.error(f"AI call via ai_generator failed: {error_summary(e)}")
             return self._get_fallback_response(), "fallback"
 
     def _get_fallback_response(self) -> dict:
@@ -262,7 +281,7 @@ class AIClients:
         except Exception as e:
             # Type and status only: the provider's text can quote the prompt (BUG-475).
             logger.error(f"Gemini 3 streaming failed: {error_summary(e)}")
-            yield StreamChunk(text=f"Error: {e!s}", is_final=True)
+            yield StreamChunk(text=STREAM_FAILED_TEXT, is_final=True)
 
     # ------------------------------------------------------------------
     # GEMINI 3 IMAGE ANALYSIS (streaming)
@@ -347,7 +366,7 @@ Be specific and structured in your analysis. Start each section with the thought
 
         except Exception as e:
             logger.error(f"Image analysis failed: {error_summary(e)}")
-            yield StreamChunk(text=f"Error analyzing image: {e!s}", is_final=True)
+            yield StreamChunk(text=IMAGE_ANALYSIS_FAILED_TEXT, is_final=True)
 
     # ------------------------------------------------------------------
     # GEMINI 3 IMAGE ANALYSIS (structured, non-streaming)
@@ -372,6 +391,7 @@ Be specific and structured in your analysis. Start each section with the thought
         Returns:
             ImageAnalysisResult with extracted product information
         """
+        answer = ""  # the model's text: raw_text when it is not the JSON asked for
         try:
             if not _ai().supports_gemini_config():
                 return ImageAnalysisResult(raw_text="Gemini 3 client not available")
@@ -382,7 +402,7 @@ Be specific and structured in your analysis. Start each section with the thought
 
 {
   "product_name": "exact product name visible",
-  "price": "price as shown (e.g., '$29.99' or '29.99')",
+  "price": "the price it sells for now, as shown (e.g., '$29.99' or '29,99 €'); on a sale, the new price, not the old one",
   "currency": "USD/EUR/GBP/etc",
   "features": ["feature 1", "feature 2"],
   "reviews_summary": "brief summary of reviews if visible, null otherwise",
@@ -412,7 +432,7 @@ Respond with ONLY the JSON, no other text."""
                 contents, config=config, model=model, purpose="ai_trend_analysis.image"
             )
 
-            text = response.text
+            text = answer = response.text
 
             # Parse JSON from response
             if "```json" in text:
@@ -429,19 +449,17 @@ Respond with ONLY the JSON, no other text."""
                 features=data.get("features", []),
                 reviews_summary=data.get("reviews_summary"),
                 promo_signals=data.get("promo_signals", []),
-                confidence=data.get("confidence", 0.5),
+                confidence=data.get("confidence"),  # none made up (BUG-623)
                 raw_text=response.text,
             )
 
         except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse image analysis JSON: {e}")
-            return ImageAnalysisResult(
-                raw_text=response.text if "response" in dir() else str(e),
-                confidence=0.0,
-            )
+            # Type only, never the error's text (BUG-475).
+            logger.error(f"Failed to parse image analysis JSON: {error_summary(e)}")
+            return ImageAnalysisResult(raw_text=answer, confidence=0.0)
         except Exception as e:
             logger.error(f"Image analysis failed: {error_summary(e)}")
-            return ImageAnalysisResult(raw_text=str(e), confidence=0.0)
+            return ImageAnalysisResult(raw_text="", confidence=0.0)
 
 
 # Singleton instance

@@ -8,9 +8,20 @@ import {
   generateInsight,
   getQuickStats,
 } from '@/lib/api/trend-analysis';
+import { getErrorMessage } from '@/lib/api/errors';
 import { trendAnalysisKeys } from '@/lib/api/query-keys';
 import { useToast } from '@/lib/hooks/use-toast';
 import type { TrendAnalysisRequest } from '@/types/trend-analysis';
+
+/**
+ * The toast of a failed analysis: what failed, and the API's reason. The four analyses count
+ * against the account's AI call budget, which answers 429 once it is spent: the reason then
+ * says to try again later (2026-12-21). Before, every failure read "Failed to ...", and a spent
+ * budget looked like a broken analysis.
+ */
+function failureToast(title: string, err: unknown): { title: string; message: string } {
+  return { title, message: getErrorMessage(err) };
+}
 
 export function useQuickStats() {
   return useQuery({
@@ -44,7 +55,7 @@ export function useRunTrendAnalysis() {
       success('AI trend analysis complete');
     },
     onError: (err) => {
-      error('Failed to run trend analysis');
+      error(failureToast('Failed to run trend analysis', err));
       console.error('Trend analysis error:', err);
     },
   });
@@ -76,7 +87,7 @@ export function useAnalyzeProductOpportunity() {
       success('Product analysis complete');
     },
     onError: (err) => {
-      error('Failed to analyze product');
+      error(failureToast('Failed to analyze product', err));
       console.error('Product opportunity error:', err);
     },
   });
@@ -102,7 +113,7 @@ export function useDetectRisks() {
       success(`Risk detection complete - found ${data.risks.length} risk(s)`);
     },
     onError: (err) => {
-      error('Failed to detect risks');
+      error(failureToast('Failed to detect risks', err));
       console.error('Risk detection error:', err);
     },
   });
@@ -125,7 +136,7 @@ export function useGenerateInsight() {
       success('Market insight generated');
     },
     onError: (err) => {
-      error('Failed to generate insight');
+      error(failureToast('Failed to generate insight', err));
       console.error('Insight generation error:', err);
     },
   });

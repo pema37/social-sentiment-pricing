@@ -437,7 +437,8 @@ class TestTheBlockingCalls:
         Every search refused (credentials Reddit does not accept, a 401/403/429, an outage):
         the stream says the social scan had an issue, not "Found 0 social mentions", and the
         failures are logged with their type and HTTP status, not printed with their text
-        (pricecheck-r2rev-2 and -5).
+        (pricecheck-r2rev-2 and -5). Since 2026-12-21 the refusal of the first term ends the
+        search: the other terms would be refused too, and are not asked (it asked them all).
         """
         catalogue.append(product("Blue Widget", 50.0))
         reddit.answers["Shop Example"] = Refused(401)
@@ -450,14 +451,14 @@ class TestTheBlockingCalls:
         messages = analyst_messages(events)
         assert ISSUE in messages
         assert not any(message.startswith("Found ") for message in messages), messages
-        assert [term for term, _limit, _sort in reddit.searches] == ["Shop Example", "Blue Widget"]
+        assert [term for term, _limit, _sort in reddit.searches] == ["Shop Example"]
         assert report(events)["sentiment"]["total_mentions"] == 0
         assert "SECRET" not in json.dumps(events)
         lines = [record.getMessage() for record in caplog.records if record.name in loggers]
         assert "SECRET" not in "\n".join(lines)
         assert all(line.isprintable() for line in lines), lines
         failed_searches = [line for line in lines if line.startswith("Reddit search")]
-        assert len(failed_searches) == 2 and all("Refused" in line and "401" in line for line in failed_searches)
+        assert len(failed_searches) == 1 and all("Refused" in line and "401" in line for line in failed_searches)
         assert any(line.startswith("Analyst: social scan failed: RedditSearchError(") for line in lines), lines
         assert capsys.readouterr().out == ""
         assert_the_scan_completed(events)
@@ -466,7 +467,9 @@ class TestTheBlockingCalls:
         "refused",
         [
             {"Blue Widget": Refused(503)},  # one of four, the others found nothing
-            {"Shop Example": Refused(429), "Blue Widget": Refused(429), "Red Widget": Refused(429)},  # three of four
+            # Three of four. Failures that are not refusals (the others are still searched):
+            # they were 429s, after which the search now stops (2026-12-21).
+            {"Shop Example": Refused(502), "Blue Widget": Refused(503), "Red Widget": Refused(504)},
         ],
     )
     async def test_a_failed_search_while_the_others_find_nothing_is_an_issue_not_zero_mentions(
@@ -498,12 +501,30 @@ class TestTheBlockingCalls:
         assert "SECRET" not in json.dumps(events)
         assert_the_scan_completed(events)
 
+    @pytest.mark.parametrize(
+        ("answers", "searched", "status"),
+        [
+            # A failure that is not a refusal: the next terms are still searched.
+            (
+                {"Shop Example": Refused(503), "Blue Widget": [Submission("b1", "Blue Widget arrived today")]},
+                ["Shop Example", "Blue Widget", "Red Widget"],
+                503,
+            ),
+            # A refusal ends the search (2026-12-21): what the earlier terms found is kept. It
+            # was a 429 on the first term, the second one's mention found after it.
+            (
+                {"Shop Example": [Submission("s1", "Shop Example arrived today")], "Blue Widget": Refused(429)},
+                ["Shop Example", "Blue Widget"],
+                429,
+            ),
+        ],
+        ids=["failed-then-found", "found-then-refused"],
+    )
     async def test_a_search_that_fails_while_another_finds_mentions_keeps_them(
-        self, catalogue, reddit, reddit_service, caplog
+        self, catalogue, reddit, reddit_service, caplog, answers, searched, status
     ):
-        catalogue.append(product("Blue Widget", 50.0))
-        reddit.answers["Shop Example"] = Refused(429)
-        reddit.answers["Blue Widget"] = [Submission("b1", "Blue Widget arrived today")]
+        catalogue.extend([product("Blue Widget", 50.0), product("Red Widget", 20.0)])
+        reddit.answers.update(answers)
 
         with caplog.at_level(logging.DEBUG):
             events = await run_scan()
@@ -511,8 +532,9 @@ class TestTheBlockingCalls:
         assert "Found 1 social mentions" in analyst_messages(events)
         assert ISSUE not in analyst_messages(events)
         assert report(events)["sentiment"]["total_mentions"] == 1
+        assert [term for term, _limit, _sort in reddit.searches] == searched
         lines = [record.getMessage() for record in caplog.records if record.name == reddit_service.__name__]
-        assert len(lines) == 1 and "Refused" in lines[0] and "429" in lines[0] and "SECRET" not in lines[0]
+        assert len(lines) == 1 and "Refused" in lines[0] and str(status) in lines[0] and "SECRET" not in lines[0]
 
 
 class TestTheSocialSearchesOfAllScans:

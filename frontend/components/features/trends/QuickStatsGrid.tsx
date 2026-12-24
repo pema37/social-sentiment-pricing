@@ -16,6 +16,9 @@ import {
 import type { QuickStatsResponse } from '@/types/trend-analysis';
 import { getTrendDisplayInfo, formatPercentChange } from '@/types/trend-analysis';
 
+/** A sentiment score or its change, from -1 to 1: "+0.25". */
+const signedPoints = (points: number) => `${points > 0 ? '+' : ''}${points.toFixed(2)}`;
+
 interface QuickStatsGridProps {
   data?: QuickStatsResponse;
   isLoading?: boolean;
@@ -75,17 +78,16 @@ export function QuickStatsGrid({ data, isLoading }: QuickStatsGridProps) {
           <Activity className="h-4 w-4 text-gray-400" />
         </div>
         <div className="flex items-baseline gap-2">
-          <span className="text-2xl font-bold">
-            {data.current_sentiment > 0 ? '+' : ''}
-            {data.current_sentiment.toFixed(1)}
-          </span>
+          <span className="text-2xl font-bold">{signedPoints(data.current_sentiment)}</span>
           <Badge variant={getTrendBadgeVariant()}>
             <TrendIcon className="h-3 w-3 mr-1" />
             {trendInfo.label}
           </Badge>
         </div>
         <p className="text-xs text-gray-500 mt-1">
-          {formatPercentChange(data.sentiment_change_7d)} from last week
+          {data.sentiment_change_7d === null
+            ? 'No earlier week to compare with'
+            : `${signedPoints(data.sentiment_change_7d)} from last week`}
         </p>
       </Card>
 
@@ -99,20 +101,24 @@ export function QuickStatsGrid({ data, isLoading }: QuickStatsGridProps) {
           <span className="text-2xl font-bold">{data.mentions_7d.toLocaleString()}</span>
           <span className="text-sm text-gray-500">this week</span>
         </div>
-        <div className="flex items-center gap-1 mt-1">
-          {data.volume_change_percent >= 0 ? (
-            <ArrowUp className="h-3 w-3 text-green-500" />
-          ) : (
-            <ArrowDown className="h-3 w-3 text-red-500" />
-          )}
-          <span
-            className={`text-xs ${
-              data.volume_change_percent >= 0 ? 'text-green-600' : 'text-red-600'
-            }`}
-          >
-            {formatPercentChange(data.volume_change_percent)} vs last week
-          </span>
-        </div>
+        {data.volume_change_percent === null ? (
+          <p className="text-xs text-gray-500 mt-1">No earlier week to compare with</p>
+        ) : (
+          <div className="flex items-center gap-1 mt-1">
+            {data.volume_change_percent >= 0 ? (
+              <ArrowUp className="h-3 w-3 text-green-500" />
+            ) : (
+              <ArrowDown className="h-3 w-3 text-red-500" />
+            )}
+            <span
+              className={`text-xs ${
+                data.volume_change_percent >= 0 ? 'text-green-600' : 'text-red-600'
+              }`}
+            >
+              {formatPercentChange(data.volume_change_percent)} vs last week
+            </span>
+          </div>
+        )}
       </Card>
 
       {/* Opportunities Card */}
@@ -125,9 +131,7 @@ export function QuickStatsGrid({ data, isLoading }: QuickStatsGridProps) {
           <span className="text-2xl font-bold">{data.active_opportunities}</span>
           <span className="text-sm text-gray-500">active</span>
         </div>
-        <p className="text-xs text-gray-500 mt-1">
-          Potential impact: {data.potential_revenue_impact}
-        </p>
+        <p className="text-xs text-gray-500 mt-1">Price recommendations waiting for you</p>
       </Card>
 
       {/* Risks Card */}

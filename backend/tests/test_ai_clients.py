@@ -19,6 +19,8 @@ Covers:
   - analyze_image (success, JSON parse error, no client, error) through ai_generator.generate_content_with_config
   - default model of the Gemini 3 calls: GEMINI_MODEL
   - BUG-475 follow-up (2026-12-14): a failed Gemini request is logged by type and short status only
+  - BUG-499 (2026-12-16): ... and its final chunk / ImageAnalysisResult.raw_text carry a fixed text
+    (STREAM_FAILED_TEXT, IMAGE_ANALYSIS_FAILED_TEXT) or nothing, never the error's text
 """
 
 """
@@ -43,7 +45,7 @@ for mod in _MOCKED_MODULES:
     if _originals[mod] is None:
         sys.modules[mod] = MagicMock()
 
-from services.ai_generator import GEMINI_MODEL
+from services.ai_generator import GEMINI_MODEL, OPENAI_MODEL
 from services.ai_trend_analysis.ai_clients import (
     DEFAULT_MODEL,
     GEMINI3_FLASH,
@@ -218,7 +220,7 @@ def real_ai(monkeypatch, mock_core_config):
         svc._using_new_api = new_api and gemini is not None
         svc.gemini_model_name = GEMINI_MODEL
         svc.openai_client = None
-        svc.openai_model = "gpt-4o-mini"
+        svc.openai_model = OPENAI_MODEL
         monkeypatch.setattr(module, "ai_generator", svc)
         return svc
 
@@ -378,8 +380,12 @@ def _failing(error):
 class TestProviderErrorsAreLoggedWithoutTheirText:
     """The Gemini 3 calls log a failed request with services.ai_generator.error_summary: the error's type
     and short status. google-genai's str() is the answer's whole JSON body, which can quote the prompt.
-    (The error chunk and ImageAnalysisResult.raw_text keep their text: every caller drops final chunks,
-    and nothing reads raw_text.)"""
+
+    Their output carries none of it either (BUG-499): the final chunk is STREAM_FAILED_TEXT or
+    IMAGE_ANALYSIS_FAILED_TEXT, and analyze_image's raw_text is empty. Every production caller
+    (visual_analyzer, crisis_detector, launch_detector) drops final chunks;
+    services/ai_trend_analysis/market_trends_visual.py keeps them (it adds them to its next agent's
+    prompt) but has no production importer. Nothing reads raw_text."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("method,args", GEMINI3_CALLS)
@@ -402,6 +408,87 @@ class TestProviderErrorsAreLoggedWithoutTheirText:
 
         log.error.assert_called_once_with(LOGGED_AS[method] + "ConnectionError")
         assert SECRET not in str(log.mock_calls)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,args", GEMINI3_CALLS)
+    @pytest.mark.parametrize("sdk_error", [True, False], ids=["sdk-error", "other-error"])
+    async def test_the_output_carries_a_fixed_text_not_the_errors(self, real_ai, log, method, args, sdk_error):
+        """BUG-499: the final chunk was "Error: <text>" / "Error analyzing image: <text>", and raw_text the text."""
+        if sdk_error:
+            errors = pytest.importorskip("google.genai.errors")
+            body = {"error": {"code": 400, "message": f"Invalid input: {SECRET}", "status": "INVALID_ARGUMENT"}}
+            error = errors.ClientError(400, body)
+        else:
+            error = ConnectionError(f"connection reset while sending {SECRET}")
+        real_ai(_failing(error))
+
+        output = await _run(method, args)
+
+        assert OUTPUT_OF_A_FAILURE[method](output)
+        assert SECRET not in repr(output)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_call_is_logged_by_type(self, ai_generator, log):
+        """call() logged "AI call via ai_generator failed: {e}" (2026-12-21): ai_generator's own
+        errors name what failed, and a provider's text can follow."""
+        ai_generator.generate_text.side_effect = ValueError(f"All AI services failed: {SECRET}")
+
+        _result, model = await AIClients().call("system", "user")
+
+        assert model == "fallback"
+        log.error.assert_called_once_with("AI call via ai_generator failed: ValueError")
+        assert SECRET not in str(log.mock_calls)
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_answer_to_call_is_logged_by_type(self, ai_generator, log):
+        ai_generator.generate_text.return_value = (f"not json {SECRET}", "gemini")
+
+        _result, model = await AIClients().call("system", "user")
+
+        assert model == "fallback"
+        log.error.assert_called_once_with("AI call via ai_generator failed: JSONDecodeError")
+        assert SECRET not in str(log.mock_calls)
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_image_answer_is_logged_by_type(self, real_ai, log):
+        """analyze_image logged the JSON error's own text (2026-12-21). raw_text stays the
+        model's answer: nothing reads it, and it is not the error's text."""
+        real_ai(_answering(f"Not valid JSON {SECRET}"))
+
+        result = await AIClients().analyze_image(b"fake")
+
+        log.error.assert_called_once_with("Failed to parse image analysis JSON: JSONDecodeError")
+        assert SECRET not in str(log.mock_calls)
+        assert (result.raw_text, result.confidence) == (f"Not valid JSON {SECRET}", 0.0)
+
+    @pytest.mark.asyncio
+    async def test_a_json_error_of_the_request_itself_leaves_raw_text_empty(self, real_ai, log):
+        """A JSONDecodeError raised before any answer (an SDK reading a body that is not JSON) put
+        str(error) into raw_text (2026-12-21)."""
+        real_ai(_answering(error=json.JSONDecodeError(f"Expecting value {SECRET}", "<html>", 0)))
+
+        result = await AIClients().analyze_image(b"fake")
+
+        assert (result.raw_text, result.confidence, result.product_name) == ("", 0.0, None)
+        log.error.assert_called_once_with("Failed to parse image analysis JSON: JSONDecodeError")
+        assert SECRET not in str(log.mock_calls)
+
+    def test_the_fixed_texts_are_the_modules(self):
+        names = AIClients.call.__globals__
+        assert (names["STREAM_FAILED_TEXT"], names["IMAGE_ANALYSIS_FAILED_TEXT"]) == (
+            STREAM_FAILED,
+            IMAGE_ANALYSIS_FAILED,
+        )
+
+
+# What a Gemini 3 call gives when its request failed (BUG-499).
+STREAM_FAILED = "Error: the AI request failed"
+IMAGE_ANALYSIS_FAILED = "Error analyzing image: the AI request failed"
+OUTPUT_OF_A_FAILURE = {
+    "stream_gemini3": lambda chunks: [(c.text, c.is_final) for c in chunks] == [(STREAM_FAILED, True)],
+    "analyze_image_stream": lambda chunks: [(c.text, c.is_final) for c in chunks] == [(IMAGE_ANALYSIS_FAILED, True)],
+    "analyze_image": lambda result: (result.raw_text, result.confidence, result.product_name) == ("", 0.0, None),
+}
 
 
 # ==================================================================
@@ -740,7 +827,7 @@ class TestStreamGemini3:
         chunks = [c async for c in AIClients().stream_gemini3("test")]
 
         assert len(chunks) == 1
-        assert chunks[0].text == "Error: Stream error"
+        assert chunks[0].text == STREAM_FAILED  # not "Error: Stream error" (BUG-499)
         assert chunks[0].is_final is True
 
     @pytest.mark.asyncio
@@ -749,7 +836,7 @@ class TestStreamGemini3:
 
         chunks = [c async for c in AIClients().stream_gemini3("test")]
 
-        assert [c.text for c in chunks] == ["Observing", "Error: dropped"]
+        assert [c.text for c in chunks] == ["Observing", STREAM_FAILED]
         assert chunks[-1].is_final is True
 
     @pytest.mark.asyncio
@@ -809,7 +896,7 @@ class TestAnalyzeImageStream:
 
         chunks = [c async for c in AIClients().analyze_image_stream(b"fake")]
 
-        assert chunks[0].text == "Error analyzing image: Image error"
+        assert chunks[0].text == IMAGE_ANALYSIS_FAILED  # not "Error analyzing image: Image error" (BUG-499)
         assert chunks[0].is_final is True
 
 
@@ -880,7 +967,7 @@ class TestAnalyzeImage:
 
         assert isinstance(result, ImageAnalysisResult)
         assert result.confidence == 0.0
-        assert "API crash" in result.raw_text
+        assert result.raw_text == ""  # it was "API crash", the error's text (BUG-499)
 
     @pytest.mark.asyncio
     async def test_missing_fields_use_defaults(self, real_ai):
@@ -891,7 +978,7 @@ class TestAnalyzeImage:
         assert result.product_name == "Widget"
         assert result.features == []
         assert result.promo_signals == []
-        assert result.confidence == 0.5
+        assert result.confidence is None  # it was 0.5, made up (BUG-623)
 
 
 # ==================================================================

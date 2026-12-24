@@ -2,7 +2,7 @@
 AIGeneratorService's public entry points for model calls made outside services/ai_generator.py
 (BUG-076, BUG-358):
 
-- generate_text: plain text in and out; Gemini first, OpenAI (gpt-4o-mini) when Gemini fails.
+- generate_text: plain text in and out; Gemini first, OpenAI (OPENAI_MODEL) when Gemini fails.
 - stream_content_with_config: the streaming sibling of generate_content_with_config (the
   SDK's own config: system instruction, thinking level, output cap); no OpenAI fallback.
 - generate_openai_chat: one OpenAI chat-completions request, for callers that run their
@@ -18,6 +18,7 @@ import pytest
 
 from services.ai_generator import (
     GEMINI_MODEL,
+    OPENAI_MODEL,
     AIGeneratorService,
     GeminiUnavailableError,
     OpenAIUnavailableError,
@@ -38,7 +39,7 @@ def _service(gemini_client=None, openai_client=None, new_api=True):
     svc._using_new_api = new_api and gemini_client is not None
     svc.gemini_model_name = GEMINI_MODEL
     svc.openai_client = openai_client
-    svc.openai_model = "gpt-4o-mini"
+    svc.openai_model = OPENAI_MODEL
     return svc
 
 
@@ -101,10 +102,11 @@ class TestGenerateText:
 
         assert result == ("OpenAI answer", "openai")
         openai.chat.completions.create.assert_awaited_once_with(
-            model="gpt-4o-mini",
+            model=OPENAI_MODEL,
             messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "msg"}],
+            reasoning_effort="none",
             temperature=0.5,
-            max_tokens=300,
+            max_completion_tokens=300,
         )
 
     async def test_defaults_apply_to_the_openai_fallback(self):
@@ -113,7 +115,7 @@ class TestGenerateText:
         await _service(openai_client=openai).generate_text("sys", "msg")
 
         kwargs = openai.chat.completions.create.await_args.kwargs
-        assert (kwargs["temperature"], kwargs["max_tokens"]) == (0.3, 1024)
+        assert (kwargs["temperature"], kwargs["max_completion_tokens"]) == (0.3, 1024)
 
     async def test_legacy_sdk_client(self):
         legacy = MagicMock(name="GenerativeModel")
@@ -246,7 +248,12 @@ class TestGenerateOpenAIChat:
 
         assert answer == "  Answer with spaces  "
         openai.chat.completions.create.assert_awaited_once_with(
-            model="gpt-4o-mini", messages=MESSAGES, temperature=0.1, max_tokens=300, timeout=25.0
+            model=OPENAI_MODEL,
+            messages=MESSAGES,
+            reasoning_effort="none",
+            temperature=0.1,
+            max_completion_tokens=300,
+            timeout=25.0,
         )
 
     async def test_sends_no_timeout_unless_one_is_given(self):
@@ -257,7 +264,7 @@ class TestGenerateOpenAIChat:
 
         kwargs = openai.chat.completions.create.await_args.kwargs
         assert "timeout" not in kwargs
-        assert (kwargs["temperature"], kwargs["max_tokens"]) == (0.7, 800)
+        assert (kwargs["temperature"], kwargs["max_completion_tokens"]) == (0.7, 800)
 
     async def test_never_asks_gemini(self):
         gemini = _gemini_sync_client(text="unused")

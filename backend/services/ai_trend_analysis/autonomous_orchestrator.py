@@ -19,18 +19,20 @@ import asyncio
 import json
 import logging
 import math
+import traceback
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from enum import StrEnum
+from pathlib import PurePath
 from typing import TYPE_CHECKING, NamedTuple, TypeVar
 
 from google.genai import types  # request configs and tool declarations (data classes); no calls
 from pydantic import BaseModel, Field, ValidationError
 
 from core.config import settings
-from services.ai_generator import GeminiUnavailableError, ai_generator
+from services.ai_generator import GeminiUnavailableError, ai_generator, error_summary
 
 if TYPE_CHECKING:
     from services.ai_generator import AIGeneratorService
@@ -178,8 +180,8 @@ def _refused_notice(reason: str) -> str:
 @dataclass
 class _Run:
     """
-    What one pipeline run has learned so far. The orchestrator and the trigger are shared (one
-    of each per process), so this goes through the run's own calls, never on them.
+    What one pipeline run has learned so far. The orchestrator is shared (one per process), so
+    this goes through the run's own calls, never on it.
     """
 
     simulated_inputs: bool = False  # a function answered with simulated (demo) values
@@ -227,16 +229,22 @@ def _agent_error(agent: str, problem: str) -> AgentResponseError:
 
 
 def _parse_answer(
-    agent: str, model: type[_ModelT], text: str | None, check: Callable[[_ModelT], _ModelT] | None = None
+    agent: str, model: type[_ModelT], response, check: Callable[[_ModelT], _ModelT] | None = None
 ) -> _ModelT:
-    """Validate an agent's JSON answer into `model` (then `check` it); AgentResponseError when it cannot be used."""
+    """
+    Validate an agent's JSON answer into `model` (then `check` it); AgentResponseError when it
+    cannot be used. The log then also says how the answer ended, when it did not end normally.
+    """
+    text = response.text
     try:
         if text is None:
             raise _UnusableAnswerError("the answer has no text")
         answer = model.model_validate(json.loads(text))
         return check(answer) if check else answer
     except Exception as error:
-        raise _agent_error(agent, _problem_with(error)) from error
+        finish = _early_finish(response)
+        ended = f"; the answer ended early (finish reason {finish})" if finish else ""
+        raise _agent_error(agent, _problem_with(error) + ended) from error
 
 
 def _answer_parts(response) -> list:
@@ -640,7 +648,8 @@ STRATEGIST_FUNCTION_DECLARATIONS = [
                 "product_id": {"type": "string"},
                 "new_price": {"type": "number"},
                 "reasoning_hash": {"type": "string", "description": "IPFS/hash of reasoning trace"},
-                "confidence": {"type": "number"},
+                # The scale _check_write holds it to: a confidence that is not a number from 0 to 1 is refused.
+                "confidence": {"type": "number", "description": "Your confidence in this price, from 0 to 1"},
             },
             "required": ["product_id", "new_price", "confidence"],
         },
@@ -674,6 +683,37 @@ STRATEGIST_TIMEOUT_MS = 180_000
 # call. EventSource and the app's parser (frontend/lib/api/event-stream.ts) skip comment lines.
 SSE_HEARTBEAT = ": keep-alive\n\n"
 SSE_HEARTBEAT_SECONDS = 15.0
+
+# How much of a product's name or category the Scout's prompt takes: they come from the merchant's
+# store or import file (a name can have 255 characters).
+PRODUCT_TEXT_MAX_LENGTH = 200
+
+
+def _product_text(text: str | None) -> str:
+    """A product's name or category for the prompt: one line, cut to PRODUCT_TEXT_MAX_LENGTH; "" when it has none."""
+    return " ".join((text or "").split())[:PRODUCT_TEXT_MAX_LENGTH].rstrip()
+
+
+_BACKEND = PurePath(__file__).parents[2]
+
+
+def error_origin(exc: BaseException) -> str:
+    """
+    Where `exc` came from, for the log lines that name a failed run by the error's type
+    (error_summary), without its text and its traceback: the last line of ours it passed,
+    "ai_trend_analysis/autonomous_orchestrator.py:1365 in _run_strategist", and after it the
+    library's line that raised it, when a library did. A fault of our own would leave nothing
+    else to find it by, and pydantic or json often notice it first.
+    """
+    ours = raised = ""
+    for frame, line in traceback.walk_tb(exc.__traceback__):
+        path = PurePath(frame.f_code.co_filename)
+        raised = f"{path.parent.name}/{path.name}:{line} in {frame.f_code.co_name}"
+        if _BACKEND in path.parents and "site-packages" not in path.parts:
+            ours = raised
+    if ours and ours != raised:
+        return f"{ours}, raised at {raised}"
+    return raised or "an unknown place"
 
 
 async def _heartbeats_while(task: asyncio.Task) -> AsyncGenerator[str]:
@@ -894,16 +934,18 @@ class AutonomousOrchestrator:
         product_category: str = "electronics",
         cost_basis: float = 45.00,
         margin_floor_pct: float = 20.0,
+        product_name: str | None = None,
     ) -> PricingDecision:
         """
         Execute the full autonomous pipeline.
         Returns the final PricingDecision (with the simulated transaction hash when a write was made).
+        `product_name` tells the Scout what the product is; `product_category` may be empty.
         """
         logger.info(f"[AUTONOMOUS] Pipeline triggered for product {product_id}")
         run = _Run()
 
         # Phase 1: Scout — detect market signals
-        signal = await self._run_scout(product_id, product_category, run=run)
+        signal = await self._run_scout(product_id, product_category, product_name=product_name, run=run)
 
         # Phase 2: Analyst — assess impact
         assessment = await self._run_analyst(signal, run=run)
@@ -927,9 +969,10 @@ class AutonomousOrchestrator:
         product_category: str = "electronics",
         cost_basis: float = 45.00,
         margin_floor_pct: float = 20.0,
+        product_name: str | None = None,
     ) -> AsyncGenerator[str]:
         """
-        Execute pipeline with SSE streaming for real-time UI display.
+        Execute pipeline with SSE streaming for real-time UI display (the inputs: run_pipeline).
         Yields Server-Sent Events showing each agent's reasoning, and an SSE comment line
         (SSE_HEARTBEAT) every SSE_HEARTBEAT_SECONDS while an agent call is pending.
 
@@ -940,11 +983,14 @@ class AutonomousOrchestrator:
         """
         run = _Run()
         pending: asyncio.Task | None = None  # the agent call in progress; cancelled if the stream is closed
+        logged = False  # whether the run's failure is in the log
         try:
             # --- SCOUT PHASE ---
             yield self._sse_event("scout", "starting", "🔍 Scout Agent activated — scanning market signals...")
 
-            pending = asyncio.ensure_future(self._run_scout(product_id, product_category, run=run))
+            pending = asyncio.ensure_future(
+                self._run_scout(product_id, product_category, product_name=product_name, run=run)
+            )
             async for heartbeat in _heartbeats_while(pending):
                 yield heartbeat
             signal = pending.result()
@@ -1035,18 +1081,32 @@ class AutonomousOrchestrator:
         except AgentResponseError as e:
             # Fail closed (BUG-326): the run ends here, with fixed text; the detail stays in the log.
             logger.warning("[AUTONOMOUS] Pipeline stopped: the %s agent's answer could not be used", e.agent)
+            logged = True
             yield self._sse_event(
                 "error",
                 "failed",
                 e.public_message,
                 data={"failed_agent": e.agent, "reason": "unreadable_response"},
             )
-        except Exception:
-            logger.exception("[AUTONOMOUS] Pipeline error")
+        except Exception as exc:
+            # Type, status code and place only, no traceback: a provider's error text can quote
+            # the prompt.
+            logger.error("[AUTONOMOUS] Pipeline error (%s) at %s", error_summary(exc), error_origin(exc))
+            logged = True
             yield self._sse_event("error", "failed", PIPELINE_FAILED_MESSAGE)
         finally:
             if pending is not None and not pending.done():
                 pending.cancel()  # the client went away mid-call: stop the model call too
+            elif pending is not None and not pending.cancelled():
+                # Asked for here, because asyncio logs a failure nobody asked for ("Task exception
+                # was never retrieved") with its text and its traceback.
+                failure = pending.exception()
+                if failure is not None and not logged:  # the client went away as the call failed
+                    logger.error(
+                        "[AUTONOMOUS] Pipeline error (%s) at %s, as the client left",
+                        error_summary(failure),
+                        error_origin(failure),
+                    )
 
     # -----------------------------------------------------------------------
     # Model calls
@@ -1077,10 +1137,11 @@ class AutonomousOrchestrator:
         to a function in `runnable` runs through handle_tool_call (simulated data, no side
         effects), with the model's arguments, except those `run_arguments` gives that function
         (the run's own numbers); a call to any other name is answered with an error, and nothing
-        runs. The model's turn goes back unchanged (Gemini 3 needs its thought signatures), then
-        one user turn with the function responses, and the model is asked again. Stops at the
-        first answer with no call to run; raises AgentResponseError after MAX_TOOL_ROUNDS rounds
-        without one. Logs tool names and round counts only.
+        runs. The model's turn goes back unchanged (Gemini 3 needs its thought signatures, and the
+        parts of the searches Google ran for it), then one user turn with the function responses,
+        and the model is asked again. Stops at the first answer with no call to run; raises
+        AgentResponseError after MAX_TOOL_ROUNDS rounds without one. Logs tool names and round
+        counts only.
         """
         run_arguments = run_arguments or {}
         response = await self._generate(agent, prompt, config)
@@ -1138,15 +1199,24 @@ class AutonomousOrchestrator:
     # Individual Agent Runners
     # -----------------------------------------------------------------------
 
-    async def _run_scout(self, product_id: str, product_category: str, run: _Run | None = None) -> MarketSignal:
+    async def _run_scout(
+        self, product_id: str, product_category: str, product_name: str | None = None, run: _Run | None = None
+    ) -> MarketSignal:
         """
         Scout Agent: Monitors markets, detects signals.
         Uses Google Search grounding + function calling.
         Thinking level: minimal (speed-optimized). gemini-3.6-flash documents minimal, low,
         medium and high; minimal is not supported on Gemini 4 models or gemini-3.8-flash.
+
+        `product_category` may be empty: a store sync creates products without one. The prompt then
+        says "not given" (it read "product category: ." until 2026-12-23), and `product_name`, a line
+        of its own when there is one, is all that says what the product is: the id is only ours.
         `run`: the state of the run it is part of (a run of its own when not given).
         """
         run = run if run is not None else _Run()
+        category = _product_text(product_category) or "not given"
+        name = _product_text(product_name)
+        name_line = f"Product name: {name}.\n" if name else ""
         system_prompt = """You are the Scout Agent in an autonomous pricing system.
 Your job is to detect market signals — competitor price changes, new product launches,
 sentiment shifts — using real-time data. You act WITHOUT human prompting.
@@ -1157,6 +1227,12 @@ MarketSignal with your findings. Be precise with numbers. Speed matters."""
         config = types.GenerateContentConfig(
             system_instruction=system_prompt,
             tools=[SCOUT_FUNCTION_TOOLS, types.Tool(google_search=types.GoogleSearch())],
+            # Without this flag the Gemini API answers 400 INVALID_ARGUMENT to a built-in tool (the
+            # search) next to functions of ours (BUG-718). With it, an answer also carries the
+            # searches Google ran, as toolCall and toolResponse parts, which go back with the model's
+            # turn. No function calling mode is set: the API refuses AUTO here and defaults to
+            # VALIDATED. The field needs google-genai 1.68.0 or newer.
+            tool_config=types.ToolConfig(include_server_side_tool_invocations=True),
             thinking_config=types.ThinkingConfig(thinking_level="minimal"),
             response_mime_type="application/json",
             response_schema=_response_schema(MarketSignal, leave_out=frozenset({"raw_data"})),
@@ -1165,8 +1241,8 @@ MarketSignal with your findings. Be precise with numbers. Speed matters."""
 
         response = await self._answer_with_tools(
             "scout",
-            f"""Scan the market for product category: {product_category}.
-Product ID: {product_id}.
+            f"""Scan the market for product category: {category}.
+{name_line}Product ID: {product_id}.
 Detect any competitor price changes, new product launches, or sentiment shifts.
 Return a structured MarketSignal.""",
             config,
@@ -1175,7 +1251,7 @@ Return a structured MarketSignal.""",
         )
 
         # Parse structured response: an answer that cannot be used stops the run (BUG-062)
-        return _parse_answer("scout", MarketSignal, response.text)
+        return _parse_answer("scout", MarketSignal, response)
 
     async def _run_analyst(self, signal: MarketSignal, run: _Run | None = None) -> MarketAssessment:
         """
@@ -1214,7 +1290,7 @@ and recommended pricing direction. Use your tools to gather additional data.""",
         )
 
         # An answer that cannot be used stops the run: no assessment is made up in its place (BUG-326)
-        return _parse_answer("analyst", MarketAssessment, response.text, check=_check_assessment)
+        return _parse_answer("analyst", MarketAssessment, response, check=_check_assessment)
 
     async def _run_strategist(
         self,
@@ -1419,78 +1495,3 @@ write_price_to_chain. Explain your full reasoning."""
         return cls._sse_event(
             agent, "complete", json.dumps(shown), is_complete=True, data={"simulated_inputs": simulated_inputs}
         )
-
-
-# ---------------------------------------------------------------------------
-# Autonomous Trigger (runs without human prompting)
-# ---------------------------------------------------------------------------
-
-
-class AutonomousTrigger:
-    """
-    Event-driven trigger that activates the pipeline autonomously.
-    In production, this runs on a schedule or reacts to webhook events.
-    """
-
-    def __init__(self, orchestrator: AutonomousOrchestrator | None = None):
-        self.orchestrator = orchestrator if orchestrator is not None else AutonomousOrchestrator()
-        self._is_running = False
-
-    async def start_monitoring(
-        self,
-        product_id: str,
-        check_interval_seconds: int = 300,  # 5 minutes
-        current_price: float = 99.99,
-        cost_basis: float = 45.00,
-        margin_floor_pct: float = 20.0,
-    ):
-        """
-        Continuous monitoring loop — the "invisible architecture."
-        Runs indefinitely, checking for market changes and triggering
-        the pipeline when signals are detected. Every run prices with the product's
-        cost_basis and margin_floor_pct, so no price below its minimum price is written.
-        A write is simulated: no store price changes, but the next run starts from the price written.
-        """
-        self._is_running = True
-        logger.info(f"[TRIGGER] Autonomous monitoring started for {product_id}")
-
-        while self._is_running:
-            try:
-                decision = await self.orchestrator.run_pipeline(
-                    product_id=product_id,
-                    current_price=current_price,
-                    cost_basis=cost_basis,
-                    margin_floor_pct=margin_floor_pct,
-                )
-
-                if decision.action == "execute":
-                    logger.info(
-                        "[TRIGGER] Simulated on-chain price write for %s: $%s → $%s | simulated TX %s; "
-                        "no store price was changed",
-                        product_id,
-                        decision.current_price,
-                        decision.recommended_price,
-                        decision.tx_hash,
-                    )
-                    current_price = decision.recommended_price  # Update for next cycle
-
-                await asyncio.sleep(check_interval_seconds)
-
-            except AgentResponseError as e:
-                # The price stays as it is. An answer that cannot be used tends to repeat:
-                # wait the full interval (at least a minute) before asking the model again.
-                wait_seconds = max(60, check_interval_seconds)
-                logger.warning(
-                    "[TRIGGER] Run stopped: the %s agent's answer could not be used; next run in %d s",
-                    e.agent,
-                    wait_seconds,
-                )
-                await asyncio.sleep(wait_seconds)
-            except Exception as e:
-                logger.exception(f"[TRIGGER] Error in monitoring loop: {e}")
-                await asyncio.sleep(60)  # Back off on error
-
-    def stop_monitoring(self):
-        """Gracefully stop the monitoring loop."""
-        self._is_running = False
-        logger.info("[TRIGGER] Autonomous monitoring stopped")

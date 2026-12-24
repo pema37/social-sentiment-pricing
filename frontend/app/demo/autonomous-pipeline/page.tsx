@@ -1,69 +1,28 @@
 "use client";
 
 import { useState, useRef, useEffect } from "react";
+import {
+  AgentEventCard,
+  PipelineField,
+  RUN_NOTICE,
+  SIMULATED_WRITE,
+  SIMULATED_WRITE_SHORT,
+  agentDisplay,
+} from "@/components/features/pricing/autonomous";
+import {
+  autonomousFormFrom,
+  validateAutonomousInputs,
+  type AutonomousInputForm,
+} from "@/lib/domain/autonomous-inputs";
 import { useAutonomousPipeline } from "@/lib/hooks/use-autonomous-pipeline";
-import type { AutonomousAgentEvent as AgentEvent, AutonomousPipelineConfig as PipelineConfig } from "@/types";
+import type { AutonomousPipelineConfig as PipelineConfig } from "@/types";
 
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
 
-const AGENT_CONFIG = {
-  scout: {
-    icon: "🔍",
-    label: "Scout Agent",
-    color: "text-blue-400",
-    bg: "bg-blue-950/40",
-    border: "border-blue-800/50",
-    description: "Market surveillance & signal detection",
-    thinkingLevel: "minimal",
-  },
-  analyst: {
-    icon: "📊",
-    label: "Analyst Agent",
-    color: "text-amber-400",
-    bg: "bg-amber-950/40",
-    border: "border-amber-800/50",
-    description: "Sentiment analysis & risk assessment",
-    thinkingLevel: "medium",
-  },
-  strategist: {
-    icon: "💰",
-    label: "Strategist Agent",
-    color: "text-emerald-400",
-    bg: "bg-emerald-950/40",
-    border: "border-emerald-800/50",
-    description: "Price optimization & on-chain execution",
-    thinkingLevel: "high",
-  },
-  execution: {
-    icon: "⛓️",
-    label: "On-Chain Execution",
-    color: "text-purple-400",
-    bg: "bg-purple-950/40",
-    border: "border-purple-800/50",
-    description: "BNB Chain smart contract write",
-    thinkingLevel: "n/a",
-  },
-  pipeline: {
-    icon: "✅",
-    label: "Pipeline",
-    color: "text-green-400",
-    bg: "bg-green-950/40",
-    border: "border-green-800/50",
-    description: "Complete",
-    thinkingLevel: "n/a",
-  },
-  error: {
-    icon: "❌",
-    label: "Error",
-    color: "text-red-400",
-    bg: "bg-red-950/40",
-    border: "border-red-800/50",
-    description: "Pipeline error",
-    thinkingLevel: "n/a",
-  },
-} as const;
+// How the agents and their events look is in components/features/pricing/autonomous,
+// shared with the dashboard's pipeline page.
 
 const DEFAULT_CONFIG: PipelineConfig = {
   product_id: "demo-product-001",
@@ -72,59 +31,6 @@ const DEFAULT_CONFIG: PipelineConfig = {
   cost_basis: 45.0,
   margin_floor_pct: 20.0,
 };
-
-// ---------------------------------------------------------------------------
-// Agent Event Card Component
-// ---------------------------------------------------------------------------
-
-function AgentEventCard({ event }: { event: AgentEvent }) {
-  const config = AGENT_CONFIG[event.agent as keyof typeof AGENT_CONFIG] || AGENT_CONFIG.pipeline;
-
-  let parsedContent: Record<string, string> | null = null;
-  try {
-    parsedContent = JSON.parse(event.content);
-  } catch {
-    // content is plain text
-  }
-
-  return (
-    <div
-      className={`rounded-lg border ${config.border} ${config.bg} p-4 transition-all duration-300 animate-in fade-in slide-in-from-bottom-2`}
-    >
-      <div className="flex items-center gap-2 mb-2">
-        <span className="text-xl">{config.icon}</span>
-        <span className={`font-semibold ${config.color}`}>{config.label}</span>
-        {config.thinkingLevel !== "n/a" && (
-          <span className="text-xs text-zinc-500 ml-auto">
-            thinking: {config.thinkingLevel}
-          </span>
-        )}
-        {event.is_complete && (
-          <span className="text-xs bg-green-900/50 text-green-400 px-2 py-0.5 rounded-full ml-auto">
-            Complete
-          </span>
-        )}
-      </div>
-
-      {parsedContent ? (
-        <div className="grid grid-cols-2 gap-2 mt-2">
-          {Object.entries(parsedContent).map(([key, value]) => (
-            <div key={key} className="text-sm">
-              <span className="text-zinc-500">{key.replace(/_/g, " ")}:</span>{" "}
-              <span className="text-zinc-200 font-mono">{String(value)}</span>
-            </div>
-          ))}
-        </div>
-      ) : (
-        <p className="text-sm text-zinc-300">{event.content}</p>
-      )}
-
-      <div className="text-xs text-zinc-600 mt-2">
-        {new Date(event.timestamp).toLocaleTimeString()}
-      </div>
-    </div>
-  );
-}
 
 // ---------------------------------------------------------------------------
 // Pulsing Indicator Component
@@ -145,7 +51,12 @@ function PulsingDot({ active }: { active: boolean }) {
 // ---------------------------------------------------------------------------
 
 export default function AutonomousPipelinePage() {
-  const [config, setConfig] = useState<PipelineConfig>(DEFAULT_CONFIG);
+  // The form holds each field's text as typed. A run starts only with values the backend
+  // accepts (lib/domain/autonomous-inputs.ts): `config` is null while any field is invalid.
+  const [form, setForm] = useState<AutonomousInputForm>(() => autonomousFormFrom(DEFAULT_CONFIG));
+  const { config, errors } = validateAutonomousInputs(form);
+  const setField = (field: keyof AutonomousInputForm) => (value: string) =>
+    setForm((f) => ({ ...f, [field]: value }));
   // The stream authenticates like apiClient (cookie, embedded bearer, refresh on 401).
   const { events, status, elapsed, run, stop } = useAutonomousPipeline();
   const eventsEndRef = useRef<HTMLDivElement>(null);
@@ -165,7 +76,7 @@ export default function AutonomousPipelinePage() {
               <span className="text-2xl">🤖</span> ActualPrice — Autonomous Pipeline
             </h1>
             <p className="text-sm text-zinc-500 mt-1">
-              VETROX AGENTIC 3.0 · Track 3: The Hand · Zero Human Intervention
+              VETROX AGENTIC 3.0 · Track 3: The Hand · Escalates to a human when unsure
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -197,36 +108,29 @@ export default function AutonomousPipelinePage() {
               </h2>
 
               <div className="space-y-3">
-                <div>
-                  <label className="text-xs text-zinc-500 block mb-1">Product ID</label>
-                  <input
-                    type="text"
-                    value={config.product_id}
-                    onChange={(e) => setConfig((c) => ({ ...c, product_id: e.target.value }))}
-                    className="w-full bg-zinc-800 border border-zinc-700 rounded px-3 py-2 text-sm font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-zinc-500 block mb-1">
-                    Current Price ($)
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={config.current_price}
-                    onChange={(e) =>
-                      setConfig((c) => ({ ...c, current_price: parseFloat(e.target.value) || 0 }))
-                    }
-                    className="w-full bg-zinc-800 border border-zinc-700 rounded px-3 py-2 text-sm font-mono"
-                  />
-                </div>
+                <PipelineField
+                  id="demo-product-id"
+                  label="Product ID"
+                  type="text"
+                  value={form.product_id}
+                  onChange={setField("product_id")}
+                  error={errors.product_id}
+                  variant="demo"
+                />
+                <PipelineField
+                  id="demo-current-price"
+                  label="Current Price ($)"
+                  step="0.01"
+                  value={form.current_price}
+                  onChange={setField("current_price")}
+                  error={errors.current_price}
+                  variant="demo"
+                />
                 <div>
                   <label className="text-xs text-zinc-500 block mb-1">Category</label>
                   <select
-                    value={config.product_category}
-                    onChange={(e) =>
-                      setConfig((c) => ({ ...c, product_category: e.target.value }))
-                    }
+                    value={form.product_category}
+                    onChange={(e) => setField("product_category")(e.target.value)}
                     className="w-full bg-zinc-800 border border-zinc-700 rounded px-3 py-2 text-sm"
                   >
                     <option value="electronics">Electronics</option>
@@ -237,41 +141,33 @@ export default function AutonomousPipelinePage() {
                   </select>
                 </div>
                 <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="text-xs text-zinc-500 block mb-1">Cost Basis ($)</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={config.cost_basis}
-                      onChange={(e) =>
-                        setConfig((c) => ({ ...c, cost_basis: parseFloat(e.target.value) || 0 }))
-                      }
-                      className="w-full bg-zinc-800 border border-zinc-700 rounded px-3 py-2 text-sm font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-xs text-zinc-500 block mb-1">Margin Floor (%)</label>
-                    <input
-                      type="number"
-                      step="0.5"
-                      value={config.margin_floor_pct}
-                      onChange={(e) =>
-                        setConfig((c) => ({
-                          ...c,
-                          margin_floor_pct: parseFloat(e.target.value) || 0,
-                        }))
-                      }
-                      className="w-full bg-zinc-800 border border-zinc-700 rounded px-3 py-2 text-sm font-mono"
-                    />
-                  </div>
+                  <PipelineField
+                    id="demo-cost-basis"
+                    label="Cost Basis ($)"
+                    step="0.01"
+                    value={form.cost_basis}
+                    onChange={setField("cost_basis")}
+                    error={errors.cost_basis}
+                    variant="demo"
+                  />
+                  <PipelineField
+                    id="demo-margin-floor"
+                    label="Margin Floor (%)"
+                    step="0.5"
+                    value={form.margin_floor_pct}
+                    onChange={setField("margin_floor_pct")}
+                    error={errors.margin_floor_pct}
+                    variant="demo"
+                  />
                 </div>
               </div>
 
               <div className="mt-5 space-y-2">
                 {status !== "running" ? (
                   <button
-                    onClick={() => run(config)}
-                    className="w-full bg-green-600 hover:bg-green-500 text-white font-semibold py-3 px-4 rounded-lg transition-colors flex items-center justify-center gap-2"
+                    onClick={() => config && run(config)}
+                    disabled={!config}
+                    className="w-full bg-green-600 hover:bg-green-500 disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:bg-green-600 text-white font-semibold py-3 px-4 rounded-lg transition-colors flex items-center justify-center gap-2"
                   >
                     <span>🚀</span> Run Autonomous Pipeline
                   </button>
@@ -291,7 +187,7 @@ export default function AutonomousPipelinePage() {
               <h3 className="text-sm font-semibold text-zinc-400 mb-3">Pipeline Architecture</h3>
               <div className="space-y-2 text-xs">
                 {(["scout", "analyst", "strategist"] as const).map((agent, i) => {
-                  const cfg = AGENT_CONFIG[agent];
+                  const cfg = agentDisplay(agent, "demo");
                   const isActive =
                     status === "running" &&
                     events.length > 0 &&
@@ -318,8 +214,8 @@ export default function AutonomousPipelinePage() {
                 <div className="flex items-center gap-2 p-2 rounded bg-zinc-800/30">
                   <span>⛓️</span>
                   <div className="flex-1">
-                    <div className="font-medium text-zinc-400">BNB Chain</div>
-                    <div className="text-zinc-600">On-chain execution</div>
+                    <div className="font-medium text-zinc-400">{SIMULATED_WRITE_SHORT}</div>
+                    <div className="text-zinc-600">{SIMULATED_WRITE}</div>
                   </div>
                 </div>
               </div>
@@ -343,19 +239,19 @@ export default function AutonomousPipelinePage() {
                   <div className="text-center">
                     <div className="text-4xl mb-3">🤖</div>
                     <p className="text-lg font-medium">
-                      No human prompting required
+                      Ready to run
                     </p>
                     <p className="text-sm mt-1">
                       Click &quot;Run Autonomous Pipeline&quot; to trigger the agents.
                       <br />
-                      In production, this runs on a schedule — 24/7, zero intervention.
+                      {RUN_NOTICE}.
                     </p>
                   </div>
                 </div>
               ) : (
                 <div className="flex-1 overflow-y-auto space-y-3 pr-2">
                   {events.map((event, i) => (
-                    <AgentEventCard key={`${event.agent}-${event.phase}-${i}`} event={event} />
+                    <AgentEventCard key={`${event.agent}-${event.phase}-${i}`} event={event} variant="demo" />
                   ))}
 
                   {status === "running" && (
@@ -377,11 +273,9 @@ export default function AutonomousPipelinePage() {
       <footer className="border-t border-zinc-800 mt-12 py-6">
         <div className="max-w-6xl mx-auto px-4 flex items-center justify-between text-xs text-zinc-600">
           <span>ActualPrice — Autonomous Dynamic Pricing for the Decentralized Economy</span>
-          <span>VETROX AGENTIC 3.0 · Track 3: The Hand · Powered by Gemini 2.0 Flash</span>
+          <span>VETROX AGENTIC 3.0 · Track 3: The Hand · Powered by Gemini</span>
         </div>
       </footer>
     </div>
   );
 }
-
-

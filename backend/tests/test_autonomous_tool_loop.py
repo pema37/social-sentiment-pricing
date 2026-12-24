@@ -80,6 +80,7 @@ RECORDING_TYPES = SimpleNamespace(
     GoogleSearch=MagicMock(name="GoogleSearch"),
     GenerateContentConfig=_record,
     ThinkingConfig=_record,
+    ToolConfig=_record,
     HttpOptions=_record,
     Content=_record,
     Part=_record,

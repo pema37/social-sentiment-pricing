@@ -11,6 +11,8 @@ import sys
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
+import pytest
+
 # === Import isolation ===
 for mod in ["db.session"]:
     if mod not in sys.modules:
@@ -123,14 +125,13 @@ class TestCalculateVolumeChange:
     def test_no_older_data(self):
         now = datetime.now(UTC)
         data = [{"created_at": now - timedelta(days=i)} for i in range(5)]
-        result = TrendCalculators.calculate_volume_change(data, 30)
-        assert result == 0.0
+        assert TrendCalculators.calculate_volume_change(data, 30) is None
 
     def test_too_few_days(self):
-        assert TrendCalculators.calculate_volume_change([{"created_at": datetime.now(UTC)}], 7) == 0.0
+        assert TrendCalculators.calculate_volume_change([{"created_at": datetime.now(UTC)}], 7) is None
 
     def test_empty_data(self):
-        assert TrendCalculators.calculate_volume_change([], 30) == 0.0
+        assert TrendCalculators.calculate_volume_change([], 30) is None
 
 
 # ============================================================
@@ -140,13 +141,61 @@ class TestCalculateVolumeChange:
 
 class TestSummarizeCompetitorChanges:
     def test_with_data(self):
-        data = [{"name": "A"}, {"name": "B"}]
-        result = TrendCalculators.summarize_competitor_changes(data)
-        assert "2 competitors" in result
+        changes = [{"change_percent": percent} for percent in (-10.0, -5.0, 4.0, None, 0.0)]
+        result = TrendCalculators.summarize_competitor_changes(changes)
+        assert result == "2 down (-7.5% on average), 1 up (+4.0% on average)"
 
-    def test_empty_data(self):
-        result = TrendCalculators.summarize_competitor_changes([])
-        assert "No competitor data" in result
+    def test_without_a_change(self):
+        for changes in ([], [{"change_percent": None}]):
+            assert TrendCalculators.summarize_competitor_changes(changes) == "none observed"
+
+
+class TestProductSignals:
+    NOW = datetime(2026, 12, 23, 12, tzinfo=UTC)
+
+    def signals(self, *mentions, days=30):
+        pairs = [(self.NOW - timedelta(days=ago), score) for ago, score in mentions]
+        return TrendCalculators.product_signals(pairs, days, self.NOW)
+
+    def test_averages_are_over_days_not_over_seven_mentions(self):
+        # Ten mentions today, one three weeks ago.
+        signals = self.signals(*[(0, 0.8)] * 10, (21, -0.4))
+        assert signals["current"] == pytest.approx(0.8)
+        assert signals["avg_7d"] == pytest.approx(0.8)
+        assert signals["avg_30d"] == pytest.approx((8 - 0.4) / 11)
+        assert signals["trend"] == "unknown"  # one mention says nothing about the weeks before
+
+    def test_the_newest_day_with_mentions_is_the_current_one(self):
+        signals = self.signals((3, 0.6), (3.5, 0.2), (5, -0.9))
+        assert signals["current"] == pytest.approx(0.4)
+
+    def test_the_trend_compares_the_week_with_the_days_before(self):
+        before = [(ago, 0.5) for ago in (8, 9, 10)]
+        for score, trend in ((0.7, "rising"), (0.3, "falling"), (0.55, "stable")):
+            assert self.signals(*[(1, score)] * 3, *before)["trend"] == trend
+
+    def test_volumes_are_per_day(self):
+        # 14 in the last week; before it 13 in the 13 days since the first mention.
+        signals = self.signals(*[(1, 0.0)] * 14, *[(7.5 + n, 0.0) for n in range(12)], (20, 0.0))
+        assert signals["daily_volume"] == pytest.approx(2)
+        assert signals["avg_volume"] == pytest.approx(1)
+        assert signals["volume_change"] == pytest.approx(100)
+
+    def test_a_first_week_has_nothing_to_compare_with(self):
+        signals = self.signals((1, 0.5), (2, 0.5))
+        assert (signals["avg_volume"], signals["volume_change"], signals["trend"]) == (None, None, "unknown")
+
+    def test_no_mentions(self):
+        signals = self.signals()
+        assert signals == {
+            "current": None,
+            "avg_7d": None,
+            "avg_30d": None,
+            "trend": "unknown",
+            "daily_volume": 0,
+            "avg_volume": None,
+            "volume_change": None,
+        }
 
 
 # ============================================================

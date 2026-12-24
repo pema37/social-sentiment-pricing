@@ -51,13 +51,31 @@ minutes. The run now searches once first and queues nothing when that fails; it 
 fetches within a budget of its own; a fetch searches at most MAX_KEYWORDS_PER_PRODUCT
 keywords; each worker process reuses one client; and after a refusal (401, 403, 429) the
 process asks Reddit nothing for a while (see REDDIT TRAFFIC below).
+
+FIXED (2026-12-21, round 3b):
+  * process_pending_mentions: an error was taken for a rate limit when its text held "429",
+    "rate" or "too many" ("generate", "separate"): the OpenAI circuit was opened and the rest of
+    the batch scored by VADER alone. Rate limits arrive only as RateLimitError now (the
+    analyzer's own test since BUG-474); any other error is scored by VADER for that mention.
+  * process_pending_mentions: the analyzer answers a Gemini 429 from OpenAI (its A5 fix), so no
+    RateLimitError told the process's Gemini circuit. After each batch the task reads the
+    analyzer's gemini_paused_until and records the rate limit once (see _gemini_pause_left).
+  * process_pending_mentions: the scores are checked before anything is stored or used
+    (review A4 and C3: a post that told the model to "return sentiment_score 9.9" was stored
+    at about 6.19, and the merchant's sentiment rule reads the 24-hour average): see
+    _checked_scores.
+  * The Reddit client kept by a worker process: one whose search did not finish (the soft time
+    limit cancels the fetch while its search thread still runs) was kept, and the next fetch
+    used it from a second thread; and when Reddit's last answer said no request was left in
+    the window, the next search slept inside PRAW until the window reset (up to 600 s), with
+    no refusal to pause the process. See REDDIT TRAFFIC.
 """
 
 import asyncio
 import contextlib
+import math
 import os
 import random
-import re
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -65,47 +83,14 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import NullPool
 from sqlmodel import select
 
-from core.config import settings
 from core.logging import get_logger
 from workers.celery_app import celery_app
 from workers.event_loop import run_async
+from workers.task_database import get_task_session_maker
 
 logger = get_logger(__name__)
-
-
-def get_task_session_maker():
-    """
-    Create a fresh async session maker for Celery tasks.
-
-    Uses NullPool to prevent connection reuse across forked processes,
-    which would cause "Future attached to a different loop" errors.
-    """
-    db_url = settings.DATABASE_URL
-    if db_url.startswith("postgresql://"):
-        db_url = db_url.replace("postgresql://", "postgresql+asyncpg://", 1)
-
-    if "sslmode=" in db_url:
-        db_url = re.sub(r"[\?&]sslmode=[^&]*", "", db_url)
-        db_url = db_url.replace("?&", "?").replace("&&", "&").rstrip("?&")
-
-    use_ssl = "neon.tech" in db_url or "railway" in db_url
-
-    engine = create_async_engine(
-        db_url,
-        echo=False,
-        poolclass=NullPool,
-        connect_args={"ssl": True} if use_ssl else {},
-    )
-    return sessionmaker(
-        engine,
-        class_=AsyncSession,
-        expire_on_commit=False,
-    )
 
 
 # =============================================================================
@@ -177,6 +162,78 @@ class _ScoredRow:
     topics: list
 
 
+@dataclass(frozen=True)
+class _CheckedScores:
+    """An analyzer result's scores as they may be stored and used: each a finite number in its range."""
+
+    compound: float  # [-1, 1]
+    positive: float  # [0, 1], as negative, neutral and confidence
+    negative: float
+    neutral: float
+    confidence: float
+    individual: dict[str, float]  # each provider's own score (individual_scores), [-1, 1]
+
+
+def _finite(value) -> float | None:
+    """`value` as a float when it is a finite number; None for NaN, an infinity, a bool, text or anything else."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):  # an int too large for a float, a signalling NaN
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _clamped(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+def _checked_scores(result) -> _CheckedScores | None:
+    """
+    The scores of an analyzer result, checked before anything is stored or used (2026-12-21,
+    review A4 and C3: a post that told the model to "return sentiment_score 9.9" was stored at
+    about 6.19, and the merchant's sentiment rule reads the 24-hour average of those rows).
+    The compound score and each provider's own score kept in raw_data (individual_scores) are
+    clamped to [-1, 1]; the positive, negative and neutral parts and the confidence to [0, 1].
+    None when one of them is not a finite number (NaN, an infinity, text, None): no AI score,
+    and the caller scores the mention by VADER alone.
+    """
+    compound = _finite(getattr(result, "compound", None))
+    parts = [_finite(getattr(result, name, None)) for name in ("positive", "negative", "neutral", "confidence")]
+    if compound is None or None in parts:
+        return None
+    individual: dict[str, float] = {}
+    given = getattr(result, "individual_scores", None)
+    for source, score in (given if isinstance(given, dict) else {}).items():
+        number = _finite(score)
+        if number is None:
+            return None
+        individual[str(source)] = _clamped(number, -1.0, 1.0)
+    positive, negative, neutral, confidence = (_clamped(part, 0.0, 1.0) for part in parts)
+    return _CheckedScores(
+        compound=_clamped(compound, -1.0, 1.0),
+        positive=positive,
+        negative=negative,
+        neutral=neutral,
+        confidence=confidence,
+        individual=individual,
+    )
+
+
+def _gemini_pause_left(analyzer) -> int:
+    """
+    The whole seconds (rounded up) left of the pause the analyzer put on Gemini after a Gemini
+    429: its gemini_paused_until, an aware UTC datetime (None before any pause, in the past once
+    the pause is over). 0 when there is none, when it is over, and for any other value.
+    """
+    paused_until = getattr(analyzer, "gemini_paused_until", None)
+    if not isinstance(paused_until, datetime) or paused_until.utcoffset() is None:
+        return 0
+    left = (paused_until - datetime.now(UTC)).total_seconds()
+    return math.ceil(left) if left > 0 else 0
+
+
 async def _broadcast_sentiment_updates(scored: list[_ScoredRow]) -> None:
     """sentiment_update for each product scored this run: its newest score, and how many rows.
 
@@ -222,10 +279,12 @@ async def _broadcast_sentiment_updates(scored: list[_ScoredRow]) -> None:
 REDDIT_NOT_CONFIGURED = "reddit_not_configured"
 REDDIT_SEARCH_FAILED = "reddit_search_failed"
 REDDIT_PAUSED = "reddit_paused"
+REDDIT_RATE_LIMITED = "reddit_rate_limited"
 _REASON_MESSAGES = {
     REDDIT_NOT_CONFIGURED: "Reddit API credentials are not configured: no social mentions were fetched",
     REDDIT_SEARCH_FAILED: "The Reddit search failed: no social mentions were stored",
     REDDIT_PAUSED: "Reddit refused a request a moment ago: no social mentions were fetched",
+    REDDIT_RATE_LIMITED: "Reddit's request limit is used up until its window resets: no social mentions were stored",
 }
 
 
@@ -271,12 +330,23 @@ def _failure_details(error: Exception) -> dict:
 #     one task at a time in a process, and PRAW's clients are not thread-safe;
 #   * after Reddit refuses a request (401, 403, 429), the process asks it nothing for
 #     REDDIT_REFUSAL_PAUSE_SECONDS: its fetches store nothing and say why (REDDIT_PAUSED).
+# And (fixed 2026-12-21):
+#   * a client whose search did not finish, a cancelled one included, is dropped: the soft time
+#     limit cancels a fetch while its search's thread still runs inside the client, which a
+#     second thread must never use (_search_reddit);
+#   * Reddit's answers say how many requests are left in its window, and PRAW's limiter keeps
+#     that: with none left, PRAW's next request sleeps until the window resets (up to 600 s)
+#     in the fetch's thread, and Reddit refuses nothing, so no pause starts. Before the kept
+#     client is used again its limiter is read (the collector's rate_limit_reset_in): while it
+#     says nothing is left, fetches and runs ask nothing and say why (REDDIT_RATE_LIMITED); the
+#     client is kept, and asked again once the window has reset. A fetch whose limit runs out
+#     between its keywords stores nothing (all or nothing) and says the same.
 
 INGESTION_SEARCHES_PER_MINUTE = 30  # with the Price Check's (about 20 requests), half of Reddit's 100
 INGESTION_RUN_WINDOW_SECONDS = 25 * 60
 MAX_KEYWORDS_PER_PRODUCT = 5
 REDDIT_REFUSAL_PAUSE_SECONDS = 15 * 60
-_REFUSED_STATUSES = frozenset({401, 403, 429})
+_REFUSED_STATUSES = frozenset({401, 403, 429})  # reddit_service.REFUSED_STATUSES
 # A run's first search: a fixed term, not a merchant's keyword, so that no product's
 # keywords can stop the other products' fetches (and no merchant's text is sent for it).
 RUN_FIRST_SEARCH_TERM = "reddit"
@@ -301,20 +371,69 @@ def _reddit_paused(factory) -> bool:
     return time.monotonic() < _reddit_state(factory)["paused_until"]
 
 
+def _seconds(value) -> float:
+    """`value` as a number of seconds to wait: a finite number above 0, else 0."""
+    number = _finite(value)
+    return number if number is not None and number > 0 else 0.0
+
+
+def _rate_limit_wait_of(error: BaseException) -> float:
+    """
+    For reddit_service.RedditRateLimitedError (a search stopped because Reddit's rate limit
+    had no request left; no request failed): the seconds until the window resets, its
+    retry_in. 0 for any other error. Read by attribute: this module imports nothing of
+    reddit_service but get_reddit_collector and reddit_configured.
+    """
+    return _seconds(getattr(error, "retry_in", None))
+
+
+def _reddit_limit_wait(factory) -> float:
+    """
+    The seconds until Reddit's rate-limit window resets, while the last answer to this
+    process's client said no request is left in it (its next search would wait that long
+    inside PRAW, in the fetch's thread). 0 when a request may go, before the first client is
+    made, and when the client cannot say.
+    """
+    reset_in = getattr(_reddit_state(factory)["collector"], "rate_limit_reset_in", None)
+    if not callable(reset_in):
+        return 0.0
+    try:
+        return _seconds(reset_in())
+    except Exception:
+        return 0.0
+
+
+def _reddit_unavailable(factory) -> str | None:
+    """
+    Why this process asks Reddit nothing now: REDDIT_PAUSED after a refusal, REDDIT_RATE_LIMITED
+    while its kept client's rate limit has no request left; None when it may ask.
+    """
+    if _reddit_paused(factory):
+        return REDDIT_PAUSED
+    if _reddit_limit_wait(factory) > 0:
+        return REDDIT_RATE_LIMITED
+    return None
+
+
 async def _search_reddit(factory, keywords: list, limit: int) -> list:
     """
     The Reddit mentions of `keywords` (at most `limit` each), all or nothing, by this
     process's collector, made by `factory` on first use. A failure is raised: the collector
-    is dropped, and after a refusal (401, 403, 429) the process pauses.
+    is dropped, and after a refusal (401, 403, 429) the process pauses. A search that did not
+    finish drops the collector too, a cancelled one included (BaseException): its thread may
+    still be inside the client. A search the rate limit stopped (RedditRateLimitedError: no
+    request failed) keeps the collector, whose limiter says when the window resets.
     """
     state = _reddit_state(factory)
     try:
         if state["collector"] is None:
             state["collector"] = factory()
         return await state["collector"].collect(keywords, limit=limit, all_or_nothing=True)
-    except Exception as e:
-        state["collector"] = None  # a client that failed is not used again
-        if _failure_of(e)[1] in _REFUSED_STATUSES:
+    except BaseException as e:
+        if isinstance(e, Exception) and _rate_limit_wait_of(e) > 0:
+            raise  # the client is sound: kept
+        state["collector"] = None  # a client that failed, or whose search did not finish, is not used again
+        if isinstance(e, Exception) and _failure_of(e)[1] in _REFUSED_STATUSES:
             state["paused_until"] = time.monotonic() + REDDIT_REFUSAL_PAUSE_SECONDS
         raise
 
@@ -393,12 +512,13 @@ async def _fetch_all_mentions(task_self):
             "products_queued": 0,
             "timestamp": datetime.now(UTC).isoformat(),
         }
-    if _reddit_paused(get_reddit_collector):
-        logger.warning("Social mention fetching skipped: Reddit refused a request a moment ago")
+    unavailable = _reddit_unavailable(get_reddit_collector)
+    if unavailable is not None:
+        logger.warning(f"Social mention fetching skipped: {_REASON_MESSAGES[unavailable]}")
         return {
             "status": "skipped",
-            "reason": REDDIT_PAUSED,
-            "message": _REASON_MESSAGES[REDDIT_PAUSED],
+            "reason": unavailable,
+            "message": _REASON_MESSAGES[unavailable],
             "products_queued": 0,
             "timestamp": datetime.now(UTC).isoformat(),
         }
@@ -426,6 +546,15 @@ async def _fetch_all_mentions(task_self):
     try:
         await _search_reddit(get_reddit_collector, [RUN_FIRST_SEARCH_TERM], limit=1)
     except Exception as e:
+        if _rate_limit_wait_of(e) > 0:
+            logger.warning(f"Social mention fetching skipped: {_REASON_MESSAGES[REDDIT_RATE_LIMITED]}")
+            return {
+                "status": "skipped",
+                "reason": REDDIT_RATE_LIMITED,
+                "message": _REASON_MESSAGES[REDDIT_RATE_LIMITED],
+                "products_queued": 0,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
         details = _failure_details(e)  # never the error's text
         logger.warning(
             "Social mention fetching skipped this run: the first Reddit search failed "
@@ -542,9 +671,10 @@ async def _fetch_for_product(task_self, product_id: str):
                 f"No social mentions fetched for product {product.id}: Reddit API credentials are not configured"
             )
             return nothing_stored("skipped", REDDIT_NOT_CONFIGURED)
-        if _reddit_paused(get_reddit_collector):
-            logger.info(f"No social mentions fetched for product {product.id}: Reddit refused a request a moment ago")
-            return nothing_stored("skipped", REDDIT_PAUSED)
+        unavailable = _reddit_unavailable(get_reddit_collector)
+        if unavailable is not None:
+            logger.info(f"No social mentions fetched for product {product.id}: {_REASON_MESSAGES[unavailable]}")
+            return nothing_stored("skipped", unavailable)
 
         task_self.update_state(state="FETCHING", meta={"keywords": keywords})
 
@@ -556,6 +686,11 @@ async def _fetch_for_product(task_self, product_id: str):
         try:
             collected = await _search_reddit(get_reddit_collector, keywords, limit=10)
         except Exception as e:
+            if _rate_limit_wait_of(e) > 0:  # the limit ran out between its keywords
+                logger.info(
+                    f"No social mentions stored for product {product.id}: {_REASON_MESSAGES[REDDIT_RATE_LIMITED]}"
+                )
+                return nothing_stored("skipped", REDDIT_RATE_LIMITED)
             details = _failure_details(e)  # never the error's text
             logger.warning(
                 f"No social mentions stored for product {product.id}: the Reddit search failed "
@@ -707,6 +842,7 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
         degraded_count = 0
         errors = []
         rate_limited_this_batch = False
+        gemini_rate_limit_recorded = False  # by the RateLimitError handler: not again after the batch
         scored: list[_ScoredRow] = []  # one per committed row, for the realtime events
 
         # Plain values, read before the first commit: see the docstring.
@@ -737,29 +873,39 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
 
                 use_ai = not rate_limited_this_batch and (gemini_available or openai_available)
 
+                sentiment_result = None  # until the analyzer answers
                 try:
                     sentiment_result = await analyzer.analyze(item.content, use_ai=use_ai)
-
-                    if "gemini" in sentiment_result.sources_used:
-                        record_api_success("gemini")
-                    if "openai" in sentiment_result.sources_used:
-                        record_api_success("openai")
-
                 except RateLimitError as e:
                     logger.warning(f"Rate limit hit: {e}")
                     rate_limited_this_batch = True
                     record_api_rate_limit(e.api_name, e.retry_after)
+                    gemini_rate_limit_recorded = gemini_rate_limit_recorded or e.api_name == "gemini"
+                except Exception as e:
+                    # Not a rate limit: those arrive only as RateLimitError (the text test that
+                    # also took "generate" or "separate" for one is gone, 2026-12-21). VADER
+                    # scores this mention; the type only, as the error's text can quote the post.
+                    logger.warning(f"AI analysis of mention {item.id} failed, using VADER: {type(e).__name__}")
+
+                # Checked before anything is stored or used (review A4 and C3): an AI answer
+                # whose scores are not all numbers is no AI score.
+                checked = _checked_scores(sentiment_result) if sentiment_result is not None else None
+                if use_ai and sentiment_result is not None and checked is None:
+                    logger.warning(f"AI scores of mention {item.id} are not all numbers, using VADER")
+                    sentiment_result = None
+                fell_back = sentiment_result is None
+                if fell_back:
                     sentiment_result = await analyzer.analyze(item.content, use_ai=False)
+                    checked = _checked_scores(sentiment_result)
+                if checked is None:
+                    raise ValueError("the VADER sentiment scores are not all numbers")
+                if fell_back:
                     degraded_count += 1
 
-                except Exception as e:
-                    error_str = str(e).lower()
-                    if "429" in str(e) or "rate" in error_str or "too many" in error_str:
-                        rate_limited_this_batch = True
-                        record_api_rate_limit("openai", 60)
-                    logger.warning(f"AI analysis failed, using VADER: {e}")
-                    sentiment_result = await analyzer.analyze(item.content, use_ai=False)
-                    degraded_count += 1
+                if "gemini" in sentiment_result.sources_used:
+                    record_api_success("gemini")
+                if "openai" in sentiment_result.sources_used:
+                    record_api_success("openai")
 
                 is_degraded = (
                     "gemini" not in sentiment_result.sources_used and "openai" not in sentiment_result.sources_used
@@ -768,14 +914,14 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
                 mention.raw_data = {
                     **(mention.raw_data or {}),
                     "sentiment": {
-                        "compound": sentiment_result.compound,
+                        "compound": checked.compound,
                         "label": sentiment_result.label,
-                        "confidence": sentiment_result.confidence,
-                        "positive": sentiment_result.positive,
-                        "negative": sentiment_result.negative,
-                        "neutral": sentiment_result.neutral,
+                        "confidence": checked.confidence,
+                        "positive": checked.positive,
+                        "negative": checked.negative,
+                        "neutral": checked.neutral,
                         "sources_used": sentiment_result.sources_used,
-                        "individual_scores": sentiment_result.individual_scores,
+                        "individual_scores": checked.individual,
                         "emotions": sentiment_result.emotions,
                         "topics": sentiment_result.topics,
                         "is_sarcastic": sentiment_result.is_sarcastic,
@@ -784,10 +930,10 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
                 }
 
                 scores = {
-                    "compound": Decimal(str(round(sentiment_result.compound, 3))),
-                    "positive": Decimal(str(round(sentiment_result.positive, 3))),
-                    "negative": Decimal(str(round(sentiment_result.negative, 3))),
-                    "neutral": Decimal(str(round(sentiment_result.neutral, 3))),
+                    "compound": Decimal(str(round(checked.compound, 3))),
+                    "positive": Decimal(str(round(checked.positive, 3))),
+                    "negative": Decimal(str(round(checked.negative, 3))),
+                    "neutral": Decimal(str(round(checked.neutral, 3))),
                 }
                 sentiment_record = Sentiment(
                     product_id=item.product_id,
@@ -807,7 +953,7 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
                     user_id=item.user_id,
                     sentiment_id=sentiment_record.id,  # set on construction (uuid4), not by the database
                     label=sentiment_result.label,
-                    confidence=sentiment_result.confidence,
+                    confidence=checked.confidence,
                     topics=list(sentiment_result.topics or []),
                     **scores,
                 )
@@ -821,7 +967,7 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
 
                 logger.debug(
                     f"Analyzed mention {item.id}: "
-                    f"score={sentiment_result.compound:.3f}, "
+                    f"score={checked.compound:.3f}, "
                     f"label={sentiment_result.label}, "
                     f"sources={sentiment_result.sources_used}"
                     f"{' (DEGRADED)' if is_degraded else ''}"
@@ -851,6 +997,15 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
                     logger.error(f"Could not mark mention {item.id} as failed: {mark_error}")
                     with contextlib.suppress(Exception):
                         await session.rollback()
+
+        # Decided 2026-12-16 (done 2026-12-21): the analyzer answers a Gemini 429 from OpenAI
+        # and raises nothing, so the process's Gemini circuit hears of it here, once a batch,
+        # for the pause's time left. Not again when its RateLimitError was recorded above.
+        if not gemini_rate_limit_recorded:
+            pause_left = _gemini_pause_left(analyzer)
+            if pause_left > 0:
+                logger.warning(f"Gemini rate limit: the analyzer paused Gemini for {pause_left} s more")
+                record_api_rate_limit("gemini", pause_left)
 
         await _broadcast_sentiment_updates(scored)
 

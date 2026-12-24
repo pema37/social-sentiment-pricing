@@ -70,8 +70,8 @@ The three scores (positive, negative, neutral) should roughly sum to 1.0."""
             user_message += f"\n\nContext: {context}"
 
         try:
-            # ai_generator's public text entry point: Gemini first, OpenAI gpt-4o-mini when Gemini
-            # fails (temperature and max_tokens apply to the OpenAI fallback).
+            # ai_generator's public text entry point: Gemini first, OpenAI when Gemini fails
+            # (temperature and max_tokens apply to the OpenAI fallback).
             response_text, _provider = await generator.generate_text(
                 system_prompt,
                 user_message,

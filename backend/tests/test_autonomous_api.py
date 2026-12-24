@@ -9,21 +9,23 @@ Uses FastAPI TestClient with fully mocked Gemini to run without API key.
 Endpoints tested:
   POST /api/v1/autonomous/trigger      — one-shot pipeline execution
   GET  /api/v1/autonomous/stream/{id}  — SSE streaming pipeline
-  POST /api/v1/autonomous/monitor/start — continuous monitoring
-  POST /api/v1/autonomous/monitor/stop  — stop monitoring
-  GET  /api/v1/autonomous/health        — Gemini connectivity check
+  GET  /api/v1/autonomous/health       — Gemini connectivity check
 
 Every endpoint requires a signed-in user (BUG-184): the `client` fixture acts
-as one, `anonymous_client` sends no credentials.
+as one, `anonymous_client` sends no credentials. The trigger and the stream each
+count as one run of the caller's AI pipeline budget; that budget is not counted
+here (tests/integration_security/test_ai_spend_autonomous.py checks it).
 
 Run: pytest backend/tests/test_autonomous_api.py -v
 """
 
+import asyncio
 import importlib.util
 import json
 import os
 import sys
 import types
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, create_autospec
 
 import pytest
@@ -54,8 +56,11 @@ def _load_autonomous_pipeline_module():
 
 
 async def _fake_get_session():
-    """Stand-in for db.session.get_session. No test here reaches the database: any use of the session fails."""
-    yield MagicMock(spec=[])
+    """
+    Stand-in for db.session.get_session. No test here reaches the database: any use of the session fails but
+    the commit before a model is asked (BUG-722).
+    """
+    yield MagicMock(spec=["commit"], commit=AsyncMock())
 
 
 def _stub_db_session(monkeypatch):
@@ -77,6 +82,15 @@ def _stub_db_session(monkeypatch):
 def _fake_current_user():
     """Stand-in for core.deps.get_current_user: the request comes from a signed-in user."""
     return MagicMock(name="current_user", is_active=True)
+
+
+def _ai_budget_not_counted(module, monkeypatch):
+    """
+    The trigger and the stream each count one run of the caller's AI pipeline budget
+    (core.rate_limit.charge_ai_pipeline). Not in this file: the stand-in user's id is a new
+    mock on every request. tests/integration_security/test_ai_spend_autonomous.py checks it.
+    """
+    monkeypatch.setattr(module, "charge_ai_pipeline", lambda user_id: None)
 
 
 # ---------------------------------------------------------------------------
@@ -174,15 +188,29 @@ def _make_fake_ai(scout_confidence: float = 0.85, analyst_text: str | None = Non
 
 
 @pytest.fixture
-def ai_generate(monkeypatch):
+def ai_private_generate(monkeypatch):
     """
-    ai_generator._generate, the single AI entry point the health check goes
-    through (BUG-185), replaced by a signature-checked async mock.
+    ai_generator._generate, the private method under generate_text, replaced by a
+    signature-checked async mock: the route calls no private member of the service (BUG-358),
+    and no test here reaches a provider.
     """
     from services.ai_generator import ai_generator
 
     mock = create_autospec(ai_generator._generate, return_value=("OK", "gemini"))
     monkeypatch.setattr(ai_generator, "_generate", mock)
+    return mock
+
+
+@pytest.fixture
+def ai_generate(monkeypatch, ai_private_generate):
+    """
+    ai_generator.generate_text, the public AI entry point the health check goes
+    through (BUG-185), replaced by a signature-checked async mock.
+    """
+    from services.ai_generator import ai_generator
+
+    mock = create_autospec(ai_generator.generate_text, return_value=("OK", "gemini"))
+    monkeypatch.setattr(ai_generator, "generate_text", mock)
     return mock
 
 
@@ -195,15 +223,20 @@ def route_module(monkeypatch, ai_generate):
     # The module builds its orchestrator on first use; this one is built now, handed a fake
     # of the service of services/ai_generator.py (constructor injection).
     module._orchestrator = module.AutonomousOrchestrator(ai=_make_fake_ai())
-
-    # Mock the module-level _trigger so start_monitoring doesn't run infinite loop
-    mock_trigger = MagicMock()
-    mock_trigger.start_monitoring = AsyncMock()
-    mock_trigger.stop_monitoring = MagicMock()
-    mock_trigger._is_running = False
-    module._trigger = mock_trigger
+    _ai_budget_not_counted(module, monkeypatch)
 
     return module
+
+
+def _sign_in(app, module):
+    """
+    A user is signed in, for get_user_and_release_connection of core/deps.py too. Its session is the
+    one core.deps was imported with: in a run of the whole suite, another file's mock.
+    """
+    from core.deps import get_session
+
+    app.dependency_overrides[module.get_current_user] = _fake_current_user
+    app.dependency_overrides[get_session] = _fake_get_session
 
 
 @pytest.fixture
@@ -211,7 +244,7 @@ def app_with_mocked_gemini(route_module):
     """Create isolated test app with autonomous routes + mocked Gemini, called by a signed-in user."""
     app = FastAPI(title="Test - Autonomous Pipeline")
     app.include_router(route_module.router, prefix="/api/v1")
-    app.dependency_overrides[route_module.get_current_user] = _fake_current_user
+    _sign_in(app, route_module)
     yield app
 
 
@@ -240,14 +273,12 @@ def anonymous_client(route_module) -> TestClient:
 PROTECTED_ENDPOINTS = [
     pytest.param("POST", "/api/v1/autonomous/trigger", {"product_id": "test-001"}, id="trigger"),
     pytest.param("GET", "/api/v1/autonomous/stream/test-001", None, id="stream"),
-    pytest.param("POST", "/api/v1/autonomous/monitor/start", {"product_id": "test-001"}, id="monitor-start"),
-    pytest.param("POST", "/api/v1/autonomous/monitor/stop", None, id="monitor-stop"),
     pytest.param("GET", "/api/v1/autonomous/health", None, id="health"),
 ]
 
 
 class TestAuthenticationRequired:
-    """Triggering, streaming, monitoring and the health probe all sit behind get_current_user."""
+    """Triggering, streaming and the health probe all sit behind get_current_user."""
 
     @pytest.mark.parametrize(("method", "path", "body"), PROTECTED_ENDPOINTS)
     def test_rejects_request_without_credentials(self, anonymous_client, route_module, ai_generate, method, path, body):
@@ -256,8 +287,6 @@ class TestAuthenticationRequired:
         assert response.status_code == 401
         # ...and nothing behind the auth check ran
         route_module._orchestrator.ai.generate_content_with_config.assert_not_awaited()
-        route_module._trigger.start_monitoring.assert_not_called()
-        route_module._trigger.stop_monitoring.assert_not_called()
         ai_generate.assert_not_awaited()
 
 
@@ -271,7 +300,7 @@ PIPELINE_UNAVAILABLE = "The autonomous pipeline is not available: its AI provide
 def _signed_in_client(module) -> TestClient:
     app = FastAPI(title="Test - Autonomous Pipeline (no fixtures)")
     app.include_router(module.router, prefix="/api/v1")
-    app.dependency_overrides[module.get_current_user] = _fake_current_user
+    _sign_in(app, module)
     return TestClient(app, raise_server_exceptions=False)
 
 
@@ -309,7 +338,6 @@ class TestWithoutGeminiKey:
         module = _load_autonomous_pipeline_module()
 
         assert module._orchestrator is None
-        assert module._trigger is None
 
     @pytest.mark.parametrize(("method", "path", "body"), PROTECTED_ENDPOINTS)
     def test_endpoint_answers_503_with_a_fixed_message(self, unconfigured_module, ai_generate, method, path, body):
@@ -319,7 +347,6 @@ class TestWithoutGeminiKey:
         # Fixed text: nothing of what the SDK raised is passed on to the caller.
         assert response.json() == {"detail": PIPELINE_UNAVAILABLE}
         assert unconfigured_module._orchestrator is None
-        assert unconfigured_module._trigger is None
         ai_generate.assert_not_awaited()
 
     @pytest.mark.parametrize(("method", "path", "body"), PROTECTED_ENDPOINTS)
@@ -348,12 +375,14 @@ class TestWithoutGeminiKey:
 
 
 class TestBuiltOnFirstUse:
-    """With a key, the orchestrator and the trigger are each built once, by the first request that needs them."""
+    """With a key, the orchestrator is built once, by the first request that needs it."""
 
     @pytest.fixture
     def module(self, monkeypatch, ai_generate):
         _stub_db_session(monkeypatch)
-        return _load_autonomous_pipeline_module()
+        module = _load_autonomous_pipeline_module()
+        _ai_budget_not_counted(module, monkeypatch)
+        return module
 
     def test_orchestrator_is_built_once_and_reused(self, module, monkeypatch):
         built = []
@@ -374,26 +403,6 @@ class TestBuiltOnFirstUse:
         assert (first.status_code, second.status_code) == (200, 200)
         assert len(built) == 1
         assert built[0].run_pipeline_streaming.call_count == 2
-
-    def test_monitoring_is_stopped_on_the_trigger_that_started_it(self, module, monkeypatch):
-        built = []
-
-        def build():
-            trigger = MagicMock(name="trigger")
-            trigger.start_monitoring = AsyncMock()
-            built.append(trigger)
-            return trigger
-
-        monkeypatch.setattr(module, "AutonomousTrigger", build)
-        client = _signed_in_client(module)
-
-        started = client.post("/api/v1/autonomous/monitor/start", json={"product_id": "test-001"})
-        stopped = client.post("/api/v1/autonomous/monitor/stop")
-
-        assert (started.status_code, stopped.status_code) == (200, 200)
-        assert len(built) == 1
-        built[0].start_monitoring.assert_awaited_once()
-        built[0].stop_monitoring.assert_called_once_with()
 
 
 # ---------------------------------------------------------------------------
@@ -697,116 +706,6 @@ class TestStreamEndpoint:
 
 
 # ---------------------------------------------------------------------------
-# POST /api/v1/autonomous/monitor/start
-# ---------------------------------------------------------------------------
-
-
-class TestMonitorStartEndpoint:
-    """Start autonomous continuous monitoring."""
-
-    def test_monitor_start_returns_200(self, client):
-        response = client.post(
-            "/api/v1/autonomous/monitor/start",
-            json={
-                "product_id": "test-001",
-                "current_price": 99.99,
-                "check_interval_seconds": 300,
-            },
-        )
-        assert response.status_code == 200
-
-    def test_monitor_start_returns_status(self, client):
-        response = client.post(
-            "/api/v1/autonomous/monitor/start",
-            json={
-                "product_id": "test-001",
-            },
-        )
-        data = response.json()
-        assert data["status"] == "monitoring_started"
-        assert "product_id" in data
-
-    def test_monitor_start_uses_default_interval(self, client):
-        response = client.post(
-            "/api/v1/autonomous/monitor/start",
-            json={
-                "product_id": "test-001",
-            },
-        )
-        data = response.json()
-        assert data["interval_seconds"] == 300  # 5 min default
-
-    def test_monitor_start_passes_the_cost_basis_and_margin_floor_to_the_trigger(self, client, route_module):
-        """The monitored product's own minimum price: it used to be the demo default (45.00 * 1.2 = 54.00)."""
-        response = client.post(
-            "/api/v1/autonomous/monitor/start",
-            json={"product_id": "test-001", "current_price": 120.0, "cost_basis": 80.0, "margin_floor_pct": 25.0},
-        )
-
-        assert response.status_code == 200
-        route_module._trigger.start_monitoring.assert_awaited_once_with(
-            product_id="test-001",
-            check_interval_seconds=300,
-            current_price=120.0,
-            cost_basis=80.0,
-            margin_floor_pct=25.0,
-        )
-
-    def test_monitor_start_defaults_are_those_of_the_trigger_endpoint(self, client, route_module):
-        client.post("/api/v1/autonomous/monitor/start", json={"product_id": "test-001"})
-
-        kwargs = route_module._trigger.start_monitoring.await_args.kwargs
-        assert (kwargs["cost_basis"], kwargs["margin_floor_pct"]) == (45.0, 20.0)
-
-    def test_monitor_start_rejects_interval_below_60(self, client):
-        response = client.post(
-            "/api/v1/autonomous/monitor/start",
-            json={
-                "product_id": "test-001",
-                "check_interval_seconds": 10,  # Too low
-            },
-        )
-        assert response.status_code == 422  # Validation error
-
-    def test_monitor_start_rejects_interval_above_3600(self, client):
-        response = client.post(
-            "/api/v1/autonomous/monitor/start",
-            json={
-                "product_id": "test-001",
-                "check_interval_seconds": 7200,  # Too high
-            },
-        )
-        assert response.status_code == 422
-
-    def test_monitor_start_says_that_the_data_and_the_writes_are_simulated(self, client):
-        """It said the system would "detect and respond to market changes": the runs rest on demo data."""
-        message = client.post("/api/v1/autonomous/monitor/start", json={"product_id": "test-001"}).json()["message"]
-
-        assert message == (
-            "Autonomous monitoring is now active. This is a demo: its runs may use simulated market data, "
-            "and its price writes are simulated on-chain writes that change no store price."
-        )
-
-
-# ---------------------------------------------------------------------------
-# POST /api/v1/autonomous/monitor/stop
-# ---------------------------------------------------------------------------
-
-
-class TestMonitorStopEndpoint:
-    """Stop autonomous monitoring."""
-
-    def test_monitor_stop_returns_200(self, client):
-        response = client.post("/api/v1/autonomous/monitor/stop")
-        assert response.status_code == 200
-
-    def test_monitor_stop_returns_status(self, client):
-        response = client.post("/api/v1/autonomous/monitor/stop")
-        data = response.json()
-        assert data["status"] == "monitoring_stopped"
-
-
-# ---------------------------------------------------------------------------
 # GET /api/v1/autonomous/health
 # ---------------------------------------------------------------------------
 
@@ -825,6 +724,20 @@ class TestHealthEndpoint:
         ai_generate.assert_awaited_once()
         assert data["status"] == "healthy"
         assert data["gemini_api"] == "connected"
+
+    def test_the_probe_is_the_services_public_generate_text(self, client, ai_generate, ai_private_generate):
+        """
+        The probe called ai_generator._generate, a private method. It is generate_text now, the
+        service's public entry point for text, with the request the probe always made: 0.7 and
+        10 tokens are what _generate was given (generate_text's own defaults are 0.3 and 1024).
+        """
+        response = client.get("/api/v1/autonomous/health")
+
+        assert response.status_code == 200
+        ai_generate.assert_awaited_once_with(
+            "You are a health check responder.", "Return 'OK' if you can read this.", temperature=0.7, max_tokens=10
+        )
+        ai_private_generate.assert_not_awaited()
 
     def test_health_reports_agent_readiness(self, client):
         response = client.get("/api/v1/autonomous/health")
@@ -857,7 +770,7 @@ class TestHealthEndpoint:
         assert (data["status"], data["gemini_api"], data["provider"]) == ("healthy", "connected", "gemini")
 
     def test_gemini_is_not_reported_connected_when_openai_answered(self, client, ai_generate):
-        """ai_generator._generate falls back to OpenAI: an answer from OpenAI says nothing about Gemini."""
+        """ai_generator.generate_text falls back to OpenAI: an answer from OpenAI says nothing about Gemini."""
         ai_generate.return_value = ("OK", "openai")
 
         data = client.get("/api/v1/autonomous/health").json()
@@ -892,8 +805,8 @@ class TestHealthEndpoint:
     def test_a_failed_probe_is_reported_with_fixed_text(self, client, ai_generate, caplog):
         """
         What the providers said stays out of the answer and out of this route's own log line, which
-        names the error type only. (The probe, services/ai_generator._generate, is mocked here: what
-        it logs itself is that file's own concern.)
+        names the error type only. (The probe, services/ai_generator.py's generate_text, is mocked
+        here: what it logs itself is that file's own concern.)
         """
         ai_generate.side_effect = ValueError("All AI services failed: key sk-4f2c rejected")
 
@@ -917,6 +830,128 @@ class TestHealthEndpoint:
         data = _signed_in_client(module).get("/api/v1/autonomous/health").json()
 
         assert data["model"] == "gemini-model-under-test"
+
+
+class _Clock:
+    """The route module's clock (its _now), moved by hand."""
+
+    def __init__(self, start: float = 1_000.0):
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class TestHealthProbeIsCached:
+    """
+    The probe is a paid model call, and any signed-in user can ask for it. Decided 2026-12-15:
+    its result is kept in the process's memory for 60 seconds, a failure as long as a success,
+    so a burst of requests makes one model call.
+    """
+
+    HEALTH = "/api/v1/autonomous/health"
+    UNAVAILABLE = {"scout": "unavailable", "analyst": "unavailable", "strategist": "unavailable"}
+
+    @pytest.fixture
+    def clock(self, route_module, monkeypatch) -> _Clock:
+        clock = _Clock()
+        monkeypatch.setattr(route_module, "_now", clock)
+        return clock
+
+    def test_the_result_is_kept_for_60_seconds(self, route_module):
+        assert route_module.HEALTH_CACHE_SECONDS == 60
+
+    def test_a_second_request_within_60_seconds_makes_no_model_call(self, client, ai_generate, clock):
+        first = client.get(self.HEALTH).json()
+        clock.advance(59)
+        ai_generate.return_value = ("", "gemini")  # a probe sent now would find Gemini answering nothing
+        second = client.get(self.HEALTH).json()
+
+        assert ai_generate.await_count == 1
+        assert (first["status"], first["gemini_api"], first["provider"]) == ("healthy", "connected", "gemini")
+        assert second == first
+
+    def test_the_probe_runs_again_once_60_seconds_have_passed(self, client, ai_generate, clock):
+        first = client.get(self.HEALTH).json()
+        clock.advance(60)
+        ai_generate.return_value = ("OK", "openai")  # by now Gemini fails and OpenAI answers
+        second = client.get(self.HEALTH).json()
+
+        assert ai_generate.await_count == 2
+        assert first["status"] == "healthy"
+        assert (second["status"], second["gemini_api"], second["provider"]) == ("degraded", "error", "openai")
+
+    def test_every_provider_failing_is_cached_for_the_same_60_seconds(self, client, ai_generate, clock):
+        ai_generate.side_effect = ValueError("All AI services failed: key sk-4f2c rejected")
+        first = client.get(self.HEALTH)
+        ai_generate.side_effect = None  # the providers answer again
+        clock.advance(59)
+        second = client.get(self.HEALTH)
+        clock.advance(1)
+        third = client.get(self.HEALTH)
+
+        assert ai_generate.await_count == 2  # the first request's probe, then the third's
+        for response in (first, second):
+            data = response.json()
+            assert response.status_code == 200
+            assert (data["status"], data["gemini_api"], data["provider"]) == ("degraded", "error", None)
+            assert data["agents"] == self.UNAVAILABLE
+            assert "4f2c" not in response.text  # fixed text, from the cache too
+        assert second.json() == first.json()
+        assert third.json()["status"] == "healthy"
+
+    def test_the_answer_says_when_the_probe_ran(self, client, clock):
+        """An answer can be up to a minute old: "checked_at" is when its probe finished (ISO 8601, UTC)."""
+        before = datetime.now(UTC)
+        first = client.get(self.HEALTH).json()
+        after = datetime.now(UTC)
+        clock.advance(30)
+        second = client.get(self.HEALTH).json()
+
+        assert before <= datetime.fromisoformat(first["checked_at"]) <= after
+        assert second["checked_at"] == first["checked_at"]
+
+    async def test_a_burst_of_requests_makes_one_model_call(self, route_module, ai_generate):
+        """Requests that arrive while the probe is still out wait for its result: none starts a probe of its own."""
+        provider_answers = asyncio.Event()
+
+        async def slow_probe(*args, **kwargs):
+            await provider_answers.wait()
+            return "OK", "gemini"
+
+        ai_generate.side_effect = slow_probe
+        user = _fake_current_user()
+        burst = [asyncio.ensure_future(route_module.autonomous_health(current_user=user)) for _ in range(5)]
+        for _ in range(10):  # every request gets to its probe, or to its wait for the one that is out
+            await asyncio.sleep(0)
+        probes_while_the_first_is_out = ai_generate.await_count
+        provider_answers.set()
+        answers = await asyncio.gather(*burst)
+
+        assert (probes_while_the_first_is_out, ai_generate.await_count) == (1, 1)
+        assert [answer["status"] for answer in answers] == ["healthy"] * 5
+        assert len({answer["checked_at"] for answer in answers}) == 1
+
+    async def test_a_cancelled_probe_is_not_cached(self, route_module, ai_generate):
+        """A request cancelled while its probe is out leaves nothing behind: the next request asks again."""
+        user = _fake_current_user()
+        ai_generate.side_effect = asyncio.CancelledError()
+        with pytest.raises(asyncio.CancelledError):
+            await route_module.autonomous_health(current_user=user)
+        ai_generate.side_effect = None
+
+        answer = await route_module.autonomous_health(current_user=user)
+
+        assert ai_generate.await_count == 2
+        assert (answer["status"], answer["provider"]) == ("healthy", "gemini")
+
+    def test_each_process_starts_with_nothing_cached(self, route_module, ai_generate):
+        """Loading the module asks no provider: the first request does."""
+        ai_generate.assert_not_awaited()
+        assert route_module._health_probe is None
 
 
 # ---------------------------------------------------------------------------
@@ -955,7 +990,6 @@ class TestRequestValidation:
 
 
 TRIGGER = "/api/v1/autonomous/trigger"
-MONITOR_START = "/api/v1/autonomous/monitor/start"
 STREAM = "/api/v1/autonomous/stream/test-001"
 # JSON literals Python's json module reads as floats that are not finite (1e400 overflows to infinity).
 NOT_FINITE = ["NaN", "Infinity", "-Infinity", "1e400"]
@@ -968,10 +1002,10 @@ def _post_json_text(client, path: str, body: str):
 
 class TestInputValidation:
     """
-    The trigger, the stream and monitoring accepted any price, cost and margin: a zero or negative
-    price, NaN or infinity, a price or cost of 1e26 and more (too large to round to the cent: the
-    Strategist was told "- Minimum price: $nan"), a margin of a million percent, an empty or very
-    long product id. Each is now rejected with 422 before anything runs; the defaults are unchanged.
+    The trigger and the stream accepted any price, cost and margin: a zero or negative price, NaN
+    or infinity, a price or cost of 1e26 and more (too large to round to the cent: the Strategist
+    was told "- Minimum price: $nan"), a margin of a million percent, an empty or very long product
+    id. Each is now rejected with 422 before anything runs; the defaults are unchanged.
     """
 
     @pytest.fixture
@@ -997,19 +1031,18 @@ class TestInputValidation:
             ("product_id", "p" * 256),
         ],
     )
-    @pytest.mark.parametrize("path", [TRIGGER, MONITOR_START])
-    def test_rejects_a_value_out_of_range(self, client, route_module, model_calls, path, field, value):
+    @pytest.mark.parametrize("path", [TRIGGER])
+    def test_rejects_a_value_out_of_range(self, client, model_calls, path, field, value):
         response = client.post(path, json={"product_id": "test-001", field: value})
 
         assert response.status_code == 422
         assert field in response.text
         model_calls.assert_not_awaited()
-        route_module._trigger.start_monitoring.assert_not_awaited()
 
     @pytest.mark.parametrize("literal", NOT_FINITE)
     @pytest.mark.parametrize("field", ["current_price", "cost_basis", "margin_floor_pct"])
-    @pytest.mark.parametrize("path", [TRIGGER, MONITOR_START])
-    def test_rejects_a_number_that_is_not_finite(self, client, route_module, model_calls, path, field, literal):
+    @pytest.mark.parametrize("path", [TRIGGER])
+    def test_rejects_a_number_that_is_not_finite(self, client, model_calls, path, field, literal):
         """
         A 422 that names the field. FastAPI's 422 lists the rejected input, and a NaN or infinite
         input cannot be written as JSON: the response failed (500) until the body turned it into text.
@@ -1020,24 +1053,20 @@ class TestInputValidation:
         (error,) = response.json()["detail"]
         assert (error["loc"], error["msg"]) == (["body", field], "Input should be a finite number")
         model_calls.assert_not_awaited()
-        route_module._trigger.start_monitoring.assert_not_awaited()
 
     @pytest.mark.parametrize(
         ("path", "field"),
         [
             (TRIGGER, "product_id"),
             (TRIGGER, "product_category"),
-            (MONITOR_START, "product_id"),
-            (MONITOR_START, "check_interval_seconds"),
         ],
     )
-    def test_rejects_a_non_finite_number_in_any_other_field(self, client, route_module, model_calls, path, field):
+    def test_rejects_a_non_finite_number_in_any_other_field(self, client, model_calls, path, field):
         response = _post_json_text(client, path, f'{{"{field}": NaN}}')
 
         assert response.status_code == 422
         assert [error["loc"] for error in response.json()["detail"]] == [["body", field]]
         model_calls.assert_not_awaited()
-        route_module._trigger.start_monitoring.assert_not_awaited()
 
     @pytest.mark.parametrize(
         ("body", "loc"),
@@ -1049,16 +1078,15 @@ class TestInputValidation:
             ("[-Infinity]", ["body"]),
         ],
     )
-    @pytest.mark.parametrize("path", [TRIGGER, MONITOR_START])
-    def test_rejects_a_non_finite_number_held_at_any_depth(self, client, route_module, model_calls, path, body, loc):
+    @pytest.mark.parametrize("path", [TRIGGER])
+    def test_rejects_a_non_finite_number_held_at_any_depth(self, client, model_calls, path, body, loc):
         response = _post_json_text(client, path, body)
 
         assert response.status_code == 422
         assert [error["loc"] for error in response.json()["detail"]] == [loc]
         model_calls.assert_not_awaited()
-        route_module._trigger.start_monitoring.assert_not_awaited()
 
-    @pytest.mark.parametrize("path", [TRIGGER, MONITOR_START])
+    @pytest.mark.parametrize("path", [TRIGGER])
     def test_a_non_finite_number_under_an_unknown_key_changes_nothing(self, client, path):
         """Keys the request does not have are ignored, as before; so is what they hold."""
         assert _post_json_text(client, path, '{"note": NaN}').status_code == 200
@@ -1077,7 +1105,7 @@ class TestInputValidation:
             {"product_id": "p" * 255},
         ],
     )
-    @pytest.mark.parametrize("path", [TRIGGER, MONITOR_START])
+    @pytest.mark.parametrize("path", [TRIGGER])
     def test_accepts_the_edges_of_each_range(self, client, path, body):
         assert client.post(path, json=body).status_code == 200
 
@@ -1135,21 +1163,6 @@ class TestInputValidation:
         response = client.get(f"/api/v1/autonomous/stream/{'p' * 255}", params=params)
 
         assert response.status_code == 200
-
-    @pytest.mark.parametrize("interval", [59, 3601, 0, -60, 300.5, "five minutes", 10**20])
-    def test_monitoring_rejects_an_interval_outside_60_to_3600_seconds(self, client, route_module, interval):
-        """Already enforced (60 to 3600 whole seconds): pinned here with the edges and odd values."""
-        response = client.post(MONITOR_START, json={"product_id": "test-001", "check_interval_seconds": interval})
-
-        assert response.status_code == 422
-        route_module._trigger.start_monitoring.assert_not_awaited()
-
-    @pytest.mark.parametrize("interval", [60, 3600])
-    def test_monitoring_accepts_the_edges_of_the_interval_range(self, client, route_module, interval):
-        response = client.post(MONITOR_START, json={"product_id": "test-001", "check_interval_seconds": interval})
-
-        assert response.status_code == 200
-        assert route_module._trigger.start_monitoring.await_args.kwargs["check_interval_seconds"] == interval
 
 
 # ---------------------------------------------------------------------------

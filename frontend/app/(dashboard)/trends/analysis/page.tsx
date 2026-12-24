@@ -21,6 +21,7 @@ import {
   useRunTrendAnalysis,
   useGenerateInsight,
 } from '@/lib/hooks/use-trend-analysis';
+import { hasLooked } from '@/lib/domain/trend-analysis';
 
 import type { TrendAnalysisResponse, PricingOpportunity, RiskAlert } from '@/types/trend-analysis';
 
@@ -205,8 +206,14 @@ export default function TrendAnalysisPage() {
                 ))
               ) : (
                 <div className="text-center py-8 text-gray-500 bg-gray-50 rounded-lg">
-                  <p>No active risks</p>
-                  <p className="text-sm mt-1">All clear! 🎉</p>
+                  {hasLooked(analysisResult) ? (
+                    <p>No open risks from this analysis</p>
+                  ) : (
+                    <>
+                      <p>No risk check yet</p>
+                      <p className="text-sm mt-1">Run AI analysis to check for risks</p>
+                    </>
+                  )}
                 </div>
               )}
             </div>

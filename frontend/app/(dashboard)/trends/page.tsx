@@ -156,7 +156,7 @@ export default function MarketTrendsPage() {
             className={`px-6 py-2 rounded-lg text-sm font-medium transition-colors ${
               isRunning
                 ? "bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                : "bg-primary text-primary-foreground hover:bg-primary/90"
+                : "bg-primary text-primary-foreground hover:bg-blue-700"
             }`}
           >
             {isRunning ? "Stop" : "Analyze Trends"}

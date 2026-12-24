@@ -6,10 +6,11 @@ Covers:
 - NewsResult.from_api: all fields, defaults
 - SearchResponse: total_results, to_context_block, cached flag
 - _TTLCache: get/set, expiry, clear, key hashing
-- YouComClient.__init__: stores params, no API key raises
+- YouComClient.__init__: stores params, no API key raises, a key without the blanks around it
 - _get_client: creates httpx client, reuses existing
 - close: closes client
-- _request_with_retry: success, 429 retry, 5xx retry, timeout, non-retryable 4xx, max retries exceeded
+- _request_with_retry: success, 429 retry, 5xx retry, timeout, non-retryable 4xx, max retries exceeded,
+  no exception's text in the log or in the error raised (BUG-651)
 - search: builds params, caches result, returns cached, freshness/country/livecrawl params
 - get_contents: returns contents string
 - search_competitor_prices: query construction with brand/category
@@ -230,9 +231,14 @@ class TestYouComClientInit:
         with pytest.raises(ValueError, match="API key is required"):
             YouComClient(api_key="")
 
-    def test_none_api_key_raises(self):
-        with pytest.raises(ValueError):
-            YouComClient(api_key=None)
+    @pytest.mark.parametrize("api_key", [None, " \n"])
+    def test_none_api_key_raises(self, api_key):
+        with pytest.raises(ValueError, match="API key is required"):
+            YouComClient(api_key=api_key)
+
+    def test_a_key_pasted_with_a_line_break_works(self):
+        """The HTTP client refuses a header that ends in one, so every search failed."""
+        assert YouComClient(api_key=" test-key\r\n")._api_key == "test-key"
 
 
 class TestGetClient:
@@ -297,6 +303,38 @@ class TestRequestWithRetry:
                 await client._request_with_retry("https://api.com", {})
 
         assert client._request_count == 2  # initial + 1 retry
+
+    @staticmethod
+    async def failure(caplog, **get):
+        """What the log and the raised error say of a request that ends in `get`."""
+        client = YouComClient(api_key="test-key", max_retries=0)
+        client._client = AsyncMock(is_closed=False, get=AsyncMock(**get))
+        with (
+            patch("services.youcom_client.asyncio.sleep", new_callable=AsyncMock),
+            caplog.at_level("DEBUG"),
+            pytest.raises(ConnectionError) as raised,
+        ):
+            await client._request_with_retry("https://api.com", {})
+        return caplog.text, str(raised.value)
+
+    @pytest.mark.asyncio
+    async def test_a_request_error_is_named_by_its_type_only(self, caplog):
+        """BUG-651: this one quotes the X-API-Key header, and the log and the raised error held it."""
+        import httpx
+
+        error = httpx.LocalProtocolError("Illegal header value b'ydc-sk-secret'")
+
+        log, raised = await self.failure(caplog, side_effect=error)
+
+        assert "You.com request error: LocalProtocolError" in log
+        assert raised == "You.com API failed after 1 attempts: LocalProtocolError"
+        assert "ydc-sk-secret" not in log
+
+    @pytest.mark.asyncio
+    async def test_rate_limited_to_the_end_says_so(self, caplog):
+        _log, raised = await self.failure(caplog, return_value=MagicMock(status_code=429))
+
+        assert raised == "You.com API failed after 1 attempts: rate limited"
 
 
 class TestSearch:

@@ -1,6 +1,10 @@
 """
 Response parsers for AI outputs.
 Converts AI JSON responses into structured data models.
+
+BUG-659 (2026-12-23): an opportunity is for one of the products that were analysed, with that
+product's current price (it was the base price, or whatever the model wrote), and its suggested
+price is held between the product's minimum and maximum (CLAUDE.md, Guardrails).
 """
 
 import uuid
@@ -9,6 +13,7 @@ from decimal import Decimal
 
 from core.logging import get_logger
 from models.product import Product
+from services.price_text import price_alone
 
 from .schemas import (
     AIInsight,
@@ -24,6 +29,26 @@ from .schemas import (
 )
 
 logger = get_logger(__name__)
+
+
+def _suggested_price(value: object, product: Product) -> Decimal | None:
+    """The model's price for the product, held between its minimum and maximum; None when it is no price."""
+    price = None if value is None else price_alone(str(value))
+    if price is None or price <= 0:
+        return None
+    price = price.quantize(Decimal("0.01"))
+    if product.min_price:
+        price = max(price, product.min_price)
+    if product.max_price:
+        price = min(price, product.max_price)
+    return price
+
+
+def _contradicts(kind: OpportunityType, suggested: Decimal, current: Decimal) -> bool:
+    """Whether the price does not do what the opportunity says, e.g. an increase held at the maximum price."""
+    return (kind == OpportunityType.PRICE_INCREASE and suggested <= current) or (
+        kind == OpportunityType.PRICE_DECREASE and suggested >= current
+    )
 
 
 class ResponseParser:
@@ -136,7 +161,7 @@ class ResponseParser:
                     )
                 )
             except Exception as e:
-                logger.warning(f"Failed to parse prediction: {e}")
+                logger.warning("Failed to parse a prediction (%s)", type(e).__name__)
 
         return predictions
 
@@ -150,12 +175,17 @@ class ResponseParser:
     ) -> list[PricingOpportunity]:
         """Parse opportunities from AI response."""
         opportunities = []
-        product_map = {str(p.id): p for p in products}
+        by_id = {str(p.id): p for p in products}
+        by_name = {p.name.strip().casefold(): p for p in products}
 
         for o in opportunities_data:
             try:
-                product_id = o.get("product_id", "")
-                product = product_map.get(product_id)
+                product = by_id.get(str(o.get("product_id", ""))) or by_name.get(
+                    str(o.get("product_name", "")).strip().casefold()
+                )
+                if product is None:
+                    logger.warning("Left out an opportunity for a product that was not analysed")
+                    continue
 
                 # Parse opportunity type
                 try:
@@ -169,17 +199,19 @@ class ResponseParser:
                 except ValueError:
                     confidence = ConfidenceLevel.MEDIUM
 
-                # Get prices
-                current_price = o.get("current_price", product.base_price if product else 0)
-                suggested_price = o.get("suggested_price", current_price)
+                current_price = product.current_price
+                suggested_price = _suggested_price(o.get("suggested_price"), product) or current_price
+                if _contradicts(opportunity_type, suggested_price, current_price):
+                    logger.warning("Left out a %s whose price does not do that", opportunity_type.value)
+                    continue
 
                 opportunities.append(
                     PricingOpportunity(
                         opportunity_type=opportunity_type,
-                        product_id=product_id,
-                        product_name=o.get("product_name", product.name if product else "Unknown"),
-                        current_price=Decimal(str(current_price)),
-                        suggested_price=Decimal(str(suggested_price)),
+                        product_id=str(product.id),
+                        product_name=product.name,
+                        current_price=current_price,
+                        suggested_price=suggested_price,
                         expected_impact=o.get("expected_impact", "Unknown"),
                         confidence=confidence,
                         confidence_score=o.get("confidence_score", 50),
@@ -189,7 +221,7 @@ class ResponseParser:
                     )
                 )
             except Exception as e:
-                logger.warning(f"Failed to parse opportunity: {e}")
+                logger.warning("Failed to parse an opportunity (%s)", type(e).__name__)
 
         return opportunities
 
@@ -225,7 +257,7 @@ class ResponseParser:
                     )
                 )
             except Exception as e:
-                logger.warning(f"Failed to parse risk: {e}")
+                logger.warning("Failed to parse a risk (%s)", type(e).__name__)
 
         return risks
 
@@ -254,6 +286,9 @@ class ResponseParser:
             "hold": OpportunityType.HOLD,
         }
         opportunity_type = type_map.get(recommendation, OpportunityType.HOLD)
+        suggested_price = _suggested_price(ai_response.get("suggested_price"), product) or product.current_price
+        if _contradicts(opportunity_type, suggested_price, product.current_price):
+            opportunity_type, suggested_price = OpportunityType.HOLD, product.current_price
 
         # Determine confidence level from score
         confidence_score = ai_response.get("confidence_score", 50)
@@ -281,8 +316,8 @@ class ResponseParser:
             opportunity_type=opportunity_type,
             product_id=str(product.id),
             product_name=product.name,
-            current_price=product.base_price,
-            suggested_price=Decimal(str(ai_response.get("suggested_price", product.base_price))),
+            current_price=product.current_price,
+            suggested_price=suggested_price,
             expected_impact=ai_response.get("expected_revenue_impact", "Unknown"),
             confidence=confidence,
             confidence_score=confidence_score,

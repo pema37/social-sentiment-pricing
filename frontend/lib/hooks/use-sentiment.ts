@@ -3,7 +3,7 @@
 // Sentiment hooks
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { sentimentApi } from '@/lib/api';
-import { sentimentKeys, analyticsKeys } from '@/lib/api/query-keys';
+import { sentimentKeys, analyticsKeys, productKeys } from '@/lib/api/query-keys';
 import type { AnalyzeRequest } from '@/types';
 
 // Query keys (re-export from centralized registry for backwards compatibility)
@@ -52,6 +52,9 @@ export function useAnalyzeSentiment() {
       });
       
       queryClient.invalidateQueries({ queryKey: analyticsKeys.all });
+
+      // The suggestion uses the product's stored sentiment.
+      queryClient.invalidateQueries({ queryKey: productKeys.priceSuggestion(productId) });
     },
   });
 }

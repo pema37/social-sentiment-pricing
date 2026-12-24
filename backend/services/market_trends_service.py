@@ -89,7 +89,8 @@ class MarketTrendsService:
         """Get trending products with AI analysis.
 
         Gemini first, OpenAI (max_tokens 1500, temperature 0.7) when Gemini fails, through
-        services/ai_generator.py's generate_text; the sample trends when no provider answers.
+        services/ai_generator.py's generate_text; no trends and an "unavailable" summary
+        (_fallback_trends) when no provider answers or the answer is not JSON.
         """
         ai = _ai()
         if not ai.is_available():
@@ -107,8 +108,11 @@ class MarketTrendsService:
         try:
             content, provider = await ai.generate_text(SYSTEM_PROMPT, prompt, temperature=0.7, max_tokens=1500)
         except ValueError as e:
-            # Every configured provider failed. The message names error types and codes only.
-            logger.error("Market Trends: no AI provider answered: %s", e)
+            # Every configured provider failed. Logged by type and short status only (R10-F):
+            # ai_generator already logged each provider's error that way.
+            from services.ai_generator import error_summary
+
+            logger.error("Market Trends: no AI provider answered: %s", error_summary(e))
             return self._fallback_trends(category, limit)
 
         # Parse JSON response
@@ -124,129 +128,27 @@ class MarketTrendsService:
                 "ai_provider": provider,
             }
         except json.JSONDecodeError as e:
-            logger.error(f"Market Trends: Failed to parse AI response: {e}")
+            # The error type only: the answer's text is not logged.
+            logger.error("Market Trends: failed to parse the AI answer (%s)", type(e).__name__)
             return self._fallback_trends(category, limit)
 
     def _fallback_trends(self, category: str | None, limit: int) -> dict:
-        """Return sample trends when AI is unavailable."""
-        sample_trends = [
-            {
-                "rank": 1,
-                "name": "Stanley Quencher Tumbler",
-                "category": "home",
-                "price_range": "$35-$50",
-                "trend_score": 95,
-                "sentiment": "positive",
-                "source": "TikTok",
-                "reason": "Viral on TikTok, celebrity endorsements",
-            },
-            {
-                "rank": 2,
-                "name": "Wireless Earbuds Pro",
-                "category": "electronics",
-                "price_range": "$25-$80",
-                "trend_score": 88,
-                "sentiment": "positive",
-                "source": "Amazon",
-                "reason": "High demand, great reviews, affordable alternative to AirPods",
-            },
-            {
-                "rank": 3,
-                "name": "LED Strip Lights",
-                "category": "home",
-                "price_range": "$15-$30",
-                "trend_score": 82,
-                "sentiment": "positive",
-                "source": "TikTok",
-                "reason": "Room makeover trends, affordable home decor",
-            },
-            {
-                "rank": 4,
-                "name": "Portable Blender",
-                "category": "home",
-                "price_range": "$20-$40",
-                "trend_score": 79,
-                "sentiment": "positive",
-                "source": "Instagram",
-                "reason": "Health & fitness trend, convenient for smoothies",
-            },
-            {
-                "rank": 5,
-                "name": "Oversized Hoodies",
-                "category": "fashion",
-                "price_range": "$30-$60",
-                "trend_score": 76,
-                "sentiment": "positive",
-                "source": "Instagram",
-                "reason": "Comfort fashion trend, streetwear influence",
-            },
-            {
-                "rank": 6,
-                "name": "Ring Light Kit",
-                "category": "electronics",
-                "price_range": "$20-$50",
-                "trend_score": 73,
-                "sentiment": "positive",
-                "source": "Amazon",
-                "reason": "Content creator demand, work from home essentials",
-            },
-            {
-                "rank": 7,
-                "name": "Skincare Fridge",
-                "category": "beauty",
-                "price_range": "$40-$80",
-                "trend_score": 70,
-                "sentiment": "positive",
-                "source": "TikTok",
-                "reason": "Skincare routine trend, aesthetic appeal",
-            },
-            {
-                "rank": 8,
-                "name": "Resistance Bands Set",
-                "category": "fitness",
-                "price_range": "$15-$35",
-                "trend_score": 68,
-                "sentiment": "positive",
-                "source": "Amazon",
-                "reason": "Home workout trend, affordable fitness",
-            },
-            {
-                "rank": 9,
-                "name": "Phone Camera Lens Kit",
-                "category": "electronics",
-                "price_range": "$20-$45",
-                "trend_score": 65,
-                "sentiment": "neutral",
-                "source": "Instagram",
-                "reason": "Mobile photography trend, content creation",
-            },
-            {
-                "rank": 10,
-                "name": "Reusable Water Bottle",
-                "category": "fitness",
-                "price_range": "$25-$45",
-                "trend_score": 62,
-                "sentiment": "positive",
-                "source": "TikTok",
-                "reason": "Sustainability trend, hydration awareness",
-            },
-        ]
+        """The answer when no model analysis exists: no trends, and a summary that says so.
 
-        # Filter by category if specified
-        if category:
-            sample_trends = [t for t in sample_trends if t["category"] == category]
-
-        # Re-rank after filtering
-        for i, trend in enumerate(sample_trends[:limit], 1):
-            trend["rank"] = i
-
+        FIX (R9-E, 2026-12-16): this returned ten hard-coded products whose summary said they
+        were "currently trending ... based on social media activity and e-commerce data", so a
+        failed or missing model call showed invented trends as analysis. There is no data source
+        behind them, so nothing is returned instead; the summary is a fixed text.
+        """
         return {
-            "trends": sample_trends[:limit],
-            "ai_summary": "These are currently trending products based on social media activity and e-commerce data. Consider adding these to your store to capitalize on current demand.",
+            "trends": [],
+            "ai_summary": (
+                "Market trend analysis is unavailable right now, so no trends are shown. Please try again later."
+            ),
             "generated_at": datetime.now(UTC).isoformat(),
             "category": category,
             "source": None,
-            "ai_provider": "fallback",
+            "ai_provider": "none",
         }
 
     def get_categories(self) -> list[dict]:

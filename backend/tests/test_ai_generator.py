@@ -75,7 +75,7 @@ for _m in ("google", "google.genai", "google.generativeai", "openai"):
 # ---------------------------------------------------------------------------
 # 2. Import module under test
 # ---------------------------------------------------------------------------
-from services.ai_generator import GEMINI_MODEL, AIGeneratorService
+from services.ai_generator import GEMINI_MODEL, OPENAI_MODEL, AIGeneratorService
 
 # ---------------------------------------------------------------------------
 # 3. Restore sys.modules
@@ -98,7 +98,7 @@ def _make_service(gemini_client=None, openai_client=None):
     svc.gemini_client = gemini_client
     svc.openai_client = openai_client
     svc.gemini_model_name = GEMINI_MODEL
-    svc.openai_model = "gpt-4o-mini"
+    svc.openai_model = OPENAI_MODEL
     svc._using_new_api = True if gemini_client else False
     return svc
 
@@ -529,15 +529,22 @@ class TestGeminiModel:
 
     @pytest.mark.asyncio
     async def test_streaming_asks_for_it_by_default(self, generator_module, gemini_sdks, monkeypatch):
+        # 2026-12-16 (A2): stream_content uses the async client (client.aio), whose
+        # generate_content_stream is awaited for an async iterator; it no longer calls the sync one.
         monkeypatch.setattr(generator_module, "GEMINI_NEW_API", True)
-        stream = gemini_sdks.genai.Client.return_value.models.generate_content_stream
-        stream.return_value = [SimpleNamespace(text="chunk")]
+
+        async def _one_chunk():
+            yield SimpleNamespace(text="chunk")
+
+        client = gemini_sdks.genai.Client.return_value
+        stream = client.aio.models.generate_content_stream = AsyncMock(side_effect=lambda **kwargs: _one_chunk())
         svc = AIGeneratorService()
 
         chunks = [chunk async for chunk in svc.stream_content("prompt")]
 
         assert chunks == ["chunk"]
-        assert stream.call_args.kwargs["model"] == GEMINI_MODEL
+        assert stream.await_args.kwargs["model"] == GEMINI_MODEL
+        client.models.generate_content_stream.assert_not_called()
 
     def test_legacy_sdk_model_is_it(self, generator_module, gemini_sdks, monkeypatch):
         monkeypatch.setattr(generator_module, "GEMINI_NEW_API", False)
@@ -646,7 +653,9 @@ class TestGeminiModelHasOneHome:
 # The modules that built their own Gemini or OpenAI clients (BUG-358) or reached past the service
 # (BUG-076). Their requests now go through AIGeneratorService's public methods. Added on
 # 2026-12-14: openai_sentiment.py, which called the private _generate, and visual_pricing.py,
-# whose health check read ai_generator's SDK client through AIClients.gemini3_client.
+# whose health check read ai_generator's SDK client through AIClients.gemini3_client. Added on
+# 2026-12-16: autonomous_pipeline.py, whose /autonomous/health probe now goes through
+# generate_text (BUG-185).
 AI_GENERATOR_USERS = [
     "services/ai_support_service.py",
     "services/market_trends_service.py",
@@ -657,6 +666,7 @@ AI_GENERATOR_USERS = [
     "api/v1/routes/competitors/analysis.py",
     "api/v1/routes/alerts/crisis_detection.py",
     "api/v1/routes/visual_pricing.py",
+    "api/v1/routes/autonomous_pipeline.py",
 ]
 
 # Client classes of google-genai (Client), google.generativeai (GenerativeModel) and openai.

@@ -75,7 +75,7 @@ for _m in ("google", "google.genai", "google.generativeai", "openai"):
 # ---------------------------------------------------------------------------
 # 2. Import module under test
 # ---------------------------------------------------------------------------
-from services.ai_generator import GEMINI_MODEL
+from services.ai_generator import GEMINI_MODEL, OPENAI_MODEL
 from services.ai_support_service import (
     DEFAULT_GREETING,
     SUGGESTED_QUESTIONS,
@@ -132,7 +132,7 @@ def ai(monkeypatch):
         svc._using_new_api = new_api and gemini is not None
         svc.gemini_model_name = GEMINI_MODEL
         svc.openai_client = openai
-        svc.openai_model = "gpt-4o-mini"
+        svc.openai_model = OPENAI_MODEL
         monkeypatch.setattr(module, "ai_generator", svc)
         return svc
 
@@ -156,6 +156,51 @@ def _openai_messages(openai) -> list[dict]:
 class TestModuleConstants:
     def test_system_prompt_not_empty(self):
         assert len(SYSTEM_PROMPT) > 100
+
+
+class TestSystemPromptClaimsOnlyWhatExists:
+    """2026-12-16 (review finding A8): the prompt told merchants they could "Accept cryptocurrency
+    payments via MNEE tokens" and that sentiment covers Twitter, Reddit and TikTok. Reddit is the
+    only social collector (services/ingestion/reddit_service.py); MNEE pays an ActualPrice plan for
+    website sign-ups only (api/v1/routes/payments/subscription.py, Ethereum; BSV answers 400), and
+    Shopify merchants are billed through Shopify Billing."""
+
+    def test_no_customer_crypto_payments_are_promised(self):
+        assert "Accept cryptocurrency payments" not in SYSTEM_PROMPT
+        assert "not a way for a store to accept cryptocurrency" in SYSTEM_PROMPT
+
+    def test_social_sources_are_reddit_only(self):
+        assert "Twitter, Reddit, TikTok" not in SYSTEM_PROMPT
+        assert "Reddit is the only social media source" in SYSTEM_PROMPT
+
+    def test_bsv_is_not_offered(self):
+        assert "BSV" not in SYSTEM_PROMPT
+
+    def test_billing_names_shopify_and_mnee_for_website_sign_ups(self):
+        assert "pay their ActualPrice plan through Shopify" in SYSTEM_PROMPT
+        assert "can pay their plan with MNEE tokens on Ethereum" in SYSTEM_PROMPT
+
+    def test_no_real_time_competitor_claim(self):
+        assert "in real-time" not in SYSTEM_PROMPT
+
+    def test_the_payments_topic_offers_only_plan_billing(self):
+        """2026-12-16 follow-up: the payments topic still said "Ethereum/BSV", offered "Check MNEE
+        Balance" and suggested "How do I accept MNEE payments?" (no store can accept MNEE)."""
+        assert "BSV" not in TOPIC_CONTEXT["payments"]
+        assert "takes no payments from a store's customers" in TOPIC_CONTEXT["payments"]
+        assert "Check MNEE Balance" not in TOPIC_ACTIONS["payments"]
+        assert "How do I accept MNEE payments?" not in SUGGESTED_QUESTIONS
+        [payments] = [t for t in TOPIC_SUGGESTIONS if t["id"] == "payments"]
+        assert payments["description"] == "Plans & billing"
+
+    def test_the_rest_of_the_prompt_is_kept(self):
+        for kept in (
+            "You are the AI Support Assistant for ActualPrice",
+            "For billing issues, suggest support@getactualprice.com",
+            "Sentiment scores: -1.0 (negative) to +1.0 (positive)",
+            "Products can be imported via CSV or Shopify/WooCommerce",
+        ):
+            assert kept in SYSTEM_PROMPT
 
     def test_topic_context_keys(self):
         assert set(TOPIC_CONTEXT.keys()) == {"market_insights", "analytics", "payments", "pricing", "general"}
@@ -244,6 +289,21 @@ class TestDetectTopic:
     def test_payments_wallet(self):
         assert AISupportService()._detect_topic("Connect my wallet") == "payments"
 
+    @pytest.mark.parametrize(
+        "question",
+        [
+            "How do I pay for my ActualPrice plan?",  # one of SUGGESTED_QUESTIONS; it holds "price"
+            "Where is my invoice?",
+            "How does ActualPrice billing work?",
+            "Can I cancel my subscription?",
+        ],
+    )
+    def test_a_question_about_the_plan_is_about_payments(self, question):
+        assert AISupportService()._detect_topic(question) == "payments"
+
+    def test_what_shoppers_pay_is_not_about_the_plan(self):
+        assert AISupportService()._detect_topic("What price would shoppers pay for this serum?") == "pricing"
+
     def test_payments_crypto(self):
         assert AISupportService()._detect_topic("crypto token balance") == "payments"
 
@@ -319,7 +379,7 @@ class TestOpenAIFallbackRequest:
         await AISupportService().chat("Q2", conversation_history=history, topic="pricing")
 
         openai.chat.completions.create.assert_awaited_once_with(
-            model="gpt-4o-mini",
+            model=OPENAI_MODEL,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": "Q1"},
@@ -327,8 +387,9 @@ class TestOpenAIFallbackRequest:
                 {"role": "user", "content": "Q2"},
                 {"role": "system", "content": f"Context: User selected 'pricing' topic. {TOPIC_CONTEXT['pricing']}"},
             ],
-            max_tokens=500,
+            reasoning_effort="none",
             temperature=0.7,
+            max_completion_tokens=500,
         )
 
 
@@ -463,7 +524,7 @@ class TestGetHealth:
             "primary_provider": "gemini",
             "available_providers": ["gemini", "openai"],
             "gemini_model": GEMINI_MODEL,
-            "openai_model": "gpt-4o-mini",
+            "openai_model": OPENAI_MODEL,
             "features": [
                 "contextual_responses",
                 "conversation_history",

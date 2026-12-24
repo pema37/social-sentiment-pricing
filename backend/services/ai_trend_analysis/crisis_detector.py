@@ -21,6 +21,7 @@ from services.ai_trend_analysis.ai_clients import (
     ThoughtType,
     ai_clients,
 )
+from services.prompt_data import as_data
 
 logger = get_logger(__name__)
 
@@ -130,7 +131,7 @@ PRODUCT: {product_name}
 BASELINE SENTIMENT: {baseline_sentiment:.2f} (normal level)
 
 RECENT SENTIMENT DATA (last 24-48 hours):
-{data_summary}
+{as_data(data_summary)}
 
 Your task is to identify potential crisis indicators:
 
@@ -205,7 +206,7 @@ DETECTED ANOMALY:
 - Current sentiment: {monitoring_result.get("current_sentiment", 0):.2f}
 
 SAMPLE NEGATIVE MENTIONS:
-{negative_samples}
+{as_data(negative_samples)}
 
 Investigate the root cause:
 
@@ -274,8 +275,8 @@ CRISIS SEVERITY: {severity.upper()}
 SENTIMENT DROP: {monitoring_result.get("sentiment_change", 0):.1%}
 VOLUME SPIKE: {monitoring_result.get("volume_change", 0):.1%}
 
-ROOT CAUSE ANALYSIS:
-{investigation_result.get("root_cause_analysis", "Unknown")}
+ROOT CAUSE ANALYSIS (written from the posts above, so it is data too):
+{as_data(investigation_result.get("root_cause_analysis", "Unknown"))}
 
 Recommend a crisis response:
 

@@ -12,7 +12,24 @@ Usage:
 
 Example:
     python backend/scripts/seed_sentiment_data.py --user-email demo@example.com --days 30 --mentions-per-day 15
+
+FIX (2026-12-21, round 3b small-b): the rows carried no mark, and the script wrote to whatever
+DATABASE_URL the settings give: run from backend/, whose .env names the staging database, it
+would have filled staging with made-up mentions that nothing could tell from real ones. Now:
+  * it runs only against a PostgreSQL database on this machine (database_is_local: a host of
+    localhost, 127.0.0.1 or ::1), dry runs included, and prints no part of the URL. SQLite is
+    refused too: it cannot hold the application's tables (products.keywords is JSONB), and
+    db/session.py cannot open one;
+  * its rows carry the marks BUG-541's clean-up finds made-up rows by: a mention's source_id
+    starts with "mock_" and its raw_data has "mock": true; the mention's and its sentiment's url
+    start with "https://reddit.com/r/test/comments/mock_";
+  * it uses db/session.py's sync engine: on the async engine a sync Session failed at its first
+    query (AsyncContextNotStarted), so the script could not run at all;
+  * it prints user ids, not e-mail addresses;
+  * importing it touches no database: the application modules are imported when it runs.
 """
+
+from __future__ import annotations
 
 import argparse
 import os
@@ -21,17 +38,74 @@ import sys
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
-# Add backend to path for imports
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
+from sqlalchemy.engine import make_url
 from sqlmodel import Session, select
 
-from db.session import engine
-from models.product import Product
-from models.sentiment import Sentiment
-from models.social_mention import SocialMention
-from models.user import User
+if TYPE_CHECKING:
+    from models.product import Product
+    from models.sentiment import Sentiment
+    from models.social_mention import SocialMention
+
+# =============================================================================
+# THE DATABASE: LOCAL ONLY
+# =============================================================================
+
+# The hosts this script may write to: this machine.
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# The query parameters it accepts. psycopg2 hands every parameter to libpq, and some send the
+# connection to another machine than the URL's host (host, hostaddr, service, dsn): any other
+# parameter than these is refused.
+ACCEPTED_PARAMETERS = frozenset({"application_name", "connect_timeout", "sslmode"})
+
+REFUSAL = (
+    "Refusing to run: this script writes made-up mentions, so it runs only against a PostgreSQL "
+    "database on this machine. DATABASE_URL must name the host localhost, 127.0.0.1 or ::1, and no "
+    f"query parameter but {', '.join(sorted(ACCEPTED_PARAMETERS))}."
+)
+
+
+def database_is_local(database_url: object) -> bool:
+    """
+    Whether `database_url` names a PostgreSQL database on this machine: a host in LOCAL_HOSTS and
+    no query parameter outside ACCEPTED_PARAMETERS. Anything else is not: another host, no host
+    (libpq would then read PGHOST), SQLite (see the module docstring), a URL that does not parse.
+    """
+    if not isinstance(database_url, str):
+        return False
+    try:
+        url = make_url(database_url)
+    except Exception:
+        return False
+    return (
+        url.get_backend_name() in {"postgresql", "postgres"}
+        and (url.host or "").lower() in LOCAL_HOSTS
+        and ACCEPTED_PARAMETERS.issuperset(url.query)
+    )
+
+
+def require_local_database() -> None:
+    """
+    Stop the script (SystemExit with REFUSAL, exit status 1) unless the settings' DATABASE_URL
+    names a PostgreSQL database on this machine (database_is_local). The URL is read from
+    core.config's settings only and never printed.
+    """
+    from core.config import settings
+
+    if not database_is_local(settings.DATABASE_URL):
+        raise SystemExit(REFUSAL)
+
+
+# =============================================================================
+# THE MARKS OF A MADE-UP ROW
+# =============================================================================
+
+# BUG-541's clean-up finds made-up mentions by source_id LIKE 'mock\_%' (or raw_data->>'mock' =
+# 'true'), and their sentiments, which have neither column, by url LIKE MOCK_URL_BASE || 'mock\_%'.
+MOCK_SOURCE_ID_PREFIX = "mock_"
+MOCK_URL_BASE = "https://reddit.com/r/test/comments/"
+MOCK_RAW_DATA = {"mock": True, "seeded_by": "scripts/seed_sentiment_data.py"}
 
 # =============================================================================
 # MOCK DATA TEMPLATES
@@ -387,27 +461,19 @@ def generate_engagement(source: str, sentiment_type: str) -> int:
     return int(base * multiplier)
 
 
-def generate_url(source: str, source_id: str) -> str:
-    """Generate a realistic-looking URL for the mention."""
-    if source == "reddit":
-        subreddit = random.choice(["products", "BuyItForLife", "deals", "reviews", "gadgets"])
-        return f"https://reddit.com/r/{subreddit}/comments/{source_id}"
-    elif source == "twitter":
-        return f"https://twitter.com/user/status/{source_id}"
-    elif source == "tiktok":
-        return f"https://tiktok.com/@user/video/{source_id}"
-    else:  # news
-        domain = random.choice(["marketwatch.com", "reuters.com", "consumerreports.org"])
-        return f"https://{domain}/article/{source_id}"
-
-
 def create_mention_and_sentiment(
-    session: Session,
+    session: Session | None,
     user_id: uuid.UUID,
     product: Product,
     published_at: datetime,
 ) -> tuple[SocialMention, Sentiment]:
-    """Create a social mention and its corresponding sentiment record."""
+    """
+    Create a social mention and its corresponding sentiment record (objects only: nothing is added
+    to `session`). Both carry the marks of a made-up row (MOCK_SOURCE_ID_PREFIX, MOCK_URL_BASE,
+    MOCK_RAW_DATA), whatever the source they pretend to come from.
+    """
+    from models.sentiment import Sentiment
+    from models.social_mention import SocialMention
 
     source = random.choice(SOURCES)
     sentiment_type = pick_sentiment_type()
@@ -419,8 +485,8 @@ def create_mention_and_sentiment(
     # Generate metadata
     author, author_followers = generate_author(source)
     engagement = generate_engagement(source, sentiment_type)
-    source_id = str(random.randint(1000000000, 9999999999))
-    url = generate_url(source, source_id)
+    source_id = f"{MOCK_SOURCE_ID_PREFIX}seed_{uuid.uuid4().hex}"
+    url = f"{MOCK_URL_BASE}{source_id}"
 
     # Create social mention
     mention = SocialMention(
@@ -436,6 +502,7 @@ def create_mention_and_sentiment(
         url=url,
         language="en",
         published_at=published_at,
+        raw_data=dict(MOCK_RAW_DATA),
         processed=True,  # Mark as processed since we're also creating sentiment
         collected_at=published_at + timedelta(minutes=random.randint(5, 60)),
     )
@@ -473,7 +540,7 @@ def seed_sentiment_data(
     dry_run: bool = False,
 ) -> dict:
     """
-    Seed the database with mock sentiment data.
+    Seed the database with mock sentiment data (a local database only: require_local_database).
 
     Args:
         user_email: Email of user whose products to seed. If None, seeds all users.
@@ -484,6 +551,12 @@ def seed_sentiment_data(
     Returns:
         Dict with counts of created records.
     """
+    require_local_database()
+
+    from db.session import sync_engine
+    from models.product import Product
+    from models.user import User
+
     stats = {
         "users_processed": 0,
         "products_processed": 0,
@@ -492,12 +565,12 @@ def seed_sentiment_data(
         "errors": [],
     }
 
-    with Session(engine) as session:
+    with Session(sync_engine) as session:
         # Get users
         if user_email:
             user = session.exec(select(User).where(User.email == user_email)).first()
             if not user:
-                stats["errors"].append(f"User not found: {user_email}")
+                stats["errors"].append("User not found (--user-email)")
                 return stats
             users = [user]
         else:
@@ -516,10 +589,10 @@ def seed_sentiment_data(
             products = session.exec(select(Product).where(Product.user_id == user.id)).all()
 
             if not products:
-                print(f"  No products for user {user.email}, skipping...")
+                print(f"  No products for user {user.id}, skipping...")
                 continue
 
-            print(f"  User {user.email}: {len(products)} product(s)")
+            print(f"  User {user.id}: {len(products)} product(s)")
 
             for product in products:
                 stats["products_processed"] += 1
@@ -616,11 +689,12 @@ def main():
     )
 
     args = parser.parse_args()
+    require_local_database()
 
     print("=" * 50)
     print("SSP SENTIMENT DATA SEEDER")
     print("=" * 50)
-    print(f"User filter:      {args.user_email or 'ALL USERS'}")
+    print(f"User filter:      {'one user (--user-email)' if args.user_email else 'ALL USERS'}")
     print(f"Days of data:     {args.days}")
     print(f"Mentions/day:     {args.mentions_per_day}")
     print(f"Dry run:          {args.dry_run}")
@@ -635,4 +709,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Run as a file (python backend/scripts/seed_sentiment_data.py): the application's modules
+    # are imported from backend/.
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     main()

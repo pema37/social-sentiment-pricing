@@ -100,6 +100,7 @@ from services.audit.report_generator import (
     generate_report,
 )
 from services.audit.store_scanner import SCAN_FAILED, ScannedProduct, scan_store
+from services.price_text import can_be_compared
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -288,12 +289,15 @@ def _competitor_name(url: object) -> str:
 def _price_points(product: ScannedProduct, found: list[MatchedProduct]) -> list[CompetitorMatch]:
     """
     What one search for `product` found with a usable price near its own (_plausible_price),
-    as price points against its price, in the order found.
+    as price points against its price, in the order found. Not a price in another currency, when
+    the store and the search result both say theirs (BUG-625).
     """
     points = []
     for item in found:
         price = _usable_price(item.price)
         if price is None or not _plausible_price(price, product.price):
+            continue
+        if not can_be_compared(item.currency, product.currency):
             continue
         points.append(
             CompetitorMatch(
@@ -537,7 +541,9 @@ async def _find_social_mentions(store_name: str, products: list[ScannedProduct])
     failed (refused credentials, a 401/403/429, an outage) and none found a mention, so that
     the stream says SOCIAL_SCAN_ISSUE, not "Found 0 social mentions". A search that fails
     while others find mentions is logged by the collector (its type and HTTP status) and
-    the others' are kept.
+    the others' are kept. After a refusal (401, 403, 429), or once Reddit's rate limit has no
+    request left, the collector asks for no further term (2026-12-21): the mentions of the
+    earlier ones are kept.
 
     PRAW is synchronous (BUG-250): the client is made in a worker thread, and the collector
     runs each search in one.

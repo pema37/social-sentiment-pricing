@@ -14,18 +14,27 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { autonomousApi } from '@/lib/api/autonomous';
+import { parseApiError } from '@/lib/api/errors';
+import { refusedInputsText } from '@/lib/domain/autonomous-inputs';
 import type {
   AutonomousAgentEvent,
   AutonomousPipelineConfig,
   AutonomousPipelineStatus,
 } from '@/types';
 
+/** What a failed request says: of a 422, which input each text is about. */
+function failureText(error: unknown): string {
+  const { fieldErrors } = parseApiError(error);
+  if (fieldErrors) return refusedInputsText(fieldErrors);
+  return error instanceof Error && error.message ? error.message : 'The pipeline could not be run.';
+}
+
 /** A failed request, shown like the backend's own error event. */
 function failureEvent(error: unknown): AutonomousAgentEvent {
   return {
     agent: 'error',
     phase: 'failed',
-    content: error instanceof Error && error.message ? error.message : 'The pipeline could not be run.',
+    content: failureText(error),
     timestamp: new Date().toISOString(),
     is_complete: false,
   };

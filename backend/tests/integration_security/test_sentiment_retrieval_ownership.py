@@ -232,7 +232,8 @@ class TestOwnRows:
         )
         assert [item["sentiment_id"] for item in history.json()["items"]] == [str(alice.sentiment)]
         assert history.json()["total"] == 1
-        assert (summary.json()["product_id"], summary.json()["total_records"]) == (str(alice.product), 1)
+        said = summary.json()
+        assert (said["product_id"], said["total_records"], said["total_mentions"]) == (str(alice.product), 1, 1)
         assert [item["id"] for item in mentions.json()["items"]] == [str(alice.mention)]
 
     async def test_a_merchant_deletes_their_own_record_only(self, signed_in, merchants, db, tables):

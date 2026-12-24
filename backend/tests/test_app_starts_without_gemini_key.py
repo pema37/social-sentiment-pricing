@@ -41,8 +41,6 @@ PIPELINE_UNAVAILABLE = "The autonomous pipeline is not available: its AI provide
 AUTONOMOUS_CALLS = {
     "trigger": ["POST", "/api/v1/autonomous/trigger", {"product_id": "test-001"}],
     "stream": ["GET", "/api/v1/autonomous/stream/test-001", None],
-    "monitor-start": ["POST", "/api/v1/autonomous/monitor/start", {"product_id": "test-001"}],
-    "monitor-stop": ["POST", "/api/v1/autonomous/monitor/stop", None],
     "health": ["GET", "/api/v1/autonomous/health", None],
 }
 
@@ -74,8 +72,8 @@ from core.config import settings
 in_environment = sorted(name for name in os.environ if name.startswith(("GEMINI", "GOOGLE")))
 print("KEYS " + json.dumps({"setting_is_set": settings.GEMINI_API_KEY is not None, "environment": in_environment}))
 if settings.GEMINI_API_KEY is not None or in_environment:
-    # Not the case under test, and with a key /autonomous/monitor/start would run the real,
-    # endless monitoring loop: stop here, and let the KEYS line above say why.
+    # Not the case under test, and with a key /autonomous/health would make a real, paid
+    # model call: stop here, and let the KEYS line above say why.
     print("RESULT not-run: a Gemini or Google key is present")
     sys.exit(0)
 

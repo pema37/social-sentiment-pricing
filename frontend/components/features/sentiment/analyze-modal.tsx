@@ -57,7 +57,7 @@ export function AnalyzeModal({ isOpen, onClose, defaultProductId }: AnalyzeModal
   const productId = selection.productId;
   const setProductId = (id: string) => setSelection((prev) => ({ ...prev, productId: id }));
 
-  const { data: productsData, isLoading: productsLoading } = useProducts({ page: 1, page_size: 100 });
+  const { data: productsData, isLoading: productsLoading } = useProducts('all');
   // The products answer's items, or none. `productsData?.items.map(...)` covered a missing
   // answer only: an answer with `items: null` (or no `items`) threw when the modal opened (BUG-480).
   const products = productsData?.items ?? [];
@@ -151,7 +151,7 @@ export function AnalyzeModal({ isOpen, onClose, defaultProductId }: AnalyzeModal
                   </svg>
                   <div>
                     <p className="text-sm font-medium text-gray-900">Use AI Analysis</p>
-                    <p className="text-xs text-gray-500">Gemini 2.0 Flash for more accurate results</p>
+                    <p className="text-xs text-gray-500">Gemini for more accurate results</p>
                   </div>
                 </div>
                 <button

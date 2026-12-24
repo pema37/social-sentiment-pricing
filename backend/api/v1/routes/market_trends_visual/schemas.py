@@ -107,22 +107,28 @@ class TrendForecast:
 # =========================================================================
 
 
+# Every text of a request is written into the three agents' prompts. A product's name is at
+# most 255 characters (models/product.py); the other texts are one-word labels ("up", "mid").
+NAME_MAX_LENGTH = 255
+LABEL_MAX_LENGTH = 50
+
+
 class MarketDataInput(BaseModel):
     """Input model for market data - API request body."""
 
-    product: str = Field(..., description="Product name being analyzed")
-    category: str = Field(..., description="Product category")
+    product: str = Field(..., max_length=NAME_MAX_LENGTH, description="Product name being analyzed")
+    category: str = Field(..., max_length=NAME_MAX_LENGTH, description="Product category")
     sentiment_score: float = Field(0.0, ge=-1.0, le=1.0, description="Sentiment score (-1 to 1)")
-    sentiment_trend: str = Field("stable", description="Sentiment trend direction")
+    sentiment_trend: str = Field("stable", max_length=LABEL_MAX_LENGTH, description="Sentiment trend direction")
     volume_24h: int = Field(0, ge=0, description="24-hour volume")
-    volume_trend: str = Field("stable", description="Volume trend direction")
+    volume_trend: str = Field("stable", max_length=LABEL_MAX_LENGTH, description="Volume trend direction")
     price_change_7d: float = Field(0.0, description="7-day price change percentage")
     price_change_30d: float = Field(0.0, description="30-day price change percentage")
     social_mentions: int = Field(0, ge=0, description="Number of social mentions")
-    social_trend: str = Field("stable", description="Social mention trend")
-    competitor_activity: str = Field("normal", description="Competitor activity level")
-    market_position: str = Field("mid", description="Market position")
-    seasonality: str = Field("normal", description="Seasonality factor")
+    social_trend: str = Field("stable", max_length=LABEL_MAX_LENGTH, description="Social mention trend")
+    competitor_activity: str = Field("normal", max_length=LABEL_MAX_LENGTH, description="Competitor activity level")
+    market_position: str = Field("mid", max_length=LABEL_MAX_LENGTH, description="Market position")
+    seasonality: str = Field("normal", max_length=LABEL_MAX_LENGTH, description="Seasonality factor")
 
     def to_dict(self) -> dict:
         """Convert to dictionary for analyzer."""

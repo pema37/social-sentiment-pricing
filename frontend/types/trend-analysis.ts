@@ -136,14 +136,18 @@ export interface RiskDetectionResponse {
 }
 
 export interface QuickStatsResponse {
+  /** The mean score of the last 7 days' mentions, from -1 to 1. */
   current_sentiment: number;
   sentiment_trend: TrendDirection;
-  sentiment_change_7d: number;
+  /** In points of the score; null without mentions in one of the two weeks. */
+  sentiment_change_7d: number | null;
   mentions_today: number;
   mentions_7d: number;
-  volume_change_percent: number;
+  /** null when the week before had no mentions. */
+  volume_change_percent: number | null;
+  /** Price recommendations that wait for the merchant's decision. */
   active_opportunities: number;
-  potential_revenue_impact: string;
+  /** Alerts the merchant has not acknowledged. */
   active_risks: number;
   highest_risk_level: RiskLevel;
   trending_up: string[];

@@ -1,5 +1,18 @@
 # backend/api/v1/routes/sentiment/analysis.py
-"""Sentiment analysis endpoints."""
+"""
+Sentiment analysis endpoints.
+
+FIX (2026-12-15): use_ai=true had no limit per account. The slowapi limits of these routes
+count per client address and per URL path, so every product id had a counter of its own,
+and one bulk request made one model call per text for as many texts as it carried. Every
+model call is now taken from the signed-in user's AI budget (core.rate_limit.grant_ai_calls)
+as it is made, and a text the budget does not cover is analyzed without the model (VADER):
+the answer says so in ai_powered. The bounds on the texts are in schemas/sentiment.py.
+
+FIX (2026-12-15): an AI provider's own rate limit answered 500. The hybrid analyzer raises
+RateLimitError for it and nothing here caught it. The text is analyzed without the model
+instead, and a bulk request asks the model for no further text.
+"""
 
 import asyncio
 import logging
@@ -11,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from core.deps import get_current_user
-from core.rate_limit import ANALYSIS_RATE_LIMIT, BULK_RATE_LIMIT, limiter
+from core.rate_limit import ANALYSIS_RATE_LIMIT, BULK_RATE_LIMIT, grant_ai_calls, limiter
 from core.websocket import broadcast_sentiment_update
 from db.session import get_session
 from models import Product, Sentiment, User
@@ -22,8 +35,8 @@ from schemas.sentiment import (
 )
 
 # Changed: Use hybrid analyzer (Gemini primary, OpenAI fallback) instead of OpenAI-only
-from services.ai_generator import GEMINI_MODEL
-from services.hybrid_sentiment_analyzer import hybrid_sentiment_analyzer
+from services.ai_generator import GEMINI_MODEL, OPENAI_MODEL
+from services.hybrid_sentiment_analyzer import RateLimitError, hybrid_sentiment_analyzer
 from services.sentiment_analyzer import SentimentAnalyzer
 
 logger = logging.getLogger(__name__)
@@ -84,39 +97,61 @@ def _analyzer_name(analysis: dict[str, Any]) -> str:
     return "vader"
 
 
+# Set on a result that is rule-based because the AI provider's own rate limit refused the
+# text. Internal to this module: no response or event carries it.
+_PROVIDER_RATE_LIMITED = "provider_rate_limited"
+
+
+def _ai_granted(use_ai: bool, user_id: UUID) -> bool:
+    """Whether this analysis may ask the model: asked for, and within the user's AI budget."""
+    return use_ai and grant_ai_calls(user_id) == 1
+
+
+async def _rule_based_result(text: str) -> dict[str, Any]:
+    """The analysis of a text by VADER alone: no model is asked."""
+    analyzer = SentimentAnalyzer()
+    result = await analyzer.analyze(text)
+    return {
+        "score": result.score,
+        "label": result.label,
+        "confidence": result.confidence,
+        "emotions": result.emotions,
+        "topics": [],
+        "is_sarcastic": False,
+        "ai_powered": False,
+        "sources_used": ["vader"],
+    }
+
+
 async def get_sentiment_result(text: str, use_ai: bool = False):
     """Get sentiment using VADER, Gemini, or OpenAI (hybrid approach)."""
-    if use_ai:
-        # Use hybrid analyzer: Gemini (primary) → OpenAI (fallback) → VADER (baseline)
-        result = await hybrid_sentiment_analyzer.analyze(text, use_ai=True)
-        return {
-            "score": float(result.compound),
-            "label": result.label,
-            "confidence": float(result.confidence),
-            "emotions": {
-                "positive": float(result.positive),
-                "negative": float(result.negative),
-                "neutral": float(result.neutral),
-            },
-            "topics": result.topics,
-            "is_sarcastic": result.is_sarcastic,
-            "ai_powered": "gemini" in result.sources_used or "openai" in result.sources_used,
-            "sources_used": result.sources_used,
-        }
-    else:
+    if not use_ai:
         # VADER-only for speed (no AI)
-        analyzer = SentimentAnalyzer()
-        result = await analyzer.analyze(text)
-        return {
-            "score": result.score,
-            "label": result.label,
-            "confidence": result.confidence,
-            "emotions": result.emotions,
-            "topics": [],
-            "is_sarcastic": False,
-            "ai_powered": False,
-            "sources_used": ["vader"],
-        }
+        return await _rule_based_result(text)
+
+    # Use hybrid analyzer: Gemini (primary) → OpenAI (fallback) → VADER (baseline)
+    try:
+        result = await hybrid_sentiment_analyzer.analyze(text, use_ai=True)
+    except RateLimitError as exc:
+        logger.warning(
+            "AI sentiment analysis refused by the rate limit of %s: the text is analyzed without the model",
+            exc.api_name,
+        )
+        return {**await _rule_based_result(text), _PROVIDER_RATE_LIMITED: True}
+    return {
+        "score": float(result.compound),
+        "label": result.label,
+        "confidence": float(result.confidence),
+        "emotions": {
+            "positive": float(result.positive),
+            "negative": float(result.negative),
+            "neutral": float(result.neutral),
+        },
+        "topics": result.topics,
+        "is_sarcastic": result.is_sarcastic,
+        "ai_powered": "gemini" in result.sources_used or "openai" in result.sources_used,
+        "sources_used": result.sources_used,
+    }
 
 
 @router.post("/analyze", response_model=SentimentResponse)
@@ -134,7 +169,9 @@ async def analyze_text(
     Set use_ai=true to use AI-powered analysis (Gemini primary, OpenAI fallback)
     including sarcasm detection, topic extraction, and nuanced understanding.
     """
-    result = await get_sentiment_result(payload.text, use_ai)
+    if use_ai:
+        await session.commit()  # the connection goes back to the pool while the model works (BUG-722)
+    result = await get_sentiment_result(payload.text, _ai_granted(use_ai, current_user.id))
 
     return SentimentResponse(
         text=payload.text,
@@ -164,7 +201,9 @@ async def analyze_and_save(
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
 
-    analysis = await get_sentiment_result(payload.text, use_ai)
+    if use_ai:
+        await session.commit()  # the connection goes back to the pool while the model works (BUG-722)
+    analysis = await get_sentiment_result(payload.text, _ai_granted(use_ai, current_user.id))
     analyzer = _analyzer_name(analysis)
 
     # The row's source: the AI that analyzed the text, else where the caller says the text
@@ -222,10 +261,19 @@ async def analyze_bulk(
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
 
+    if use_ai:
+        await session.commit()  # the connection goes back to the pool while the model works (BUG-722)
     results = []
 
+    # One model call per text, each taken from the user's AI budget as it is made. Once the
+    # budget or the provider's own rate limit refuses one, the rest of the request is
+    # analyzed without the model.
+    ask_model = use_ai
     for item in payload.items:
-        analysis = await get_sentiment_result(item.text, use_ai)
+        ask_model = _ai_granted(ask_model, current_user.id)
+        analysis = await get_sentiment_result(item.text, ask_model)
+        if analysis.get(_PROVIDER_RATE_LIMITED):
+            ask_model = False
 
         # The row's source, and the event's analyzed_by: the analyzer
         source = _analyzer_name(analysis)
@@ -239,8 +287,9 @@ async def analyze_bulk(
             negative_score=analysis["emotions"]["negative"],
             neutral_score=analysis["emotions"]["neutral"],
         )
+        # Written with the others, after the loop: a flush here takes a connection again and keeps
+        # it while the model works on the next text. The row has its id already.
         session.add(sentiment_record)
-        await session.flush()
 
         results.append(
             {
@@ -261,7 +310,8 @@ async def analyze_bulk(
         await _broadcast_sentiment_saved(
             product_id, current_user.id, sentiment_record.id, analysis, source, count=len(results)
         )
-    return {"results": results, "count": len(results), "ai_powered": use_ai}
+    # Whether a model analyzed any of the texts, not whether the request asked for one.
+    return {"results": results, "count": len(results), "ai_powered": any(row["ai_powered"] for row in results)}
 
 
 @router.get("/ai-status")
@@ -274,7 +324,7 @@ async def ai_status(current_user: User = Depends(get_current_user)):
         primary_model = GEMINI_MODEL
         primary_provider = "gemini"
     elif "openai" in available_sources:
-        primary_model = "gpt-4o-mini"
+        primary_model = OPENAI_MODEL
         primary_provider = "openai"
     else:
         primary_model = "vader"

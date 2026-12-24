@@ -238,6 +238,9 @@ GOLDEN = {
             "GenerateContentConfig": {
                 "system_instruction": SCOUT_SYSTEM,
                 "tools": ["SCOUT_FUNCTION_TOOLS", {"Tool": {"google_search": {"GoogleSearch": {}}}}],
+                # Added on purpose (2026-12-23): the Gemini API answers 400 INVALID_ARGUMENT to a built-in
+                # tool next to functions of ours without this flag. The other agents have functions only.
+                "tool_config": {"ToolConfig": {"include_server_side_tool_invocations": True}},
                 # Changed on purpose: back to "minimal", the Scout's original level (fast data gathering).
                 # gemini-3.6-flash documents minimal, low, medium and high.
                 "thinking_config": {"ThinkingConfig": {"thinking_level": "minimal"}},
@@ -283,7 +286,8 @@ GOLDEN = {
 # INVALID_ARGUMENT to an OBJECT schema without them): assess_risk's and calculate_optimal_price's
 # signal (MarketSignal's fields, without raw_data and timestamp), calculate_optimal_price's
 # assessment (MarketAssessment's fields; recommended_direction, which the handler reads, required),
-# and the items of calculate_elasticity's price_history.
+# and the items of calculate_elasticity's price_history. Since 2026-12-15 write_price_to_chain's
+# confidence has a description, the one description added: it says the scale, from 0 to 1.
 _SIGNAL_PROPERTIES = {
     "competitor_name": {"type": "string", "description": "Name of the competitor"},
     "competitor_price": {"type": "number", "description": "Competitor price in USD"},
@@ -417,7 +421,10 @@ STRATEGIST_DECLARATIONS = [
                 "product_id": {"type": "string"},
                 "new_price": {"type": "number"},
                 "reasoning_hash": {"type": "string", "description": "IPFS/hash of reasoning trace"},
-                "confidence": {"type": "number"},
+                # Changed on purpose (2026-12-15): the parameter says its scale. The write check
+                # refuses a confidence that is not a number from 0 to 1, and nothing told the model
+                # the scale (87 for 87% was refused).
+                "confidence": {"type": "number", "description": "Your confidence in this price, from 0 to 1"},
             },
             "required": ["product_id", "new_price", "confidence"],
         },
@@ -466,6 +473,7 @@ RECORDING_TYPES = SimpleNamespace(
             "Part",
             "ThinkingConfig",
             "Tool",
+            "ToolConfig",
         )
     }
 )
@@ -535,6 +543,33 @@ async def test_first_request_matches_the_golden_request(recorded_requests, agent
 
     assert requests[agent]["contents"] == GOLDEN[agent]["contents"]
     assert requests[agent]["config"] == GOLDEN[agent]["config"]
+
+
+@pytest.mark.parametrize(
+    ("category", "name", "product_lines"),
+    [
+        # What a store sync creates: a product without a category. The first line read "product
+        # category: .", and no line named the product (until 2026-12-23).
+        pytest.param("", "The Complete Snowboard", ["not given", "The Complete Snowboard"], id="synced-from-a-store"),
+        pytest.param("Snowboards", "The Complete Snowboard", ["Snowboards", "The Complete Snowboard"], id="both"),
+        pytest.param("", None, ["not given"], id="neither"),
+        pytest.param(" \t", " \n ", ["not given"], id="blank"),
+        pytest.param(
+            "Home\n goods", "Mug\r\n\u2028Blue,\t2 pcs", ["Home goods", "Mug Blue, 2 pcs"], id="one-line-each"
+        ),
+        pytest.param("c" * 201, "n" * 199 + " and more", ["c" * 200, "n" * 199], id="cut-to-200-characters"),
+    ],
+)
+async def test_the_scouts_prompt_says_what_the_product_is(category, name, product_lines):
+    orchestrator, generate = _orchestrator_answering([_text_reply(json.dumps(SIGNAL))])
+
+    with patch.dict(AutonomousOrchestrator._run_scout.__globals__, {"types": RECORDING_TYPES}):
+        await orchestrator._run_scout("prod-1", category, product_name=name)
+
+    stated = [f"Scan the market for product category: {product_lines[0]}."]
+    stated += [f"Product name: {line}." for line in product_lines[1:]]
+    (call,) = generate.await_args_list
+    assert call.kwargs["contents"].split("\n") == stated + SCOUT_CONTENTS.split("\n")[1:]
 
 
 @pytest.mark.parametrize(

@@ -18,8 +18,11 @@ Total: ~35 tests
 import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import uuid4
+
+import pytest
 
 # === Import isolation ===
 # core.logging and core.config are handled by conftest.py (autouse).
@@ -44,12 +47,15 @@ from services.ai_trend_analysis.schemas import (
 # ============================================================
 
 
-def make_product(name="Widget Pro", price=Decimal("29.99"), product_id=None):
-    p = MagicMock()
-    p.id = product_id or uuid4()
-    p.name = name
-    p.base_price = price
-    return p
+def make_product(name="Widget Pro", price=Decimal("29.99"), product_id=None, min_price=None, max_price=None):
+    return SimpleNamespace(
+        id=product_id or uuid4(),
+        name=name,
+        base_price=Decimal("1.00"),  # not the price anything is compared with
+        current_price=price,
+        min_price=min_price,
+        max_price=max_price,
+    )
 
 
 # ============================================================
@@ -136,31 +142,49 @@ class TestParseOpportunities:
         assert result[0].suggested_price == Decimal("55")
         assert result[0].product_name == "Widget"
 
-    def test_unknown_product_id(self):
-        now = datetime.now(UTC)
-        data = [
-            {
-                "product_id": "nonexistent-id",
-                "product_name": "Fallback Name",
-                "current_price": 30,
-                "suggested_price": 35,
-            }
-        ]
-        result = ResponseParser._parse_opportunities(data, [], now)
-        assert len(result) == 1
-        assert result[0].product_name == "Fallback Name"
+    def one(self, said, **product):
+        """The opportunities of an answer with this one, for one product."""
+        widget = make_product(name="Widget", **product)
+        said = {"product_id": str(widget.id), **said}
+        return ResponseParser._parse_opportunities([said], [widget], datetime.now(UTC))
+
+    def test_a_product_that_was_not_analysed_is_left_out(self):
+        assert self.one({"product_id": "nonexistent-id", "product_name": "Another", "suggested_price": 35}) == []
+        assert ResponseParser._parse_opportunities([{"suggested_price": 35}], [], datetime.now(UTC)) == []
+
+    def test_a_wrong_id_with_the_right_name(self):
+        result = self.one({"product_id": "1", "product_name": " WIDGET", "suggested_price": 35})
+        assert result[0].product_name == "Widget"
+
+    def test_the_current_price_is_the_products(self):
+        result = self.one({"current_price": 12, "suggested_price": 30}, price=Decimal("29.00"))
+        assert result[0].current_price == Decimal("29.00")
+
+    @pytest.mark.parametrize(
+        ("said", "kind", "held"),
+        [("$45", "price_increase", "40.00"), (5, "price_decrease", "20.00"), ("33,50 €", "price_increase", "33.50")],
+    )
+    def test_the_suggested_price_is_held_within_the_products_limits(self, said, kind, held):
+        result = self.one(
+            {"opportunity_type": kind, "suggested_price": said},
+            price=Decimal("30.00"),
+            min_price=Decimal("20.00"),
+            max_price=Decimal("40.00"),
+        )
+        assert result[0].suggested_price == Decimal(held)
+
+    @pytest.mark.parametrize(
+        ("kind", "said"), [("price_increase", 29), ("price_decrease", 31), ("price_increase", None)]
+    )
+    def test_a_price_that_contradicts_its_opportunity_is_left_out(self, kind, said):
+        assert self.one({"opportunity_type": kind, "suggested_price": said}, price=Decimal("30.00")) == []
 
     def test_invalid_opportunity_type_defaults_to_hold(self):
-        now = datetime.now(UTC)
-        data = [{"opportunity_type": "invalid_type", "current_price": 10, "suggested_price": 10}]
-        result = ResponseParser._parse_opportunities(data, [], now)
+        result = self.one({"opportunity_type": "invalid_type", "suggested_price": 10})
         assert result[0].opportunity_type == OpportunityType.HOLD
 
     def test_valid_until_set_7_days(self):
-        now = datetime.now(UTC)
-        data = [{"current_price": 10, "suggested_price": 10}]
-        result = ResponseParser._parse_opportunities(data, [], now)
-        assert result[0].valid_until > now
+        assert self.one({"suggested_price": 10})[0].valid_until > datetime.now(UTC)
 
     def test_empty_list(self):
         result = ResponseParser._parse_opportunities([], [], datetime.now(UTC))
@@ -291,11 +315,25 @@ class TestParseOpportunityResponse:
         result = ResponseParser.parse_opportunity_response(product, ai_response)
         assert result.reasoning == "Simple string reasoning"
 
-    def test_default_suggested_price_uses_base(self):
+    def test_default_suggested_price_is_the_current_one(self):
         product = make_product(price=Decimal("75.00"))
         ai_response = {"confidence_score": 50}
         result = ResponseParser.parse_opportunity_response(product, ai_response)
-        assert result.suggested_price == Decimal("75.00")
+        assert (result.current_price, result.suggested_price) == (Decimal("75.00"), Decimal("75.00"))
+
+    def test_the_suggested_price_is_held_within_the_products_limits(self):
+        product = make_product(price=Decimal("30.00"), max_price=Decimal("33.00"))
+        result = ResponseParser.parse_opportunity_response(
+            product, {"recommendation": "increase", "suggested_price": 90}
+        )
+        assert (result.opportunity_type, result.suggested_price) == (OpportunityType.PRICE_INCREASE, Decimal("33.00"))
+
+    def test_an_increase_at_the_maximum_price_is_a_hold(self):
+        product = make_product(price=Decimal("33.00"), max_price=Decimal("33.00"))
+        result = ResponseParser.parse_opportunity_response(
+            product, {"recommendation": "increase", "suggested_price": 90}
+        )
+        assert (result.opportunity_type, result.suggested_price) == (OpportunityType.HOLD, Decimal("33.00"))
 
 
 # ============================================================

@@ -7,18 +7,46 @@ Contains the MarketTrendsAnalyzer class with all business logic:
 - Forecaster Agent: Predicts trends and recommends actions
 
 This is the core intelligence of the market trends visual system.
+
+FIX (2026-12-21, round 3b small-b): a chart that could not be read gave the analysis
+f"Image analysis failed: {e!s}", the error's own text. That text is the "analysis" the image-only
+route answers, and the Observer's prompt with a chart. It is IMAGE_ANALYSIS_FAILED now, and the
+log names the error's type only.
+
+FIX (2026-12-23, BUG-944): that text was still taken for an analysis: the stream said "Visual
+analysis complete", and the image-only route answered 200 with it. analyze_image raises
+ChartNotReadError now, also when the model answers nothing. The stream says that the chart could
+not be read and goes on with the numbers; the image-only route answers its 500.
 """
 
 import json
 from collections.abc import AsyncGenerator
 
 from core.logging import get_logger
-from services.ai_generator import GEMINI_MODEL, ai_generator  # GEMINI_MODEL: the app's one Gemini model name
+from services.ai_generator import (
+    GEMINI_MODEL,  # the app's one Gemini model name
+    GeminiUnavailableError,
+    ai_generator,
+)
 from services.ai_trend_analysis.ai_clients import ThoughtType
 
 from .schemas import TrendAgent, TrendMessage
 
 logger = get_logger(__name__)
+
+# What ChartNotReadError says (a fixed text: see the module docstring).
+IMAGE_ANALYSIS_FAILED = "Image analysis failed."
+
+# What the stream says about the chart it was given.
+CHART_READ = "Visual analysis complete. Identified chart patterns and trends."
+CHART_NOT_READ = "⚠️ The chart could not be read. The analysis goes on with the numbers alone."
+
+
+class ChartNotReadError(RuntimeError):
+    """A chart image could not be read. Its text is fixed, never the text of what went wrong."""
+
+    def __init__(self) -> None:
+        super().__init__(IMAGE_ANALYSIS_FAILED)
 
 
 class MarketTrendsAnalyzer:
@@ -158,20 +186,26 @@ class MarketTrendsAnalyzer:
     # =========================================================================
 
     async def analyze_image(self, image_bytes: bytes, image_type: str, product: str, category: str) -> str:
-        """Analyze a market trend chart/graph image."""
+        """
+        Analyze a market trend chart/graph image. ChartNotReadError when the model call fails or
+        answers nothing (Gemini not configured); the log names the error's type only.
+        """
         image_prompt = self._build_image_prompt(product, category)
 
+        response = ""
         try:
-            response = ""
             async for text in ai_generator.stream_image_analysis(
                 image_bytes, image_type, image_prompt, model=self.model
             ):
                 if text:
                     response += text
-            return response
         except Exception as e:
-            logger.error(f"Image analysis failed: {e}")
-            return f"Image analysis failed: {e!s}"
+            logger.error("Image analysis failed", error_type=type(e).__name__)
+            raise ChartNotReadError from None
+        if not response.strip():
+            logger.error("Image analysis failed", error_type="no answer")
+            raise ChartNotReadError
+        return response
 
     # =========================================================================
     # FULL ORCHESTRATION
@@ -193,6 +227,10 @@ class MarketTrendsAnalyzer:
         Yields:
             TrendMessage objects from each agent in sequence
         """
+        # stream_content yields nothing then, and each agent would report its default values.
+        if not ai_generator.supports_gemini_config():
+            raise GeminiUnavailableError("Gemini is not configured with the google-genai SDK")
+
         # Step 0: Analyze image if provided
         image_analysis = None
         if image_bytes:
@@ -201,11 +239,14 @@ class MarketTrendsAnalyzer:
                 thought_type=ThoughtType.OBSERVATION.value,
                 content="📸 Analyzing visual chart data...",
             )
-            image_analysis = await self.analyze_image(image_bytes, image_type, product, category)
+            try:
+                image_analysis = await self.analyze_image(image_bytes, image_type, product, category)
+            except ChartNotReadError:
+                image_analysis = None
             yield TrendMessage(
                 agent=TrendAgent.OBSERVER,
                 thought_type=ThoughtType.OBSERVATION.value,
-                content="Visual analysis complete. Identified chart patterns and trends.",
+                content=CHART_READ if image_analysis else CHART_NOT_READ,
             )
 
         # Phase 1: Observer Agent

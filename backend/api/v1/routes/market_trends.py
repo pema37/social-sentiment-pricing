@@ -5,15 +5,24 @@ Market Trends API routes.
 FIX (2026-12-11, auth-rv-2): a failure answered 500 with the exception's text (the AI
 provider's or the data source's message), which the frontend shows. It is logged, and the
 answer is a fixed text.
+
+FIX (2026-12-15): both analysis routes ask the model once per request and had no limit, and
+GET /trends took any `limit` (the prompt asks for that many products, and Gemini's answer has
+no length cap) and filters of any length (they are written into the prompt). Each request
+takes one call from the signed-in user's AI budget (core.rate_limit.charge_ai_call), and the
+GET parameters have the bounds of the POST body.
 """
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
-from core.deps import get_current_user
+from core.deps import get_user_and_release_connection
+from core.rate_limit import charge_ai_call
 from models.user import User
 from schemas.market_trends import (
+    FILTER_MAX_LENGTH,
+    TRENDS_MAX,
     MarketTrendsRequest,
     MarketTrendsResponse,
     TrendCategoriesResponse,
@@ -28,7 +37,7 @@ router = APIRouter(prefix="/market-trends", tags=["Market Trends"])
 
 @router.post("/analyze", response_model=MarketTrendsResponse)
 async def analyze_market_trends(
-    request: MarketTrendsRequest, current_user: User = Depends(get_current_user)
+    request: MarketTrendsRequest, current_user: User = Depends(get_user_and_release_connection)
 ) -> MarketTrendsResponse:
     """
     Get AI-analyzed trending products.
@@ -36,6 +45,8 @@ async def analyze_market_trends(
     Analyzes current market trends and returns trending products
     with AI-generated insights and recommendations.
     """
+    # Outside the try: a refused request answers 429, not the 500 of a failed analysis.
+    charge_ai_call(current_user.id)
     try:
         result = await market_trends_service.get_trends(
             category=request.category, source=request.source, limit=request.limit
@@ -55,14 +66,15 @@ async def analyze_market_trends(
 
 @router.get("/trends", response_model=MarketTrendsResponse)
 async def get_trends(
-    category: str | None = None,
-    source: str | None = None,
-    limit: int = 10,
-    current_user: User = Depends(get_current_user),
+    category: str | None = Query(None, max_length=FILTER_MAX_LENGTH),
+    source: str | None = Query(None, max_length=FILTER_MAX_LENGTH),
+    limit: int = Query(10, ge=1, le=TRENDS_MAX),
+    current_user: User = Depends(get_user_and_release_connection),
 ) -> MarketTrendsResponse:
     """
     Get trending products (GET version for easy testing).
     """
+    charge_ai_call(current_user.id)
     try:
         result = await market_trends_service.get_trends(category=category, source=source, limit=limit)
 

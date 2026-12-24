@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from urllib.parse import quote, urlparse, urlsplit
 
 from core import safe_fetch, url_validation
+from services.price_text import currency_code
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +123,7 @@ class ScannedProduct:
     vendor: str = ""
     image_url: str = ""
     url: str = ""
+    currency: str = ""  # ISO 4217; "" when the store does not say (Shopify's /products.json)
 
 
 @dataclass
@@ -271,13 +273,15 @@ def _woocommerce_product(row: object, base_url: str) -> ScannedProduct | None:
     prices = row.get("prices")
     if not isinstance(prices, dict):
         prices = {}
-    # The Store API gives prices in the currency's minor unit (cents), as text.
+    # The Store API gives prices in the currency's minor unit, as text: cents, but whole yen.
+    decimals = prices.get("currency_minor_unit")
+    unit = 10 ** (decimals if type(decimals) is int and 0 <= decimals <= 4 else 2)
     amount = _amount(prices.get("price", "0"))
-    if amount is None or amount / 100 <= 0:
+    if amount is None or amount / unit <= 0:
         return None
-    price = amount / 100
+    price = amount / unit
     regular = _amount(prices.get("regular_price", "0"))
-    compare_at = regular / 100 if regular is not None and regular / 100 > price else None
+    compare_at = regular / unit if regular is not None and regular / unit > price else None
     categories = row.get("categories")
     names = []
     if isinstance(categories, list):
@@ -293,6 +297,7 @@ def _woocommerce_product(row: object, base_url: str) -> ScannedProduct | None:
         vendor="",
         image_url=_first_image_url(row),
         url=_browser_url(row.get("permalink")),
+        currency=currency_code(prices.get("currency_code")) or "",
     )
 
 

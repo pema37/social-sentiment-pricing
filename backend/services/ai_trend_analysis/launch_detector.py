@@ -7,9 +7,21 @@ Agents:
 3. Assessor Agent - Assesses competitive threat and recommends response
 
 Uses Gemini 3 streaming with multimodal support for image analysis.
+
+Since 2026-12-23 (BUG-545) the signals are posts that strangers wrote (launch_signals.py), so:
+  * they, and what an agent made of them, reach the prompts as data (services/prompt_data.py);
+  * the scanner's verdict is the model's own (the JSON block it ends with). The launch words in
+    its answer decided, and an answer has them when it says that nothing was launched; they
+    decide only when there is no verdict to read;
+  * a screenshot is read together with the posts, which the scanner left out then;
+  * what the validator finds unlikely to be a launch is not assessed, a launch it does not confirm
+    is assessed as unconfirmed (`launch_confirmed` in the assessor's metadata), and an assessment
+    without a threat level says so: it was "medium".
 """
 
 import json
+import math
+import re
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -21,8 +33,45 @@ from services.ai_trend_analysis.ai_clients import (
     ThoughtType,
     ai_clients,
 )
+from services.prompt_data import as_data
 
 logger = get_logger(__name__)
+
+# The scanner's verdict, asked for at the end of both of its prompts.
+_SCANNER_VERDICT = """End with a structured JSON block:
+```json
+{
+  "launch_detected": true/false,
+  "confidence": 0-100
+}
+```
+"confidence" is how likely it is, from 0 to 100, that the competitor is launching a product now or has just launched one. An old product, a rumour about someone else or a post that only mentions the competitor is no launch."""
+
+# A fenced block of a model's answer. The last one may lack its closing fence (an answer that was cut).
+_FENCED_BLOCK = re.compile(r"```(?:json)?\s*(.*?)(?:```|\Z)", re.DOTALL | re.IGNORECASE)
+
+
+def _json_block(response: str) -> dict | None:
+    """The JSON object in the last fenced block of a model's answer that holds one, or None."""
+    for block in reversed(_FENCED_BLOCK.findall(response)):
+        try:
+            value = json.loads(block.strip())
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def _percent(value: object) -> float:
+    """A model's 0-100 as a number in that range ("85%" is 85); 0 for anything that is no number."""
+    if isinstance(value, bool):
+        return 0.0
+    try:
+        number = float(value.strip().rstrip("%") if isinstance(value, str) else value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return min(100.0, max(0.0, number)) if math.isfinite(number) else 0.0
 
 
 class LaunchAgent(StrEnum):
@@ -117,6 +166,8 @@ class LaunchDetector:
         # Detection thresholds
         self.min_confidence = 0.3  # Minimum confidence to proceed to validation
         self.min_signals = 1  # Minimum signals needed for analysis
+        # What the validator does not confirm and finds less likely than this (0-100) is not assessed
+        self.min_likelihood = 30
 
         # Launch indicator keywords
         self.launch_keywords = [
@@ -156,9 +207,9 @@ class LaunchDetector:
             content=f"🔍 Scanner Agent activated. Analyzing {len(signals)} signals for {competitor_name}...",
         )
 
-        # If we have an image, prioritize multimodal analysis
+        # An image is read in one call, together with the signals
         if image_data:
-            async for msg in self._analyze_image(image_data, image_type, competitor_name):
+            async for msg in self._analyze_image(image_data, image_type, competitor_name, signals):
                 yield msg
             return
 
@@ -171,7 +222,7 @@ COMPETITOR: {competitor_name}
 TOTAL SIGNALS: {len(signals)}
 
 SIGNALS TO ANALYZE:
-{signal_summary}
+{as_data(signal_summary)}
 
 Your task is to identify product launch indicators:
 
@@ -189,17 +240,25 @@ Look for:
 - Press release language
 - Product comparisons or competitive mentions
 
-Be specific about which signals support your conclusions."""
+Be specific about which signals support your conclusions.
 
-        full_response = ""
+{_SCANNER_VERDICT}"""
+
+        full_response, failed = "", False
         async for chunk in ai_clients.stream_gemini3(scanner_prompt, model=self.model):
-            if chunk.text and not chunk.is_final:
+            if chunk.is_final:
+                failed = bool(chunk.text)
+            elif chunk.text:
                 full_response += chunk.text
                 yield LaunchMessage(
                     agent=LaunchAgent.SCANNER,
                     thought_type=chunk.thought_type or ThoughtType.OBSERVATION,
                     content=chunk.text,
                 )
+
+        if failed or not full_response.strip():
+            yield self._no_answer(LaunchAgent.SCANNER)
+            return
 
         # Analyze response for launch detection
         launch_detected, confidence = self._analyze_scanner_response(full_response, signals)
@@ -223,10 +282,10 @@ Be specific about which signals support your conclusions."""
         )
 
     async def _analyze_image(
-        self, image_data: bytes, image_type: str, competitor_name: str
+        self, image_data: bytes, image_type: str, competitor_name: str, signals: list[LaunchSignal] | None = None
     ) -> AsyncGenerator[LaunchMessage]:
         """
-        Analyze product screenshot/image for launch signals.
+        Analyze product screenshot/image for launch signals, together with `signals` when there are any.
 
         Uses Gemini's multimodal capabilities for image understanding.
         """
@@ -236,10 +295,18 @@ Be specific about which signals support your conclusions."""
             content=f"📸 Analyzing product image for {competitor_name}...",
         )
 
+        posts = ""
+        if signals:
+            posts = f"""
+RECENT SIGNALS ABOUT THEM ({len(signals)}):
+{as_data(self._prepare_signal_summary(signals))}
+Say whether these signals support what the image shows, and whether they point to a launch the image does not show.
+"""
+
         image_prompt = f"""You are analyzing a product image/screenshot for competitive intelligence.
 
 COMPETITOR: {competitor_name}
-
+{posts}
 Analyze this image thoroughly:
 
 1. OBSERVATION: What product or announcement do you see?
@@ -266,11 +333,15 @@ Analyze this image thoroughly:
    - Confidence level (0-100%)
    - Launch type (new product, update, rebrand)
 
-Be thorough - extract every piece of text and visual information relevant to competitive analysis."""
+Be thorough - extract every piece of text and visual information relevant to competitive analysis.
 
-        full_response = ""
+{_SCANNER_VERDICT}"""
+
+        full_response, failed = "", False
         async for chunk in ai_clients.analyze_image_stream(image_data, image_type, image_prompt, model=self.model):
-            if chunk.text and not chunk.is_final:
+            if chunk.is_final:
+                failed = bool(chunk.text)
+            elif chunk.text:
                 full_response += chunk.text
                 yield LaunchMessage(
                     agent=LaunchAgent.SCANNER,
@@ -278,14 +349,24 @@ Be thorough - extract every piece of text and visual information relevant to com
                     content=chunk.text,
                 )
 
-        # Check for launch indicators in image analysis
-        launch_detected = any(
-            kw in full_response.lower()
-            for kw in ["new product", "launch", "introducing", "announcing", "just released", "now available"]
-        )
-        confidence = 0.8 if launch_detected else 0.2
+        if failed or not full_response.strip():
+            yield self._no_answer(LaunchAgent.SCANNER)
+            return
+
+        # The model's verdict; without one, the launch indicators in its analysis
+        verdict = self._scanner_verdict(full_response)
+        if verdict is None:
+            launch_detected = any(
+                kw in full_response.lower()
+                for kw in ["new product", "launch", "introducing", "announcing", "just released", "now available"]
+            )
+            confidence = 0.8 if launch_detected else 0.2
+        else:
+            launch_detected, confidence = verdict
 
         status = "🚨 LAUNCH DETECTED IN IMAGE" if launch_detected else "✅ No launch indicators in image"
+        if signals:
+            status = "🚨 LAUNCH SIGNALS DETECTED" if launch_detected else "✅ No launch indicators"
 
         yield LaunchMessage(
             agent=LaunchAgent.SCANNER,
@@ -327,10 +408,10 @@ COMPETITOR: {competitor_name}
 INITIAL SCAN CONFIDENCE: {scan_result.get("confidence", 0):.0%}
 
 SCANNER ANALYSIS:
-{scan_result.get("analysis", "No analysis available")}
+{as_data(scan_result.get("analysis", "No analysis available"))}
 
 DETAILED SIGNAL CONTENT:
-{signal_details}
+{as_data(signal_details)}
 
 Your task is to validate and extract launch details:
 
@@ -372,11 +453,14 @@ End with a structured JSON block:
   "official_source": true/false,
   "source_quality": "high/medium/low"
 }}
-```"""
+```
+"confidence" is how likely it is, from 0 to 100, that this is a real launch by {competitor_name}."""
 
-        full_response = ""
+        full_response, failed = "", False
         async for chunk in ai_clients.stream_gemini3(validator_prompt, model=self.model):
-            if chunk.text and not chunk.is_final:
+            if chunk.is_final:
+                failed = bool(chunk.text)
+            elif chunk.text:
                 full_response += chunk.text
                 yield LaunchMessage(
                     agent=LaunchAgent.VALIDATOR,
@@ -384,16 +468,20 @@ End with a structured JSON block:
                     content=chunk.text,
                 )
 
+        if failed or not full_response.strip():
+            yield self._no_answer(LaunchAgent.VALIDATOR)
+            return
+
         # Parse validation results
         validated = self._parse_validator_json(full_response)
 
-        confidence = validated.get("confidence", 0)
+        confidence = _percent(validated.get("confidence"))
         product_name = validated.get("product_name", "Unknown Product")
 
         yield LaunchMessage(
             agent=LaunchAgent.VALIDATOR,
             thought_type=ThoughtType.DECISION,
-            content=f"\n\n✅ Validation complete. Product: {product_name} | Confidence: {confidence}%",
+            content=f"\n\n✅ Validation complete. Product: {product_name} | Confidence: {confidence:.0f}%",
             is_final=True,
             metadata={"validated": validated, "full_analysis": full_response},
         )
@@ -414,19 +502,26 @@ End with a structured JSON block:
             content="🎯 Assessor Agent activated. Evaluating competitive threat...",
         )
 
+        confirmed = validated.get("is_confirmed_launch") is True
+        key_features = validated.get("key_features") or ["Unknown"]
+        if not isinstance(key_features, list):
+            key_features = [key_features]
+        launch_details = f"""- Product: {validated.get("product_name", "Unknown")}
+- Launch Type: {validated.get("launch_type", "unknown")}
+- Confirmed: {"yes" if confirmed else "no, it may be a rumour"}
+- Confidence: {_percent(validated.get("confidence")):.0f}%
+- Key Features: {", ".join(str(feature) for feature in key_features)}
+- Target Market: {validated.get("target_market", "Unknown")}
+- Price: {validated.get("estimated_price", "Unknown")}
+- Launch Date: {validated.get("launch_date", "TBD")}"""
+
         assessor_prompt = f"""You are a competitive strategy assessor evaluating a competitor's product launch.
 
 COMPETITOR: {competitor_name}
 YOUR PRODUCT: {your_product}
 
 VALIDATED LAUNCH DETAILS:
-- Product: {validated.get("product_name", "Unknown")}
-- Launch Type: {validated.get("launch_type", "unknown")}
-- Confidence: {validated.get("confidence", 0)}%
-- Key Features: {", ".join(validated.get("key_features", ["Unknown"]))}
-- Target Market: {validated.get("target_market", "Unknown")}
-- Price: {validated.get("estimated_price", "Unknown")}
-- Launch Date: {validated.get("launch_date", "TBD")}
+{as_data(launch_details)}
 
 Your task is to assess the competitive threat:
 
@@ -488,9 +583,11 @@ End with a structured JSON block:
 }}
 ```"""
 
-        full_response = ""
+        full_response, failed = "", False
         async for chunk in ai_clients.stream_gemini3(assessor_prompt, model=self.model):
-            if chunk.text and not chunk.is_final:
+            if chunk.is_final:
+                failed = bool(chunk.text)
+            elif chunk.text:
                 full_response += chunk.text
                 yield LaunchMessage(
                     agent=LaunchAgent.ASSESSOR,
@@ -498,22 +595,61 @@ End with a structured JSON block:
                     content=chunk.text,
                 )
 
-        # Parse assessment results
+        if failed or not full_response.strip():
+            yield self._no_answer(LaunchAgent.ASSESSOR)
+            return
+
+        # Parse assessment results. The threat level is the model's, or there is none.
         assessment = self._parse_assessor_json(full_response)
-        threat_level = assessment.get("threat_level", "medium").upper()
-        urgency = assessment.get("urgency", "monitor")
+        assessment["threat_level"] = self._threat_level(full_response)
+        urgency = str(assessment.get("urgency") or "monitor")
+        content = "\n\n⚠️ Assessment complete, but it gives no threat level."
+        if assessment["threat_level"]:
+            content = (
+                f"\n\n✅ Assessment complete. Threat Level: {assessment['threat_level'].upper()}"
+                f" | Urgency: {urgency.upper()}"
+            )
 
         yield LaunchMessage(
             agent=LaunchAgent.ASSESSOR,
             thought_type=ThoughtType.RECOMMENDATION,
-            content=f"\n\n✅ Assessment complete. Threat Level: {threat_level} | Urgency: {urgency.upper()}",
+            content=content,
             is_final=True,
-            metadata={"assessment": assessment, "full_analysis": full_response},
+            metadata={"assessment": assessment, "launch_confirmed": confirmed, "full_analysis": full_response},
         )
 
     # =========================================================================
     # HELPER METHODS
     # =========================================================================
+
+    @staticmethod
+    def _no_answer(agent: LaunchAgent) -> LaunchMessage:
+        """
+        What an agent says when the model gave no answer, or its answer broke off (BUG-1092). A failed
+        call read like an answer without a sign of a launch: "No product launch detected".
+        """
+        if agent == LaunchAgent.SCANNER:
+            content = (
+                "⚠️ The analysis could not be made: the AI did not answer. "
+                "That does not mean that nothing was launched. Please try again later."
+            )
+        elif agent == LaunchAgent.VALIDATOR:
+            content = (
+                "⚠️ The launch could not be checked: the AI did not answer. "
+                "The signals above still point to a launch. Please try again later."
+            )
+        else:
+            content = (
+                "⚠️ The threat of this launch could not be assessed: the AI did not answer. "
+                "What was found about the launch is above. Please try again later."
+            )
+        return LaunchMessage(
+            agent=agent,
+            thought_type=ThoughtType.DECISION,
+            content=f"\n\n{content}",
+            is_final=True,
+            metadata={"error": "no_answer"},
+        )
 
     def _prepare_signal_summary(self, signals: list[LaunchSignal]) -> str:
         """Prepare signals as formatted text for Gemini."""
@@ -551,8 +687,31 @@ End with a structured JSON block:
         """Get unique sources from signals."""
         return list(set(sig.source for sig in signals))
 
+    def _scanner_verdict(self, response: str) -> tuple[bool, float] | None:
+        """
+        Whether a launch was detected, and how likely it is (0.0-1.0), as the JSON block at the
+        end of the scanner's answer says; None without such a block. Less likely than
+        min_confidence is not detected.
+        """
+        block = _json_block(response)
+        if block is None or not isinstance(block.get("launch_detected"), bool) or "confidence" not in block:
+            return None
+        confidence = _percent(block["confidence"]) / 100
+        return block["launch_detected"] and confidence >= self.min_confidence, confidence
+
+    @staticmethod
+    def _threat_level(response: str) -> str | None:
+        """The threat level in the assessor's JSON block, or None when it names none of ThreatLevel's."""
+        level = (_json_block(response) or {}).get("threat_level")
+        level = level.strip().lower() if isinstance(level, str) else ""
+        return level if level in set(ThreatLevel) else None
+
     def _analyze_scanner_response(self, response: str, signals: list[LaunchSignal]) -> tuple[bool, float]:
-        """Analyze scanner response to determine launch detection."""
+        """The scanner's own verdict; without one, the launch words in its answer and in the signals."""
+        verdict = self._scanner_verdict(response)
+        if verdict is not None:
+            return verdict
+
         response_lower = response.lower()
 
         # Count keyword matches
@@ -597,20 +756,10 @@ End with a structured JSON block:
             "launch_date": "TBD",
         }
 
-        try:
-            if "```json" in response:
-                json_str = response.split("```json")[1].split("```")[0]
-            elif "```" in response:
-                json_str = response.split("```")[1].split("```")[0]
-            else:
-                return default
-
-            parsed = json.loads(json_str.strip())
-            return {**default, **parsed}
-
-        except Exception as e:
-            logger.warning(f"Failed to parse validator JSON: {e}")
-            return default
+        parsed = _json_block(response)
+        if parsed is None:
+            logger.warning("Launch validator: its answer has no JSON block that can be read")
+        return {**default, **(parsed or {})}
 
     def _parse_assessor_json(self, response: str) -> dict:
         """Parse the JSON assessment result."""
@@ -625,20 +774,10 @@ End with a structured JSON block:
             "monitoring_priorities": [],
         }
 
-        try:
-            if "```json" in response:
-                json_str = response.split("```json")[1].split("```")[0]
-            elif "```" in response:
-                json_str = response.split("```")[1].split("```")[0]
-            else:
-                return default
-
-            parsed = json.loads(json_str.strip())
-            return {**default, **parsed}
-
-        except Exception as e:
-            logger.warning(f"Failed to parse assessor JSON: {e}")
-            return default
+        parsed = _json_block(response)
+        if parsed is None:
+            logger.warning("Launch assessor: its answer has no JSON block that can be read")
+        return {**default, **(parsed or {})}
 
     # =========================================================================
     # FULL ORCHESTRATION
@@ -669,18 +808,21 @@ End with a structured JSON block:
             yield LaunchMessage(
                 agent=LaunchAgent.SCANNER,
                 thought_type=ThoughtType.DECISION,
-                content=f"⚠️ Insufficient data: {len(signals)} signals (minimum: {self.min_signals})",
+                content="⚠️ Insufficient data: there is no post and no screenshot to analyse. "
+                "That does not mean that nothing was launched.",
                 is_final=True,
                 metadata={"error": "insufficient_data"},
             )
             return
 
-        # Phase 1: Scanner Agent
+        # Phase 1: Scanner Agent. Without a result the model gave no answer, and the agent has said so
         scan_result = {}
         async for msg in self.run_scanner_agent(signals, competitor_name, image_data, image_type):
             yield msg
             if msg.is_final and msg.metadata.get("scan_result"):
                 scan_result = msg.metadata["scan_result"]
+        if not scan_result:
+            return
 
         # If no launch detected, stop here (early exit)
         if not scan_result.get("launch_detected", False):
@@ -699,13 +841,24 @@ End with a structured JSON block:
             yield msg
             if msg.is_final and msg.metadata.get("validated"):
                 validated = msg.metadata["validated"]
+        if not validated:
+            return
 
-        # If validation failed or low confidence, note it but continue
-        if not validated.get("is_confirmed_launch", False) and validated.get("confidence", 0) < 30:
+        if validated.get("is_confirmed_launch") is not True:
+            if _percent(validated.get("confidence")) < self.min_likelihood:
+                yield LaunchMessage(
+                    agent=LaunchAgent.VALIDATOR,
+                    thought_type=ThoughtType.DECISION,
+                    content="The launch could not be confirmed, so there is no threat to assess.",
+                    is_final=True,
+                    metadata={"status": "not_confirmed"},
+                )
+                return
+            # It may be one: the assessment says what it would mean
             yield LaunchMessage(
                 agent=LaunchAgent.VALIDATOR,
                 thought_type=ThoughtType.DECISION,
-                content="⚠️ Launch could not be confirmed with high confidence. Proceeding with assessment anyway.",
+                content="⚠️ The launch is not confirmed. The assessment says what it would mean if it is real.",
                 is_final=False,
             )
 

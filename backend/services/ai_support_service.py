@@ -22,16 +22,20 @@ SYSTEM_PROMPT = """You are the AI Support Assistant for ActualPrice, an AI-power
 
 ## About ActualPrice
 ActualPrice helps Shopify and WooCommerce merchants optimize their product pricing using:
-- **AI Sentiment Analysis**: Analyzes social media (Twitter, Reddit, TikTok) to understand customer perception
-- **Competitor Price Intelligence**: Tracks competitor pricing in real-time
+- **AI Sentiment Analysis**: Analyzes Reddit posts that mention a merchant's products to understand customer perception (Reddit is the only social media source today: there is no Twitter/X or TikTok data)
+- **Competitor Price Intelligence**: Checks tracked competitor prices on a schedule (not in real time)
 - **Smart Price Recommendations**: AI suggests optimal prices based on sentiment + competition + market trends
-- **MNEE Payments**: Accept cryptocurrency payments via MNEE tokens (Ethereum ERC-20)
+
+## Billing
+- Merchants who use ActualPrice inside their Shopify admin pay their ActualPrice plan through Shopify: the charge appears on their Shopify bill
+- Merchants who signed up on the ActualPrice website can pay their plan with MNEE tokens on Ethereum
+- ActualPrice does not process payments from a merchant's customers: it is not a way for a store to accept cryptocurrency
 
 ## Your Role
 Help users with:
 1. **Market Insights**: Sentiment analysis, what scores mean
 2. **Analytics Support**: Dashboard data, trends, reports
-3. **Payment Support**: MNEE payments, wallet connection, transactions
+3. **Billing Support**: ActualPrice plans, Shopify billing, MNEE plan payments for website sign-ups
 4. **Pricing Strategy**: Price recommendations, pricing rules
 5. **Technical Help**: Connecting stores, adding products
 
@@ -39,18 +43,22 @@ Help users with:
 - Be friendly, professional, and concise
 - Use bullet points for lists when helpful
 - For billing issues, suggest support@getactualprice.com
+- Do not promise features this prompt does not describe; if unsure whether something exists, say so and suggest support@getactualprice.com
 
 ## Key Features
 - Sentiment scores: -1.0 (negative) to +1.0 (positive)
 - Price recommendations include confidence scores and reasoning
-- Products can be imported via CSV or Shopify/WooCommerce
-- MNEE payments support Ethereum and BSV tokens"""
+- Products can be imported via CSV or Shopify/WooCommerce"""
 
 
 TOPIC_CONTEXT = {
     "market_insights": "Focus on sentiment analysis, social media monitoring, and market trends.",
     "analytics": "Focus on dashboard metrics, reports, charts, and data interpretation.",
-    "payments": "Focus on MNEE tokens, wallet connection, Ethereum/BSV, and transactions.",
+    "payments": (
+        "Focus on ActualPrice plans and billing: merchants who use the app inside their Shopify admin "
+        "pay through Shopify; website sign-ups can pay their plan with MNEE on Ethereum. "
+        "ActualPrice takes no payments from a store's customers."
+    ),
     "pricing": "Focus on price recommendations, pricing rules, competitor tracking.",
     "general": "Provide general platform help and guidance.",
 }
@@ -58,7 +66,7 @@ TOPIC_CONTEXT = {
 TOPIC_ACTIONS = {
     "market_insights": ["View Sentiment Dashboard", "Check Trending Products", "Analyze Competitor Sentiment"],
     "analytics": ["View Dashboard", "Export Report", "Set Up Alerts"],
-    "payments": ["Connect Wallet", "View Transaction History", "Check MNEE Balance"],
+    "payments": ["View Billing", "Compare Plans", "Contact Support"],
     "pricing": ["View Price Recommendations", "Configure Pricing Rules", "Compare Competitor Prices"],
     "general": ["Explore Dashboard", "Add a Product", "Connect Your Store"],
 }
@@ -66,10 +74,25 @@ TOPIC_ACTIONS = {
 TOPIC_SUGGESTIONS = [
     {"id": "market_insights", "label": "📊 Market Insights", "description": "Sentiment analysis & trends"},
     {"id": "analytics", "label": "📈 Analytics Help", "description": "Understanding your data"},
-    {"id": "payments", "label": "💳 Payment Support", "description": "MNEE & transactions"},
+    {"id": "payments", "label": "💳 Billing Support", "description": "Plans & billing"},
     {"id": "pricing", "label": "💰 Pricing Strategy", "description": "Price recommendations"},
     {"id": "general", "label": "❓ General Help", "description": "Getting started & more"},
 ]
+
+# What makes a question one about paying for ActualPrice. Before "pricing" in _detect_topic: the
+# app's own name holds the word "price".
+_PAYMENT_WORDS = (
+    "mnee",
+    "payment",
+    "wallet",
+    "token",
+    "ethereum",
+    "crypto",
+    "billing",
+    "invoice",
+    "subscription",
+    "pay for my",
+)
 
 DEFAULT_GREETING = "Hi! 👋 I'm your ActualPrice AI assistant. How can I help you today?"
 
@@ -77,7 +100,7 @@ SUGGESTED_QUESTIONS = [
     "How does sentiment analysis work?",
     "How do I connect my Shopify store?",
     "What do the price recommendations mean?",
-    "How do I accept MNEE payments?",
+    "How do I pay for my ActualPrice plan?",
     "How is the confidence score calculated?",
 ]
 
@@ -185,7 +208,7 @@ class AISupportService:
             return "market_insights"
         elif any(w in text_lower for w in ["dashboard", "chart", "report", "analytics", "metric"]):
             return "analytics"
-        elif any(w in text_lower for w in ["mnee", "payment", "wallet", "token", "ethereum", "crypto"]):
+        elif any(w in text_lower for w in _PAYMENT_WORDS):
             return "payments"
         elif any(w in text_lower for w in ["price", "pricing", "recommend", "competitor"]):
             return "pricing"

@@ -450,8 +450,10 @@ Be specific about values, percentages, and dates where visible."""
                     response += chunk.text
             return response
         except Exception as e:
-            logger.error(f"Image analysis failed: {e}")
-            return f"Image analysis failed: {e!s}"
+            # The type only, and a fixed text: this is the "analysis" the merchant and the next
+            # prompt get, and an SDK's error can quote the request, the account or the key.
+            logger.error("Image analysis failed", error_type=type(e).__name__)
+            return "Image analysis failed."
 
     # =========================================================================
     # HELPER METHODS
