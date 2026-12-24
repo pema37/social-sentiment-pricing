@@ -214,6 +214,17 @@ class Connection:
 # Shopify's DNS answers for every shop host; so does this one (see Network.getaddrinfo).
 _SHOP_HOST = re.compile(r"[a-z0-9][a-z0-9-]{0,62}\.myshopify\.com")
 
+# Shopify's token endpoint refuses a form-encoded request, the only kind the app sends, with an
+# HTML page unless the request asks for JSON (BUG-823; measured by another developer:
+# https://github.com/PostHog/posthog/pull/86474). Network does the same to a prepared answer.
+_TOKEN_ENDPOINT = "/admin/oauth/access_token"
+_TOKEN_ERROR_PAGE = "<!DOCTYPE html><html><head><title>Oauth error</title></head><body>Oauth error</body></html>"
+
+
+def _refused_in_html(request: httpx.Request, answer: httpx.Response) -> bool:
+    asks_for_json = "application/json" in request.headers.get("accept", "")
+    return request.url.path == _TOKEN_ENDPOINT and answer.is_client_error and not asks_for_json
+
 
 class Network:
     """What the internet answers. Every request, every connection and every name lookup is recorded."""
@@ -286,6 +297,8 @@ class Network:
             raise answer
         if callable(answer):
             answer = answer(request)
+        if _refused_in_html(request, answer):
+            answer = httpx.Response(answer.status_code, html=_TOKEN_ERROR_PAGE)
         # A copy per request: one prepared answer may be asked for several times (retries).
         return httpx.Response(answer.status_code, headers=answer.headers, content=answer.content)
 

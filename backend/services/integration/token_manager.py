@@ -421,7 +421,13 @@ async def _refresh_under_lock(
             await session.commit()
             row_changed = any(other is row for other in changed)
             _copy_columns(row, integration, _PAIR_COLUMNS + (_STATUS_COLUMNS if row_changed else ()))
-            logger.warning("Shopify refused the refresh token of integration %s: reconnect required", integration_id)
+            # The id and secret of another valid Shopify app are expected to be refused in the
+            # same words, for every store (BUG-823). Put right, the next health poll recovers them.
+            logger.warning(
+                "Shopify refused the refresh token of integration %s: reconnect required (if every store gets "
+                "this, SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET may be another app's)",
+                integration_id,
+            )
             raise CredentialsInvalidError(
                 store_url=row.store_url, integration_id=integration_id, detail="refresh token rejected by Shopify"
             )
@@ -615,7 +621,8 @@ async def migrate_integration_token(
     if result.error == OAUTH_ERROR_TOKEN_DEAD:
         logger.warning(
             "Shopify did not take the stored token of integration %s for a migration; "
-            "its health check decides whether the store needs a reconnect",
+            "its health check decides whether the store needs a reconnect (if every store gets this, "
+            "SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET may be another app's)",
             integration_id,
         )
         return MigrationOutcome(str(integration_id), "dead", result.error)

@@ -5,13 +5,18 @@ Expiring Shopify offline access tokens (required for public apps from 2027-01-01
     and expiry Shopify answers with.
   * ShopifyService.refresh_access_token() and migrate_to_expiring_token() post the grants
     Shopify documents, form-encoded, to the shop's token endpoint. Only the answers Shopify
-    documents for a dead token (401 invalid_request for a refresh token, 400
-    invalid_subject_token for a migration, invalid_grant) are OAUTH_ERROR_TOKEN_DEAD; any
-    other 400/401 (the app's credentials: invalid_client) is OAUTH_ERROR_REFUSED, and
+    documents for a dead token (401 invalid_grant for a refresh token, where its pages said
+    401 invalid_request before; 400 invalid_subject_token for a migration), and invalid_grant
+    for either, are OAUTH_ERROR_TOKEN_DEAD; any other 400/401 (a wrong client secret: 400
+    invalid_request) is OAUTH_ERROR_REFUSED, and
     nothing is sent without the app's client id and secret (2026-12-15). Any other 4xx but
     408 and 429 (a frozen, closed or locked shop) is OAUTH_ERROR_DECLINED (2026-12-16). A
     grant is sent twice at most; the code exchange once, or twice when no connection was
     made.
+  * Every token request asks for a JSON answer (BUG-823, 2026-12-23). Without that, Shopify
+    refuses these form-encoded requests with an HTML page, in which no error code is found,
+    so a dead token counted as OAUTH_ERROR_REFUSED. The fake Shopify does the same
+    (conftest.py, Network).
   * token_manager.get_access_token() refreshes a token with under 5 minutes left, under the
     shop's advisory lock, stores the new pair and hands back the new token; a dead refresh
     token sets the integration to ERROR (reconnect required), any other failure changes
@@ -230,6 +235,8 @@ class TestRefreshRequest:
             pytest.param(httpx.Response(400, json={"error": "invalid_client"}), id="400-invalid_client"),
             pytest.param(httpx.Response(400, json={"error": "invalid_request"}), id="400-invalid_request"),
             pytest.param(httpx.Response(400, json={"error": "unsupported_grant_type"}), id="400-unsupported"),
+            pytest.param(httpx.Response(400, json={"error": "application_cannot_be_found"}), id="400-unknown-client"),
+            pytest.param(httpx.Response(400, html="<title>Oauth error</title>"), id="400-page"),
             pytest.param(httpx.Response(401, text="Unauthorized"), id="401-not-json"),
             pytest.param(httpx.Response(401, json={"errors": "[API] Invalid API key"}), id="401-no-code"),
         ],
@@ -343,10 +350,18 @@ class TestMigrationRequest:
         assert (result.success, result.error) == (False, shopify.module.OAUTH_ERROR_TOKEN_DEAD)
 
     @pytest.mark.parametrize(
-        ("status", "code"), [(400, "invalid_requested_token_type"), (401, "invalid_client"), (400, "invalid_request")]
+        "answer",
+        [
+            pytest.param(httpx.Response(400, json={"error": "invalid_requested_token_type"}), id="400-token-type"),
+            pytest.param(httpx.Response(401, json={"error": "invalid_client"}), id="401-invalid_client"),
+            pytest.param(httpx.Response(400, json={"error": "invalid_request"}), id="400-invalid_request"),
+            pytest.param(httpx.Response(400, json={"error": "application_cannot_be_found"}), id="400-unknown-client"),
+            pytest.param(httpx.Response(400, html="<title>Oauth error</title>"), id="400-page"),
+            pytest.param(httpx.Response(401, html="<title>Oauth error</title>"), id="401-page"),
+        ],
     )
-    async def test_a_refusal_that_is_not_about_the_token_is_not_dead(self, shopify, network, status, code):
-        network.answer("POST", TOKEN_URL, httpx.Response(status, json={"error": code}))
+    async def test_a_refusal_that_is_not_about_the_token_is_not_dead(self, shopify, network, answer):
+        network.answer("POST", TOKEN_URL, answer)
 
         result = await shopify.service.migrate_to_expiring_token(SHOP, OLD_ACCESS)
 
@@ -373,6 +388,52 @@ class TestMigrationRequest:
         assert (result.error == shopify.module.OAUTH_ERROR_DECLINED) is declined
         assert result.error != shopify.module.OAUTH_ERROR_TOKEN_DEAD
         assert len(network.requests) == sent
+
+
+class TestJsonAnswers:
+    """BUG-823 (2026-12-23). The tests of a dead token in this file need the header as well."""
+
+    @pytest.mark.parametrize(
+        ("method", "arguments"),
+        [
+            pytest.param("exchange_oauth_code", ("the-code", "https://cb.test/callback"), id="exchange"),
+            pytest.param("refresh_access_token", (OLD_REFRESH,), id="refresh"),
+            pytest.param("migrate_to_expiring_token", (OLD_ACCESS,), id="migration"),
+        ],
+    )
+    async def test_every_token_request_asks_for_json(self, shopify, network, method, arguments):
+        network.answer("POST", TOKEN_URL, pair_answer())
+
+        result = await getattr(shopify.service, method)(SHOP, *arguments)
+
+        assert result.success is True
+        assert [request.headers["accept"] for request in network.requests] == ["application/json"]
+
+    @pytest.mark.parametrize(
+        ("method", "token", "status", "code"),
+        [
+            pytest.param("refresh_access_token", OLD_REFRESH, 401, "invalid_grant", id="refresh"),
+            pytest.param("migrate_to_expiring_token", OLD_ACCESS, 400, "invalid_subject_token", id="migration"),
+        ],
+    )
+    async def test_the_second_attempt_asks_for_json_too(self, shopify, network, method, token, status, code):
+        answers = iter([httpx.Response(429), httpx.Response(status, json={"error": code})])
+        network.answer("POST", TOKEN_URL, lambda _request: next(answers))
+
+        result = await getattr(shopify.service, method)(SHOP, token)
+
+        assert result.error == shopify.module.OAUTH_ERROR_TOKEN_DEAD
+        assert [request.headers["accept"] for request in network.requests] == ["application/json"] * 2
+
+    async def test_a_refused_code_exchange_logs_shopifys_error_code(self, shopify, network, caplog):
+        refusal = {"error": "invalid_request", "error_description": "Missing or invalid client secret"}
+        network.answer("POST", TOKEN_URL, httpx.Response(400, json=refusal))
+
+        with caplog.at_level(logging.ERROR):
+            result = await shopify.service.exchange_oauth_code(SHOP, "the-code", "https://cb.test/callback")
+
+        assert (result.success, result.error) == (False, shopify.module.OAUTH_ERROR_REJECTED)
+        assert f"OAuth exchange failed for shop={SHOP}: HTTP 400 (invalid_request)" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -1262,6 +1323,25 @@ class TestMigrationTask:
         assert report == {"candidates": 5, "refused": 3, "stopped": "refused"}
         assert len(network.requests) == (3 if cause == "invalid_client" else 0)
 
+    async def test_dead_tokens_do_not_stop_the_run(self, tasks, db, tables, network, monkeypatch, caplog):
+        # BUG-823 (2026-12-23): Shopify's answers were HTML pages, so each dead token counted as
+        # the app's credentials being refused. Three stopped every run before the stores after
+        # them, and a dead token stays a candidate. Nor is a row of them Shopify being down.
+        monkeypatch.setattr(tasks, "MAX_FAILED_TOKEN_MIGRATIONS_IN_A_ROW", 2)
+        rows = [await add(db, tables, **non_expiring(store_url=f"shop-{index}.myshopify.com")) for index in range(5)]
+        *dead, last = sorted(rows, key=lambda row: row.id)
+        assert len(dead) > tasks.MAX_REFUSED_TOKEN_MIGRATIONS
+        for row in dead:
+            answer = httpx.Response(400, json={"error": "invalid_subject_token"})
+            network.answer("POST", token_url(row.store_url), answer)
+        network.answer("POST", token_url(last.store_url), pair_answer())
+
+        report = await tasks._migrate_shopify_tokens_to_expiring()
+
+        assert report == {"candidates": 5, "dead": 4, "migrated": 1}
+        # Another app's id and secret would be refused in the same words, for every store.
+        assert caplog.text.count("SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET may be another app's") == 4
+
     async def test_shops_that_decline_do_not_stop_the_run(self, tasks, db, tables, network, monkeypatch):
         # 2026-12-16 (review of 2026-12-15): frozen, closed or locked shops at the head of
         # the id order counted as Shopify being down and stopped every run before the rest.
@@ -1389,6 +1469,52 @@ class TestCallers:
         stored = await reload(session_factory, tables, row.id)
         assert stored.status == tables.IntegrationStatus(status)
         assert stored.error_message == ("earlier" if status == "error" else None)
+
+    async def test_the_health_poll_asks_for_a_reconnect_when_the_refresh_token_is_dead(
+        self, tasks, db, tables, network, session_factory, caplog
+    ):
+        # BUG-823 (2026-12-23): read from an HTML page, the refusal counted as one for now, and
+        # the integration stayed ACTIVE without a word to its merchant.
+        refusal = {"error": "invalid_grant", "error_description": "This request requires an active refresh_token"}
+        network.answer("POST", TOKEN_URL, httpx.Response(401, json=refusal))
+        row = await add(
+            db,
+            tables,
+            last_sync_at=datetime.now(UTC) - timedelta(days=1),
+            token_expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+
+        await tasks._check_all_integration_health()
+
+        stored = await reload(session_factory, tables, row.id)
+        assert stored.status == tables.IntegrationStatus.ERROR
+        assert "reconnect" in stored.error_message.lower()
+        assert "SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET may be another app's" in caplog.text
+
+    async def test_the_health_poll_takes_the_reconnect_request_back_when_the_refresh_works_again(
+        self, tasks, db, tables, network, session_factory
+    ):
+        # BUG-823 (2026-12-23): with another app's id and secret every refresh token reads as dead.
+        # Once they are put right the next poll repairs the stores, without their merchants.
+        network.answer("POST", TOKEN_URL, httpx.Response(401, json={"error": "invalid_grant"}))
+        row = await add(
+            db,
+            tables,
+            last_sync_at=datetime.now(UTC) - timedelta(days=1),
+            token_expires_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        await tasks._check_all_integration_health()
+        assert (await reload(session_factory, tables, row.id)).status == tables.IntegrationStatus.ERROR
+        network.answer("POST", TOKEN_URL, pair_answer())
+        shop_answer = httpx.Response(200, json={"data": {"shop": {"name": "My Store"}}})
+        network.answer("POST", f"https://{SHOP}/admin/api/2025-10/graphql.json", shop_answer)
+
+        report = await tasks._check_all_integration_health()
+
+        assert report["recovered"] == 1
+        stored = await reload(session_factory, tables, row.id)
+        assert (stored.status, stored.error_message) == (tables.IntegrationStatus.ACTIVE, None)
+        assert holds(stored, NEW_ACCESS, NEW_REFRESH)
 
     async def test_the_manual_health_check_keeps_the_status_when_a_refresh_fails_for_now(
         self, make_app, routes, db, tables, network, session_factory

@@ -31,7 +31,8 @@ DEBUG (2026-03-21): Added detailed logging to exchange_oauth_code to capture
 the exact Shopify error response when token exchange fails.
 
 SECURITY (2026-11-30): that logging is gone again. exchange_oauth_code logs the
-HTTP status and the exception class only, returns fixed error codes, and no longer
+HTTP status, the answer's OAuth error code (see _token_request) and the exception
+class only, returns fixed error codes, and no longer
 logs a prefix of the authorization code: the response body and exception text used
 to reach the log, integrations.error_message and the redirect URL.
 
@@ -172,9 +173,13 @@ OAUTH_ERROR_DECLINED = "token_request_declined"
 # above it and may be retried later with the same token.
 
 # (HTTP status, OAuth `error`) answers that mean the token sent is dead. A refresh token:
-# 401 invalid_request is what Shopify documents ("treat that 401 as final"); a migration's
-# old token: 400 invalid_subject_token. invalid_grant is OAuth's own code for a bad grant
-# (RFC 6749, 5.2) and never means a client-credentials problem (that is invalid_client).
+# 401 invalid_grant is what Shopify documents (2026-12-23); its pages said 401 invalid_request
+# before. A migration's old token: 400 invalid_subject_token. invalid_grant is OAuth's own code
+# for a bad grant (RFC 6749, 5.2). A wrong client secret gets 400 invalid_request and an unknown
+# client id 400 application_cannot_be_found (statuses measured by other developers:
+# https://github.com/xorbitsai/xagent/pull/3940), so neither reads as a dead token. The id and
+# secret of another valid app are expected to get invalid_grant: every store with a refresh
+# token then reads as "reconnect required" until they are put right.
 _DEAD_REFRESH_TOKEN = frozenset({(401, "invalid_request"), (400, "invalid_grant"), (401, "invalid_grant")})
 _DEAD_SUBJECT_TOKEN = frozenset({(400, "invalid_subject_token"), (400, "invalid_grant"), (401, "invalid_grant")})
 
@@ -596,8 +601,9 @@ class ShopifyService(
         This request carries the app's client secret. On failure OAuthResult.error is
         one of the fixed OAUTH_ERROR_* codes: what the remote host answered and the
         text of an exception are never copied into the result (it is stored on the
-        integration and sent back in the redirect) and never logged. Neither is any
-        part of the authorization code.
+        integration and sent back in the redirect) and never logged, but for the HTTP
+        status and the answer's OAuth error code in the log (see _token_request).
+        Neither is any part of the authorization code.
 
         The secret is posted to https://<name>.myshopify.com/admin/oauth/access_token
         and to no other host: for any other store_url nothing is sent and the result
@@ -645,7 +651,7 @@ class ShopifyService(
         old one: the caller must store the pair it gets back, in one write, before anything
         else refreshes this shop (services/integration/token_manager.py holds the per-shop
         lock). On failure the error is OAUTH_ERROR_TOKEN_DEAD when Shopify answered that the
-        refresh token is dead (401 invalid_request, or invalid_grant: reconnect needed),
+        refresh token is dead (invalid_grant, or 401 invalid_request: reconnect needed),
         OAUTH_ERROR_REFUSED for any other 400/401 (the app's credentials or configuration,
         not the token), another OAUTH_ERROR_* code when the refresh may simply be tried
         again later. In every case but the first the refresh token is still the shop's.
@@ -748,6 +754,12 @@ class ShopifyService(
         POST the client credentials plus `fields` to the shop's token endpoint, form-encoded
         as Shopify documents it, and read the token answer.
 
+        It asks for a JSON answer. FIXED 2026-12-23 (BUG-823): without the Accept header
+        Shopify answers a 4xx with an HTML page, in which no error code is found. A dead
+        token then counted as OAUTH_ERROR_REFUSED: three dead non-expiring tokens stopped
+        every migration run, and a dead refresh token never set its integration to ERROR
+        (reconnect required).
+
         Returns the result and, when the shop answered with an HTTP error status, that
         status and the answer's OAuth error code (its `error` field, when it has the shape
         of one), None otherwise. The request carries the app's client secret and a
@@ -779,7 +791,7 @@ class ShopifyService(
 
         async def _post():
             async with store_api_client("shopify", timeout=10.0) as client:
-                response = await client.post(token_url, data=body)
+                response = await client.post(token_url, data=body, headers={"Accept": "application/json"})
                 response.raise_for_status()
                 return response.json()
 
