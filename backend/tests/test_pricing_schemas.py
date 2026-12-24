@@ -116,7 +116,7 @@ class TestPricingRuleCreate:
             time_start="09:00",
             time_end="21:00",
         )
-        assert r.time_days == "sat,sun"
+        assert r.time_days == "saturday,sunday"
 
     def test_valid_viral_rule(self):
         r = PricingRuleCreate(
@@ -452,6 +452,36 @@ class TestPricingSettingsUpdate:
         assert u.auto_approve_enabled is True
         assert u.auto_approve_max_increase == Decimal("10.0")
 
+    @pytest.mark.parametrize(
+        ("setting", "lowest", "highest"),
+        [
+            ("auto_approve_max_increase", 0, 100),
+            ("auto_approve_max_decrease", 0, 100),
+            ("auto_approve_min_confidence", 0, 1),
+            ("min_margin_percent", 0, 100),
+            ("max_auto_changes_per_day", 0, 100_000),
+            ("global_cooldown_hours", 0, 8760),
+            ("blackout_hours_start", 0, 23),
+            ("blackout_hours_end", 0, 23),
+            ("require_approval_above_price", 0, Decimal("99999999.99")),
+            ("recommendation_valid_hours", 1, 8760),
+        ],
+    )
+    def test_a_number_out_of_range_is_refused(self, setting, lowest, highest):
+        """Until 2026-12-24 most were stored; past an INTEGER or a date the request failed (503, 500)."""
+        for value in (lowest, highest):
+            assert getattr(PricingSettingsUpdate(**{setting: value}), setting) == value
+        for value in (lowest - 1, highest + 1):
+            with pytest.raises(ValidationError):
+                PricingSettingsUpdate(**{setting: value})
+
+    @pytest.mark.parametrize(("setting", "longest"), [("notification_email", 255), ("notification_slack_webhook", 500)])
+    def test_a_text_longer_than_its_column_is_refused(self, setting, longest):
+        """PostgreSQL refused it at the commit (503) until 2026-12-24."""
+        assert getattr(PricingSettingsUpdate(**{setting: "x" * longest}), setting) == "x" * longest
+        with pytest.raises(ValidationError):
+            PricingSettingsUpdate(**{setting: "x" * (longest + 1)})
+
 
 class TestPricingSettingsResponse:
     @pytest.fixture
@@ -628,6 +658,27 @@ class TestOutcomeRecordRequest:
                 units_sold_after=0,
                 revenue_after=Decimal("0"),
             )
+
+    @pytest.mark.parametrize(
+        "field", ["sales_count_before", "units_sold_before", "revenue_before", "sales_count_after", "revenue_after"]
+    )
+    def test_a_number_no_store_has_is_refused(self, field):
+        """1e30 failed when the change in percent was worked out (500, 2026-12-24)."""
+        counted = {"sales_count": 10, "units_sold": 15, "revenue": Decimal("500")}
+        fields = {f"{name}_{when}": value for name, value in counted.items() for when in ("before", "after")}
+        OutcomeRecordRequest(**fields)
+        with pytest.raises(ValidationError):
+            OutcomeRecordRequest(**{**fields, field: Decimal("1e30")})
+
+    @pytest.mark.parametrize("field", ["revenue_before", "revenue_after"])
+    def test_a_revenue_is_in_whole_cents(self, field):
+        """The change in percent from 1e-20 failed as the one from 1e30 did (500, 2026-12-24)."""
+        counts = ("sales_count_before", "units_sold_before", "sales_count_after", "units_sold_after")
+        fields = {**dict.fromkeys(counts, 10), "revenue_before": Decimal("0.01"), "revenue_after": Decimal("0.01")}
+        OutcomeRecordRequest(**fields)
+        for value in (Decimal("1e-20"), Decimal("0.001")):
+            with pytest.raises(ValidationError):
+                OutcomeRecordRequest(**{**fields, field: value})
 
     def test_window_min(self):
         with pytest.raises(ValidationError):

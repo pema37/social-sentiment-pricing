@@ -135,10 +135,6 @@ async function deleteRule(id: string): Promise<void> {
   return api.delete<void>(`/api/v1/pricing/rules/${id}`);
 }
 
-async function testRule(id: string, productIds?: string[]): Promise<unknown> {
-  return api.post(`/api/v1/pricing/rules/${id}/test`, { product_ids: productIds });
-}
-
 // ============================================
 // RECOMMENDATIONS
 // ============================================
@@ -251,7 +247,6 @@ export const pricingApi = {
   createRule,
   updateRule,
   deleteRule,
-  testRule,
 
   // Recommendations
   getRecommendations,

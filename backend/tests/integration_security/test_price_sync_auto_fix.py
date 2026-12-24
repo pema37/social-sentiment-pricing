@@ -9,20 +9,28 @@ one that did not (the regression verifier's finding). Variant links lost their v
 push went to the product, not to the variant that mismatched. Now each mismatch carries its
 link, and the push goes through that link's integration, product and variant.
 
+BUG-556 (2026-12-24): a product whose stores, or variants, do not share one price is skipped,
+as every other push skips it. The product has one price, and the auto-fix wrote it over the
+prices of the other variants. Decided from the prices the verification has just read.
+
 The real task, the real model classes on SQLite, the real WooCommerce service; the stores
 behind an httpx.MockTransport (conftest.py) that remember the prices they are sent.
 """
 
+import asyncio
 import base64
 import importlib
 import json
 from decimal import Decimal
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
 import pytest
 import pytest_asyncio
-from sqlmodel import select
+from sqlmodel import delete, select
+
+RECONNECT = "CREDENTIALS_INVALID_RECONNECT_REQUIRED"
 
 STORE_A = "https://store-a.example"
 STORE_B = "https://store-b.example"
@@ -30,22 +38,39 @@ KEYS = {STORE_A: "ck_aaaaaaaa:cs_aaaaaaaa", STORE_B: "ck_bbbbbbbb:cs_bbbbbbbb"}
 
 
 class FakeStore:
-    """A WooCommerce store: GET /products/{id} answers its prices, PUT (product or variation) changes them."""
+    """
+    A WooCommerce store: GET answers the prices of a product or of a variation, PUT changes them.
 
-    def __init__(self, network, base, products):
+    A product's answer has its variations' prices too, as Shopify's has for its variants. With
+    ids_only it has their ids alone, as WooCommerce's really has.
+    """
+
+    def __init__(self, network, base, products, ids_only=False):
         self.base = base
+        self.ids_only = ids_only
         self.products = products  # {product id: {"price": str, "variations": {variation id: str}}}
         for product_id, product in products.items():
             url = f"{base}/wp-json/wc/v3/products/{product_id}"
             network.answer("GET", url, self.get)
             network.answer("PUT", url, self.put)
             for variation_id in product.get("variations", {}):
+                network.answer("GET", f"{url}/variations/{variation_id}", self.get_variation)
                 network.answer("PUT", f"{url}/variations/{variation_id}", self.put)
+
+    def get_variation(self, request: httpx.Request) -> httpx.Response:
+        product_id, _, variation_id = request.url.path.split("/")[-3:]
+        price = self.products[product_id]["variations"][variation_id]
+        return httpx.Response(200, json={"id": int(variation_id), "price": price})
 
     def get(self, request: httpx.Request) -> httpx.Response:
         product_id = request.url.path.rstrip("/").split("/")[-1]
         product = self.products[product_id]
-        variations = [{"id": int(vid), "price": price} for vid, price in product.get("variations", {}).items()]
+        if product["price"] is None:
+            return httpx.Response(404, json={"code": "not_found"})
+        variations = [
+            int(vid) if self.ids_only else {"id": int(vid), "price": price}
+            for vid, price in product.get("variations", {}).items()
+        ]
         return httpx.Response(
             200, json={"id": int(product_id), "name": "P", "price": product["price"], "variations": variations}
         )
@@ -78,26 +103,27 @@ async def task(session_factory, monkeypatch):
     return tasks
 
 
-async def store(db, tables, owner, url):
+async def store(db, tables, owner, url, status="active", keys=None):
     encrypt = importlib.import_module("core.encryption").encrypt_token
     integration = tables.Integration(
         user_id=owner,
         platform=tables.EcommercePlatform.WOOCOMMERCE,
         store_url=url,
-        status=tables.IntegrationStatus.ACTIVE,
-        access_token_encrypted=encrypt(KEYS[url]),
+        status=tables.IntegrationStatus(status),
+        access_token_encrypted=keys or encrypt(KEYS[url]),
     )
     db.add(integration)
     await db.commit()
     return integration.id
 
 
-async def link(db, tables, product_id, integration_id, external_id, variant=None):
+async def link(db, tables, product_id, integration_id, external_id, variant=None, stored_price=None):
     row = tables.ProductIntegrationLink(
         product_id=product_id,
         integration_id=integration_id,
         external_product_id=external_id,
         external_variant_id=variant,
+        external_price=stored_price,
     )
     db.add(row)
     await db.commit()
@@ -109,58 +135,156 @@ async def links(db, tables):
     return {row.id: row for row in (await db.execute(select(tables.ProductIntegrationLink))).scalars().all()}
 
 
-@pytest.mark.parametrize("linked_first", ["matching-store", "mismatching-store"])
-async def test_a_product_linked_to_two_stores_is_fixed_in_the_store_that_differs(
-    task, network, db, tables, linked_first
-):
-    """Store A has our price, store B another: the push goes to B, with B's keys, and only there."""
+def counts(results) -> dict:
+    return {key: results[key] for key in ("found", "fixed", "failed", "skipped")}
+
+
+async def test_a_product_linked_to_two_stores_is_fixed_in_each_with_that_stores_keys(task, network, db, tables):
+    """Both stores have one other price. The first push does not keep the second from being made."""
     network.resolve("store-a.example")
     network.resolve("store-b.example")
-    FakeStore(network, STORE_A, {"101": {"price": "19.99"}})
+    store_a = FakeStore(network, STORE_A, {"101": {"price": "25.00"}})
     store_b = FakeStore(network, STORE_B, {"202": {"price": "25.00"}})
     owner = uuid4()
     product = tables.Product(user_id=owner, name="Linked twice", current_price=Decimal("19.99"))
     db.add(product)
     await db.commit()
-    integration_a = await store(db, tables, owner, STORE_A)
-    integration_b = await store(db, tables, owner, STORE_B)
-    order = [(integration_a, "101"), (integration_b, "202")]
-    if linked_first == "mismatching-store":
-        order.reverse()
-    link_ids = {
-        external_id: await link(db, tables, product.id, integration, external_id) for integration, external_id in order
-    }
+    link_ids = [
+        await link(db, tables, product.id, await store(db, tables, owner, url), external_id, stored_price=25.0)
+        for url, external_id in ((STORE_A, "101"), (STORE_B, "202"))
+    ]
 
     results = await task._auto_fix_price_mismatches(dry_run=False)
 
-    assert {key: results[key] for key in ("found", "fixed", "failed")} == {"found": 1, "fixed": 1, "failed": 0}
-    assert pushes(network) == [(f"{STORE_B}/wp-json/wc/v3/products/202", basic(KEYS[STORE_B]))]
-    assert store_b.products["202"]["price"] == "19.99"
+    assert counts(results) == {"found": 2, "fixed": 2, "failed": 0, "skipped": 0}
+    assert sorted(pushes(network)) == [
+        (f"{STORE_A}/wp-json/wc/v3/products/101", basic(KEYS[STORE_A])),
+        (f"{STORE_B}/wp-json/wc/v3/products/202", basic(KEYS[STORE_B])),
+    ]
+    assert (store_a.products["101"]["price"], store_b.products["202"]["price"]) == ("19.99", "19.99")
     after = await links(db, tables)
-    assert after[link_ids["202"]].last_price_push_at is not None
-    assert after[link_ids["101"]].last_price_push_at is None
+    assert all(after[link_id].last_price_push_at is not None for link_id in link_ids)
 
 
-async def test_a_variant_that_differs_is_fixed_as_that_variant(task, network, db, tables):
-    """Two variant links of one product in one store: variant 12 differs; the push goes to variation 12."""
+async def test_variants_at_one_other_price_are_fixed_as_those_variants(task, network, db, tables):
+    """Two variant links of one product in one store: each push goes to its variation, not to the product."""
     network.resolve("store-a.example")
-    store_a = FakeStore(network, STORE_A, {"101": {"price": "10.00", "variations": {"11": "10.00", "12": "12.00"}}})
+    store_a = FakeStore(network, STORE_A, {"101": {"price": "12.00", "variations": {"11": "12.00", "12": "12.00"}}})
     owner = uuid4()
     product = tables.Product(user_id=owner, name="Two variants", current_price=Decimal("10.00"))
     db.add(product)
     await db.commit()
     integration = await store(db, tables, owner, STORE_A)
-    matching = await link(db, tables, product.id, integration, "101", variant="11")
-    differing = await link(db, tables, product.id, integration, "101", variant="12")
+    for variant in ("11", "12"):
+        await link(db, tables, product.id, integration, "101", variant=variant)
 
     results = await task._auto_fix_price_mismatches(dry_run=False)
 
-    assert {key: results[key] for key in ("found", "fixed", "failed")} == {"found": 1, "fixed": 1, "failed": 0}
-    assert pushes(network) == [(f"{STORE_A}/wp-json/wc/v3/products/101/variations/12", basic(KEYS[STORE_A]))]
-    assert store_a.products["101"] == {"price": "10.00", "variations": {"11": "10.00", "12": "10.00"}}
-    after = await links(db, tables)
-    assert after[differing].last_price_push_at is not None
-    assert after[matching].last_price_push_at is None
+    assert counts(results) == {"found": 2, "fixed": 2, "failed": 0, "skipped": 0}
+    assert sorted(url for url, _ in pushes(network)) == [
+        f"{STORE_A}/wp-json/wc/v3/products/101/variations/11",
+        f"{STORE_A}/wp-json/wc/v3/products/101/variations/12",
+    ]
+    assert store_a.products["101"] == {"price": "12.00", "variations": {"11": "10.00", "12": "10.00"}}
+
+
+@pytest.mark.parametrize(
+    "variants, found",
+    [
+        pytest.param({"11": "10.00", "12": "12.00"}, 1, id="one has our price"),
+        pytest.param({"11": "12.00", "12": "12.50"}, 2, id="none has our price"),
+    ],
+)
+async def test_variants_at_different_prices_keep_them(task, network, db, tables, variants, found):
+    """BUG-556. The prices last synced are the same: the merchant changed one in the store since."""
+    network.resolve("store-a.example")
+    store_a = FakeStore(network, STORE_A, {"101": {"price": "10.00", "variations": dict(variants)}})
+    owner = uuid4()
+    product = tables.Product(user_id=owner, name="Two variants", current_price=Decimal("10.00"))
+    db.add(product)
+    await db.commit()
+    integration = await store(db, tables, owner, STORE_A)
+    for variant in variants:
+        await link(db, tables, product.id, integration, "101", variant=variant, stored_price=12.0)
+
+    results = await task._auto_fix_price_mismatches(dry_run=False)
+
+    assert counts(results) == {"found": found, "fixed": 0, "failed": 0, "skipped": found}
+    assert {detail["error_code"] for detail in results["details"]} == {"VARIANT_PRICES_DIFFER"}
+    assert pushes(network) == []
+    assert store_a.products["101"]["variations"] == variants
+
+
+@pytest.mark.parametrize("ours", ["10.00", "12.00"], ids=["the product has another price", "the product has our price"])
+async def test_variations_named_by_id_only_keep_their_prices(task, network, db, tables, ours):
+    """BUG-830. The product's price is its lowest variation's: each link was taken to have it, and got ours."""
+    network.resolve("store-a.example")
+    variations = {"11": "12.00", "12": "20.00"}
+    store_a = FakeStore(network, STORE_A, {"101": {"price": "12.00", "variations": dict(variations)}}, ids_only=True)
+    owner = uuid4()
+    product = tables.Product(user_id=owner, name="Two variants", current_price=Decimal(ours))
+    db.add(product)
+    await db.commit()
+    integration = await store(db, tables, owner, STORE_A)
+    for variant, price in variations.items():
+        await link(db, tables, product.id, integration, "101", variant=variant, stored_price=float(price))
+
+    results = await task._auto_fix_price_mismatches(dry_run=False)
+
+    assert counts(results) == {"found": 0, "fixed": 0, "failed": 0, "skipped": 0}
+    assert pushes(network) == []
+    assert store_a.products["101"]["variations"] == variations
+    stored = [row.external_price for row in (await links(db, tables)).values()]
+    assert sorted(stored) == [12.0, 20.0]  # which tells every other push that the two differ
+
+
+@pytest.mark.parametrize("other", ["has our price", "cannot be read", "is in error"])
+async def test_a_store_keeps_its_price_when_another_has_or_may_have_a_different_one(task, network, db, tables, other):
+    """A product linked to two stores. A price that is not known counts as another one, as for a push."""
+    network.resolve("store-a.example")
+    network.resolve("store-b.example")
+    FakeStore(network, STORE_A, {"101": {"price": "25.00"}})
+    if other != "is in error":  # that store is not asked
+        FakeStore(network, STORE_B, {"202": {"price": "19.99" if other == "has our price" else None}})
+    owner = uuid4()
+    product = tables.Product(user_id=owner, name="Linked twice", current_price=Decimal("19.99"))
+    db.add(product)
+    await db.commit()
+    await link(db, tables, product.id, await store(db, tables, owner, STORE_A), "101", stored_price=25.0)
+    second = await store(db, tables, owner, STORE_B, status="error" if other == "is in error" else "active")
+    await link(db, tables, product.id, second, "202", stored_price=25.0)
+
+    results = await task._auto_fix_price_mismatches(dry_run=False)
+
+    assert counts(results) == {"found": 1, "fixed": 0, "failed": 0, "skipped": 1}
+    assert pushes(network) == []
+    if other == "is in error":
+        assert {str(request.url.host) for request in network.requests} == {"store-a.example"}
+
+
+async def test_keys_that_cannot_be_read_ask_for_a_reconnect(task, network, db, tables, monkeypatch):
+    """BUG-012. Two mismatches of one store, whose keys changed after the verification read its prices."""
+    owner = uuid4()
+    integration = await store(db, tables, owner, STORE_A, keys=b"encrypted-under-another-key")
+    mismatches = []
+    for number in ("101", "102"):
+        product = tables.Product(user_id=owner, name=number, current_price=Decimal("10.00"))
+        db.add(product)
+        await db.commit()
+        link_id = await link(db, tables, product.id, integration, number)
+        mismatches.append({"product_id": str(product.id), "link_id": str(link_id), "variants_differ": False})
+
+    async def verification():
+        return {"mismatches": mismatches}
+
+    monkeypatch.setattr(task, "_verify_all_price_syncs", verification)
+
+    results = await task._auto_fix_price_mismatches(dry_run=False)
+
+    assert counts(results) == {"found": 2, "fixed": 0, "failed": 2, "skipped": 0}
+    assert network.requests == []
+    row = await db.get(tables.Integration, integration, populate_existing=True)
+    assert (row.status, row.error_message) == (tables.IntegrationStatus.ERROR, RECONNECT)
 
 
 async def test_each_mismatch_names_its_link(task, network, db, tables):
@@ -178,4 +302,52 @@ async def test_each_mismatch_names_its_link(task, network, db, tables):
 
     [mismatch] = results["details"]
     assert (mismatch["link_id"], mismatch["integration_id"]) == (str(link_id), str(integration))
+    assert mismatch["variants_differ"] is False
     assert pushes(network) == []
+
+
+async def test_each_fix_is_stored_before_the_next_push(task, db, tables, monkeypatch):
+    """
+    2026-12-24 (BUG-828): the links' new prices were stored once, at the end. Celery's time limit
+    could cut that off, and a product unlinked meanwhile made it fail for all.
+    """
+    owner = uuid4()
+    integration = await store(db, tables, owner, STORE_B)
+    mismatches = []
+    for external_id in ("201", "202", "203", "204"):
+        product = tables.Product(user_id=owner, name=f"Product {external_id}", current_price=Decimal("19.99"))
+        db.add(product)
+        await db.commit()
+        mismatches.append(
+            {
+                "product_id": str(product.id),
+                "product_name": product.name,
+                "platform_price": 25.0,
+                "link_id": str(await link(db, tables, product.id, integration, external_id)),
+            }
+        )
+
+    async def verification():
+        return {"mismatches": mismatches}
+
+    async def update_price(self, *, store_url, access_token, request):
+        if request.external_product_id == "202":
+            row = tables.ProductIntegrationLink
+            await db.execute(delete(row).where(row.external_product_id == "202"))
+            await db.commit()
+        if request.external_product_id == "204":
+            raise asyncio.CancelledError  # what run_async makes of the limit
+        return SimpleNamespace(result=SimpleNamespace(value="success"))
+
+    monkeypatch.setattr(task, "_verify_all_price_syncs", verification)
+    monkeypatch.setattr(task.WooCommerceService, "update_price", update_price)
+
+    with pytest.raises(asyncio.CancelledError):
+        await task._auto_fix_price_mismatches(dry_run=False)
+
+    after = await links(db, tables)
+    assert {row.external_product_id: row.external_price for row in after.values()} == {
+        "201": 19.99,
+        "203": 19.99,
+        "204": None,
+    }

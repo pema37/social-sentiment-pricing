@@ -15,18 +15,34 @@ Best Practices Applied:
 FIX (2026-12-11, BUG-327): with update_existing, a changed price is committed with its
 PriceHistory row (reason IMPORT), and a row whose SKU is that of a product an earlier row
 of the same import added is counted as skipped, not as updated.
+
+FIX (2026-12-21, BUG-624): a price "19,99" is 19.99. Every comma was dropped, which made it 1999.
+
+FIX (2026-12-21, BUG-629): a row the database would refuse is counted failed on its own (row_problem):
+a price above the NUMERIC(10,2) column, or a NUL character, failed the import's one commit, so every
+row of the import was lost (a 500). A blank SKU is stored as none: stored as "", it made the next blank
+SKU a duplicate, and a second "" broke the (user_id, sku) key. A row's error and the import's log name
+the exception's type, never its text.
 """
 
 import logging
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.product import Product
+from services.price_text import price_alone
 
 logger = logging.getLogger(__name__)
+
+# products.base_price and current_price are NUMERIC(10,2) (models/product.py). PostgreSQL rounds a price
+# to cents, half away from zero, and refuses one above 99,999,999.99. The import window checks the same
+# bounds (frontend/lib/domain/product-csv.ts).
+MAX_PRICE = Decimal("99999999.99")
+MIN_PRICE = Decimal("0.01")
+_HALF_CENT = Decimal("0.005")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -52,16 +68,41 @@ class ImportProductRow(BaseModel):
     @field_validator("base_price", mode="before")
     @classmethod
     def parse_price(cls, v):
-        """Parse price from various formats: $19.99, 19,99, 19.99"""
+        """Parse price from various formats: $19.99, 19,99, 1.299,00 € (services/price_text.py)"""
+        if isinstance(v, bool):  # an int to Python, and Decimal("True") is no ValueError: a 500
+            raise ValueError("Invalid price format")
         if isinstance(v, (int, float)):
             return Decimal(str(v))
         if isinstance(v, str):
-            try:
-                cleaned = v.replace(",", "").replace("$", "").replace("€", "").replace("£", "").strip()
-                return Decimal(cleaned)
-            except InvalidOperation as exc:
-                raise ValueError("Invalid price format") from exc
+            price = price_alone(v)
+            if price is None:
+                raise ValueError("Invalid price format")
+            return price
         return v
+
+
+def row_problem(row: "ImportProductRow") -> str | None:
+    """
+    Why the database would refuse `row`, or store it wrongly, as the text shown to the merchant; None
+    when the row can be imported.
+
+    Checked before a row is added or applied: a row the database refuses fails the import's commit,
+    and every row with it. Compared without rounding, so a price of any size is checked as it is.
+    """
+    if row.base_price >= MAX_PRICE + _HALF_CENT:
+        return "the price is larger than 99,999,999.99"
+    if row.base_price < MIN_PRICE - _HALF_CENT:
+        return "the price is less than 0.01"
+    if not row.name.strip():
+        return "the name is empty"
+    if any(text and "\x00" in text for text in (row.name, row.sku, row.description, row.category, row.image_url)):
+        return "the row contains a NUL character"
+    return None
+
+
+def stored_sku(row: "ImportProductRow") -> str | None:
+    """The SKU stored for `row`: stripped, and none when blank."""
+    return (row.sku or "").strip() or None
 
 
 class ImportResult(BaseModel):
@@ -136,11 +177,18 @@ class ProductImportService:
         has_updates = False
 
         for idx, row in enumerate(products):
+            problem = row_problem(row)
+            if problem is not None:
+                result.failed += 1
+                if len(result.errors) < self.MAX_ERRORS:
+                    result.errors.append(f"Row {idx + 1} ({row.name}): {problem}")
+                continue
+            sku = stored_sku(row)
             try:
                 # Check for duplicate SKU
-                if row.sku and row.sku.strip() in existing_skus:
+                if sku and sku in existing_skus:
                     if update_existing:
-                        existing = existing_products_by_sku.get(row.sku.strip())
+                        existing = existing_products_by_sku.get(sku)
                         if existing is None:
                             # The SKU of a product an earlier row of this import added: a
                             # duplicate row, skipped (BUG-327: it was counted as updated).
@@ -160,13 +208,15 @@ class ProductImportService:
                 products_to_add.append(product)
 
                 # Track SKU to prevent duplicates within same import
-                if row.sku:
-                    existing_skus.add(row.sku.strip())
+                if sku:
+                    existing_skus.add(sku)
 
             except Exception as e:
                 result.failed += 1
+                # The type only: the exception's text is neither for the merchant nor for the log.
+                logger.warning("Import row %d failed: %s", idx + 1, type(e).__name__)
                 if len(result.errors) < self.MAX_ERRORS:
-                    result.errors.append(f"Row {idx + 1} ({row.name}): {e!s}")
+                    result.errors.append(f"Row {idx + 1} ({row.name}): the row could not be imported")
 
         # Batch insert all valid products and persist updates to existing ones.
         # An update-only import has nothing to add but still needs the commit,
@@ -186,7 +236,7 @@ class ProductImportService:
 
             except Exception as e:
                 await self.session.rollback()
-                logger.error(f"Bulk import failed: {e}")
+                logger.error("Bulk import failed: %s", type(e).__name__)
                 raise
 
         return result
@@ -250,7 +300,7 @@ class ProductImportService:
         return Product(
             user_id=user_id,
             name=row.name.strip(),
-            sku=row.sku.strip() if row.sku else None,
+            sku=stored_sku(row),
             description=row.description.strip() if row.description else None,
             category=row.category.strip() if row.category else None,
             image_url=row.image_url.strip() if row.image_url else None,

@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import { formatCurrency } from "@/lib/utils";
 import { PricingRecommendation } from "./types";
 
 interface RecommendationCardProps {
@@ -15,9 +16,11 @@ export function RecommendationCard({ recommendation }: RecommendationCardProps) 
     low: "text-emerald-600 bg-emerald-500/10 border-emerald-500/30",
     medium: "text-yellow-600 bg-yellow-500/10 border-yellow-500/30",
     high: "text-red-600 bg-red-500/10 border-red-500/30",
+    // The AI gave no risk level: no level's colour (it showed as a medium risk).
+    unknown: "text-muted-foreground bg-muted/50 border-border",
   };
 
-  const riskStyle = riskStyles[recommendation.risk_level] || riskStyles.medium;
+  const riskStyle = riskStyles[recommendation.risk_level] || riskStyles.unknown;
 
   return (
     <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-6">
@@ -35,10 +38,7 @@ export function RecommendationCard({ recommendation }: RecommendationCardProps) 
         <div className="rounded-lg bg-muted/50 p-4 text-center">
           <p className="text-sm text-muted-foreground mb-1">Recommended Price</p>
           <p className="text-3xl font-bold">
-            ${Number(recommendation.recommended_price).toLocaleString(undefined, {
-              minimumFractionDigits: 2,
-              maximumFractionDigits: 2,
-            })}
+            {formatCurrency(recommendation.recommended_price, recommendation.currency)}
           </p>
         </div>
         <div className="rounded-lg bg-muted/50 p-4 text-center">

@@ -26,19 +26,20 @@ Now the 7d/14d/30d measurement task (workers/tasks/outcome_measurement_tasks._me
   * labels an outcome once (review fix, 2026-12-11): only the 7-day window labels, only an
     outcome still INCONCLUSIVE (a conclusive label record_outcome wrote from its own 48-hour
     comparison is kept), and only when the window starts within the 60 days of orders the store
-    returns. The 14- and 30-day windows record their revenue, units and lift and keep the label:
-    the store's sales fetch stops at 1,000 orders of the whole store, so for a store with more
-    than about 33 orders a day the 30-day window comes back short against a complete 7-day
-    baseline, and a flat product would be relabelled NEGATIVE;
+    returns (since 2026-12-21 an older window is not measured at all: the outcome is marked
+    failed). The 14- and 30-day windows record their revenue, units and lift and keep the label:
+    until BUG-484 was fixed the store's sales fetch stopped at 1,000 orders of the whole store,
+    so for a store with more than about 33 orders a day the 30-day window came back short
+    against a complete 7-day baseline, and a flat product would have been relabelled NEGATIVE;
   * records baseline, window and label in one commit; an outcome that raises is rolled back and
     left for the next run, instead of being fetched again in the same run (the loop asked for
-    the same failing row forever, until the task's time limit). Each batch asks for 50 outcomes
-    not yet tried in the run (plus those that raised, which are still due).
+    the same failing row forever, until the task's time limit). Each batch asks for the 50
+    outcomes after the last one of the batch before.
 
-The database is SQLite in memory (aiosqlite) with recommendation_outcomes, integrations and
-product_integration_links created from the real model metadata, with stand-ins for what the
+The database is SQLite in memory (aiosqlite) with recommendation_outcomes, integrations,
+product_integration_links and products created from the real model metadata, with stand-ins for what the
 models get from Postgres (JSONB, UUID, timestamptz). Replaced: the task's session maker (the
-test database), ShopifyService (FakeShop below) and decrypt_token.
+test database), ShopifyService and WooCommerceService (FakeShop below) and decrypt_token.
 """
 
 import uuid
@@ -59,6 +60,7 @@ from sqlmodel import SQLModel
 
 import models  # noqa: F401  -- every table, so the foreign keys resolve
 from models.integration import EcommercePlatform, Integration, IntegrationStatus, ProductIntegrationLink
+from models.product import Product
 from models.recommendation_outcome import OutcomeLabel, RecommendationOutcome
 from services.pricing.outcome_service import OutcomeService
 from workers.tasks import outcome_measurement_tasks as tasks
@@ -118,6 +120,7 @@ class _TimestampTZ(SQLITE_DATETIME):
 class Sales:
     revenue: str
     units: int
+    currency: str | None = None  # WooCommerce's answer names it
 
 
 class LoopedBack(BaseException):
@@ -159,7 +162,8 @@ class FakeShop:
             raise answer
         if answer is None:
             return None
-        return {"revenue": Decimal(answer.revenue), "units": answer.units}
+        sales = {"revenue": Decimal(answer.revenue), "units": answer.units}
+        return sales if answer.currency is None else {**sales, "currency": answer.currency}
 
 
 # ---------------------------------------------------------------------------
@@ -171,7 +175,7 @@ class FakeShop:
 async def sessions():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
     engine.dialect.colspecs = {**engine.dialect.colspecs, DateTime: _TimestampTZ}
-    tables = [RecommendationOutcome.__table__, Integration.__table__, ProductIntegrationLink.__table__]
+    tables = [model.__table__ for model in (RecommendationOutcome, Integration, ProductIntegrationLink, Product)]
     async with engine.begin() as connection:
         await connection.run_sync(SQLModel.metadata.create_all, tables=tables)
     yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
@@ -183,6 +187,7 @@ def shop(monkeypatch, sessions):
     shop = FakeShop()
     monkeypatch.setattr(tasks, "get_task_session_maker", lambda: sessions)
     monkeypatch.setattr(tasks, "ShopifyService", lambda: shop)
+    monkeypatch.setattr(tasks, "WooCommerceService", lambda: shop)
     monkeypatch.setattr(tasks, "decrypt_token", lambda ciphertext: "test-access-token")
     return shop
 
@@ -412,18 +417,22 @@ async def test_a_conclusive_label_record_outcome_wrote_is_kept(sessions, shop, s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("applied_days_ago", "label", "score"),
+    ("applied_days_ago", "status", "label", "score", "requests"),
     [
-        (59, OutcomeLabel.POSITIVE, Decimal("0.07")),  # the whole window is within the 60 days
-        (61, OutcomeLabel.INCONCLUSIVE, Decimal("0")),  # its first day is beyond them
+        # The whole window is within the 60 days.
+        (59, "measured_7d", OutcomeLabel.POSITIVE, Decimal("0.07"), 1),
+        # Its first day is beyond them (review E5, 2026-12-21: it was measured, without a label).
+        (61, "measurement_failed", OutcomeLabel.INCONCLUSIVE, Decimal("0"), 0),
     ],
 )
-async def test_a_7_day_window_beyond_the_stores_60_days_of_orders_does_not_label(
-    sessions, shop, store, applied_days_ago, label, score
+async def test_a_7_day_window_beyond_the_stores_60_days_of_orders_is_not_measured(
+    sessions, shop, store, applied_days_ago, status, label, score, requests
 ):
     """A 48-hour baseline is on the row (record_outcome, inconclusive), so the baseline guard does
-    not apply; the window's own start decides. The store's answer is the same in both cases (it
-    cannot tell a short answer from a complete one)."""
+    not apply; the window's own start decides. The 59-day window is measured and labelled. The
+    61-day one is not asked for: the store would leave its first day's orders out of the answer
+    without saying so. Its outcome is marked failed (review E5, 2026-12-21; until then the short
+    answer was recorded as the window's sales, without a label)."""
     outcome_id = await store(
         "late",
         applied_days_ago=applied_days_ago,
@@ -436,8 +445,9 @@ async def test_a_7_day_window_beyond_the_stores_60_days_of_orders_does_not_label
     await tasks._measure_outcomes("7d")
 
     row = await stored(sessions, outcome_id)
-    assert row.measurement_status == "measured_7d"
+    assert row.measurement_status == status
     assert (row.outcome_label, row.outcome_score) == (label, score)
+    assert len(shop.asked("late", "7d")) == requests
 
 
 @pytest.mark.asyncio
@@ -548,8 +558,8 @@ def batches(monkeypatch):
     calls: list[tuple[int, int]] = []
     due = tasks.OutcomeMeasurementService.get_outcomes_due_for_measurement
 
-    async def counted(self, window, batch_size=100):
-        rows = await due(self, window, batch_size=batch_size)
+    async def counted(self, window, batch_size=100, after=None):
+        rows = await due(self, window, batch_size=batch_size, after=after)
         calls.append((batch_size, len(rows)))
         return rows
 
@@ -573,9 +583,10 @@ async def test_each_batch_asks_for_batch_size_outcomes(sessions, shop, store, ba
 
 
 @pytest.mark.asyncio
-async def test_an_outcome_that_raised_widens_the_next_batches_by_one(sessions, shop, store, batches):
-    """The oldest outcome raises: it stays due and comes back first in every later batch, so each
-    asks for one more, and it is not asked for again (FakeShop raises LoopedBack if it is)."""
+async def test_an_outcome_that_raised_does_not_come_back_in_the_next_batches(sessions, shop, store, batches):
+    """The oldest outcome raises and stays due: the next batches start after it (until 2026-12-24 it
+    came back in each, which asked for one more), and it is not asked for again (FakeShop raises
+    LoopedBack if it is)."""
     await store("flaky", applied_days_ago=9)
     shop.sales[("flaky", "before")] = Sales("1000.00", 20)
     shop.sales[("flaky", "7d")] = RuntimeError("store timed out")
@@ -587,4 +598,4 @@ async def test_an_outcome_that_raised_widens_the_next_batches_by_one(sessions, s
     result = await tasks._measure_outcomes("7d")
 
     assert (result["measured"], result["failed"]) == (4, 1)
-    assert batches == [(2, 2), (3, 3), (3, 2), (3, 1)]
+    assert batches == [(2, 2), (2, 2), (2, 1), (2, 0)]

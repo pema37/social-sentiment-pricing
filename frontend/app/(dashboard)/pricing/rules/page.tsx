@@ -11,7 +11,6 @@
 import { useState, useCallback, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { Sliders, Plus, RefreshCw, AlertTriangle } from 'lucide-react';
-import { toast } from 'sonner';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { RulesList, RulesListSkeleton } from '@/components/features/pricing';
@@ -43,10 +42,10 @@ export default function PricingRulesPage() {
   } = usePricingRules();
 
   // Fetch competitors for name resolution
-  const { data: competitorsData, isError: isCompetitorsError } = useCompetitors({ page_size: 100 });
+  const { data: competitorsData, isError: isCompetitorsError } = useCompetitors('all');
 
   // FIX BUG-008: Fetch products for name resolution
-  const { data: productsData, isError: isProductsError } = useProducts({ page_size: 200 });
+  const { data: productsData, isError: isProductsError } = useProducts('all');
 
   const hasLookupErrors = isCompetitorsError || isProductsError;
 
@@ -78,9 +77,7 @@ export default function PricingRulesPage() {
       setActionLoadingId(id);
       try {
         await toggleMutation.mutateAsync({ id, isActive });
-        toast.success(isActive ? 'Rule enabled' : 'Rule disabled');
       } catch (error) {
-        toast.error('Failed to update rule');
         console.error('Toggle error:', error);
       } finally {
         setActionLoadingId(undefined);
@@ -108,9 +105,7 @@ export default function PricingRulesPage() {
       setActionLoadingId(id);
       try {
         await deleteMutation.mutateAsync(id);
-        toast.success('Rule deleted');
       } catch (error) {
-        toast.error('Failed to delete rule');
         console.error('Delete error:', error);
       } finally {
         setActionLoadingId(undefined);
@@ -136,8 +131,8 @@ export default function PricingRulesPage() {
     setFilterActive(status);
   }, []);
 
-  // Error state
-  if (isError) {
+  // Error state, only when there is no list to show
+  if (isError && !rulesData) {
     return (
       <div className="p-6">
         <Card padding="md" className="bg-red-50 border-red-200">

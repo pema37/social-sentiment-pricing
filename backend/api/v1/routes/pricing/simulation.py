@@ -1,6 +1,13 @@
 # backend/api/v1/routes/pricing/simulation.py
 """
 Rule testing and pricing simulation endpoints.
+
+FIX (2026-12-23, BUG-924): both answered 500 for every rule. They called the async
+RuleEvaluator._evaluate_rule without await, so every rule seemed to match, and then two methods
+that RecommendationService does not have. They show what a generation would recommend by the rule
+now (_recommended_price); nothing is stored, pushed to a store or recorded. The simulation also
+counts the rules for the product's category, and its best recommendation is the one of the first
+rule that matches, as in a generation.
 """
 
 import contextlib
@@ -22,11 +29,35 @@ from schemas.pricing import (
     SimulationRequest,
     SimulationResponse,
 )
-from services.pricing.recommendation_service import RecommendationService
+from services.pricing.recommendation_helpers import BoundaryEnforcer, PriceCalculator, is_new_price
 from services.pricing.rule_evaluator import MarketSignals, RuleEvaluator
 from services.pricing.signal_processor import SignalProcessor
 
 router = APIRouter()
+
+# The reason given for a rule that matches and has no price in the answer.
+_NO_NEW_PRICE = "The rule matches, but gives no new price: nothing would be recommended"
+
+
+def _recommended_price(
+    product: Product, rule: PricingRule, signals: MarketSignals, match_details: dict
+) -> tuple[Decimal | None, Decimal | None]:
+    """
+    The price a generation would recommend for the product by `rule`, which matches, and its change
+    in percent. (None, None) when it would recommend nothing: the rule's action gives no price (a
+    competitor's price, without that competitor), the price is the product's own or 0.00, also after
+    the bounds, or the product has no price to change.
+
+    As RecommendationService._create_rule_based_recommendation computes it: the rule's price, then
+    its maximum change and the price bounds, which win (the rule's own, else the product's).
+    """
+    price = PriceCalculator.calculate_new_price(product, rule, signals, match_details)
+    if price is None or price == product.current_price or not product.current_price:
+        return None, None
+    price = BoundaryEnforcer.apply_boundaries(price, product, rule)
+    if not is_new_price(price, product):
+        return None, None
+    return price, BoundaryEnforcer.calculate_change_percent(product.current_price, price)
 
 
 def _build_signals_from_mock(mock) -> MarketSignals:
@@ -76,13 +107,18 @@ async def test_rule(
     db: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
-    """Test a pricing rule without creating a recommendation."""
+    """
+    Test a pricing rule without creating a recommendation.
+
+    Whether the rule matches the signals, and the price a generation would then recommend for the
+    rule's product. The rule's cooldown is not looked at, nor whether the rule is active.
+    """
     rule = await db.get(PricingRule, rule_id)
     if not rule or rule.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Rule not found")
 
     product = await db.get(Product, rule.product_id)
-    if not product:
+    if not product or product.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Product not found")
 
     # Build signals
@@ -94,24 +130,17 @@ async def test_rule(
 
     # Evaluate rule
     rule_evaluator = RuleEvaluator(db)
-    match_details = rule_evaluator._evaluate_rule(rule, product, signals)
+    match_details = await rule_evaluator._evaluate_rule(rule, product, signals)
 
     # Calculate price
     calculated_price = None
     change_percent = None
-    reason = None
 
     if match_details:
-        rec_service = RecommendationService(db)
-        calculated_price = rec_service._calculate_new_price(product, rule, signals)
-
-        if calculated_price:
-            calculated_price = rec_service._apply_boundaries(calculated_price, product, rule)
-            if product.current_price and product.current_price != 0:
-                change_percent = ((calculated_price - product.current_price) / product.current_price) * 100
-                change_percent = change_percent.quantize(Decimal("0.01"))
-            else:
-                change_percent = Decimal("0")
+        calculated_price, change_percent = _recommended_price(product, rule, signals, match_details)
+        if calculated_price is None:
+            reason = _NO_NEW_PRICE
+        else:
             reason = (
                 f"Rule would change price from ${product.current_price} to ${calculated_price} ({change_percent:+.2f}%)"
             )
@@ -138,7 +167,13 @@ async def simulate_pricing(
     db: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
-    """Simulate pricing for a product - evaluate all rules without creating recommendations."""
+    """
+    Simulate pricing for a product - evaluate all rules without creating recommendations.
+
+    The merchant's active rules that apply to the product, by priority, each with whether it matches
+    and the price a generation would then recommend. The rules' cooldowns are not looked at. A
+    generation without a rule that matches can still follow a competitor's price; that is not shown.
+    """
     product = await db.get(Product, data.product_id)
     if not product or product.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Product not found")
@@ -152,28 +187,22 @@ async def simulate_pricing(
 
     # Get all active rules
     rule_evaluator = RuleEvaluator(db)
-    all_rules = await rule_evaluator.get_active_rules(product.id, current_user.id)
+    all_rules = await rule_evaluator.get_active_rules(product.id, current_user.id, product.category)
 
-    rec_service = RecommendationService(db)
     triggered_rules = []
     signals_dict = _signals_to_dict(signals)
 
     for rule in all_rules:
-        match_details = rule_evaluator._evaluate_rule(rule, product, signals)
+        match_details = await rule_evaluator._evaluate_rule(rule, product, signals)
 
         calculated_price = None
         change_percent = None
-        reason = None
 
         if match_details:
-            calculated_price = rec_service._calculate_new_price(product, rule, signals)
-            if calculated_price:
-                calculated_price = rec_service._apply_boundaries(calculated_price, product, rule)
-                if product.current_price and product.current_price != 0:
-                    change_percent = ((calculated_price - product.current_price) / product.current_price) * 100
-                    change_percent = change_percent.quantize(Decimal("0.01"))
-                else:
-                    change_percent = Decimal("0")
+            calculated_price, change_percent = _recommended_price(product, rule, signals, match_details)
+            if calculated_price is None:
+                reason = _NO_NEW_PRICE
+            else:
                 reason = f"Would change price to ${calculated_price} ({change_percent:+.2f}%)"
         else:
             reason = "Conditions not met"
@@ -191,17 +220,17 @@ async def simulate_pricing(
             )
         )
 
-    # Best recommendation (highest priority triggered rule)
+    # Best recommendation (highest priority triggered rule). A generation takes the first rule that
+    # matches and tries no other when it gives no new price.
     best_recommendation = None
-    for tr in triggered_rules:
-        if tr.would_trigger and tr.calculated_price:
-            best_recommendation = {
-                "rule_id": str(tr.rule_id),
-                "rule_name": tr.rule_name,
-                "recommended_price": float(tr.calculated_price),
-                "change_percent": float(tr.change_percent) if tr.change_percent else 0,
-            }
-            break
+    first = next((tr for tr in triggered_rules if tr.would_trigger), None)
+    if first is not None and first.calculated_price is not None and first.change_percent is not None:
+        best_recommendation = {
+            "rule_id": str(first.rule_id),
+            "rule_name": first.rule_name,
+            "recommended_price": float(first.calculated_price),
+            "change_percent": float(first.change_percent),
+        }
 
     return SimulationResponse(
         product_id=product.id,

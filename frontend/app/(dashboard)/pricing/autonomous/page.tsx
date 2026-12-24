@@ -2,67 +2,25 @@
 
 import { useState, useRef, useEffect } from "react";
 import { Bot } from "lucide-react";
-import { useProducts } from "@/lib/hooks/use-products";
+import {
+  AgentEventCard,
+  PipelineField,
+  PipelineSelect,
+  RUN_NOTICE,
+  SIMULATED_WRITE,
+  SIMULATED_WRITE_SHORT,
+  agentDisplay,
+} from "@/components/features/pricing/autonomous";
+import {
+  autonomousCategoryOptions,
+  autonomousFormFrom,
+  fillFromProduct,
+  validateAutonomousInputs,
+  type AutonomousInputForm,
+} from "@/lib/domain/autonomous-inputs";
+import { ProductSelect } from "@/components/ui/ProductSelect";
 import { useAutonomousPipeline } from "@/lib/hooks/use-autonomous-pipeline";
-import { formatLocaleTime } from "@/lib/domain/dates";
-import type { AutonomousAgentEvent as AgentEvent, AutonomousPipelineConfig as PipelineConfig } from "@/types";
-
-const AGENT_CONFIG = {
-  scout: {
-    icon: "🔍",
-    label: "Scout Agent",
-    color: "text-blue-500",
-    bg: "bg-blue-500/5",
-    border: "border-blue-500/30",
-    description: "Market surveillance & signal detection",
-    thinkingLevel: "minimal",
-  },
-  analyst: {
-    icon: "📊",
-    label: "Analyst Agent",
-    color: "text-amber-500",
-    bg: "bg-amber-500/5",
-    border: "border-amber-500/30",
-    description: "Sentiment analysis & risk assessment",
-    thinkingLevel: "medium",
-  },
-  strategist: {
-    icon: "💰",
-    label: "Strategist Agent",
-    color: "text-emerald-500",
-    bg: "bg-emerald-500/5",
-    border: "border-emerald-500/30",
-    description: "Price optimization & on-chain execution",
-    thinkingLevel: "high",
-  },
-  execution: {
-    icon: "⛓️",
-    label: "On-Chain Execution",
-    color: "text-purple-500",
-    bg: "bg-purple-500/5",
-    border: "border-purple-500/30",
-    description: "BNB Chain smart contract write",
-    thinkingLevel: "n/a",
-  },
-  pipeline: {
-    icon: "✅",
-    label: "Pipeline",
-    color: "text-emerald-500",
-    bg: "bg-emerald-500/5",
-    border: "border-emerald-500/30",
-    description: "Complete",
-    thinkingLevel: "n/a",
-  },
-  error: {
-    icon: "❌",
-    label: "Error",
-    color: "text-destructive",
-    bg: "bg-destructive/5",
-    border: "border-destructive/30",
-    description: "Pipeline error",
-    thinkingLevel: "n/a",
-  },
-} as const;
+import type { AutonomousPipelineConfig as PipelineConfig, Product } from "@/types";
 
 const DEFAULT_CONFIG: PipelineConfig = {
   product_id: "",
@@ -71,54 +29,6 @@ const DEFAULT_CONFIG: PipelineConfig = {
   cost_basis: 45.0,
   margin_floor_pct: 20.0,
 };
-
-function AgentEventCard({ event }: { event: AgentEvent }) {
-  const config =
-    AGENT_CONFIG[event.agent as keyof typeof AGENT_CONFIG] || AGENT_CONFIG.pipeline;
-
-  let parsedContent: Record<string, string> | null = null;
-  try {
-    parsedContent = JSON.parse(event.content);
-  } catch {
-    // plain text
-  }
-
-  return (
-    <div className={`rounded-lg border ${config.border} ${config.bg} p-4`}>
-      <div className="flex items-center gap-2 mb-2">
-        <span className="text-lg">{config.icon}</span>
-        <span className={`font-semibold text-sm ${config.color}`}>{config.label}</span>
-        {config.thinkingLevel !== "n/a" && (
-          <span className="text-xs text-muted-foreground ml-auto">
-            thinking: {config.thinkingLevel}
-          </span>
-        )}
-        {event.is_complete && (
-          <span className="text-xs bg-emerald-500/10 text-emerald-600 border border-emerald-500/30 px-2 py-0.5 rounded-full ml-auto">
-            Complete
-          </span>
-        )}
-      </div>
-
-      {parsedContent ? (
-        <div className="grid grid-cols-2 gap-2 mt-2">
-          {Object.entries(parsedContent).map(([key, value]) => (
-            <div key={key} className="text-sm">
-              <span className="text-muted-foreground">{key.replace(/_/g, " ")}:</span>{" "}
-              <span className="font-mono">{String(value)}</span>
-            </div>
-          ))}
-        </div>
-      ) : (
-        <p className="text-sm text-muted-foreground">{event.content}</p>
-      )}
-
-      <div className="text-xs text-muted-foreground/50 mt-2">
-        {formatLocaleTime(event.timestamp, "Time unknown")}
-      </div>
-    </div>
-  );
-}
 
 function PulsingDot({ active }: { active: boolean }) {
   if (!active) return null;
@@ -131,31 +41,22 @@ function PulsingDot({ active }: { active: boolean }) {
 }
 
 export default function AutonomousPipelinePage() {
-  const [config, setConfig] = useState<PipelineConfig>(DEFAULT_CONFIG);
+  // The form holds each field's text. A run starts only with values the backend accepts
+  // (lib/domain/autonomous-inputs.ts): `config` is null while any field is invalid.
+  const [form, setForm] = useState<AutonomousInputForm>(() => autonomousFormFrom(DEFAULT_CONFIG));
+  const { config, errors } = validateAutonomousInputs(form);
+  const setField = (field: keyof AutonomousInputForm) => (value: string) =>
+    setForm((f) => ({ ...f, [field]: value }));
   // The stream authenticates like apiClient (cookie, embedded bearer, refresh on 401).
   const { events, status, elapsed, run, stop } = useAutonomousPipeline();
   const eventsEndRef = useRef<HTMLDivElement>(null);
 
-  // Fetch merchant's real products
-  const { data: productsData, isLoading: productsLoading } = useProducts({
-    page: 1,
-    page_size: 100,
-  });
-  const products = productsData?.items ?? [];
+  const [product, setProduct] = useState<Product | null>(null);
 
   // When a product is selected from dropdown, auto-fill price and category
-  const handleProductSelect = (productId: string) => {
-    const selected = products.find((p) => p.id === productId);
-    if (!selected) {
-      setConfig((c) => ({ ...c, product_id: productId }));
-      return;
-    }
-    setConfig((c) => ({
-      ...c,
-      product_id: selected.id,
-      current_price: Number(selected.current_price ?? selected.base_price ?? c.current_price),
-      product_category: selected.category ?? c.product_category,
-    }));
+  const handleProductSelect = (selected: Product | null) => {
+    setProduct(selected);
+    setForm((f) => (selected ? fillFromProduct(f, selected) : { ...f, product_id: "" }));
   };
 
   useEffect(() => {
@@ -172,9 +73,7 @@ export default function AutonomousPipelinePage() {
           </div>
           <div>
             <h1 className="text-2xl font-bold">Autonomous Pipeline</h1>
-            <p className="text-sm text-muted-foreground">
-              Zero human intervention — AI agents run 24/7 on a schedule
-            </p>
+            <p className="text-sm text-muted-foreground">{RUN_NOTICE}</p>
           </div>
         </div>
         <div className="flex items-center gap-3">
@@ -204,109 +103,64 @@ export default function AutonomousPipelinePage() {
 
               {/* Product Dropdown — replaces free-text product_id */}
               <div>
-                <label className="text-xs text-muted-foreground block mb-1">
+                <label htmlFor="pipeline-product" className="text-xs text-muted-foreground block mb-1">
                   Select Product
                 </label>
-                {productsLoading ? (
-                  <div className="w-full rounded-lg border bg-muted/30 px-3 py-2 text-sm text-muted-foreground">
-                    Loading products...
-                  </div>
-                ) : products.length === 0 ? (
-                  <div className="w-full rounded-lg border bg-muted/30 px-3 py-2 text-sm text-muted-foreground">
-                    No products found — sync your store first
-                  </div>
-                ) : (
-                  <select
-                    value={config.product_id}
-                    onChange={(e) => handleProductSelect(e.target.value)}
-                    disabled={status === "running"}
-                    className="w-full rounded-lg border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50"
-                  >
-                    <option value="">— Select a product —</option>
-                    {products.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                        {p.sku ? ` (${p.sku})` : ""}
-                      </option>
-                    ))}
-                  </select>
-                )}
-                {config.product_id && (
+                <ProductSelect
+                  id="pipeline-product"
+                  onSelect={handleProductSelect}
+                  disabled={status === "running"}
+                  className="w-full rounded-lg border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50"
+                />
+                {form.product_id && (
                   <p className="mt-1 text-xs text-muted-foreground font-mono truncate">
-                    ID: {config.product_id}
+                    ID: {form.product_id}
                   </p>
                 )}
               </div>
 
-              <div>
-                <label className="text-xs text-muted-foreground block mb-1">
-                  Current Price ($)
-                </label>
-                <input
-                  type="number"
-                  step="0.01"
-                  value={config.current_price}
-                  onChange={(e) =>
-                    setConfig((c) => ({ ...c, current_price: parseFloat(e.target.value) || 0 }))
-                  }
-                  className="w-full rounded-lg border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-ring"
-                />
-              </div>
-              <div>
-                <label className="text-xs text-muted-foreground block mb-1">Category</label>
-                <select
-                  value={config.product_category}
-                  onChange={(e) => setConfig((c) => ({ ...c, product_category: e.target.value }))}
-                  className="w-full rounded-lg border bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-                >
-                  <option value="electronics">Electronics</option>
-                  <option value="fashion">Fashion</option>
-                  <option value="home_goods">Home Goods</option>
-                  <option value="software">Software / SaaS</option>
-                  <option value="food_beverage">Food & Beverage</option>
-                </select>
-              </div>
+              <PipelineField
+                id="pipeline-current-price"
+                label="Current Price ($)"
+                step="0.01"
+                value={form.current_price}
+                onChange={setField("current_price")}
+                error={errors.current_price}
+              />
+              <PipelineSelect
+                id="pipeline-category"
+                label="Category"
+                value={form.product_category}
+                onChange={setField("product_category")}
+                options={autonomousCategoryOptions(form.product_category, product?.category)}
+                error={errors.product_category}
+              />
               <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-xs text-muted-foreground block mb-1">
-                    Cost Basis ($)
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={config.cost_basis}
-                    onChange={(e) =>
-                      setConfig((c) => ({ ...c, cost_basis: parseFloat(e.target.value) || 0 }))
-                    }
-                    className="w-full rounded-lg border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-ring"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-muted-foreground block mb-1">
-                    Margin Floor (%)
-                  </label>
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={config.margin_floor_pct}
-                    onChange={(e) =>
-                      setConfig((c) => ({
-                        ...c,
-                        margin_floor_pct: parseFloat(e.target.value) || 0,
-                      }))
-                    }
-                    className="w-full rounded-lg border bg-background px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-ring"
-                  />
-                </div>
+                <PipelineField
+                  id="pipeline-cost-basis"
+                  label="Cost Basis ($)"
+                  step="0.01"
+                  value={form.cost_basis}
+                  onChange={setField("cost_basis")}
+                  error={errors.cost_basis}
+                />
+                <PipelineField
+                  id="pipeline-margin-floor"
+                  label="Margin Floor (%)"
+                  step="0.5"
+                  value={form.margin_floor_pct}
+                  onChange={setField("margin_floor_pct")}
+                  error={errors.margin_floor_pct}
+                />
               </div>
             </div>
 
             <div className="mt-5">
               {status !== "running" ? (
                 <button
-                  onClick={() => run(config)}
-                  disabled={!config.product_id}
-                  className="w-full bg-primary hover:bg-primary/90 text-primary-foreground font-semibold py-3 px-4 rounded-lg transition-colors flex items-center justify-center gap-2 text-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                  onClick={() => config && run(config)}
+                  disabled={!config}
+                  className="w-full bg-primary hover:bg-blue-700 text-primary-foreground font-semibold py-3 px-4 rounded-lg transition-colors flex items-center justify-center gap-2 text-sm disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   🚀 Run Autonomous Pipeline
                 </button>
@@ -328,7 +182,7 @@ export default function AutonomousPipelinePage() {
             </h3>
             <div className="space-y-2 text-xs">
               {(["scout", "analyst", "strategist"] as const).map((agent) => {
-                const cfg = AGENT_CONFIG[agent];
+                const cfg = agentDisplay(agent, "dashboard");
                 const isActive =
                   status === "running" &&
                   events.length > 0 &&
@@ -351,17 +205,17 @@ export default function AutonomousPipelinePage() {
                       >
                         {cfg.label}
                       </div>
-                      <div className="text-muted-foreground/60">{cfg.description}</div>
+                      <div className="text-muted-foreground">{cfg.description}</div>
                     </div>
-                    <div className="text-muted-foreground/40">{cfg.thinkingLevel}</div>
+                    <div className="text-muted-foreground">{cfg.thinkingLevel}</div>
                   </div>
                 );
               })}
               <div className="flex items-center gap-2 p-2 rounded bg-muted/30 border border-transparent">
                 <span>⛓️</span>
                 <div className="flex-1">
-                  <div className="font-medium text-muted-foreground">BNB Chain</div>
-                  <div className="text-muted-foreground/60">On-chain execution</div>
+                  <div className="font-medium text-muted-foreground">{SIMULATED_WRITE_SHORT}</div>
+                  <div className="text-muted-foreground">{SIMULATED_WRITE}</div>
                 </div>
               </div>
             </div>
@@ -384,12 +238,10 @@ export default function AutonomousPipelinePage() {
               <div className="flex-1 flex items-center justify-center text-muted-foreground">
                 <div className="text-center">
                   <div className="text-4xl mb-3">🤖</div>
-                  <p className="text-base font-medium">No human prompting required</p>
+                  <p className="text-base font-medium">Ready to run</p>
                   <p className="text-sm mt-1 text-muted-foreground">
                     Select a product and click &quot;Run Autonomous Pipeline&quot; to trigger
                     the agents.
-                    <br />
-                    In production, this runs on a schedule — 24/7, zero intervention.
                   </p>
                 </div>
               </div>

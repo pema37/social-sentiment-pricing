@@ -41,7 +41,7 @@ export function RuleForm({ initialData, ruleId, onSuccess, onCancel }: RuleFormP
 
   const createMutation = useCreatePricingRule();
   const updateMutation = useUpdatePricingRule();
-  const { data: productsData, isLoading: isLoadingProducts } = useProducts();
+  const { data: productsData, isLoading: isLoadingProducts } = useProducts('all');
 
   const products = useMemo(() => productsData?.items ?? [], [productsData?.items]);
   const categories = useMemo(() => {
@@ -71,15 +71,12 @@ export function RuleForm({ initialData, ruleId, onSuccess, onCancel }: RuleFormP
     try {
       if (isEditing) {
         await updateMutation.mutateAsync({ id: ruleId, data: result.data });
-        toast.success('Rule updated');
       } else {
         await createMutation.mutateAsync(result.data);
-        toast.success('Rule created');
       }
       onSuccess?.();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unknown error';
-      toast.error(isEditing ? `Failed to update: ${message}` : `Failed to create: ${message}`);
+    } catch {
+      // The mutation hook already showed the server's message (use-pricing.ts); keep the form open.
     }
   };
 

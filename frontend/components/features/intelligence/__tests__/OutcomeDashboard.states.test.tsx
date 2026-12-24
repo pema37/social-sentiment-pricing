@@ -16,10 +16,17 @@
 // every outcome whose measured_at is in the window, and the backend sets measured_at when it
 // records the merchant's decision, so outcomes not measured yet (shown as "Measuring") count too.
 //
+// R7-C (R5-A review): the loading status has text a screen reader reads; the refresh-failed
+// message goes into a live region that is already in the page, empty, so it is announced; after
+// "Try again" the focus stays in the outcome list instead of dropping to the page; a refresh that
+// fails over an empty page no longer says it shows "the outcomes loaded earlier"; and the empty
+// state says what the card lists and when an outcome appears (it said outcomes appear once
+// accepted and measured: they appear at the decision, and a rejected one is never measured).
+//
 // The real hook, API functions and client run; msw answers like the backend.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { http, HttpResponse } from 'msw';
@@ -29,7 +36,9 @@ import type { AccuracyStats, RecommendationOutcome } from '@/types/outcome';
 
 const API = 'http://localhost:8000';
 const LIST_URL = `${API}/api/v1/outcomes/`;
-const EMPTY_STATE = /No measured outcomes yet/;
+// R7-C: the empty state's new copy (it was "No measured outcomes yet. Outcomes appear after
+// recommendations are accepted and measured at 7/14/30 day windows.").
+const EMPTY_STATE = /No outcomes recorded or measured in the last 30 days/;
 const LIST_FAILED = /Couldn.t load your outcomes/;
 const REFRESH_FAILED = /Couldn.t refresh the outcome list/;
 /** The header's count, in either of its forms. */
@@ -280,6 +289,150 @@ describe('OutcomeDashboard: loading and empty states (BUG-491)', () => {
     expect(screen.queryByText(REFRESH_FAILED)).toBeNull();
     expect(loadingIndicator()).toBeNull();
     expect(screen.queryByText(COUNT_HEADER)).toBeNull();
+  });
+
+  // R7-C: the copy said "Outcomes appear after recommendations are accepted and measured at 7/14/30
+  // day windows". An outcome is recorded when a price is applied or a recommendation rejected, and
+  // only applied prices are measured (outcome_service.record_merchant_decision,
+  // outcome_measurement_tasks._fetch_sales_between).
+  it('says what the card lists and when an outcome appears, promising no measurement the backend does not make', async () => {
+    backendAnswers(() => HttpResponse.json(pageOf([])));
+
+    renderDashboard();
+
+    expect(await screen.findByText('No outcomes recorded or measured in the last 30 days.')).toBeTruthy();
+    expect(
+      screen.getByText(
+        'An outcome is recorded when a recommended price is applied to your store or you reject a recommendation. ' +
+          'Sales after an applied price are measured about 7, 14 and 30 days later.',
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/No measured outcomes yet|appear after recommendations are accepted and measured/)).toBeNull();
+  });
+});
+
+describe('OutcomeDashboard: what a screen reader gets from the list states (R7-C, R5-A review)', () => {
+  /**
+   * The live region a failed refresh writes to: in the page, empty, while nothing has failed.
+   * Only the list's: since R9-F the summary strip has its own (OutcomeDashboard.followups.test.tsx).
+   */
+  function emptyLiveRegions() {
+    return within(outcomeList())
+      .queryAllByRole('status')
+      .filter((region) => region.textContent === '');
+  }
+
+  function outcomeList() {
+    return screen.getByRole('region', { name: 'Outcome list' });
+  }
+
+  it('gives the loading status text, not only a label', async () => {
+    let answer: () => void = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    backendAnswers(async () => {
+      await answered;
+      return HttpResponse.json(pageOf(outcomes(1)));
+    });
+
+    renderDashboard();
+
+    const status = await screen.findByRole('status', { name: 'Loading outcomes' });
+    const text = status.querySelector('.sr-only');
+    expect(text?.textContent).toBe('Loading outcomes…');
+    expect(status.textContent).toBe('Loading outcomes…');
+
+    answer();
+    expect(await screen.findByText('1 outcome')).toBeTruthy();
+  });
+
+  it('writes a failed refresh into a live region that was already there, empty', async () => {
+    const queryClient = newQueryClient();
+    backendAnswers(() => HttpResponse.json(pageOf(outcomes(1))));
+    renderDashboard(queryClient);
+    expect(await screen.findByText('1 outcome')).toBeTruthy();
+
+    const before = emptyLiveRegions();
+    expect(before).toHaveLength(1);
+    const liveRegion = before[0];
+
+    backendAnswers(() => HttpResponse.json({ detail: 'Internal server error' }, { status: 500 }));
+    await act(() => queryClient.refetchQueries());
+
+    const message = await screen.findByText(REFRESH_FAILED);
+    expect(message).toBe(liveRegion);
+    expect(liveRegion.getAttribute('role')).toBe('status');
+    // The button is not in the live region: only the message is announced.
+    expect(liveRegion.querySelector('button')).toBeNull();
+
+    backendAnswers(() => HttpResponse.json(pageOf(outcomes(2))));
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+
+    expect(await screen.findByText('2 outcomes')).toBeTruthy();
+    await waitFor(() => expect(liveRegion.textContent).toBe(''));
+    expect(liveRegion.isConnected).toBe(true);
+  });
+
+  it('keeps the focus in the outcome list after Try again in the error state, instead of dropping it to the page', async () => {
+    backendAnswers(() => HttpResponse.json({ detail: 'Internal server error' }, { status: 500 }));
+    renderDashboard();
+    const tryAgain = await screen.findByRole('button', { name: 'Try again' });
+    tryAgain.focus();
+    expect(document.activeElement).toBe(tryAgain);
+
+    let answer: () => void = () => {};
+    const answered = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    backendAnswers(async () => {
+      await answered;
+      return HttpResponse.json(pageOf(outcomes(2)));
+    });
+    fireEvent.click(tryAgain);
+
+    // The button is gone while the list loads again; the focus is on the list, not on the page.
+    expect(await screen.findByRole('status', { name: 'Loading outcomes' })).toBeTruthy();
+    expect(tryAgain.isConnected).toBe(false);
+    expect(document.activeElement).toBe(outcomeList());
+    expect(document.activeElement).not.toBe(document.body);
+
+    answer();
+    expect(await screen.findByText('2 outcomes')).toBeTruthy();
+    expect(document.activeElement).toBe(outcomeList());
+  });
+
+  it('keeps the focus in the outcome list after Try again on a failed refresh', async () => {
+    const queryClient = newQueryClient();
+    backendAnswers(() => HttpResponse.json(pageOf(outcomes(1))));
+    renderDashboard(queryClient);
+    expect(await screen.findByText('1 outcome')).toBeTruthy();
+    backendAnswers(() => HttpResponse.json({ detail: 'Internal server error' }, { status: 500 }));
+    await act(() => queryClient.refetchQueries());
+    const tryAgain = await screen.findByRole('button', { name: 'Try again' });
+    tryAgain.focus();
+
+    backendAnswers(() => HttpResponse.json(pageOf(outcomes(3))));
+    fireEvent.click(tryAgain);
+
+    expect(document.activeElement).toBe(outcomeList());
+    expect(await screen.findByText('3 outcomes')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    expect(document.activeElement).toBe(outcomeList());
+  });
+
+  it('does not say it shows outcomes loaded earlier when the page loaded earlier was empty', async () => {
+    const queryClient = newQueryClient();
+    backendAnswers(() => HttpResponse.json(pageOf([])));
+    renderDashboard(queryClient);
+    expect(await screen.findByText(EMPTY_STATE)).toBeTruthy();
+
+    backendAnswers(() => HttpResponse.json({ detail: 'Internal server error' }, { status: 500 }));
+    await act(() => queryClient.refetchQueries());
+
+    expect(await screen.findByText("Couldn't refresh the outcome list.")).toBeTruthy();
+    expect(screen.queryByText(/Showing the outcomes loaded earlier/)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeTruthy();
   });
 });
 

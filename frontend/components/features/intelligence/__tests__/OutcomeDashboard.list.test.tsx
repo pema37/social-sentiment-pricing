@@ -10,6 +10,15 @@
 // ("2 outcomes"; it was "{n} recent outcomes", the at most 20 on the page), and a decision
 // the backend leaves out shows as "Decision not recorded" (it was a blank cell).
 // OutcomeDashboard.states.test.tsx covers the loading, error, empty and total states.
+//
+// R7-C changed three:
+// - The lifts are sent as the backend stores them, a percentage (5.0 is +5%; see
+//   OutcomeMeasurementService._calculate_lift). They were fractions (0.05), which only read
+//   "+5.0%" because the card multiplied the lift by 100: the backend's 5.0 read "+500.0%".
+// - An outcome without a measurement status (a backend without the BUG-478 backend half) reads
+//   "Measurement status not recorded", not "Measuring": nothing says it is waiting for a window
+//   (BUG-495; OutcomeDashboard.measurement.test.tsx covers every status).
+// - The empty state's copy.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
@@ -21,7 +30,7 @@ import { OutcomeDashboard } from '@/components/features/intelligence/OutcomeDash
 import type { AccuracyStats } from '@/types/outcome';
 
 const API = 'http://localhost:8000';
-const EMPTY_STATE = /No measured outcomes yet/;
+const EMPTY_STATE = /No outcomes recorded or measured in the last 30 days/;
 
 const ACCURACY: AccuracyStats = {
   period_days: 30,
@@ -95,7 +104,7 @@ const SENT_WITH_BACKEND_HALF = {
   units_7d_after: 14,
   units_14d_after: null,
   units_30d_after: null,
-  revenue_lift_7d: 0.05,
+  revenue_lift_7d: 5.0, // a percentage, as the backend stores it: +5%
   revenue_lift_14d: null,
   revenue_lift_30d: null,
   margin_before: null,
@@ -155,7 +164,7 @@ describe('OutcomeDashboard outcome list (BUG-478)', () => {
             price_after: '44.00',
             price_change_percent: '10.00',
             merchant_decision: 'accepted',
-            revenue_lift_7d: -0.02,
+            revenue_lift_7d: -2.0,
           },
         ]),
       ),
@@ -186,13 +195,17 @@ describe('OutcomeDashboard outcome list (BUG-478)', () => {
 
     const { container } = renderDashboard();
 
-    // Not "1 measured outcome": this outcome has no window measured, the row says "Measuring".
+    // Not "1 measured outcome": nothing says this outcome is measured.
     expect(await screen.findByText('1 outcome')).toBeTruthy();
-    for (const text of ['$40.00', '$36.00', '-10.0%', '82% conf', 'Measuring']) {
+    for (const text of ['$40.00', '$36.00', '-10.0%', '82% conf']) {
       expect(screen.getByText(text, { exact: false })).toBeTruthy();
     }
     // R5-A: the decision it leaves out is shown as not recorded, not as a blank cell.
     expect(screen.getByText('Decision not recorded')).toBeTruthy();
+    // R7-C (BUG-495): so is the measurement status it leaves out. "Measuring" (as before) would
+    // claim the outcome waits for a window; it may be rejected, failed or fully measured.
+    expect(screen.getByText('Measurement status not recorded')).toBeTruthy();
+    expect(screen.queryByText('Measuring')).toBeNull();
     expect(container.textContent).not.toMatch(/NaN|undefined/);
   });
 });

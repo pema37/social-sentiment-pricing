@@ -36,8 +36,19 @@ type SummaryFromApi = Omit<AuditSummary, 'analysis_period_start' | 'analysis_per
   analysis_period_end?: unknown;
 };
 
-const START = '2026-09-11T12:00:00Z';
-const END = '2026-12-10T12:00:00.123456+00:00';
+/**
+ * Noon on the given 2026 day in the runner's time zone, as the API sends a timestamp (UTC ISO
+ * 8601). Its local day is that day in every zone (UTC-12 to UTC+14), so the literal dates below
+ * hold wherever the tests run; a fixed instant such as noon UTC is the next day east of UTC+11.
+ */
+function localNoon(month: number, day: number): string {
+  return new Date(2026, month - 1, day, 12).toISOString();
+}
+
+const START = localNoon(9, 11);
+/** As Pydantic sends it: microseconds and a "+00:00" offset. */
+const END = localNoon(12, 10).replace(/\.\d{3}Z$/, '.123456+00:00');
+const DEC_1 = localNoon(12, 1);
 const DATE = { month: 'short', day: 'numeric', year: 'numeric' } as const;
 
 function gap(date: unknown, gapType: PricingGapDay['gap_type']): PricingGapDay {
@@ -124,7 +135,7 @@ describe('Retrospective audit dates', () => {
   });
 
   it('prints valid dates exactly as before', () => {
-    hooks.audit.data = audit(START, END, [gap('2026-12-01T12:00:00Z', 'overpriced')]);
+    hooks.audit.data = audit(START, END, [gap(DEC_1, 'overpriced')]);
     render(<RetrospectiveAuditPage />);
 
     const start = new Date(START).toLocaleDateString('en-US', DATE);
@@ -132,7 +143,7 @@ describe('Retrospective audit dates', () => {
     expect(period()).toBe(`${start} — ${end}`);
     expect(period()).toBe('Sep 11, 2026 — Dec 10, 2026');
     expect(gapTooltips()).toEqual([
-      `${new Date('2026-12-01T12:00:00Z').toLocaleDateString('en-US', DATE)}: +5.0% (overpriced)`,
+      `${new Date(DEC_1).toLocaleDateString('en-US', DATE)}: +5.0% (overpriced)`,
     ]);
     expect(gapTooltips()).toEqual(['Dec 1, 2026: +5.0% (overpriced)']);
   });
@@ -155,7 +166,7 @@ describe('Retrospective audit dates', () => {
 
   it('reads "Date unknown" in the tooltip of a day whose date is missing or does not parse', () => {
     hooks.audit.data = audit(START, END, [
-      gap('2026-12-01T12:00:00Z', 'overpriced'),
+      gap(DEC_1, 'overpriced'),
       gap('garbage', 'underpriced'), // it read "Invalid Date: …"
       gap(null, 'aligned'), // it read "Dec 31, 1969: …"
       gap(undefined, 'overpriced'), // it read "Invalid Date: …"

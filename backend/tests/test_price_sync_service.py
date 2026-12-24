@@ -58,6 +58,7 @@ def _forget_modules_loaded_since(preloaded: set[str]) -> None:
 _preloaded = set(sys.modules)
 
 import services.pricing.price_sync_service as price_sync_module
+from models.integration import IntegrationStatus
 from services.integration.base import EcommerceService
 from services.integration.schemas import ExternalProduct, ExternalProductVariant
 from services.pricing.price_sync_service import PriceSyncService
@@ -404,6 +405,7 @@ class TestGetActiveLink:
     @patch.object(price_sync_module, "select")
     async def test_returns_link_and_integration(self, mock_select):
         _im = ModuleType("models.integration")
+        _im.IntegrationStatus = IntegrationStatus
         _im.Integration = _FakeIntegration
         _im.ProductIntegrationLink = _FakeProductLink
 
@@ -428,6 +430,7 @@ class TestGetActiveLink:
     @patch.object(price_sync_module, "select")
     async def test_returns_none_none_when_not_found(self, mock_select):
         _im = ModuleType("models.integration")
+        _im.IntegrationStatus = IntegrationStatus
         _im.Integration = _FakeIntegration
         _im.ProductIntegrationLink = _FakeProductLink
 
@@ -447,7 +450,7 @@ class TestGetActiveLink:
             assert result == (None, None)
 
     @pytest.mark.asyncio
-    async def test_statement_is_limited_to_the_users_active_enabled_link(self):
+    async def test_statement_is_limited_to_the_users_enabled_link(self):
         """
         The statement itself, built by the real select() on the real models. The two
         tests above replace both, so neither would notice a missing condition, and
@@ -474,7 +477,8 @@ class TestGetActiveLink:
         assert set(conditions.split(" AND ")) == {
             f"{links}.product_id = '{PRODUCT_ID}'",
             f"{integrations}.user_id = '{USER_ID}'",
-            f"{integrations}.status = 'ACTIVE'",
+            # A store in error counts for the choice, and then there is no live price (BUG-824).
+            f"{integrations}.status IN ('ACTIVE', 'ERROR')",
             f"{links}.sync_enabled",
         }
         # audit-r2-2 (2026-12-11): the same link on every sync, the oldest. Without ORDER BY

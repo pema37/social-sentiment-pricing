@@ -25,7 +25,6 @@ import {
   transformOutcomeToCard,
   transformOutcomePageToCards,
   getBestLift,
-  getMeasurementProgress,
   formatConfidenceBreakdown,
   getCalibrationIndicator,
 } from '@/lib/api/outcomes';
@@ -652,7 +651,6 @@ describe('outcomesApi list route (BUG-478)', () => {
       // backend sends them, never undefined (R5-A, BUG-478 follow-up).
       expect(card.merchantDecision).toBeNull();
       expect(card.measurementStatus).toBeNull();
-      expect(getMeasurementProgress(card.measurementStatus)).toEqual({ label: 'Not recorded', percent: 0, color: 'gray' });
     });
   });
 
@@ -702,19 +700,6 @@ describe('transformOutcomePageToCards — a total the dashboard can show', () =>
   it('keeps a total above the count on the page as it is', () => {
     expect(transformOutcomePageToCards(page(2)).total).toBe(2);
     expect(transformOutcomePageToCards(page(41)).total).toBe(41);
-  });
-});
-
-describe('getMeasurementProgress', () => {
-  it('says "Not recorded" for a status the backend did not send', () => {
-    const notRecorded = { label: 'Not recorded', percent: 0, color: 'gray' };
-    expect(getMeasurementProgress(null)).toEqual(notRecorded);
-    expect(getMeasurementProgress(undefined)).toEqual(notRecorded);
-  });
-
-  it('keeps the labels of the statuses it knows', () => {
-    expect(getMeasurementProgress('measured_7d')).toEqual({ label: '7-day measured', percent: 50, color: 'yellow' });
-    expect(getMeasurementProgress('measurement_failed')).toEqual({ label: 'Measurement failed', percent: 0, color: 'red' });
   });
 });
 

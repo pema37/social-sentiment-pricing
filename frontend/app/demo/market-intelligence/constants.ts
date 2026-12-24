@@ -4,8 +4,7 @@
  * DeveloperWeek 2026 Hackathon - You.com Challenge Track
  */
 
-export const API_BASE =
-  (process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000") + "/api/v1";
+import type { AgentKey } from "./types";
 
 export interface AgentConfig {
   name: string;
@@ -16,7 +15,7 @@ export interface AgentConfig {
   description: string;
 }
 
-export const AGENT_CONFIG: Record<string, AgentConfig> = {
+export const AGENT_CONFIG: Record<AgentKey, AgentConfig> = {
   scout: {
     name: "Scout Agent",
     label: "SCOUT",

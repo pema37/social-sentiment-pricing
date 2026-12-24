@@ -6,11 +6,12 @@ Covers:
 - Dataclasses: AgentMessage, ProductInfo, PricingRecommendation
 - VisualPricingAnalyzer:
   - __init__
-  - _parse_recommendation (JSON code block, generic block, raw JSON regex, no JSON fallback, zero price)
   - run_scout_agent (streaming + structured extraction)
   - run_analyst_agent (price differential calc, position classification, error handling)
   - run_strategist_agent (streaming + parsed recommendation)
   - analyze (full orchestration, scout failure early exit)
+
+The reading of the Strategist's answer and the runs without a result: test_visual_analyzer.py.
 """
 
 import sys
@@ -192,72 +193,6 @@ class TestInit:
     def test_model_set(self):
         analyzer = VisualPricingAnalyzer()
         assert analyzer.model is not None
-
-
-# ==================================================================
-# _parse_recommendation
-# ==================================================================
-
-
-class TestParseRecommendation:
-    def setup_method(self):
-        self.analyzer = VisualPricingAnalyzer()
-        self.product = _make_product()
-
-    def test_json_code_block(self):
-        response = 'Analysis:\n```json\n{"recommended_price": 27.99, "confidence": 0.9, "strategy": "decrease", "risk_level": "low", "key_factors": ["competition"]}\n```'
-        result = self.analyzer._parse_recommendation(response, self.product)
-        assert result.recommended_price == Decimal("27.99")
-        assert result.confidence == 0.9
-        assert result.strategy == "decrease"
-        assert result.risk_level == "low"
-        assert "competition" in result.key_factors
-
-    def test_generic_code_block(self):
-        response = 'Strategy:\n```\n{"recommended_price": 32.00, "strategy": "increase"}\n```'
-        result = self.analyzer._parse_recommendation(response, self.product)
-        assert result.recommended_price == Decimal("32.00")
-        assert result.strategy == "increase"
-
-    def test_raw_json_regex(self):
-        response = 'My recommendation is {"recommended_price": 29.99, "confidence": 0.8} based on analysis.'
-        result = self.analyzer._parse_recommendation(response, self.product)
-        assert result.recommended_price == Decimal("29.99")
-        assert result.confidence == 0.8
-
-    def test_no_json_returns_fallback(self):
-        response = "No structured data here."
-        result = self.analyzer._parse_recommendation(response, self.product)
-        assert result.recommended_price == self.product.price
-        assert result.confidence == 0.3
-        assert result.strategy == "maintain"
-        assert result.price_change_percent == 0
-
-    def test_change_percent_calculated(self):
-        response = '```json\n{"recommended_price": 35.99}\n```'
-        result = self.analyzer._parse_recommendation(response, self.product)
-        expected_pct = float((Decimal("35.99") - Decimal("29.99")) / Decimal("29.99") * 100)
-        assert abs(result.price_change_percent - expected_pct) < 0.1
-
-    def test_zero_current_price(self):
-        product = _make_product(price=Decimal("0"))
-        response = '```json\n{"recommended_price": 10.00}\n```'
-        result = self.analyzer._parse_recommendation(response, product)
-        assert result.price_change_percent == 0
-
-    def test_invalid_json_returns_fallback(self):
-        response = "```json\n{broken json\n```"
-        result = self.analyzer._parse_recommendation(response, self.product)
-        assert result.recommended_price == self.product.price
-        assert result.confidence == 0.3
-
-    def test_missing_fields_use_defaults(self):
-        response = '```json\n{"recommended_price": 25.00}\n```'
-        result = self.analyzer._parse_recommendation(response, self.product)
-        assert result.confidence == 0.5
-        assert result.strategy == "maintain"
-        assert result.risk_level == "medium"
-        assert result.key_factors == []
 
 
 # ==================================================================
@@ -477,28 +412,6 @@ class TestRunStrategistAgent:
         assert "recommendation" in final.metadata
         assert final.metadata["recommendation"]["recommended_price"] == 27.99
 
-    @pytest.mark.asyncio
-    async def test_fallback_recommendation_on_bad_json(self):
-        analyzer = VisualPricingAnalyzer()
-        product = _make_product()
-
-        async def mock_stream(*args, **kwargs):
-            yield StreamChunk(text="No JSON here", thought_type=ThoughtType.RECOMMENDATION)
-            yield StreamChunk(text="", is_final=True)
-
-        with patch("services.ai_trend_analysis.visual_analyzer.ai_clients") as mock_ai:
-            mock_ai.stream_gemini3 = mock_stream
-
-            messages = []
-            async for msg in analyzer.run_strategist_agent(product, {}, {}):
-                messages.append(msg)
-
-        final = messages[-1]
-        rec = final.metadata["recommendation"]
-        assert rec["recommended_price"] == float(product.price)
-        assert rec["confidence"] == 0.3
-        assert rec["strategy"] == "maintain"
-
 
 # ==================================================================
 # analyze (full orchestration)
@@ -601,9 +514,9 @@ class TestAnalyze:
         async for msg in analyzer.analyze(b"img", "png", "Widget", 29.99):
             messages.append(msg)
 
-        # Should have error message and analyst never called
+        # The Scout's last message is the last one: it has said why (test_visual_analyzer.py).
         assert not analyst_called
-        assert any("failed" in m.content.lower() or "cannot" in m.content.lower() for m in messages)
+        assert [m.content for m in messages] == ["Scanning...", "Failed"]
 
     @pytest.mark.asyncio
     async def test_creates_product_info_correctly(self):

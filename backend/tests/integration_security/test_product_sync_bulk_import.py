@@ -42,6 +42,7 @@ import importlib.util
 import inspect
 import logging
 import sys
+import traceback
 import types
 from datetime import UTC, datetime
 from pathlib import Path
@@ -51,7 +52,7 @@ from uuid import uuid4
 import httpx
 import pytest
 import pytest_asyncio
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from sqlmodel import select
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -66,6 +67,9 @@ SEVERAL_STORES = "Several stores are connected: choose the store to sync (integr
 ALREADY_RUNNING = "Sync already in progress"
 NOT_QUEUED = "The sync could not be started. Try again in a few minutes."
 SEVERAL_LINKS = "The product has several links to this store: name one with link_id"
+
+# How the task is sent: to the sync worker's queue, and without asking for its result (BUG-946).
+SENT_WITH = {"queue": "sync", "ignore_result": True}
 
 # A broker's error text with a secret in it: it must not reach the answer or the log.
 BROKER_SECRET = "s3cr3t-broker-password"
@@ -468,7 +472,7 @@ class TestStartingTheSync:
         assert (await stored.store(shopify)).sync_status == "syncing"
         # SyncQueue checks the arguments against the real task's parameters.
         assert sync_queue.sent == [
-            ([str(shopify.id), str(user_id)], {"sync_log_id": str(log.id), "adopt_by_sku": True}, {"queue": "sync"})
+            ([str(shopify.id), str(user_id)], {"sync_log_id": str(log.id), "adopt_by_sku": True}, SENT_WITH)
         ]
 
     @pytest.mark.parametrize("named", [True, False], ids=["named", "only-store"])
@@ -547,7 +551,7 @@ class TestStartingTheSync:
         assert (args, kwargs, options) == (
             [str(shopify.id), str(user_id)],
             {"sync_log_id": str(log.id), "adopt_by_sku": True},
-            {"queue": "sync"},
+            SENT_WITH,
         )
         assert (log.success, log.error_details) == (False, NOT_QUEUED)
         assert log.completed_at is not None
@@ -613,7 +617,7 @@ class TestWhatTheHelperSends:
 
         [log] = await stored.logs(shopify)
         assert sync_log_id == str(log.id)
-        assert sync_queue.sent == [([str(shopify.id), str(user_id)], {"sync_log_id": sync_log_id}, {"queue": "sync"})]
+        assert sync_queue.sent == [([str(shopify.id), str(user_id)], {"sync_log_id": sync_log_id}, SENT_WITH)]
 
     async def test_a_relink_sends_adopt_by_sku(self, session_factory, tables, merchant, sync_queue, user_id):
         shopify = await merchant.store("shopify")
@@ -621,7 +625,7 @@ class TestWhatTheHelperSends:
         sync_log_id = await start_with_the_helper(session_factory, tables, shopify, user_id, adopt_by_sku=True)
 
         assert sync_queue.sent == [
-            ([str(shopify.id), str(user_id)], {"sync_log_id": sync_log_id, "adopt_by_sku": True}, {"queue": "sync"})
+            ([str(shopify.id), str(user_id)], {"sync_log_id": sync_log_id, "adopt_by_sku": True}, SENT_WITH)
         ]
 
     async def test_adopt_by_sku_is_named_never_positional(self, session_factory, tables, merchant, stored, sync_queue):
@@ -702,3 +706,204 @@ class TestUnlinkWithoutLinkId:
 
         assert response.status_code == 404
         assert response.json() == {"detail": "Link not found"}
+
+
+# ---------------------------------------------------------------------------
+# R8-G (2026-12-16): no exception chain from the answer to the broker's error, and a store
+# in error keeps the text that tells the merchant to reconnect it
+# ---------------------------------------------------------------------------
+
+
+def every_linked_exception(exc: BaseException) -> list[BaseException]:
+    """
+    `exc` and every exception reachable from it through __cause__ and __context__, a context
+    that `raise ... from None` suppresses included: stricter than what a traceback prints.
+    """
+    found: list[BaseException] = []
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        current = pending.pop()
+        if current is None or any(current is seen for seen in found):
+            continue
+        found.append(current)
+        pending += [current.__cause__, current.__context__]
+    return found
+
+
+def assert_no_chain_to(raised: BaseException, broker_error: BaseException) -> None:
+    """
+    Neither a traceback, nor Sentry, nor a walk of every __cause__ and __context__ reaches the
+    broker's error from `raised`. Sentry's FastAPI integration captures a 5xx HTTPException with
+    the chain sentry_sdk.utils.walk_exception_chain gives.
+    """
+    assert raised.__cause__ is None
+    assert all(linked is not broker_error for linked in every_linked_exception(raised))
+    printed = "".join(traceback.format_exception(raised))
+    assert BROKER_SECRET not in printed
+    assert type(broker_error).__name__ not in printed
+    sentry_utils = pytest.importorskip("sentry_sdk.utils")
+    sent = list(sentry_utils.walk_exception_chain((type(raised), raised, raised.__traceback__)))
+    assert all(value is not broker_error for _type, value, _tb in sent)
+
+
+class TestNothingOfTheBrokersErrorIsChained:
+    """
+    The broker's exception can carry its URL, credentials included: it is logged by type only,
+    and the exceptions raised after it no longer chain it (`from exc` did).
+    """
+
+    async def test_sync_not_queued_error_carries_no_chain(self, session_factory, tables, merchant, sync_queue, user_id):
+        sync_service = importlib.import_module("services.integration.sync_service")
+        shopify = await merchant.store("shopify")
+        broker_error = ConnectionError(f"Error connecting to redis://:{BROKER_SECRET}@broker.internal:6379/0")
+        sync_queue.refuse = broker_error
+
+        with pytest.raises(sync_service.SyncNotQueuedError) as raised:
+            await start_with_the_helper(session_factory, tables, shopify, user_id)
+
+        assert str(raised.value) == NOT_QUEUED
+        assert raised.value.__context__ is None
+        assert_no_chain_to(raised.value, broker_error)
+
+    async def test_the_503_carries_no_chain_to_the_brokers_error(
+        self, product_sync_routes, session_factory, tables, merchant, sync_queue, user_id
+    ):
+        shopify = await merchant.store("shopify")
+        broker_error = ConnectionError(f"Error connecting to redis://:{BROKER_SECRET}@broker.internal:6379/0")
+        sync_queue.refuse = broker_error
+
+        async with session_factory() as session:
+            with pytest.raises(HTTPException) as raised:
+                await product_sync_routes.bulk_import_from_store(
+                    product_sync_routes.BulkImportRequest(integration_id=shopify.id),
+                    session,
+                    SimpleNamespace(id=user_id),
+                )
+
+        assert (raised.value.status_code, raised.value.detail) == (503, NOT_QUEUED)
+        assert raised.value.__suppress_context__ is True
+        assert_no_chain_to(raised.value, broker_error)
+
+    async def test_the_400_for_a_sync_already_running_carries_no_cause(
+        self, product_sync_routes, session_factory, merchant, sync_queue, user_id
+    ):
+        shopify = await merchant.store("shopify", sync_status="syncing")
+
+        async with session_factory() as session:
+            with pytest.raises(HTTPException) as raised:
+                await product_sync_routes.bulk_import_from_store(
+                    product_sync_routes.BulkImportRequest(integration_id=shopify.id),
+                    session,
+                    SimpleNamespace(id=user_id),
+                )
+
+        assert (raised.value.status_code, raised.value.detail) == (400, ALREADY_RUNNING)
+        assert (raised.value.__cause__, raised.value.__suppress_context__) == (None, True)
+        assert sync_queue.attempts == []
+
+
+RECONNECT = "CREDENTIALS_INVALID_RECONNECT_REQUIRED"  # CredentialsInvalidError.DEFAULT_MESSAGE
+
+
+class TestAStoreInErrorKeepsItsReconnectText:
+    """
+    A store in ERROR (its credentials refused) can be named. When the queue then refuses the
+    task, the store's error_message, which tells the merchant to reconnect it (the integration
+    card shows "Reconnect this store" with it), stays; the sync's log gets the fixed text.
+    """
+
+    async def set_error_message(self, session_factory, tables, integration, text) -> None:
+        async with session_factory() as session:
+            row = await session.get(tables.Integration, integration.id)
+            row.error_message = text
+            await session.commit()
+
+    async def test_the_route_keeps_the_reconnect_text(self, api, merchant, stored, sync_queue, session_factory, tables):
+        failing = await merchant.store("shopify", status="ERROR")
+        await self.set_error_message(session_factory, tables, failing, RECONNECT)
+        sync_queue.refuse = ConnectionError("broker down")
+
+        response = await import_from(api, failing)
+
+        assert response.status_code == 503
+        assert response.json() == {"detail": NOT_QUEUED}
+        [log] = await stored.logs(failing)
+        assert (log.success, log.error_details) == (False, NOT_QUEUED)
+        assert log.completed_at is not None
+        store = await stored.store(failing)
+        assert (store.status, store.sync_status, store.error_message) == (
+            tables.IntegrationStatus.ERROR,
+            "error",
+            RECONNECT,
+        )
+
+    async def test_the_callers_object_keeps_the_reconnect_text_too(
+        self, session_factory, tables, merchant, stored, sync_queue, user_id
+    ):
+        sync_service = importlib.import_module("services.integration.sync_service")
+        failing = await merchant.store("shopify", status="ERROR")
+        await self.set_error_message(session_factory, tables, failing, RECONNECT)
+        sync_queue.refuse = ConnectionError("broker down")
+
+        async with session_factory() as session:
+            loaded = await session.get(tables.Integration, failing.id)
+            with pytest.raises(sync_service.SyncNotQueuedError):
+                await sync_service.start_integration_sync(session, loaded, user_id)
+            assert (loaded.sync_status, loaded.error_message) == ("error", RECONNECT)
+
+        assert (await stored.store(failing)).error_message == RECONNECT
+
+    @pytest.mark.parametrize("stored_text", [None, ""])
+    async def test_a_store_in_error_without_a_text_gets_the_fixed_text(
+        self, api, merchant, stored, sync_queue, session_factory, tables, stored_text
+    ):
+        """
+        A store can be in ERROR with no text: until 2026-12-21 a later sync that succeeded cleared
+        error_message but left the status (it sets ACTIVE since), and such rows can still be
+        there. Keeping "nothing" would leave sync_status "error" with no message, and the card
+        shows its reconnect button only beside a message (review of R8-G).
+        """
+        failing = await merchant.store("shopify", status="ERROR")
+        await self.set_error_message(session_factory, tables, failing, stored_text)
+        sync_queue.refuse = ConnectionError("broker down")
+
+        response = await import_from(api, failing)
+
+        assert response.status_code == 503
+        store = await stored.store(failing)
+        assert (store.status, store.sync_status, store.error_message) == (
+            tables.IntegrationStatus.ERROR,
+            "error",
+            NOT_QUEUED,
+        )
+
+    @pytest.mark.parametrize("stored_text", [None, ""])
+    async def test_the_callers_object_of_a_store_in_error_without_a_text_gets_the_fixed_text(
+        self, session_factory, tables, merchant, stored, sync_queue, user_id, stored_text
+    ):
+        sync_service = importlib.import_module("services.integration.sync_service")
+        failing = await merchant.store("shopify", status="ERROR")
+        await self.set_error_message(session_factory, tables, failing, stored_text)
+        sync_queue.refuse = ConnectionError("broker down")
+
+        async with session_factory() as session:
+            loaded = await session.get(tables.Integration, failing.id)
+            with pytest.raises(sync_service.SyncNotQueuedError):
+                await sync_service.start_integration_sync(session, loaded, user_id)
+            assert (loaded.sync_status, loaded.error_message) == ("error", NOT_QUEUED)
+
+        assert (await stored.store(failing)).error_message == NOT_QUEUED
+
+    async def test_an_active_store_still_gets_the_fixed_text(
+        self, api, merchant, stored, sync_queue, session_factory, tables
+    ):
+        """Only a store in ERROR keeps its text: an active one's older text no longer applies."""
+        active = await merchant.store("shopify")
+        await self.set_error_message(session_factory, tables, active, "Sync was interrupted. Please try again.")
+        sync_queue.refuse = ConnectionError("broker down")
+
+        response = await import_from(api, active)
+
+        assert response.status_code == 503
+        store = await stored.store(active)
+        assert (store.sync_status, store.error_message) == ("error", NOT_QUEUED)

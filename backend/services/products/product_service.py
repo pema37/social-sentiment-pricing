@@ -17,6 +17,11 @@ price comes from a connected store (StoreManagedPriceError, answered 409). The c
 local: the store kept its price, and the next store sync put it back. A store in ERROR or
 PAUSED counts as connected: its links stay, and the sync puts the store's price back once
 the store is active again.
+FIX (2026-12-23, BUG-921): _fetch_competitor_prices read CompetitorProduct.last_checked_at, which
+the model does not have, so the price suggestion of every product with a priced, active competitor
+failed. It reads last_price_update.
+FIX (2026-12-23, BUG-966): list() narrows the products to a store platform and orders them. The
+products page did both in the browser, with the 20 products of the page it was showing.
 
 Best Practices Applied:
 - Thin Controllers: Route handlers just validate and delegate
@@ -29,9 +34,10 @@ import builtins
 import logging
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
+from sqlalchemy import case
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
 
@@ -40,17 +46,23 @@ from models.competitor_product import CompetitorProduct
 from models.product import Product
 from models.sentiment import Sentiment
 from schemas.product import ProductCreate, ProductUpdate
+from services.integration.store_currency import comparable_prices
 from services.pricing_engine import CompetitorPriceData, pricing_engine
 
 from .cascade_delete import cascade_delete_product
 
 logger = logging.getLogger(__name__)
 
+# What list() can narrow the products to: those with a link to a store of the platform, whatever
+# the store's state, or ("unlinked") those without a link to a connected store. A store the
+# merchant disconnected keeps its links, so its products are of its platform and unlinked too.
+ProductPlatform = Literal["shopify", "woocommerce", "unlinked"]
+
+# What list() can order the products by; "status" has the active ones first.
+ProductOrder = Literal["name", "category", "base_price", "current_price", "status"]
+
 # What the merchant is told when update() refuses a price the store owns (audit-v-1).
-STORE_MANAGED_PRICE_MESSAGE = (
-    "This product's price comes from your store. Change the price in your store; "
-    "ActualPrice picks it up at the next sync."
-)
+STORE_MANAGED_PRICE_MESSAGE = "This product's price comes from your store. Change the price in your store."
 
 
 class StoreManagedPriceError(Exception):
@@ -169,12 +181,15 @@ class ProductService:
         is_active: bool | None = None,
         category: str | None = None,
         search: str | None = None,
+        platform: ProductPlatform | None = None,
+        sort_by: ProductOrder | None = None,
+        descending: bool = False,
     ) -> tuple[list[Product], int]:
         """
-        List products for a user with pagination.
+        List products for a user with pagination, the newest first unless `sort_by` says otherwise.
 
         Returns:
-            Tuple of (products, total_count)
+            Tuple of (products, total_count): the products of the page, and how many the filters leave
         """
         # Build base query
         base_query = select(Product).where(Product.user_id == user_id)
@@ -187,6 +202,8 @@ class ProductService:
         if search:
             pattern = f"%{search}%"
             base_query = base_query.where(Product.name.ilike(pattern) | Product.sku.ilike(pattern))
+        if platform:
+            base_query = base_query.where(self._is_of_platform(user_id, platform))
 
         # Get total count
         count_stmt = select(func.count()).select_from(base_query.subquery())
@@ -195,11 +212,45 @@ class ProductService:
 
         # Get paginated items
         offset = (page - 1) * page_size
-        items_stmt = base_query.order_by(Product.created_at.desc()).offset(offset).limit(page_size)
+        items_stmt = base_query.order_by(*self._ordered(sort_by, descending)).offset(offset).limit(page_size)
         result = await self.session.execute(items_stmt)
         products = list(result.scalars().all())
 
         return products, total
+
+    @staticmethod
+    def _is_of_platform(user_id: UUID, platform: ProductPlatform) -> Any:
+        """The condition for the user's products of `platform` (see ProductPlatform)."""
+        # Deferred import: tests import this module on stand-in models (test_product_service.py).
+        from models.integration import EcommercePlatform, Integration, IntegrationStatus, ProductIntegrationLink
+
+        links = (
+            select(ProductIntegrationLink.id)
+            .join(Integration, ProductIntegrationLink.integration_id == Integration.id)
+            .where(ProductIntegrationLink.product_id == Product.id)
+            .where(Integration.user_id == user_id)
+        )
+        if platform == "unlinked":
+            return ~links.where(Integration.status != IntegrationStatus.DISCONNECTED).exists()
+        return links.where(Integration.platform == EcommercePlatform(platform)).exists()
+
+    @staticmethod
+    def _ordered(sort_by: ProductOrder | None, descending: bool) -> builtins.list[Any]:
+        """
+        What list() orders by. The id comes last: products alike in the rest (one category, one
+        price) keep their places from page to page, so none is shown twice and none is left out.
+        """
+        if sort_by is None:
+            return [Product.created_at.desc(), Product.id]
+        if sort_by == "name":
+            column = func.lower(Product.name)
+        elif sort_by == "category":
+            column = func.lower(func.coalesce(Product.category, ""))
+        elif sort_by == "status":
+            column = case((Product.is_active, 0), else_=1)
+        else:
+            column = Product.base_price if sort_by == "base_price" else Product.current_price
+        return [column.desc() if descending else column.asc(), Product.id]
 
     # ═══════════════════════════════════════════════════════════════════════
     # UPDATE
@@ -366,9 +417,14 @@ class ProductService:
         )
         result = await self.session.execute(stmt)
         rows = result.all()
+        # Without those in another currency than the merchant's store (BUG-625).
+        comparable = {cp.id for cp in await comparable_prices(self.session, [cp for cp, _ in rows])}
 
         competitor_prices = []
         for cp, competitor in rows:
+            if cp.id not in comparable:
+                continue
+
             # Skip if no price set or price is invalid
             if not cp.current_price or cp.current_price <= 0:
                 logger.debug(f"Skipping competitor {competitor.name}: no valid price")
@@ -385,7 +441,8 @@ class ProductService:
                     competitor_price=cp.current_price,
                     price_difference=Decimal("0"),  # Will be calculated by pricing engine
                     price_difference_percent=Decimal("0"),
-                    last_updated=cp.last_checked_at or datetime.now(UTC),
+                    # None until the scraper has stored a price itself.
+                    last_updated=cp.last_price_update or datetime.now(UTC),
                     is_promotion=getattr(cp, "is_promotion", False),
                 )
             )
@@ -478,5 +535,10 @@ class ProductService:
                 "No sentiment or competitor data available. "
                 "Add keywords for sentiment tracking or link competitor products."
             )
+
+        # The average the suggestion was worked out with, for the product page (BUG-1010)
+        competitor_analysis = suggestion.get("competitor_analysis")
+        if competitor_analysis:
+            suggestion["factors"]["competitor_avg_price"] = competitor_analysis["average_price"]
 
         return suggestion

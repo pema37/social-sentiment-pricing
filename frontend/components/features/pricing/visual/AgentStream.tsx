@@ -13,7 +13,7 @@ export function AgentStream({ messages, activeAgent }: AgentStreamProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    bottomRef.current?.scrollIntoView?.({ behavior: "smooth" });
   }, [messages]);
 
   if (messages.length === 0 && !activeAgent) return null;
@@ -48,7 +48,7 @@ export function AgentStream({ messages, activeAgent }: AgentStreamProps) {
           const config = AGENT_CONFIG[agentKey];
           const agentMessages = groupedMessages[agentKey] || [];
           const isActive = activeAgent === agentKey;
-          const isComplete = agentMessages.some((m) => m.is_final);
+          const isComplete = agentMessages.some((m) => m.isFinal);
 
           if (agentMessages.length === 0 && !isActive) return null;
 
@@ -81,12 +81,12 @@ export function AgentStream({ messages, activeAgent }: AgentStreamProps) {
               <div className="space-y-2">
                 {agentMessages.map((msg, idx) => (
                   <div key={idx} className="text-sm">
-                    {msg.thought_type && (
+                    {msg.thoughtType && (
                       <span className="text-xs text-muted-foreground mr-2 uppercase">
-                        [{THOUGHT_LABELS[msg.thought_type] || msg.thought_type}]
+                        [{THOUGHT_LABELS[msg.thoughtType] || msg.thoughtType}]
                       </span>
                     )}
-                    <span className={msg.is_final ? "text-foreground" : "text-muted-foreground"}>
+                    <span className={msg.isFinal ? "text-foreground" : "text-muted-foreground"}>
                       {msg.content}
                     </span>
                   </div>

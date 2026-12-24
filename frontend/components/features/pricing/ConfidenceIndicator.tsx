@@ -1,6 +1,7 @@
 // Confidence Indicator Component
 // Visual display of confidence scores with progress bar and labels
 
+import { CONFIDENCE_LABELS, confidenceLevel, confidenceValue, type ConfidenceLevel } from '@/lib/domain/confidence';
 import { cn } from '@/lib/utils';
 
 // ============================================
@@ -8,8 +9,8 @@ import { cn } from '@/lib/utils';
 // ============================================
 
 interface ConfidenceIndicatorProps {
-  /** Confidence score between 0 and 1 */
-  score: number;
+  /** Confidence score between 0 and 1, as the API sends it (text) or a number */
+  score: number | string;
   /** Show numeric percentage */
   showPercent?: boolean;
   /** Show text label (High/Medium/Low) */
@@ -24,22 +25,7 @@ interface ConfidenceIndicatorProps {
 // HELPERS
 // ============================================
 
-function getConfidenceLevel(score: number): 'high' | 'medium' | 'low' {
-  if (score >= 0.8) return 'high';
-  if (score >= 0.6) return 'medium';
-  return 'low';
-}
-
-function getConfidenceLabel(level: 'high' | 'medium' | 'low'): string {
-  const labels = {
-    high: 'High',
-    medium: 'Medium',
-    low: 'Low',
-  };
-  return labels[level];
-}
-
-function getConfidenceColors(level: 'high' | 'medium' | 'low') {
+function getConfidenceColors(level: ConfidenceLevel) {
   const colors = {
     high: {
       bar: 'bg-green-500',
@@ -96,12 +82,10 @@ export function ConfidenceIndicator({
   size = 'md',
   className,
 }: ConfidenceIndicatorProps) {
-  // Clamp score between 0 and 1
-  const clampedScore = Math.max(0, Math.min(1, score));
-  const percent = Math.round(clampedScore * 100);
-  const level = getConfidenceLevel(clampedScore);
+  const percent = Math.round(confidenceValue(score) * 100);
+  const level = confidenceLevel(score);
   const colors = getConfidenceColors(level);
-  const label = getConfidenceLabel(level);
+  const label = CONFIDENCE_LABELS[level];
   const sizeConfig = sizes[size];
 
   return (
@@ -149,17 +133,16 @@ export function ConfidenceIndicator({
 // ============================================
 
 interface ConfidenceBadgeProps {
-  score: number;
+  score: number | string;
   className?: string;
 }
 
 /** Compact badge version showing confidence level */
 export function ConfidenceBadge({ score, className }: ConfidenceBadgeProps) {
-  const clampedScore = Math.max(0, Math.min(1, score));
-  const percent = Math.round(clampedScore * 100);
-  const level = getConfidenceLevel(clampedScore);
+  const percent = Math.round(confidenceValue(score) * 100);
+  const level = confidenceLevel(score);
   const colors = getConfidenceColors(level);
-  const label = getConfidenceLabel(level);
+  const label = CONFIDENCE_LABELS[level];
 
   return (
     <span

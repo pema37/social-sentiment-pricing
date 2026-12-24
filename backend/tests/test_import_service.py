@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, MagicMock, patch, sentinel
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 # ---------------------------------------------------------------------------
 # 1. sys.modules stub isolation
@@ -199,9 +200,26 @@ class TestImportProductRow:
         row = ImportProductRow(name="X", base_price="  $19.99  ")
         assert row.base_price == Decimal("19.99")
 
-    def test_invalid_price_string(self):
-        with pytest.raises(Exception):
-            ImportProductRow(name="X", base_price="not-a-price")
+    @pytest.mark.parametrize(
+        ("text", "price"),
+        [
+            ("19,99", "19.99"),
+            ("19,99 €", "19.99"),
+            ("1.299,00 €", "1299.00"),
+            ("1 299,00 kr", "1299.00"),
+            ("CHF 1'299.00", "1299.00"),
+            ("$1,299", "1299"),
+        ],
+    )
+    def test_prices_outside_the_us(self, text, price):
+        """BUG-624: "19,99" was read as 1999."""
+        assert ImportProductRow(name="X", base_price=text).base_price == Decimal(price)
+
+    @pytest.mark.parametrize("value", ["not-a-price", "", "-5", "$-5", "10-20", "nan", "inf", "1e5", True, False])
+    def test_invalid_price(self, value):
+        """True is an int to Python: Decimal("True") failed with no ValueError, and the import with a 500."""
+        with pytest.raises(ValidationError, match="Invalid price format"):
+            ImportProductRow(name="X", base_price=value)
 
     def test_zero_price_rejected(self):
         with pytest.raises(Exception):
@@ -689,3 +707,132 @@ class TestParseCsvRow:
         row_dict = {"name": "X", "base_price": "10", "price": "20"}
         row = ProductImportService.parse_csv_row(row_dict)
         assert row.base_price == Decimal("10")
+
+
+# ===========================================================================
+# Rows the database would refuse (BUG-629, 2026-12-21)
+# ===========================================================================
+
+
+class TestRowsTheDatabaseWouldRefuse:
+    """
+    products.base_price is NUMERIC(10,2), and the import writes every row in one commit. Before the
+    fix one row the database refused (a price above 99,999,999.99, a NUL character) failed that commit,
+    so every row of the import was lost and the route answered 500. Each such row is now counted failed
+    on its own, before anything is added, and the other rows are imported.
+    """
+
+    @staticmethod
+    def _service(existing_skus=(), by_sku=None):
+        svc = _make_service()
+        svc._get_existing_skus = AsyncMock(return_value=set(existing_skus))
+        svc._get_existing_products_by_sku = AsyncMock(return_value=by_sku or {})
+        return svc
+
+    @staticmethod
+    def _added(svc):
+        return [call.args[0] for call in svc.session.add.call_args_list]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("price", "problem"),
+        [
+            (Decimal("100000000"), "the price is larger than 99,999,999.99"),
+            (Decimal("99999999.995"), "the price is larger than 99,999,999.99"),  # rounds to 100,000,000.00
+            (Decimal("1E+40"), "the price is larger than 99,999,999.99"),  # too long to round to cents
+            (Decimal("0.004"), "the price is less than 0.01"),  # rounds to 0.00
+        ],
+    )
+    async def test_a_price_the_column_cannot_hold_fails_its_row_only(self, price, problem):
+        svc = self._service()
+        rows = [_make_row(name="A"), _make_row(name="Too much", base_price=price), _make_row(name="C")]
+
+        result = await svc.import_products(user_id=uuid4(), products=rows)
+
+        assert (result.created, result.failed, result.errors) == (2, 1, [f"Row 2 (Too much): {problem}"])
+        assert [product.name for product in self._added(svc)] == ["A", "C"]
+        svc.session.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "price", [Decimal("99999999.99"), Decimal("99999999.994"), Decimal("0.005"), Decimal("0.01")]
+    )
+    async def test_a_price_the_column_holds_after_rounding_is_imported(self, price):
+        svc = self._service()
+
+        result = await svc.import_products(user_id=uuid4(), products=[_make_row(base_price=price)])
+
+        assert (result.created, result.failed, result.errors) == (1, 0, [])
+
+    @pytest.mark.asyncio
+    async def test_an_existing_product_is_not_updated_from_a_refused_row(self):
+        existing = _make_existing_product()
+        svc = self._service(existing_skus={"SKU-001"}, by_sku={"SKU-001": existing})
+        rows = [_make_row(name="New name", sku="SKU-001", base_price=Decimal("123456789"))]
+
+        result = await svc.import_products(user_id=uuid4(), products=rows, update_existing=True)
+
+        assert (result.updated, result.failed) == (0, 1)
+        assert (existing.name, existing.base_price, existing.current_price) == (
+            "Old Name",
+            Decimal("5.00"),
+            Decimal("4.50"),
+        )
+        svc.session.commit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("field", ["name", "sku", "description", "category", "image_url"])
+    async def test_a_nul_character_fails_its_row_only(self, field):
+        """PostgreSQL refuses a text with a NUL character (0x00) in it."""
+        svc = self._service()
+        bad = _make_row(**{"name": "Bad", field: "a\x00b"})
+
+        result = await svc.import_products(user_id=uuid4(), products=[bad, _make_row(name="Good")])
+
+        assert (result.created, result.failed) == (1, 1)
+        assert result.errors[0].endswith(": the row contains a NUL character")
+        assert [product.name for product in self._added(svc)] == ["Good"]
+
+    @pytest.mark.asyncio
+    async def test_a_blank_name_fails_its_row(self):
+        svc = self._service()
+
+        result = await svc.import_products(user_id=uuid4(), products=[_make_row(name="   ")])
+
+        assert (result.created, result.failed, result.errors) == (0, 1, ["Row 1 (   ): the name is empty"])
+
+    @pytest.mark.asyncio
+    async def test_a_blank_sku_is_stored_as_none_and_is_never_a_duplicate(self):
+        """Stored as "", a blank SKU made the next blank SKU a duplicate (skipped), and a second ""
+        for the same merchant broke the (user_id, sku) key."""
+        svc = self._service()
+        rows = [_make_row(name="A", sku="   "), _make_row(name="B", sku=" "), _make_row(name="C", sku=" X ")]
+
+        result = await svc.import_products(user_id=uuid4(), products=rows)
+
+        assert (result.created, result.skipped) == (3, 0)
+        assert [product.sku for product in self._added(svc)] == [None, None, "X"]
+
+    @pytest.mark.asyncio
+    async def test_a_failed_row_is_reported_and_logged_without_the_exception_text(self, caplog):
+        svc = self._service()
+        svc._create_product_from_row = MagicMock(side_effect=[ValueError("internal detail"), _FakeProduct(name="B")])
+        caplog.set_level("DEBUG")
+
+        result = await svc.import_products(user_id=uuid4(), products=[_make_row(name="A"), _make_row(name="B")])
+
+        assert result.errors == ["Row 1 (A): the row could not be imported"]
+        assert "Import row 1 failed: ValueError" in caplog.text
+        assert "internal detail" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_a_failed_commit_is_logged_without_the_exception_text(self, caplog):
+        svc = self._service()
+        svc.session.commit = AsyncMock(side_effect=RuntimeError("DETAIL: Key (user_id, sku) = (secret)"))
+        caplog.set_level("DEBUG")
+
+        with pytest.raises(RuntimeError):
+            await svc.import_products(user_id=uuid4(), products=[_make_row(name="A")])
+
+        assert "Bulk import failed: RuntimeError" in caplog.text
+        assert "secret" not in caplog.text

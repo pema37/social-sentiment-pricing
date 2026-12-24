@@ -1,15 +1,21 @@
 'use client';
 
 // Pricing hooks
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useCallback, useEffect, useState } from 'react';
+import { hashKey, useQuery, useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { pricingApi } from '@/lib/api';
+import { allPages } from '@/lib/api/all-pages';
+import { ApprovalError } from '@/lib/api/pricing';
 import { toast } from '@/lib/hooks/use-toast';
 import { pricingKeys, productKeys } from '@/lib/api/query-keys';
+import { pageIndexDecision } from '@/lib/domain/pagination';
 import type {
   PricingRule,
   CreatePricingRuleRequest,
   UpdatePricingRuleRequest,
   PriceRecommendation,
+  PaginatedRecommendations,
+  RecommendationStatus,
   ApproveRecommendationRequest,
   RejectRecommendationRequest,
   PricingSettings,
@@ -34,22 +40,32 @@ export { pricingKeys };
 // PRICING RULES HOOKS
 // ============================================
 
-/** Get paginated pricing rules */
-export function usePricingRules(params?: { page?: number; page_size?: number; rule_type?: string; is_active?: boolean }) {
+/** Get all pricing rules that match: the page that lists them has no pages (BUG-658) */
+export function usePricingRules(params?: { rule_type?: string; is_active?: boolean }) {
   return useQuery({
     queryKey: pricingKeys.rulesList(params),
-    queryFn: () => pricingApi.getRules(params),
+    queryFn: () => allPages((page) => pricingApi.getRules({ ...params, ...page })),
     staleTime: 30 * 1000,
   });
 }
 
-/** Get single pricing rule */
+/**
+ * Get single pricing rule, for the form that edits or copies it.
+ *
+ * The form takes its values once, and a save sends the whole rule. So every visit loads the rule
+ * anew (gcTime). FIXED (2026-12-24): a visit started from the copy of the one before, and saving a
+ * new name switched a rule on again that had been switched off in the list since.
+ *
+ * While the form is open, the rule is not loaded again by itself (staleTime): the form would not
+ * take it, and when that fails the page shows its error in place of the form and of what was typed.
+ */
 export function usePricingRule(id: string | null) {
   return useQuery({
     queryKey: pricingKeys.ruleDetail(id || ''),
     queryFn: () => pricingApi.getRuleById(id!),
     enabled: !!id,
-    staleTime: 30 * 1000,
+    gcTime: 0,
+    staleTime: Infinity,
   });
 }
 
@@ -69,6 +85,16 @@ export function useCreatePricingRule() {
   });
 }
 
+/**
+ * After a change of a rule: a page that has it loaded gets the saved one, and what is loaded of the
+ * rules is loaded again. Not setQueryData: with no such page it would leave a copy behind, from which
+ * the next visit would start (usePricingRule).
+ */
+function ruleSaved(queryClient: QueryClient, id: string, rule: PricingRule) {
+  queryClient.setQueriesData({ queryKey: pricingKeys.ruleDetail(id) }, rule);
+  queryClient.invalidateQueries({ queryKey: pricingKeys.rules() });
+}
+
 /** Update pricing rule */
 export function useUpdatePricingRule() {
   const queryClient = useQueryClient();
@@ -76,9 +102,8 @@ export function useUpdatePricingRule() {
   return useMutation({
     mutationFn: ({ id, data }: { id: string; data: UpdatePricingRuleRequest }) =>
       pricingApi.updateRule(id, data),
-    onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: pricingKeys.ruleDetail(variables.id) });
-      queryClient.invalidateQueries({ queryKey: pricingKeys.rules() });
+    onSuccess: (rule, variables) => {
+      ruleSaved(queryClient, variables.id, rule);
       toast.success({ title: 'Rule updated', message: 'Pricing rule has been updated successfully' });
     },
     onError: (error: Error) => {
@@ -93,8 +118,11 @@ export function useDeletePricingRule() {
 
   return useMutation({
     mutationFn: (id: string) => pricingApi.deleteRule(id),
-    onSuccess: () => {
+    onSuccess: (_, id) => {
+      queryClient.removeQueries({ queryKey: pricingKeys.ruleDetail(id) });
       queryClient.invalidateQueries({ queryKey: pricingKeys.rules() });
+      // Its recommendations stay, and no longer name it.
+      queryClient.invalidateQueries({ queryKey: pricingKeys.recommendations() });
       toast.success({ title: 'Rule deleted', message: 'Pricing rule has been deleted' });
     },
     onError: (error: Error) => {
@@ -110,9 +138,8 @@ export function useTogglePricingRule() {
   return useMutation({
     mutationFn: ({ id, isActive }: { id: string; isActive: boolean }) =>
       pricingApi.updateRule(id, { is_active: isActive }),
-    onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: pricingKeys.ruleDetail(variables.id) });
-      queryClient.invalidateQueries({ queryKey: pricingKeys.rules() });
+    onSuccess: (rule, variables) => {
+      ruleSaved(queryClient, variables.id, rule);
       toast.success({ 
         title: variables.isActive ? 'Rule activated' : 'Rule deactivated',
         message: `Pricing rule has been ${variables.isActive ? 'activated' : 'deactivated'}`,
@@ -128,13 +155,97 @@ export function useTogglePricingRule() {
 // RECOMMENDATION HOOKS
 // ============================================
 
-/** Get paginated recommendations */
-export function useRecommendations(params?: { page?: number; page_size?: number; status?: string; product_id?: string }) {
+type RecommendationsParams = { page?: number; page_size?: number; status?: string; product_id?: string };
+
+function useRecommendationsQuery(params?: RecommendationsParams) {
   return useQuery({
     queryKey: pricingKeys.recommendationsList(params),
     queryFn: () => pricingApi.getRecommendations(params),
     staleTime: 30 * 1000,
   });
+}
+
+/**
+ * Get paginated recommendations.
+ *
+ * Its refetch also asks again for the other recommendation queries on screen: the pricing page
+ * refetches this one on Refresh and after Generate, and the review queue it shows has a query of
+ * its own (useRecommendationQueue).
+ */
+export function useRecommendations(params?: RecommendationsParams) {
+  const queryClient = useQueryClient();
+  const query = useRecommendationsQuery(params);
+  const { refetch: refetchThis } = query;
+  const thisHash = hashKey(pricingKeys.recommendationsList(params));
+
+  const refetch: typeof refetchThis = useCallback(
+    (options) => {
+      void queryClient.invalidateQueries({
+        queryKey: pricingKeys.recommendations(),
+        predicate: (other) => other.queryHash !== thisHash,
+      });
+      return refetchThis(options);
+    },
+    [queryClient, refetchThis, thisHash]
+  );
+
+  return { ...query, refetch };
+}
+
+/** The review queue: one page of the recommendations with the status of the tab shown. */
+export interface RecommendationQueue {
+  /** The answer for the page shown (`total` counts every page); undefined while it loads. */
+  data: PaginatedRecommendations | undefined;
+  /** The page shown, from 1 as in the API. */
+  page: number;
+  pageSize: number;
+  setPage: (page: number) => void;
+  error: Error | null;
+  retry: () => void;
+}
+
+/**
+ * The recommendations with `status`, newest first, as the API filters, counts and pages them.
+ *
+ * Review F3 (2026-12-23): the queue filtered the newest 50 of any status in the browser, so a
+ * pending recommendation behind 50 newer ones never showed.
+ *
+ * Deciding the last recommendations of the last page empties it: the page then goes to the new
+ * last one, on a fresh answer only, as in the alerts inbox (useAlertsPage says why).
+ */
+export function useRecommendationQueue(status: RecommendationStatus | 'all', pageSize = 20): RecommendationQueue {
+  const [shown, setShown] = useState({ status, page: 1 });
+  // A tab starts at its first page, also one the merchant comes back to.
+  if (shown.status !== status) setShown({ status, page: 1 });
+  const page = shown.status === status ? shown.page : 1;
+
+  const { data, error, isError, isFetching, isFetchedAfterMount, refetch } = useRecommendationsQuery({
+    status: status === 'all' ? undefined : status,
+    page,
+    page_size: pageSize,
+  });
+
+  const answerIsFresh = isFetchedAfterMount && !isError;
+  const decision = data ? pageIndexDecision(page - 1, data.total_pages, answerIsFresh) : null;
+  if (decision?.action === 'move') {
+    setShown({ status, page: decision.page + 1 });
+  }
+
+  const mustConfirm = decision?.action === 'confirm';
+  useEffect(() => {
+    if (mustConfirm && !isFetching && !isError) {
+      void refetch();
+    }
+  }, [mustConfirm, isFetching, isError, refetch]);
+
+  return {
+    data: mustConfirm ? undefined : data,
+    page,
+    pageSize,
+    setPage: (next) => setShown({ status, page: next }),
+    error,
+    retry: () => void refetch(),
+  };
 }
 
 /** Get single recommendation */
@@ -154,6 +265,19 @@ export function usePricingRecommendationStats() {
     queryFn: () => pricingApi.getRecommendationStats(),
     staleTime: 60 * 1000,
   });
+}
+
+/**
+ * After a failed approve, reject or apply: when the server refused it, the recommendation may not
+ * be pending any more (applied elsewhere, expired), so ask where it stands. Without such an
+ * answer (the backend cannot be reached) nothing says that it changed, and asking would fail
+ * too: the pricing pages then show their error screen in place of everything, a reason being
+ * typed included.
+ */
+function refreshAfterRefusal(queryClient: QueryClient, error: Error) {
+  if (error instanceof ApprovalError) {
+    queryClient.invalidateQueries({ queryKey: pricingKeys.recommendations() });
+  }
 }
 
 /**
@@ -178,7 +302,11 @@ export function useApproveRecommendation() {
       // Invalidate specific product queries since price may have changed
       if (response?.product_id) {
         queryClient.invalidateQueries({ queryKey: productKeys.detail(response.product_id) });
-        queryClient.invalidateQueries({ queryKey: productKeys.priceHistory(response.product_id) });
+        // BUG-540: every history query of the product, whatever its params (the Price History
+        // card asks for { limit: 10 }); productKeys.priceHistory(id) matched none of them.
+        queryClient.invalidateQueries({ queryKey: productKeys.priceHistoryAll(response.product_id) });
+        // The price suggestion is worked out from the current price, and is cached for 5 minutes.
+        queryClient.invalidateQueries({ queryKey: productKeys.priceSuggestion(response.product_id) });
         queryClient.invalidateQueries({ queryKey: productKeys.lists() });
       }
       
@@ -193,6 +321,7 @@ export function useApproveRecommendation() {
       });
     },
     onError: (error: Error) => {
+      refreshAfterRefusal(queryClient, error);
       toast.error({ title: 'Failed to approve', message: error.message });
     },
   });
@@ -212,6 +341,7 @@ export function useRejectRecommendation() {
       toast.success({ title: 'Recommendation rejected', message: 'The recommendation has been rejected' });
     },
     onError: (error: Error) => {
+      refreshAfterRefusal(queryClient, error);
       toast.error({ title: 'Failed to reject', message: error.message });
     },
   });
@@ -239,12 +369,13 @@ export function useApplyRecommendation() {
       // If we have the product_id from response, invalidate that specific product
       if (response?.product_id) {
         queryClient.invalidateQueries({ queryKey: productKeys.detail(response.product_id) });
-        queryClient.invalidateQueries({ queryKey: productKeys.priceHistory(response.product_id) });
+        queryClient.invalidateQueries({ queryKey: productKeys.priceHistoryAll(response.product_id) });
       }
       
       toast.success({ title: 'Price updated!', message: 'The new price has been applied to your store' });
     },
     onError: (error: Error) => {
+      refreshAfterRefusal(queryClient, error);
       toast.error({ title: 'Failed to apply price', message: error.message });
     },
   });

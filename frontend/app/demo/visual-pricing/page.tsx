@@ -8,8 +8,12 @@
  */
 
 import React, { useState } from "react";
-import { AgentMessage, AgentKey, PricingRecommendation, AnalysisStatus } from "./types";
-import { API_BASE } from "./constants";
+import {
+  isVisualPricingFormComplete,
+  visualPricingFormError,
+  type VisualPricingForm,
+} from "@/lib/domain/visual-pricing";
+import { useVisualPricing } from "@/lib/hooks/use-visual-pricing";
 import { ScreenshotUploader } from "./components/ScreenshotUploader";
 import { AgentStream } from "./components/AgentStream";
 import { RecommendationCard } from "./components/RecommendationCard";
@@ -22,122 +26,23 @@ export default function VisualPricingDemo() {
   const [productCurrency, setProductCurrency] = useState("USD");
   const [productFeatures, setProductFeatures] = useState("");
 
-  // Analysis state
-  const [status, setStatus] = useState<AnalysisStatus>("idle");
-  const [messages, setMessages] = useState<AgentMessage[]>([]);
-  const [activeAgent, setActiveAgent] = useState<AgentKey | null>(null);
-  const [recommendation, setRecommendation] = useState<PricingRecommendation | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // The run of the dashboard's Visual Pricing page: signed in, and a refused run says why. The
+  // page asked with a fetch() of its own, without credentials (BUG-714).
+  const { status, messages, activeAgent, recommendation, error, run, reset } = useVisualPricing();
 
-  const handleAnalyze = async () => {
-    if (!screenshot || !productName || !productPrice) {
-      setError("Please fill in all required fields");
-      return;
-    }
-
-    setStatus("analyzing");
-    setMessages([]);
-    setActiveAgent(null);
-    setRecommendation(null);
-    setError(null);
-
-    try {
-      const formData = new FormData();
-      formData.append("screenshot", screenshot);
-      formData.append("product_name", productName);
-      formData.append("product_price", productPrice);
-      formData.append("product_currency", productCurrency);
-      formData.append("product_features", productFeatures);
-
-      // FIX: API_BASE already includes /api/v1
-      const response = await fetch(`${API_BASE}/visual-pricing/analyze`, {
-        method: "POST",
-        body: formData,
-      });
-
-      if (!response.ok) {
-        throw new Error(`Analysis failed: ${response.statusText}`);
-      }
-
-      const reader = response.body?.getReader();
-      if (!reader) throw new Error("No response body");
-
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n\n");
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          if (line.startsWith("data: ")) {
-            try {
-              const data = JSON.parse(line.slice(6));
-
-              if (data.done) {
-                setStatus("complete");
-                setActiveAgent(null);
-                continue;
-              }
-
-              if (data.error) {
-                throw new Error(data.error);
-              }
-
-              if (data.agent) {
-                setActiveAgent(data.agent as AgentKey);
-                setMessages((prev) => [...prev, data as AgentMessage]);
-
-                // Extract recommendation from strategist's final message
-                if (data.agent === "strategist" && data.is_final && data.metadata?.recommendation) {
-                  const rec = data.metadata.recommendation;
-                  setRecommendation({
-                    ...rec,
-                    // Ensure numeric types for frontend rendering
-                    recommended_price: Number(rec.recommended_price),
-                    confidence: Number(rec.confidence),
-                    price_change_percent: Number(rec.price_change_percent),
-                  } as PricingRecommendation);
-                }
-              }
-            } catch (e) {
-              if (e instanceof SyntaxError) {
-                console.error("SSE parse error:", e);
-              } else {
-                throw e;
-              }
-            }
-          }
-        }
-      }
-
-      setStatus("complete");
-      setActiveAgent(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Analysis failed");
-      setStatus("error");
-      setActiveAgent(null);
-    }
-  };
+  const form: VisualPricingForm = { screenshot, productName, productPrice, productCurrency, productFeatures };
+  const formError = visualPricingFormError(form);
+  const isAnalyzing = status === "analyzing";
+  const canAnalyze = isVisualPricingFormComplete(form) && formError === null && !isAnalyzing;
+  const failure = formError ?? error;
 
   const handleReset = () => {
     setScreenshot(null);
     setProductName("");
     setProductPrice("");
     setProductFeatures("");
-    setStatus("idle");
-    setMessages([]);
-    setActiveAgent(null);
-    setRecommendation(null);
-    setError(null);
+    reset();
   };
-
-  const isAnalyzing = status === "analyzing";
-  const canAnalyze = screenshot && productName && productPrice && !isAnalyzing;
 
   return (
     <div className="min-h-screen bg-gray-950 text-white">
@@ -243,17 +148,17 @@ export default function VisualPricingDemo() {
             </div>
 
             {/* Error Display */}
-            {error && (
-              <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-4">
+            {failure && (
+              <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 p-4">
                 <p className="font-medium text-red-400">Error</p>
-                <p className="text-sm text-red-300/80">{error}</p>
+                <p className="text-sm text-red-300/80">{failure}</p>
               </div>
             )}
 
             {/* Action Buttons */}
             <div className="flex gap-3">
               <button
-                onClick={handleAnalyze}
+                onClick={() => run(form)}
                 disabled={!canAnalyze}
                 className="flex-1 rounded-lg bg-linear-to-r from-blue-500 to-purple-500 px-6 py-3 font-semibold text-white transition-all hover:from-blue-600 hover:to-purple-600 disabled:opacity-50 disabled:cursor-not-allowed"
               >

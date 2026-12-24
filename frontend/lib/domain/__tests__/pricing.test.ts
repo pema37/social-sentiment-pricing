@@ -56,15 +56,16 @@ const mockRule: PricingRule = {
   updated_at: '2026-01-16T12:00:00Z',
 };
 
+// As the API sends it: Decimals as text (change_percent too, which its type calls a number).
 const mockRecommendation: PriceRecommendation = {
   id: 'rec-1',
   user_id: 'user-1',
   product_id: 'prod-1',
-  rule_id: 'rule-1',
+  triggered_rule_id: 'rule-1',
   current_price: '29.99',
   recommended_price: '31.49',
-  change_percent: 5.0,
-  confidence_score: 0.85,
+  change_percent: '5.00' as unknown as number,
+  confidence_score: '0.85',
   reasoning: 'Positive sentiment detected',
   factors: { sentiment: 0.8 },
   status: 'pending',
@@ -74,7 +75,7 @@ const mockRecommendation: PriceRecommendation = {
   rejection_reason: null,
   applied_at: null,
   applied_to_platform: null,
-  expires_at: '2026-01-20T10:00:00Z',
+  valid_until: '2026-01-20T10:00:00Z',
   created_at: '2026-01-15T10:00:00Z',
 };
 
@@ -220,12 +221,13 @@ describe('formDataToRequest', () => {
     expect(payload.cooldown_hours).toBe(24);
   });
 
-  it('strips empty optional fields', () => {
+  it('sends empty optional fields as null, so that an edit empties them', () => {
     const payload = formDataToRequest(DEFAULT_FORM_DATA);
 
-    expect(payload.description).toBeUndefined();
-    expect(payload.competitor_id).toBeUndefined();
-    expect(payload.max_change_percent).toBeUndefined();
+    expect(payload.description).toBeNull();
+    expect(payload.competitor_id).toBeNull();
+    expect(payload.min_price).toBeNull();
+    expect(payload.max_change_percent).toBe('15');
   });
 
   it('handles scope_type → applies_to mapping', () => {
@@ -412,9 +414,7 @@ describe('toRuleDisplay', () => {
 
   it('generates human-readable summary', () => {
     const display = toRuleDisplay(mockRule);
-    expect(display.summary).toContain('Increase');
-    expect(display.summary).toContain('5%');
-    expect(display.summary).toContain('sentiment');
+    expect(display.summary).toBe('Increase by 5% · Sentiment above 0.7');
   });
 
   it('generates constraints summary', () => {
@@ -461,15 +461,25 @@ describe('toRecommendationDisplay', () => {
     expect(display.statusLabel).toBe('Pending Review');
   });
 
+  it("reads the API's own fields, its Decimals as numbers", () => {
+    const display = toRecommendationDisplay(mockRecommendation);
+
+    expect(display.ruleId).toBe('rule-1');
+    expect(display.expiresAt).toEqual(new Date('2026-01-20T10:00:00Z'));
+    expect(display.changePercent).toBe(5);
+    expect(display.confidenceScore).toBe(0.85);
+  });
+
   it('flags aggressive changes > 10%', () => {
     const aggressive = { ...mockRecommendation, change_percent: 15.0 };
     expect(toRecommendationDisplay(aggressive).isAggressive).toBe(true);
   });
 
   it('categorizes confidence levels', () => {
-    expect(toRecommendationDisplay({ ...mockRecommendation, confidence_score: 0.9 }).confidenceLabel).toBe('high');
-    expect(toRecommendationDisplay({ ...mockRecommendation, confidence_score: 0.6 }).confidenceLabel).toBe('medium');
-    expect(toRecommendationDisplay({ ...mockRecommendation, confidence_score: 0.3 }).confidenceLabel).toBe('low');
+    expect(toRecommendationDisplay({ ...mockRecommendation, confidence_score: '0.90' }).confidenceLabel).toBe('high');
+    expect(toRecommendationDisplay({ ...mockRecommendation, confidence_score: '0.60' }).confidenceLabel).toBe('medium');
+    // "Medium" from 0.5 until 2026-12-23, unlike the other pricing screens (review F4)
+    expect(toRecommendationDisplay({ ...mockRecommendation, confidence_score: '0.59' }).confidenceLabel).toBe('low');
   });
 
   it('detects change direction', () => {

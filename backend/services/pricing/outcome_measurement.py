@@ -21,8 +21,10 @@ Place at: backend/services/pricing/outcome_measurement.py
 
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import NamedTuple
 from uuid import UUID
 
+from sqlalchemy import and_, or_
 from sqlalchemy import func as sa_func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -55,6 +57,18 @@ WINDOW_CONFIG = {
 LEGACY_STATUS = MeasurementStatus.SINGLE_MEASURED.value
 
 
+class DueCursor(NamedTuple):
+    """An outcome get_outcomes_due_for_measurement returned: the next call starts after it."""
+
+    status: str
+    price_applied_at: datetime
+    id: UUID
+
+    @classmethod
+    def at(cls, outcome: RecommendationOutcome) -> "DueCursor":
+        return cls(outcome.measurement_status, outcome.price_applied_at, outcome.id)
+
+
 class OutcomeMeasurementService:
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -63,12 +77,15 @@ class OutcomeMeasurementService:
         self,
         window: str,
         batch_size: int = 100,
+        after: DueCursor | None = None,
     ) -> list[RecommendationOutcome]:
         """Find outcomes due for their next measurement window.
 
         Args:
             window: "7d", "14d", or "30d"
             batch_size: Max rows to return per call (prevents long-running jobs)
+            after: Return only the rows that come after this one (the last of the previous batch):
+                oldest first, the legacy rows of the 7d window after all others
 
         Returns:
             List of RecommendationOutcome rows ready for measurement.
@@ -82,35 +99,33 @@ class OutcomeMeasurementService:
         now = datetime.now(UTC)
         cutoff = now - timedelta(days=config["days_since_applied"])
 
-        # Primary query: rows in the expected status
-        stmt = (
-            select(RecommendationOutcome)
-            .where(
-                RecommendationOutcome.measurement_status == config["required_status"],
+        # For the 7d window, also pick up legacy rows that only had 48h measurement
+        statuses = [config["required_status"]] + ([LEGACY_STATUS] if window == "7d" else [])
+        if after is not None:
+            statuses = statuses[statuses.index(after.status) :]
+
+        outcomes: list[RecommendationOutcome] = []
+        for status in statuses:
+            if len(outcomes) >= batch_size:
+                break
+            stmt = select(RecommendationOutcome).where(
+                RecommendationOutcome.measurement_status == status,
                 RecommendationOutcome.price_applied_at <= cutoff,
             )
-            .order_by(RecommendationOutcome.price_applied_at.asc())
-            .limit(batch_size)
-        )
-
-        result = await self.db.execute(stmt)
-        outcomes = list(result.scalars().all())
-
-        # For the 7d window, also pick up legacy rows that only had 48h measurement
-        if window == "7d":
-            remaining = batch_size - len(outcomes)
-            if remaining > 0:
-                legacy_stmt = (
-                    select(RecommendationOutcome)
-                    .where(
-                        RecommendationOutcome.measurement_status == LEGACY_STATUS,
-                        RecommendationOutcome.price_applied_at <= cutoff,
+            if after is not None and after.status == status:
+                stmt = stmt.where(
+                    or_(
+                        RecommendationOutcome.price_applied_at > after.price_applied_at,
+                        and_(
+                            RecommendationOutcome.price_applied_at == after.price_applied_at,
+                            RecommendationOutcome.id > after.id,
+                        ),
                     )
-                    .order_by(RecommendationOutcome.price_applied_at.asc())
-                    .limit(remaining)
                 )
-                legacy_result = await self.db.execute(legacy_stmt)
-                outcomes.extend(legacy_result.scalars().all())
+            stmt = stmt.order_by(RecommendationOutcome.price_applied_at.asc(), RecommendationOutcome.id.asc()).limit(
+                batch_size - len(outcomes)
+            )
+            outcomes.extend((await self.db.execute(stmt)).scalars().all())
 
         return outcomes
 
@@ -132,7 +147,7 @@ class OutcomeMeasurementService:
             window: "7d", "14d", or "30d"
             revenue: Total revenue for the product during the window period
             units: Total units sold during the window period
-            margin: Optional margin percentage during the window period
+            margin: Margin during the window period as a share of the revenue (0.350 is 35%), None if not known
         """
         outcome = await self.db.get(RecommendationOutcome, outcome_id)
         if not outcome:

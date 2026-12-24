@@ -96,8 +96,8 @@ class _FakeRecStatus:
 
 
 class _FakeAlertStatus:
-    SENT = "sent"
-    READ = "read"
+    PENDING = "pending"
+    ACKNOWLEDGED = "acknowledged"
 
 
 from services.analytics.analytics_service import AnalyticsService
@@ -188,6 +188,13 @@ class _Model:
 
 
 # ── Helpers ──────────────────────────────────────────────────────
+
+
+def _one_result(row):
+    """Mock an execute result whose .one() returns the row."""
+    m = MagicMock()
+    m.one.return_value = row
+    return m
 
 
 def _scalar_one_result(value):
@@ -607,7 +614,7 @@ class TestGetRecommendationStats:
                 _scalar_one_result(20),
                 _scalar_one_result(10),
                 _scalar_one_result(10),
-                _scalar_one_result(0.85),
+                _one_result((0.85, 0)),
             ]
         )
 
@@ -631,7 +638,7 @@ class TestGetRecommendationStats:
                 _scalar_one_result(25),
                 _scalar_one_result(0),
                 _scalar_one_result(0),
-                _scalar_one_result(0.90),
+                _one_result((0.90, 0)),
             ]
         )
 
@@ -651,7 +658,7 @@ class TestGetRecommendationStats:
                 _scalar_one_result(0),
                 _scalar_one_result(0),
                 _scalar_one_result(5),
-                _scalar_one_result(None),
+                _one_result((None, None)),
             ]
         )
 
@@ -667,7 +674,7 @@ class TestGetRecommendationStats:
         session.execute = AsyncMock(
             side_effect=[
                 *[_scalar_one_result(0) for _ in range(5)],
-                _scalar_one_result(None),
+                _one_result((None, None)),
             ]
         )
 
@@ -676,14 +683,26 @@ class TestGetRecommendationStats:
 
     @pytest.mark.asyncio
     @_patch_sql
-    async def test_avg_price_change_always_none(self):
+    async def test_averages(self):
+        """The analytics page showed "N/A" as the average price change until 2026-12-24."""
+        session = _make_session()
+        svc = AnalyticsService(session=session, user_id="user-1")
+        counts = [_scalar_one_result(2) for _ in range(5)]
+        session.execute = AsyncMock(side_effect=[*counts, _one_result((Decimal("0.8125"), Decimal("-3.25")))])
+
+        result = await svc.get_recommendation_stats()
+        assert (result.avg_confidence, result.avg_price_change_percent) == (0.812, -3.2)
+
+    @pytest.mark.asyncio
+    @_patch_sql
+    async def test_avg_price_change_none_without_recommendations(self):
         session = _make_session()
         svc = AnalyticsService(session=session, user_id="user-1")
 
         session.execute = AsyncMock(
             side_effect=[
                 *[_scalar_one_result(0) for _ in range(5)],
-                _scalar_one_result(None),
+                _one_result((None, None)),
             ]
         )
 

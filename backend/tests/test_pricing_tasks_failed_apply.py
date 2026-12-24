@@ -30,6 +30,7 @@ fails. Nothing leaves the process.
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import sys
 from datetime import UTC, datetime, timedelta
@@ -50,6 +51,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel, select
 
 import models  # noqa: F401  -- every table, so SQLAlchemy can configure the mappers
+from models.competitor_product import CompetitorProduct
 from models.integration import Integration, ProductIntegrationLink
 from models.price_history import PriceHistory
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
@@ -68,6 +70,7 @@ pytest.importorskip(
 TABLES = (
     User,
     Product,
+    CompetitorProduct,
     PricingRule,
     PricingSettings,
     PriceRecommendation,
@@ -460,6 +463,37 @@ class TestGenerateRecommendations:
         assert sorted(name for name, _ in generating.seen) == ["Serum 30ml", "Serum 50ml"]
         assert {owner_id for _, owner_id in generating.seen} == {owner}
 
+    async def test_a_product_is_chosen_by_its_owners_rules_only(self, pricing_tasks, sessions, generating):
+        with_a_rule_for_all, with_a_rule_for_one = await an_owner(sessions), await an_owner(sessions)
+        await a_rule_for_every_product(sessions, with_a_rule_for_all)
+        await products(sessions, with_a_rule_for_all, "Serum 30ml", "Serum 50ml")
+        soap, _shampoo = await products(sessions, with_a_rule_for_one, "Soap", "Shampoo")
+        async with sessions() as db:
+            db.add(
+                PricingRule(
+                    id=uuid4(),
+                    user_id=with_a_rule_for_one,
+                    name="Follow sentiment",
+                    rule_type=RuleType.SENTIMENT_THRESHOLD,
+                    action=RuleAction.INCREASE_PERCENT,
+                    action_value=Decimal("5.00"),
+                    applies_to_all_products=False,
+                    applies_to_products=[str(soap)],
+                    is_active=True,
+                    created_at=NOW,
+                )
+            )
+            await db.commit()
+
+        result = await pricing_tasks._generate_all_recommendations()
+
+        assert result["products_checked"] == 3
+        assert set(generating.seen) == {
+            ("Serum 30ml", with_a_rule_for_all),
+            ("Serum 50ml", with_a_rule_for_all),
+            ("Soap", with_a_rule_for_one),
+        }
+
     async def test_one_product_after_a_failed_auto_apply_is_reported_with_its_prices(
         self, pricing_tasks, sessions, generating
     ):
@@ -473,3 +507,40 @@ class TestGenerateRecommendations:
         assert Decimal(result["current_price"]) == Decimal("49.99")
         assert Decimal(result["recommended_price"]) == Decimal("54.99")
         assert Decimal(result["change_percent"]) == Decimal("10")
+
+
+# =====================================================================
+# _check_competitor_prices
+# =====================================================================
+
+
+async def test_the_competitor_check_can_be_ended_between_two_products(pricing_tasks, sessions, monkeypatch):
+    """Queueing a job never waits. Without a wait of its own, a run of many thousands could be ended
+    only by the hard time limit, which kills the worker's process (2026-12-24)."""
+    owner = await an_owner(sessions)
+    async with sessions() as db:
+        for product_id in await products(sessions, owner, "Serum 30ml", "Serum 50ml", "Soap"):
+            db.add(
+                CompetitorProduct(
+                    id=uuid4(),
+                    product_id=product_id,
+                    competitor_id=uuid4(),
+                    competitor_product_name="Theirs",
+                    competitor_product_url="https://competitor.example/theirs",
+                    current_price=Decimal("80.00"),
+                    is_active=True,
+                )
+            )
+        await db.commit()
+    queued = []
+
+    def delay(product_id, user_id):
+        queued.append(product_id)
+        check.cancel()  # what run_async does at the soft time limit
+
+    monkeypatch.setattr(pricing_tasks, "generate_recommendation_for_product", SimpleNamespace(delay=delay))
+    check = asyncio.create_task(pricing_tasks._check_competitor_prices())
+    with pytest.raises(asyncio.CancelledError):
+        await check
+
+    assert len(queued) == 1

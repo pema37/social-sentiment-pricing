@@ -121,7 +121,7 @@ class ConfidenceBandPerformance:
     band_upper: float
     count: int
     avg_revenue_lift_pct: float
-    avg_margin_delta: float
+    avg_margin_delta: float | None  # None: no outcome has both margins
     acceptance_rate: float  # % of recommendations acted on
     positive_outcome_rate: float  # % with revenue_delta > 0
 
@@ -135,7 +135,7 @@ class MagnitudeBucket:
     bucket_upper_pct: float
     count: int
     avg_revenue_lift_pct: float
-    avg_margin_delta: float
+    avg_margin_delta: float | None  # None: no outcome has both margins
     positive_outcome_rate: float
 
 
@@ -428,7 +428,7 @@ class FeatureEngineer:
                         band_upper=upper,
                         count=0,
                         avg_revenue_lift_pct=0.0,
-                        avg_margin_delta=0.0,
+                        avg_margin_delta=None,
                         acceptance_rate=0.0,
                         positive_outcome_rate=0.0,
                     )
@@ -446,11 +446,11 @@ class FeatureEngineer:
                     for r in with_impact
                     if r.margin_before is not None and r.margin_after is not None
                 ]
-                avg_margin = statistics.mean(margin_deltas) if margin_deltas else 0.0
+                avg_margin = statistics.mean(margin_deltas) if margin_deltas else None
                 pos_rate = sum(1 for r in with_impact if r.revenue_delta_pct > 0) / len(with_impact)
             else:
                 avg_lift = 0.0
-                avg_margin = 0.0
+                avg_margin = None
                 pos_rate = 0.0
 
             results.append(
@@ -460,7 +460,7 @@ class FeatureEngineer:
                     band_upper=upper,
                     count=n,
                     avg_revenue_lift_pct=round(avg_lift, 4),
-                    avg_margin_delta=round(avg_margin, 4),
+                    avg_margin_delta=round(avg_margin, 4) if avg_margin is not None else None,
                     acceptance_rate=round(acted / n, 4),
                     positive_outcome_rate=round(pos_rate, 4),
                 )
@@ -529,7 +529,7 @@ class FeatureEngineer:
                         bucket_upper_pct=upper,
                         count=0,
                         avg_revenue_lift_pct=0.0,
-                        avg_margin_delta=0.0,
+                        avg_margin_delta=None,
                         positive_outcome_rate=0.0,
                     )
                 )
@@ -542,7 +542,7 @@ class FeatureEngineer:
                 for r in bucket_records
                 if r.margin_before is not None and r.margin_after is not None
             ]
-            avg_margin = statistics.mean(margin_deltas) if margin_deltas else 0.0
+            avg_margin = statistics.mean(margin_deltas) if margin_deltas else None
             pos_rate = sum(1 for r in bucket_records if r.revenue_delta_pct > 0) / n
 
             results.append(
@@ -552,7 +552,7 @@ class FeatureEngineer:
                     bucket_upper_pct=upper,
                     count=n,
                     avg_revenue_lift_pct=round(avg_lift, 4),
-                    avg_margin_delta=round(avg_margin, 4),
+                    avg_margin_delta=round(avg_margin, 4) if avg_margin is not None else None,
                     positive_outcome_rate=round(pos_rate, 4),
                 )
             )

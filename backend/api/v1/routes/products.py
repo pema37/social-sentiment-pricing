@@ -20,7 +20,8 @@ FIX (2026-12-11, auth-rv-2): the 500s of delete, import and generate-description
 the exception's text (SQL statements and parameters, the AI provider's message), which the
 frontend shows. They log the exception and answer a fixed text now. generate-description
 logs the types of the exception chain only: the AI provider's error is chained to the one it
-catches, and its text can echo the prompt (BUG-475).
+catches, and its text can echo the prompt (BUG-475). The import logs the exception's type only
+(2026-12-23): the text of a refused commit is the statement with the merchant's rows in it.
 
 FIX (2026-12-11, audit-v-1): PATCH answers 409 to a change of current_price of a product whose
 price comes from a connected store ("Apply Suggested Price" changed it locally only, and the
@@ -30,6 +31,7 @@ next sync put the store's price back).
 import logging
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -39,7 +41,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from core.deps import get_current_user
-from core.rate_limit import ANALYSIS_RATE_LIMIT, BULK_RATE_LIMIT, WRITE_RATE_LIMIT, limiter
+from core.rate_limit import (
+    ANALYSIS_RATE_LIMIT,
+    BULK_RATE_LIMIT,
+    LIST_RATE_LIMIT,
+    WRITE_RATE_LIMIT,
+    charge_ai_call,
+    grant_ai_calls,
+    limiter,
+)
 from db.session import get_session
 from models.integration import Integration, ProductIntegrationLink
 from models.price_history import PriceHistory
@@ -51,7 +61,12 @@ from schemas.product import PlatformLink, PriceSuggestion, ProductCreate, Produc
 # Import services
 from services.products import ProductImportService, ProductService
 from services.products.import_service import ImportProductRow
-from services.products.product_service import STORE_MANAGED_PRICE_MESSAGE, StoreManagedPriceError
+from services.products.product_service import (
+    STORE_MANAGED_PRICE_MESSAGE,
+    ProductOrder,
+    ProductPlatform,
+    StoreManagedPriceError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -125,16 +140,31 @@ async def _enrich_with_platform_links(
         platform_name = (
             integration.platform.value if hasattr(integration.platform, "value") else str(integration.platform)
         )
+        store_status = integration.status.value if hasattr(integration.status, "value") else str(integration.status)
         platform_map[link.product_id].append(
             PlatformLink(
                 platform=platform_name,
                 store_url=integration.store_url,
                 external_price=float(link.external_price) if link.external_price else None,
                 sync_enabled=link.sync_enabled,
+                integration_status=store_status,
             )
         )
 
     return platform_map
+
+
+async def _with_store_links(product: Product, user_id: UUID, session: AsyncSession) -> ProductRead:
+    """
+    One product as it is answered, with its store links as list_products answers them.
+
+    BUG-527: the stored product has no platforms_linked, so ProductRead's default went out ([]),
+    and the product page offered to apply a price that PATCH refuses for a store-linked product.
+    """
+    platform_map = await _enrich_with_platform_links([product], user_id, session)
+    answer = ProductRead.model_validate(product)
+    answer.platforms_linked = platform_map.get(product.id, [])
+    return answer
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -161,6 +191,7 @@ async def create_product(
 
 
 @router.get("", response_model=PaginatedResponse[ProductRead])
+@limiter.limit(LIST_RATE_LIMIT)
 async def list_products(
     request: Request,
     page: int = Query(default=1, ge=1),
@@ -168,10 +199,20 @@ async def list_products(
     is_active: bool | None = Query(default=None),
     category: str | None = Query(default=None),
     search: str | None = Query(default=None),
+    platform: ProductPlatform | None = Query(
+        default=None,
+        description="Products linked to a store of this platform; 'unlinked': products linked to no connected store",
+    ),
+    sort_by: ProductOrder | None = Query(default=None, description="The newest products first without it"),
+    sort_order: Literal["asc", "desc"] = Query(default="asc", description="The direction of sort_by"),
     current_user: User = Depends(get_current_user),
     service: ProductService = Depends(get_product_service),
 ):
-    """List all products for the current user with pagination."""
+    """
+    List all products for the current user with pagination.
+
+    The filters and the order hold for all the products, and `total` counts what the filters leave.
+    """
     products, total = await service.list(
         user_id=current_user.id,
         page=page,
@@ -179,6 +220,9 @@ async def list_products(
         is_active=is_active,
         category=category,
         search=search,
+        platform=platform,
+        sort_by=sort_by,
+        descending=sort_order == "desc",
     )
 
     total_pages = (total + page_size - 1) // page_size if total > 0 else 1
@@ -211,7 +255,7 @@ async def get_product(
     current_user: User = Depends(get_current_user),
     service: ProductService = Depends(get_product_service),
 ):
-    """Get a specific product by ID."""
+    """Get a specific product by ID, with its store links as list_products answers them."""
     product = await service.get_by_id(product_id, current_user.id)
 
     if not product:
@@ -220,7 +264,7 @@ async def get_product(
             detail="Product not found",
         )
 
-    return product
+    return await _with_store_links(product, current_user.id, service.session)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -254,7 +298,7 @@ async def update_product(
             detail="Product not found",
         )
 
-    return product
+    return await _with_store_links(product, current_user.id, service.session)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -352,11 +396,11 @@ async def import_products(
             detail=str(e),
         ) from e
     except Exception as e:
-        logger.exception("Product import failed for user %s", user_id)
+        logger.error("Product import failed for user %s: %s", user_id, type(e).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to import the products.",
-        ) from e
+        ) from None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -372,8 +416,15 @@ async def get_price_suggestion(
     use_ai: bool = Query(False, description="Use AI for enhanced explanation"),
     current_user: User = Depends(get_current_user),
     service: ProductService = Depends(get_product_service),
+    session: AsyncSession = Depends(get_session),
 ):
-    """Get AI-powered price suggestion based on sentiment analysis."""
+    """
+    Get AI-powered price suggestion based on sentiment analysis.
+
+    use_ai: the model explains the price. factors["ai_powered"] says whether it did: when it fails,
+    the suggestion keeps its rule-based reasoning (2026-12-23, BUG-716: the generator does not raise
+    then, it answers with a built-in text and ai_generated False, which was shown as the AI's).
+    """
     suggestion = await service.get_price_suggestion(product_id, current_user.id)
 
     if not suggestion:
@@ -386,22 +437,34 @@ async def get_price_suggestion(
     if use_ai:
         from services.ai_generator import ai_generator
 
-        if ai_generator.is_available():
+        # The route's limit above counts each address and each product apart, so it does not
+        # bound what one account spends over its products. The explanation is one model call
+        # of the caller's AI call budget (core/rate_limit.py); with the budget spent, the
+        # suggestion goes out with its rule-based reasoning, as it does without a provider.
+        if ai_generator.is_available() and grant_ai_calls(current_user.id) == 1:
             try:
                 product = await service.get_by_id(product_id, current_user.id)
+                await session.commit()  # the connection goes back to the pool while the model works (BUG-722)
+                # competitor_analysis is None for a product without a priced competitor.
+                competitors = (suggestion.get("competitor_analysis") or {}).get("competitors", [])
                 ai_explanation = await ai_generator.generate_pricing_explanation(
                     product_name=product.name,
                     current_price=float(suggestion["current_price"]),
                     suggested_price=float(suggestion["suggested_price"]),
                     sentiment_score=float(suggestion["factors"].get("sentiment_score", 0)),
+                    competitor_prices=[float(competitor["price"]) for competitor in competitors],
                     factors=[
                         f"Sentiment: {suggestion['factors'].get('trend', 'stable')}",
                         f"Mentions: {suggestion['factors'].get('mention_volume', 0)}",
                     ],
                 )
-                suggestion["reasoning"] = ai_explanation["explanation"]
-                suggestion["factors"]["ai_key_factors"] = ai_explanation["key_factors"]
-                suggestion["factors"]["ai_powered"] = True
+                explanation = ai_explanation["explanation"]
+                # A model's answer can lack the explanation it was asked for.
+                written = bool(ai_explanation["ai_generated"] and isinstance(explanation, str) and explanation.strip())
+                if written:
+                    suggestion["reasoning"] = explanation
+                    suggestion["factors"]["ai_key_factors"] = ai_explanation["key_factors"]
+                suggestion["factors"]["ai_powered"] = written
             except Exception:
                 # Fall back to basic reasoning if AI fails
                 suggestion["factors"]["ai_powered"] = False
@@ -414,11 +477,23 @@ async def get_price_suggestion(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
+# What a stored product puts into the description prompt. The product's description (text)
+# and keywords (a JSON list) have no length limit when they are written through the API, and
+# one model call of the caller's budget should be a prompt of about a page, not of whatever
+# the product holds (2026-12-21). The name and category are bounded by their columns.
+PROMPT_DESCRIPTION_MAX_LENGTH = 4000
+PROMPT_KEYWORDS_MAX = 20
+PROMPT_KEYWORD_MAX_LENGTH = 100
+
+
 class GenerateDescriptionRequest(BaseModel):
     """Request for AI description generation."""
 
-    tone: str = Field(default="professional", description="Tone: professional, casual, luxury, technical")
-    length: str = Field(default="medium", description="Length: short, medium, long")
+    # `tone` is written into the prompt.
+    tone: str = Field(
+        default="professional", max_length=50, description="Tone: professional, casual, luxury, technical"
+    )
+    length: str = Field(default="medium", max_length=50, description="Length: short, medium, long")
 
 
 class GenerateDescriptionResponse(BaseModel):
@@ -439,21 +514,22 @@ async def generate_description(
     payload: GenerateDescriptionRequest,
     current_user: User = Depends(get_current_user),
     service: ProductService = Depends(get_product_service),
+    session: AsyncSession = Depends(get_session),
 ):
     """
     Generate AI-powered SEO-optimized product description.
 
-    Uses GPT-4o-mini to create compelling product copy based on:
+    Uses Gemini (OpenAI when Gemini fails) to create compelling product copy based on:
     - Product name and category
     - Keywords configured for sentiment tracking
     - Existing description (if any) for improvement
     """
-    from services.ai_generator import ai_generator, error_summary
+    from services.ai_generator import AI_UNAVAILABLE, ai_generator, error_summary, no_ai_answer
 
     if not ai_generator.is_available():
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="AI service is temporarily unavailable. Please try again later.",
+            detail=AI_UNAVAILABLE,
         )
 
     # Get product
@@ -465,12 +541,20 @@ async def generate_description(
             detail="Product not found",
         )
 
+    await session.commit()  # the connection goes back to the pool while the model works (BUG-722)
+
+    # The route's limit above counts each address and each product apart. One model call of
+    # the caller's AI call budget (core/rate_limit.py): 429 with Retry-After when it is spent.
+    charge_ai_call(current_user.id)
+
     try:
         result = await ai_generator.generate_product_description(
             name=product.name,
             category=product.category,
-            keywords=product.keywords,
-            current_description=product.description,
+            keywords=[str(keyword)[:PROMPT_KEYWORD_MAX_LENGTH] for keyword in (product.keywords or [])][
+                :PROMPT_KEYWORDS_MAX
+            ],
+            current_description=(product.description or "")[:PROMPT_DESCRIPTION_MAX_LENGTH] or None,
             tone=payload.tone,
             length=payload.length,
         )
@@ -480,16 +564,19 @@ async def generate_description(
     except ValueError as e:
         # Not logger.exception: ai_generator chains the AI provider's error to this one
         # (`raise ... from e`), and a traceback prints it with its text, which can echo the
-        # prompt (merchant data; BUG-475). The log gets the types of the chain.
+        # prompt (merchant data; BUG-475). The log gets the types of the chain, and the 500
+        # is raised `from None`: Sentry captures a 5xx with its chain of causes, texts included.
         causes, cause = [], e
         while cause is not None and len(causes) < 5:
             causes.append(error_summary(cause))
             cause = cause.__cause__ or cause.__context__
         logger.error("Description generation failed for product %s: %s", product_id, " <- ".join(causes))
+        if no_ai_answer(e):
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=AI_UNAVAILABLE) from None
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to generate the product description.",
-        ) from e
+        ) from None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

@@ -18,7 +18,6 @@ import type {
   DataGapFailureRate,
   ElasticityAccuracy,
   AccuracyStats,
-  MeasurementStatus,
   OutcomeCardData,
   OutcomeCardPage,
   OutcomeWindowData,
@@ -247,38 +246,6 @@ export function getBestLift(outcome: RecommendationOutcome): {
     return { lift: outcome.revenue_lift_7d, window: '7d' };
   }
   return { lift: null, window: 'none' };
-}
-
-/**
- * Compute a human-readable measurement progress label.
- * A status the backend did not send (null, or left out) is "Not recorded".
- */
-export function getMeasurementProgress(status: MeasurementStatus | null | undefined): {
-  label: string;
-  percent: number;
-  color: 'gray' | 'blue' | 'yellow' | 'green' | 'red';
-} {
-  switch (status) {
-    case null:
-    case undefined:
-      return { label: 'Not recorded', percent: 0, color: 'gray' };
-    case 'awaiting_decision':
-      return { label: 'Awaiting decision', percent: 0, color: 'gray' };
-    case 'decision_recorded':
-      return { label: 'Measuring...', percent: 10, color: 'blue' };
-    case 'single_measured':
-      return { label: '48h measured', percent: 25, color: 'blue' };
-    case 'measured_7d':
-      return { label: '7-day measured', percent: 50, color: 'yellow' };
-    case 'measured_14d':
-      return { label: '14-day measured', percent: 75, color: 'yellow' };
-    case 'measured_30d':
-      return { label: 'Fully measured', percent: 100, color: 'green' };
-    case 'measurement_failed':
-      return { label: 'Measurement failed', percent: 0, color: 'red' };
-    default:
-      return { label: 'Unknown', percent: 0, color: 'gray' };
-  }
 }
 
 /**

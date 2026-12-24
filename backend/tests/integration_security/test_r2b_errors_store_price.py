@@ -45,10 +45,8 @@ pytestmark = pytest.mark.timeout(300)
 PRODUCTS_ROUTES = Path(__file__).resolve().parents[2] / "api" / "v1" / "routes" / "products.py"
 BACKEND = "https://api.actualprice.test"  # conftest.BACKEND_URL
 
-STORE_PRICE = (
-    "This product's price comes from your store. Change the price in your store; "
-    "ActualPrice picks it up at the next sync."
-)
+# It used to end "ActualPrice picks it up at the next sync": no sync writes current_price.
+STORE_PRICE = "This product's price comes from your store. Change the price in your store."
 
 
 @pytest.fixture(scope="module")

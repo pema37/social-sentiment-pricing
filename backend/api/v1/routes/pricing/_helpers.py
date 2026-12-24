@@ -15,6 +15,17 @@ VARIANT_PRICES_DIFFER 409 with the push service's text, ALL_PLATFORMS_FAILED /
 METADATA_FLUSH_FAILED / EXCEPTION 502 (until now 400 with the store's text), and
 APPLY_CONFLICT (the recommendation changed during its apply) 409.
 
+FIX (2026-12-16, push-a): STORE_RATE_LIMITED (every store link refused the push for its rate
+limit, so no store changed anything) answers 429 with the push service's fixed text, which says
+to try again later. It was ALL_PLATFORMS_FAILED, 502 "Failed to update price in your store". A
+push that one link took before another was rate limited is still ALL_PLATFORMS_FAILED.
+
+FIX (2026-12-16, apply-b): the messages moved to services/pricing/approval_messages.py, which
+the failure notes of the automatic applies use too (one text per code). A code with no text of
+its own answers with one generic text, not the service's message. DAILY_LIMIT_REACHED says the
+limit holds back automatic changes only (review F2: the merchant's approvals are never refused
+by it).
+
 This file provides:
 1. RecommendationError class hierarchy for route-level validation
 2. approval_error_to_http() for converting service-layer ApprovalErrors
@@ -30,8 +41,9 @@ from sqlmodel import select
 
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.product import Product
+from services.pricing.approval_messages import APPROVAL_ERROR_MESSAGES, GENERIC_MESSAGE, approval_error_message
 from services.pricing.approval_service import ApprovalError
-from services.pricing.ecommerce_push_service import VARIANT_PRICES_DIFFER, VARIANT_PRICES_DIFFER_MESSAGE
+from services.pricing.ecommerce_push_service import STORE_RATE_LIMITED, VARIANT_PRICES_DIFFER
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # EXCEPTION CLASSES (for route-level validation)
@@ -143,18 +155,6 @@ class UnauthorizedError(RecommendationError):
         )
 
 
-class DailyLimitReachedError(RecommendationError):
-    """Raised when user has hit their daily approval limit."""
-
-    def __init__(self, limit: int = 0):
-        # The limit is the merchant's own max_auto_changes_per_day setting, not a plan's.
-        super().__init__(
-            message=f"You've reached today's limit of {limit} price changes. Try again tomorrow.",
-            status_code=429,
-            error_code="DAILY_LIMIT_REACHED",
-        )
-
-
 # ═══════════════════════════════════════════════════════════════════════════════
 # SERVICE ERROR CONVERSION
 # Maps ApprovalError codes from approval_service.py to HTTP responses
@@ -174,6 +174,7 @@ ERROR_CODE_TO_STATUS = {
     "ALREADY_REJECTED": 409,
     "APPLY_IN_PROGRESS": 409,
     "APPLY_CONFLICT": 409,
+    "REQUIRES_REVIEW": 409,
     VARIANT_PRICES_DIFFER: 409,
     # Expired -> 410
     "RECOMMENDATION_EXPIRED": 410,
@@ -187,6 +188,10 @@ ERROR_CODE_TO_STATUS = {
     # Rate limits -> 429
     "DAILY_LIMIT_REACHED": 429,
     "RATE_LIMIT": 429,
+    # push-a: every store link refused the push for its rate limit, so no store changed
+    # anything, and the apply can be tried again later (a 429, like the store's own answer,
+    # not a 502).
+    STORE_RATE_LIMITED: 429,
     # External service failures -> 502
     "PLATFORM_PUSH_FAILED": 502,
     "PRICE_PUSH_FAILED": 502,
@@ -200,51 +205,17 @@ ERROR_CODE_TO_STATUS = {
     "NOT_OWNER": 403,
 }
 
-# User-friendly messages for error codes
+# User-friendly messages for error codes: services/pricing/approval_messages.py (apply-b,
+# 2026-12-16), which ApprovalService's failure notes use too, and one that only an answer needs.
+# Kept under this name for its importers.
 ERROR_CODE_TO_MESSAGE = {
-    "NOT_FOUND": "Recommendation not found",
-    "RECOMMENDATION_NOT_FOUND": "Recommendation not found",
-    "PRODUCT_NOT_FOUND": "Product not found",
-    "INVALID_STATUS": "This recommendation cannot be modified in its current state",
-    "RECOMMENDATION_ALREADY_PROCESSED": "This recommendation has already been processed",
-    "ALREADY_APPLIED": "This recommendation has already been applied",
-    "ALREADY_APPROVED": "This recommendation has already been approved",
-    "ALREADY_REJECTED": "This recommendation has already been rejected",
-    "APPLY_IN_PROGRESS": "This recommendation is already being applied. Refresh in a moment to see the result.",
-    "APPLY_CONFLICT": (
-        "Your store has the new price, but this recommendation was changed while it was being applied. "
-        "Refresh to see where it stands."
+    # An automatic apply that a check leaves for the merchant (2026-12-23). No note is written of
+    # it, so approval_messages.py has no text; a text it gets there wins over this one.
+    "REQUIRES_REVIEW": (
+        "This price change was not applied automatically. Review the recommendation, then approve or reject it."
     ),
-    VARIANT_PRICES_DIFFER: VARIANT_PRICES_DIFFER_MESSAGE,
-    "RECOMMENDATION_EXPIRED": "This recommendation has expired. Please generate a new one.",
-    "EXPIRED": "This recommendation has expired. Please generate a new one.",
-    "NO_ACTIVE_INTEGRATION_LINK": "Product is not linked to your store. Go to Products → Edit → Link to Store.",
-    "PRODUCT_NOT_LINKED": "Product is not linked to your store. Go to Products → Edit → Link to Store.",
-    "INTEGRATION_NOT_FOUND": "No store connected. Go to Settings → Integrations to connect your store.",
-    "INTEGRATION_NOT_ACTIVE": "Your store connection is inactive. Please reconnect in Settings → Integrations.",
-    "OUT_OF_BOUNDS": (
-        "The recommended price is outside this product's current min/max price bounds. "
-        "Generate a new recommendation or adjust the bounds."
-    ),
-    # The limit is the merchant's own max_auto_changes_per_day setting, not a plan's.
-    "DAILY_LIMIT_REACHED": "You've reached today's limit of price changes. Try again tomorrow.",
-    "RATE_LIMIT": "Too many requests. Please wait a moment.",
-    "PLATFORM_PUSH_FAILED": "Failed to update price in your store. Please try again.",
-    "PRICE_PUSH_FAILED": "Failed to update price in your store. Please try again.",
-    "ALL_PLATFORMS_FAILED": "Failed to update price in your store. Please try again.",
-    "EXCEPTION": "Failed to update price in your store. Please try again.",
-    "METADATA_FLUSH_FAILED": "The store took the new price, but ActualPrice could not record the push. Try again.",
-    "STORE_ERROR": "Your store returned an error. Please check your store connection.",
-    "CREDENTIALS_INVALID_RECONNECT_REQUIRED": (
-        "Your store refused ActualPrice's credentials. Reconnect your store in Settings → Integrations."
-    ),
-    "UNAUTHORIZED": "You don't have permission to access this recommendation",
-    "NOT_OWNER": "You don't have permission to access this recommendation",
+    **APPROVAL_ERROR_MESSAGES,
 }
-
-# The codes whose service message is shown as it is: ApprovalService writes it from fixed text
-# and the recommendation's own figures (the price, the bounds), with nothing from a store.
-_SERVICE_MESSAGE_CODES = frozenset({"OUT_OF_BOUNDS"})
 
 
 def approval_error_to_http(error: ApprovalError) -> HTTPException:
@@ -254,10 +225,13 @@ def approval_error_to_http(error: ApprovalError) -> HTTPException:
     Maps error codes to appropriate HTTP status codes and provides
     user-friendly messages with structured detail for frontend parsing.
 
-    A code with a mapped message answers with it (2026-12-11, pricing-r3-12: until then the
-    service's raw message won whenever it was longer, and for a push that carried the
-    store's own error text); the routes log the raw message. The codes in
-    _SERVICE_MESSAGE_CODES answer with the service's message, and an unmapped code too.
+    The message is approval_error_message()'s (services/pricing/approval_messages.py), the text
+    the failure notes of the automatic applies carry too: the code's fixed text (2026-12-11,
+    pricing-r3-12: until then the service's raw message won whenever it was longer, and for a
+    push that carried the store's own error text), OUT_OF_BOUNDS's own message, which names the
+    price and the bounds, and for a code with no text one generic text (apply-b, 2026-12-16:
+    until then the service's own message). REQUIRES_REVIEW has its text in ERROR_CODE_TO_MESSAGE.
+    The routes log the raw message.
 
     Args:
         error: ApprovalError from ApprovalService
@@ -270,11 +244,10 @@ def approval_error_to_http(error: ApprovalError) -> HTTPException:
 
     # Get HTTP status code (default to 400)
     status_code = ERROR_CODE_TO_STATUS.get(error_code, 400)
-
-    if error_code in _SERVICE_MESSAGE_CODES and original_message:
-        message = original_message
+    if error_code in APPROVAL_ERROR_MESSAGES:
+        message = approval_error_message(error_code, original_message)
     else:
-        message = ERROR_CODE_TO_MESSAGE.get(error_code, original_message)
+        message = ERROR_CODE_TO_MESSAGE.get(error_code, GENERIC_MESSAGE)
 
     return HTTPException(status_code=status_code, detail={"message": message, "error_code": error_code})
 

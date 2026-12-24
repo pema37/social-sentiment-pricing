@@ -34,6 +34,16 @@ back too (DAILY_LIMIT_REACHED: skipped, back to the merchant), and a recommendat
 before its claim for another reason (OUT_OF_BOUNDS) goes back to the merchant instead of
 failing again every run.
 
+FIXED (2026-12-16, apply-b): generate_recommendation_for_product returned {"error": str(e)}
+when the generation raised, and the generation tasks logged the exception's text, which can
+carry SQL and its parameters, a store's answer or a token. The result is a fixed text with the
+exception's type, and the log lines name the type only. The other results carry counts, error
+codes and exception types.
+
+FIXED (2026-12-23, cross): check_competitor_prices queued a product's generation once per
+competitor whose price is far from it (the copies ran side by side, and each could make and
+apply a price), and for products the merchant had deactivated too. Now once per active product.
+
 Structure:
 - Helpers: Session management and async utilities
 - Async Implementations: Core business logic (prefixed with _)
@@ -44,24 +54,24 @@ Structure:
 # IMPORTS
 # ==============================================================================
 
-import re
+import asyncio
+from collections import defaultdict
 from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import NullPool
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
-from core.config import settings
 from core.logging import get_logger
 from models.competitor_product import CompetitorProduct
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.pricing_rule import PricingRule
 from models.product import Product
+from services.integration.store_currency import comparable_prices
 from services.pricing.approval_service import ApprovalError, ApprovalService
 from services.pricing.recommendation_service import RecommendationService
 from workers.celery_app import celery_app
 from workers.event_loop import run_async
+from workers.task_database import get_task_session_maker
 
 logger = get_logger(__name__)
 
@@ -78,45 +88,14 @@ _STUCK_BATCH_LIMIT = 25
 # that expired: the recovery's).
 _LEFT_ALONE = ("REQUIRES_REVIEW", "DAILY_LIMIT_REACHED", "APPLY_IN_PROGRESS", "INVALID_STATUS")
 
+# The result of generate_recommendation_for_product when the generation raised: a fixed text,
+# with the exception's type beside it (apply-b, 2026-12-16).
+_GENERATION_FAILED = "Could not generate a recommendation for this product."
+
 
 # ==============================================================================
 # HELPERS
 # ==============================================================================
-
-
-def get_task_session_maker():
-    """
-    Create a fresh async session maker for Celery tasks.
-
-    Uses NullPool to prevent connection reuse across forked processes,
-    which would cause "Future attached to a different loop" errors.
-    """
-    db_url = settings.DATABASE_URL
-
-    # Convert postgresql:// to postgresql+asyncpg:// for async support
-    if db_url.startswith("postgresql://"):
-        db_url = db_url.replace("postgresql://", "postgresql+asyncpg://", 1)
-
-    # Remove sslmode parameter - asyncpg doesn't support it as a query param
-    if "sslmode=" in db_url:
-        db_url = re.sub(r"[\?&]sslmode=[^&]*", "", db_url)
-        db_url = db_url.replace("?&", "?").replace("&&", "&").rstrip("?&")
-
-    # Determine if SSL should be enabled based on host
-    use_ssl = "neon.tech" in db_url or "railway" in db_url
-
-    engine = create_async_engine(
-        db_url,
-        echo=False,
-        poolclass=NullPool,
-        connect_args={"ssl": True} if use_ssl else {},
-    )
-
-    return sessionmaker(
-        engine,
-        class_=AsyncSession,
-        expire_on_commit=False,
-    )
 
 
 async def _reset_session(db: AsyncSession) -> None:
@@ -129,7 +108,7 @@ async def _reset_session(db: AsyncSession) -> None:
     try:
         await db.rollback()
     except Exception as e:
-        logger.warning(f"Rollback after a failed item failed: {e}")
+        logger.warning(f"Rollback after a failed item failed: {type(e).__name__}")
 
 
 # ==============================================================================
@@ -174,15 +153,15 @@ async def _generate_all_recommendations():
 
         logger.info(f"Found {len(active_rules)} active rules, {len(all_products)} products")
 
-        # Step 3: Filter products that match at least one rule
-        products_to_check = []
-        for product in all_products:
-            for rule in active_rules:
-                if rule.user_id != product.user_id:
-                    continue
-                if rule.applies_to_product(product.id, product.category):
-                    products_to_check.append(product)
-                    break
+        # Step 3: Filter products that match at least one of their owner's rules
+        rules_of = defaultdict(list)
+        for rule in active_rules:
+            rules_of[rule.user_id].append(rule)
+        products_to_check = [
+            product
+            for product in all_products
+            if any(rule.applies_to_product(product.id, product.category) for rule in rules_of[product.user_id])
+        ]
 
         logger.info(f"Checking {len(products_to_check)} products with matching rules")
 
@@ -196,6 +175,9 @@ async def _generate_all_recommendations():
         # (session.get reloads an expired instance), and nothing read afterwards comes from
         # an instance: the prices are in RecommendationService's own log line.
         candidates = [(product.id, product.user_id, product.name) for product in products_to_check]
+        # And no rule read above stays in the session: it would keep the values it has now, so a rule
+        # the merchant changes during the run would set its old price for the products still to come.
+        db.expunge_all()
 
         for product_id, owner_id, product_name in candidates:
             try:
@@ -210,7 +192,7 @@ async def _generate_all_recommendations():
                     logger.info(f"Created recommendation for {product_name} ({product_id})")
             except Exception as e:
                 errors += 1
-                logger.error(f"Error generating recommendation for product {product_id}: {e}")
+                logger.error(f"Error generating recommendation for product {product_id}: {type(e).__name__}")
                 await _reset_session(db)
 
         # Step 5: Process auto-approvals (push prices to e-commerce platforms)
@@ -223,7 +205,7 @@ async def _generate_all_recommendations():
                     auto_applied += len(applied)
                     logger.info(f"Auto-applied {len(applied)} recommendations for user {user_id}")
             except Exception as e:
-                logger.error(f"Error processing auto-approvals for user {user_id}: {e}")
+                logger.error(f"Error processing auto-approvals for user {user_id}: {type(e).__name__}")
                 await _reset_session(db)
 
         # Step 6: Expire old recommendations
@@ -295,8 +277,11 @@ async def _generate_recommendation_for_product(product_id: str, user_id: str):
                 }
 
         except Exception as e:
-            logger.error(f"Error generating recommendation: {e}")
-            return {"error": str(e)}
+            # The exception's text can carry SQL and its parameters, a store's answer or a
+            # token: the task result (which a task-status answer can show) and the log carry
+            # its type only (apply-b, 2026-12-16: the result was {"error": str(e)}).
+            logger.error(f"Error generating recommendation for product {product_id}: {type(e).__name__}")
+            return {"success": False, "error": _GENERATION_FAILED, "error_type": type(e).__name__}
 
 
 async def _check_competitor_prices():
@@ -304,9 +289,10 @@ async def _check_competitor_prices():
     Check for competitor price changes and trigger recommendations.
 
     Flow:
-    1. Get all active competitor products
-    2. Compare with our product prices
-    3. Trigger recommendation generation for significant changes (>5%)
+    1. Get all active competitor products whose price is in the currency of the merchant's store
+    2. Compare with the prices of our active products
+    3. Trigger recommendation generation for significant changes (>5%), once per product: a
+       generation reads the prices of all its competitors
     """
     session_maker = get_task_session_maker()
 
@@ -314,19 +300,23 @@ async def _check_competitor_prices():
         # Get all active competitor products
         stmt = select(CompetitorProduct).where(CompetitorProduct.is_active)
         result = await db.execute(stmt)
-        competitor_products = list(result.scalars().all())
+        # Without those in another currency than the merchant's store (BUG-625).
+        competitor_products = await comparable_prices(db, result.scalars().all())
 
         logger.info(f"Checking {len(competitor_products)} competitor products")
 
-        # Batch load all related products in one query
+        # Batch load all related active products in one query
         product_ids = {cp.product_id for cp in competitor_products if cp.product_id}
         if product_ids:
-            products_result = await db.execute(select(Product).where(Product.id.in_(product_ids)))
+            products_result = await db.execute(
+                select(Product).where(Product.id.in_(product_ids)).where(Product.is_active)
+            )
             products_map = {p.id: p for p in products_result.scalars().all()}
         else:
             products_map = {}
 
         significant_changes = 0
+        queued: set[UUID] = set()
 
         for cp in competitor_products:
             if not cp.current_price or not cp.product_id:
@@ -349,7 +339,12 @@ async def _check_competitor_prices():
                 )
 
                 # Queue recommendation generation
-                generate_recommendation_for_product.delay(str(our_product.id), str(our_product.user_id))
+                if our_product.id not in queued:
+                    queued.add(our_product.id)
+                    generate_recommendation_for_product.delay(str(our_product.id), str(our_product.user_id))
+                    # Queueing never waits: without this, a run of many thousands could only be
+                    # ended by the hard time limit, which kills the process (workers/event_loop.py).
+                    await asyncio.sleep(0)
 
         return {"competitor_products_checked": len(competitor_products), "significant_changes": significant_changes}
 
@@ -475,6 +470,9 @@ def generate_recommendation_for_product(product_id: str, user_id: str):
     Generate recommendation for a specific product.
 
     Triggered by: Competitor price changes, sentiment changes, manual request
+
+    A generation that raises returns {"success": False, "error": <a fixed text>,
+    "error_type": <the exception's type>}, never the exception's text (apply-b, 2026-12-16).
     """
     return run_async(_generate_recommendation_for_product(product_id, user_id))
 

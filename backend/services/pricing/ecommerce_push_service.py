@@ -47,13 +47,35 @@ FIXED (2026-12-11): pricing-r3-10 — a stored token that cannot be decrypted (B
 FIXED (2026-12-11): push_price() pushes the links oldest first (created_at, then id). Its
   query had no ORDER BY, so the order of the pushes and of the platform names in the result
   ("shopify, woocommerce" or "woocommerce, shopify") followed the database's row order.
+FIXED (2026-12-16): push-a — a store that refused the update for its rate limit (a
+  RATE_LIMITED answer: Shopify's THROTTLED, a 429) was an API_ERROR link and the push
+  ALL_PLATFORMS_FAILED ("Check your store and try again"). The store ran nothing of the
+  update, which can be sent again later: the link is RATE_LIMITED, and the push is
+  STORE_RATE_LIMITED, with a fixed text that says to try again later, when every link was
+  rate limited. A push that another link took stays ALL_PLATFORMS_FAILED: that store has the
+  new price, and once a product sync records it a retry is refused as VARIANT_PRICES_DIFFER.
+  _push_to_platform logs an unexpected exception with its type only: logger.exception sent
+  its frames, which hold the decrypted access token (BUG-497).
+FIXED (2026-12-23): BUG-824 — a linked store whose connection is in ERROR was left out without
+  a word. A product linked to that store only was "not linked to your store", and one linked to
+  a second store too was pushed to that one and counted as applied, while the store in ERROR
+  kept the old price. Such a push fails now (INTEGRATION_NOT_ACTIVE), before any store is called.
+FIXED (2026-12-24): BUG-930 — once every store has the price, a failed write of the links' push
+  data no longer undoes it. The write has a savepoint of its own, after the pushes. When only that
+  write fails, the push is a success, and its caller writes the data after its commit
+  (record_links_after_commit). METADATA_FLUSH_FAILED is left for a transaction that is lost.
+FIXED (2026-12-24): BUG-913 — each link's detail names its store (store_url), and
+  name_stores_that_took_the_price() puts those that took the price into every failure's text.
 """
 
+import contextlib
 import logging
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from uuid import UUID
 
+from sqlalchemy import or_, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -83,6 +105,31 @@ INVALID_CREDENTIALS = "INVALID_CREDENTIALS"
 # What a result says in place of an unexpected exception's own text, which is logged.
 _UNEXPECTED_ERROR = "Unexpected error while pushing the price to the store"
 
+# push-a (2026-12-16): the per-link error_code of a store that refused the update for its
+# rate limit (a RATE_LIMITED answer: Shopify's THROTTLED, an HTTP 429). The store ran nothing
+# of it, and it can be sent again later. Same code and text as price_push_service.
+RATE_LIMITED = "RATE_LIMITED"
+_RATE_LIMITED_TEXT = "The store refused the update: too many requests"
+# push_price()'s error_code when every link was rate limited, so no store took the price: a
+# failure to retry later, not a failed update. Its error is the fixed text below, for the merchant.
+STORE_RATE_LIMITED = "STORE_RATE_LIMITED"
+STORE_RATE_LIMITED_MESSAGE = (
+    "Your store is limiting how fast ActualPrice can send it changes, so the new price could not be applied. "
+    "Wait a few minutes, then try again."
+)
+
+# BUG-824 (2026-12-23): push_price()'s error_code when the connection of a linked store is in
+# ERROR, and what the merchant is told. One text for every reason, because the store's card names it:
+# credentials the store refused, its rate limit, no answer. The last two can pass by themselves, and
+# the health poll (every 30 minutes, workers/celery_app.py) then sets the store ACTIVE again. A store
+# that is gone for good blocks the product's other stores until it is disconnected.
+INTEGRATION_NOT_ACTIVE = "INTEGRATION_NOT_ACTIVE"
+INTEGRATION_NOT_ACTIVE_MESSAGE = (
+    "The price was not changed, because the connection to a store this product is linked to has a problem. "
+    "Settings → Integrations shows what is wrong. ActualPrice checks the connection again every 30 minutes. "
+    "If the problem stays, reconnect the store there, or disconnect it if you no longer use it."
+)
+
 # pricing-r3-2 / audit-r2-1: the answer when a product's store links (its variants, or its
 # stores) disagree on the price. ActualPrice keeps one price per product; pushing it to every
 # link would overwrite the variants that have another.
@@ -91,6 +138,13 @@ VARIANT_PRICES_DIFFER_MESSAGE = (
     "This product's variants have different prices in your store, so ActualPrice can't apply one price "
     "to all of them. Change these prices in your store."
 )
+# BUG-930: every store took the price, but the transaction that records it is lost.
+METADATA_FLUSH_FAILED = "METADATA_FLUSH_FAILED"
+METADATA_FLUSH_FAILED_MESSAGE = "The store took the new price, but ActualPrice could not record the push. Try again."
+
+# BUG-913: how the names of the stores that took the price begin, in the text of a failed push.
+STORES_WITH_THE_NEW_PRICE = "Stores that already have the new price:"
+
 # Store prices at most this far apart count as one price.
 _SAME_PRICE_TOLERANCE = Decimal("0.01")
 
@@ -119,6 +173,67 @@ def variant_prices_differ(store_prices: Iterable) -> bool:
     if any(price is None for price in prices):
         return True
     return max(prices) - min(prices) > _SAME_PRICE_TOLERANCE
+
+
+def name_stores_that_took_the_price(message: str, push: dict) -> str:
+    """
+    `message`, what the merchant is told of the failed `push`, and the stores (their addresses, in
+    the order of the pushes) that took the price before another link failed: they keep it, and
+    ActualPrice keeps the old one (AP-003).
+    """
+    if push.get("error_code") == METADATA_FLUSH_FAILED:  # its text says that the store has the price
+        return message
+    took = [detail.get("store_url") for detail in push.get("details") or [] if detail.get("success")]
+    stores = list(dict.fromkeys(store for store in took if store))
+    if not stores:
+        return message
+    return f"{message} {STORES_WITH_THE_NEW_PRICE} {', '.join(stores)}. ActualPrice kept the old price."
+
+
+async def write_push_to_links(
+    db: AsyncSession, product_id: UUID, link_ids: list[UUID], values: dict, *, keep_newer: bool = False
+) -> bool:
+    """
+    Write what a push leaves on the product's links (last_price_push_at, external_price, ...), in a savepoint:
+    when the write fails, the caller's transaction keeps what it held. False then. Never raises an
+    Exception: the store has the price. keep_newer: a link with the data of a later push keeps it.
+    """
+    statement = update(ProductIntegrationLink).where(ProductIntegrationLink.id.in_(link_ids)).values(**values)
+    if keep_newer:
+        pushed_at = ProductIntegrationLink.last_price_push_at
+        statement = statement.where(or_(pushed_at.is_(None), pushed_at < values["last_price_push_at"]))
+        statement = statement.execution_options(synchronize_session=False)
+    try:
+        async with db.begin_nested():
+            await db.execute(statement)
+    except Exception as e:
+        logger.warning(
+            f"Product {product_id}: every store took the new price, but the push data of its "
+            f"{len(link_ids)} store link(s) could not be written: {type(e).__name__}"
+        )
+        return False
+    return True
+
+
+async def record_links_after_commit(db: AsyncSession, push: dict) -> bool:
+    """
+    Write the push data a successful push_price() could not write (its "unrecorded_links"), once its
+    caller has committed the price: an outcome is measured in the stores whose links have it
+    (workers/tasks/outcome_measurement_tasks._linked_stores). Best effort, in a transaction of its
+    own. False when it failed again; the session may need a rollback then. The product is no longer
+    locked, so another push may have written its data by now: that stays.
+    """
+    unrecorded = push.get("unrecorded_links")
+    if not unrecorded:
+        return True
+    try:
+        written = await write_push_to_links(db, **unrecorded, keep_newer=True)
+        if written:
+            await db.commit()
+    except Exception as e:
+        logger.warning(f"The push data of the links could not be committed: {type(e).__name__}")
+        return False
+    return written
 
 
 class EcommercePushService:
@@ -153,29 +268,46 @@ class EcommercePushService:
         prices differ by more than 0.01, or one is unknown, no store is called and the
         result is VARIANT_PRICES_DIFFER.
 
+        BUG-824: no store is called either when the connection of a linked store is in ERROR
+        (INTEGRATION_NOT_ACTIVE): its last check failed, so it may well refuse the price. A store
+        that is paused or disconnected is left out, and the others take the price.
+
+        A failed push's error_code: CREDENTIALS_INVALID_RECONNECT_REQUIRED when a store refused
+        the credentials, else STORE_RATE_LIMITED (its error STORE_RATE_LIMITED_MESSAGE, a fixed
+        text) when every link was refused for the store's rate limit, so no store took the price
+        (push-a), else ALL_PLATFORMS_FAILED (a link that took the price and another rate limited
+        included).
+
+        BUG-930: when every store took the price and only the links' push data could not be
+        written, the push is a success and carries "unrecorded_links", for
+        record_links_after_commit(). METADATA_FLUSH_FAILED: the transaction itself is lost, and
+        with it the price the caller wrote (rolled back here).
+
         Args:
             compare_at_price: optional compare-at price sent with the price to every link.
 
         Returns:
             dict with success status, platforms pushed (each platform named once), and details
         """
+        product_id = product.id  # read now: a lost transaction expires the instance
         try:
-            # Get ALL active product integration links, oldest first (created_at, then id: the
-            # order PriceSyncService chooses a product's link by), so the pushes, and the platform
-            # names of the result, come in the same order whatever order the rows are stored in.
+            # Get ALL the product's enabled links to stores that are active or in error, oldest
+            # first (created_at, then id: the order PriceSyncService chooses a product's link by),
+            # so the pushes, and the platform names of the result, come in the same order whatever
+            # order the rows are stored in.
             stmt = (
                 select(ProductIntegrationLink)
                 .join(Integration, ProductIntegrationLink.integration_id == Integration.id)
-                .where(ProductIntegrationLink.product_id == product.id)
+                .where(ProductIntegrationLink.product_id == product_id)
                 .where(ProductIntegrationLink.sync_enabled)
-                .where(Integration.status == IntegrationStatus.ACTIVE)
+                .where(Integration.status.in_((IntegrationStatus.ACTIVE, IntegrationStatus.ERROR)))
                 .order_by(ProductIntegrationLink.created_at.asc(), ProductIntegrationLink.id.asc())
             )
             result = await self.db.execute(stmt)
             links = list(result.scalars().all())
 
             if not links:
-                logger.warning(f"Product {product.id} not linked to any ACTIVE platform")
+                logger.warning(f"Product {product_id} not linked to any ACTIVE platform")
                 return {
                     "platform": None,
                     "success": False,
@@ -183,11 +315,29 @@ class EcommercePushService:
                     "error_code": "NO_ACTIVE_INTEGRATION_LINK",
                 }
 
+            # BUG-824: every linked store has to take the price (AP-003), and one whose last check
+            # failed may well not. Decided before any store is called: a price that only some of
+            # them took makes the next push end in VARIANT_PRICES_DIFFER.
+            in_error = await self._stores_in_error(links)
+            if in_error:
+                logger.warning(
+                    f"Product {product_id}: nothing pushed, the connection of a linked store is in error "
+                    f"(integration {', '.join(map(str, in_error))})"
+                )
+                return {
+                    "platform": None,
+                    "success": False,
+                    "error": INTEGRATION_NOT_ACTIVE_MESSAGE,
+                    "error_code": INTEGRATION_NOT_ACTIVE,
+                    "platforms_pushed": 0,
+                    "platforms_failed": 0,
+                }
+
             # pricing-r3-2 / audit-r2-1: the product's one price would overwrite the variants
             # (or stores) that have another. Decided before any store is called.
             if variant_prices_differ(link.external_price for link in links):
                 logger.warning(
-                    f"Product {product.id}: its {len(links)} store links do not share one price; nothing pushed"
+                    f"Product {product_id}: its {len(links)} store links do not share one price; nothing pushed"
                 )
                 return {
                     "platform": None,
@@ -201,28 +351,11 @@ class EcommercePushService:
             # Push to EACH active platform/variant link. The compare-at price is passed only
             # when there is one: an applied recommendation's call stays (product, link).
             extra = {} if compare_at_price is None else {"compare_at_price": compare_at_price}
+            link_ids, new_price = [link.id for link in links], float(product.current_price)
             push_results = []
             for link in links:
                 single_result = await self._push_to_platform(product, link, **extra)
                 push_results.append(single_result)
-
-            # Flush link metadata updates (last_price_push_at, external_price)
-            # after all pushes. Using flush() instead of commit() so the caller
-            # (auto_approve_and_apply) controls the transaction boundary.
-            # This keeps product price change + link metadata + approval status
-            # in a single atomic commit.
-            try:
-                await self.db.flush()
-            except Exception:
-                logger.exception(f"Failed to flush link metadata for product {product.id}")
-                await self.db.rollback()
-                return {
-                    "platform": None,
-                    "success": False,
-                    "error": "The store took the new price, but ActualPrice could not record the push. Try again.",
-                    "error_code": "METADATA_FLUSH_FAILED",
-                    "details": push_results,
-                }
 
             # Aggregate results
             successful = [r for r in push_results if r["success"]]
@@ -244,21 +377,56 @@ class EcommercePushService:
             platforms_failed = [f"{r['platform']}: {r['error']}" for r in failed]
 
             if overall_success:
-                return {
+                push = {
                     "platform": ", ".join(platforms_pushed),
                     "success": True,
                     "platforms_pushed": len(successful),
                     "platforms_failed": 0,
                     "details": push_results,
                 }
+                # Not committed here: the caller commits the price, its history row, the links'
+                # push data and the recommendation's status together. Written only now that every
+                # store has the price: a push that failed at one link is rolled back by its caller.
+                now = datetime.now(UTC)
+                values = {"last_price_push_at": now, "external_price": new_price, "updated_at": now}
+                if compare_at_price is not None:
+                    values["external_compare_at_price"] = float(compare_at_price)
+                if not await write_push_to_links(self.db, product_id, link_ids, values):
+                    try:
+                        await self.db.execute(text("SELECT 1"))
+                    except Exception as e:
+                        logger.error(
+                            f"Product {product_id}: every store took the new price, but the transaction that "
+                            f"records it is lost ({type(e).__name__})"
+                        )
+                        with contextlib.suppress(Exception):
+                            await self.db.rollback()
+                        return {
+                            "platform": None,
+                            "success": False,
+                            "error": METADATA_FLUSH_FAILED_MESSAGE,
+                            "error_code": METADATA_FLUSH_FAILED,
+                            "details": push_results,
+                        }
+                    push["unrecorded_links"] = {"product_id": product_id, "link_ids": link_ids, "values": values}
+                return push
             else:
-                error_code = (
-                    "CREDENTIALS_INVALID_RECONNECT_REQUIRED" if unauthorized_failures else "ALL_PLATFORMS_FAILED"
-                )
+                error = f"Platform push failed: {'; '.join(platforms_failed)}"
+                if unauthorized_failures:
+                    error_code = "CREDENTIALS_INVALID_RECONNECT_REQUIRED"
+                elif not successful and all(r.get("error_code") == RATE_LIMITED for r in failed):
+                    # push-a: every link was refused for the store's rate limit, so no store
+                    # changed anything and the same push can be sent again later; the merchant
+                    # is told so (a fixed text). A push that another link took is not this: that
+                    # store has the new price, so it stays ALL_PLATFORMS_FAILED.
+                    error_code = STORE_RATE_LIMITED
+                    error = STORE_RATE_LIMITED_MESSAGE
+                else:
+                    error_code = "ALL_PLATFORMS_FAILED"
                 return {
                     "platform": ", ".join(platforms_pushed) if platforms_pushed else None,
                     "success": False,
-                    "error": f"Platform push failed: {'; '.join(platforms_failed)}",
+                    "error": error,
                     "error_code": error_code,
                     "platforms_pushed": len(successful),
                     "platforms_failed": len(failed),
@@ -266,13 +434,22 @@ class EcommercePushService:
                 }
 
         except Exception:
-            logger.exception(f"Error pushing to e-commerce for product {product.id}")
+            logger.exception(f"Error pushing to e-commerce for product {product_id}")
             return {
                 "platform": None,
                 "success": False,
                 "error": _UNEXPECTED_ERROR,
                 "error_code": "EXCEPTION",
             }
+
+    async def _stores_in_error(self, links: list[ProductIntegrationLink]) -> list[UUID]:
+        """The integrations of these links whose connection is in ERROR by now. Read again, because the
+        caller may hold the row it loaded before (POST /integrations/{id}/push-price does)."""
+        stores = [
+            await self.db.get(Integration, integration_id, populate_existing=True)
+            for integration_id in dict.fromkeys(link.integration_id for link in links)
+        ]
+        return [store.id for store in stores if store is not None and store.status == IntegrationStatus.ERROR]
 
     async def _push_to_platform(
         self,
@@ -282,6 +459,7 @@ class EcommercePushService:
         compare_at_price: float | None = None,
     ) -> dict:
         """Push price update to a single e-commerce platform/variant link."""
+        link_id = link.id
         try:
             integration = await self.db.get(Integration, link.integration_id)
 
@@ -357,20 +535,12 @@ class EcommercePushService:
             )
 
             if response.result == PriceUpdateResult.SUCCESS:
-                now = datetime.now(UTC)
-                link.last_price_push_at = now
-                # Use float — model field is Optional[float], not Decimal
-                link.external_price = float(product.current_price)
-                if compare_at_price is not None:
-                    link.external_compare_at_price = float(compare_at_price)
-                link.updated_at = now
-                self.db.add(link)
-                # Note: flush/commit happens in push_price() after all links processed
-
+                # push_price() writes the links' push data once every link took the price.
                 return {
                     "platform": platform_name,
                     "success": True,
-                    "link_id": str(link.id),
+                    "store_url": integration.store_url,
+                    "link_id": str(link_id),
                     "external_id": link.external_product_id,
                     "external_variant_id": link.external_variant_id,
                     "new_price": float(product.current_price),
@@ -395,6 +565,23 @@ class EcommercePushService:
                     "error_code": INVALID_CREDENTIALS,
                 }
 
+            elif response.result == PriceUpdateResult.RATE_LIMITED:
+                # push-a (2026-12-16): the store's rate limit. It ran nothing of the update,
+                # which can be sent again later: RATE_LIMITED (it was API_ERROR), with a fixed
+                # text; the store client's is logged. Nothing is recorded on the link.
+                logger.warning(
+                    f"Price push RATE_LIMITED for integration {integration.id} ({platform_name}), "
+                    f"nothing changed in the store, it can be pushed again later: {response.error}"
+                )
+                return {
+                    "platform": platform_name,
+                    "success": False,
+                    "external_id": link.external_product_id,
+                    "external_variant_id": link.external_variant_id,
+                    "error": _RATE_LIMITED_TEXT,
+                    "error_code": RATE_LIMITED,
+                }
+
             else:
                 return {
                     "platform": platform_name,
@@ -405,8 +592,10 @@ class EcommercePushService:
                     "error_code": "API_ERROR",
                 }
 
-        except Exception:
-            logger.exception(f"Error pushing to platform for link {link.id}")
+        except Exception as e:
+            # The exception's type only (push-a, BUG-497): no exc_info, whose frames (this one and
+            # the store client's) hold the decrypted access token, and no exception text.
+            logger.error(f"Error pushing to platform for link {link_id}: {type(e).__name__}")
             return {
                 "platform": "unknown",
                 "success": False,

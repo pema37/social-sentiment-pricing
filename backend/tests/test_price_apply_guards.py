@@ -12,8 +12,9 @@ database holds them at that moment:
     confidence, the increase and decrease limits, high-value products, blackout hours
     (pricing-r2-2).
 
-The paths: process_auto_approvals() (the hourly job, PATCH /pricing/settings and
-POST /recommendations/process-auto-approvals), and the auto-apply right after a
+The paths: process_auto_approvals() (the hourly job and
+POST /recommendations/process-auto-approvals; PATCH /pricing/settings ran it until
+2026-12-16, review F-M2), and the auto-apply right after a
 recommendation is generated (RecommendationService._try_auto_apply,
 CompetitorFallbackService._try_auto_apply), both through auto_approve_and_apply(). A
 recommendation that fails the check stays PENDING for the merchant, untouched.
@@ -25,8 +26,9 @@ triggering rule's, else the product's) before the store is called: OUT_OF_BOUNDS
 Also: applying a recommendation clears its rejection_reason (an earlier auto-approval
 failure note); a failure note is written only while the recommendation is PENDING, and cut
 to the column's 500 characters (pricing-r2-1, pricing-v-3); an unexpected error is reported
-by its type only (pricing-r2-5); the PriceHistory row's change_percent fits NUMERIC(5,2) and
-the row is written before the store is called (pricing-r2-6).
+with a fixed text, never its own (pricing-r2-5), and with another one when the store may have
+the price already; the PriceHistory row's change_percent fits NUMERIC(5,2) and the row is
+written before the store is called (pricing-r2-6).
 
 On a real AsyncSession (in-memory SQLite through aiosqlite), configured like the app's
 (expire_on_commit=False). The store is a stand-in for EcommercePushService._push_to_platform,
@@ -35,6 +37,7 @@ the last step before the store client; nothing leaves the process.
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import sys
 from dataclasses import dataclass
@@ -388,10 +391,25 @@ async def test_an_eligible_recommendation_is_applied_on_every_automatic_path(ses
     assert after.history == [(Decimal("40.00"), Decimal("39.20"), Decimal("-2.00"))]
 
 
-def blackout_around_now() -> dict:
-    """Blackout hours from an hour before to two hours after the current UTC hour."""
-    hour = datetime.now(UTC).hour
-    return {"blackout_hours_start": (hour - 1) % 24, "blackout_hours_end": (hour + 2) % 24}
+# The time SettingsService's blackout check reads while a case of
+# test_a_recommendation_the_checks_refuse_is_left_pending_untouched runs (settings_clock_at):
+# inside the "blackout hours" case's window. Until 2026-12-16 (apply-b) that window ran from the
+# hour before to the end of the hour after the real UTC hour H at which this file was imported,
+# so the case failed from (H+2):00 on: one to two hours after collection, depending on the
+# minute (a slow full-suite run). The window wrapped past midnight correctly.
+CHECK_TIME = datetime(2026, 12, 16, 3, 30, tzinfo=UTC)
+
+
+@contextlib.contextmanager
+def settings_clock_at(moment: datetime):
+    """SettingsService's clock (the datetime its blackout check reads) set to `moment`, as the
+    round 2b blackout tests set it: on this file's copy of the approval service and on the one
+    the generation's auto-apply imports, if another test file loaded another since."""
+    clock = SimpleNamespace(now=lambda tz=None: moment)
+    with contextlib.ExitStack() as stack:
+        for module in {approval_service, importlib.import_module(approval_service.__name__)}:
+            stack.enter_context(patch.dict(module.SettingsService._is_blackout_period.__globals__, datetime=clock))
+        yield
 
 
 LEFT_FOR_REVIEW = {
@@ -401,8 +419,8 @@ LEFT_FOR_REVIEW = {
     "price changed since": {"product_price": "50.00"},
     # pricing-r2-2: high-value product
     "above the approval price": {"require_approval_above_price": Decimal("35.00")},
-    # pricing-r2-2: no automatic change during blackout hours
-    "blackout hours": blackout_around_now(),
+    # pricing-r2-2: no automatic change during blackout hours (02:00-05:00 UTC, the check run at CHECK_TIME)
+    "blackout hours": {"blackout_hours_start": 2, "blackout_hours_end": 5},
     # the -2 % change is beyond a 1 % decrease limit
     "beyond the decrease limit": {"auto_approve_max_decrease": Decimal("1.00")},
     # 0.90 is below the threshold
@@ -416,7 +434,8 @@ async def test_a_recommendation_the_checks_refuse_is_left_pending_untouched(sess
     seeded = await seed(session_factory, **LEFT_FOR_REVIEW[case])
     price_before = (await stored(session_factory, seeded)).price
 
-    await apply_automatically(path, session_factory, seeded)
+    with settings_clock_at(CHECK_TIME):
+        await apply_automatically(path, session_factory, seeded)
 
     assert store == []
     after = await stored(session_factory, seeded)
@@ -603,10 +622,11 @@ async def test_a_failure_note_is_written_only_on_a_pending_recommendation(sessio
 
 
 async def test_a_failure_note_is_cut_to_what_the_column_holds(session_factory):
+    """A note carries one text per error code: no push's own text ("Platform push failed: shopify:
+    ...", one part per store link that failed) since round 2b, and the routes' text since apply-b
+    (2026-12-16). None reads this long: the cut stays as a safety net."""
     seeded = await seed(session_factory)
-    note = "Auto-approval failed: Platform push failed: " + "; ".join(
-        f"shopify: variant {n} timed out" for n in range(40)
-    )
+    note = "Auto-approval failed: " + " ".join(f"Reason {n} of many." for n in range(60))
     assert len(note) > 500
 
     async with session_factory() as db:
@@ -619,8 +639,13 @@ async def test_a_failure_note_is_cut_to_what_the_column_holds(session_factory):
 # An unexpected error (pricing-r2-5)
 # ---------------------------------------------------------------------------
 
+NOT_APPLIED_BECAUSE_OF_AN_ERROR = (
+    "ActualPrice could not apply this price because of an error on its side. Review it and approve it yourself."
+)
 
-async def test_an_unexpected_error_is_reported_by_its_type_only(session_factory, store):
+
+async def test_an_unexpected_error_is_reported_with_a_fixed_text(session_factory, store):
+    """Until 2026-12-23 the note, which the review queue shows, and the list named the exception's type."""
     seeded = await seed(session_factory)
     push_module = importlib.import_module("services.pricing.ecommerce_push_service")
     crash = AsyncMock(side_effect=RuntimeError("UPDATE products SET current_price=... [parameters: secret]"))
@@ -636,13 +661,80 @@ async def test_an_unexpected_error_is_reported_by_its_type_only(session_factory,
             "recommendation_id": str(seeded.rec_id),
             "product_id": str(seeded.product_id),
             "error_code": "UNEXPECTED_ERROR",
-            "error": "Unexpected error (RuntimeError)",
+            "error": NOT_APPLIED_BECAUSE_OF_AN_ERROR,
         }
     ]
     after = await stored(session_factory, seeded)
     # Free to be tried again: the apply's claim was given back.
     assert (after.status, after.applied_at, after.price) == (RecommendationStatus.PENDING, None, Decimal("40.00"))
-    assert after.rejection_reason == "Auto-approval error: RuntimeError"
+    assert after.rejection_reason == f"Auto-approval failed: {NOT_APPLIED_BECAUSE_OF_AN_ERROR}"
+
+
+NOT_RECORDED = "The store took the new price, but ActualPrice could not record the push. Try again."
+
+
+@pytest.mark.parametrize(
+    ("recorded", "readable"),
+    [
+        pytest.param(False, True, id="the commit fails"),
+        pytest.param(True, True, id="the answer to the commit is lost"),
+        pytest.param(False, False, id="the database cannot be read after it either"),
+    ],
+)
+async def test_an_error_once_the_store_has_the_price_is_not_reported_as_not_applied(
+    session_factory, store, recorded, readable
+):
+    """The connection is lost at the commit that records the price, which the store has by then.
+    The list said that ActualPrice could not apply it, and to approve it (found 2026-12-23); then
+    that the store may have the price, and the claim stood for 30 minutes. BUG-930 (2026-12-24):
+    the claim is given back with the text written for this case, and a commit that went through
+    is an apply like any other."""
+    seeded = await seed(session_factory)
+
+    async with session_factory() as db:
+        commit, get = db.commit, db.get
+        lost = []
+
+        async def lost_after_the_push():
+            if lost or not store:
+                return await commit()
+            lost.append(True)
+            if recorded:
+                await commit()
+            raise ConnectionResetError("connection lost")
+
+        async def read(*args, **kwargs):
+            if lost and not readable:
+                raise ConnectionResetError("connection lost")
+            return await get(*args, **kwargs)
+
+        service = ApprovalService(db)
+        with patch.object(db, "commit", lost_after_the_push), patch.object(db, "get", read):
+            applied = await service.process_auto_approvals(seeded.user_id)
+
+    assert store == [(seeded.product_id, Decimal("39.20"))]
+    after = await stored(session_factory, seeded)
+    if recorded:
+        assert ([rec.id for rec in applied], service.last_auto_approval_failures) == ([seeded.rec_id], [])
+        assert (after.status, after.rejection_reason, after.price) == (
+            RecommendationStatus.APPLIED,
+            None,
+            Decimal("39.20"),
+        )
+        assert after.applied_at is not None
+        return
+
+    assert applied == []
+    assert service.last_auto_approval_failures == [
+        {
+            "recommendation_id": str(seeded.rec_id),
+            "product_id": str(seeded.product_id),
+            "error_code": "METADATA_FLUSH_FAILED",
+            "error": NOT_RECORDED,
+        }
+    ]
+    assert (after.status, after.applied_at, after.price) == (RecommendationStatus.PENDING, None, Decimal("40.00"))
+    assert after.rejection_reason == (f"Auto-approval failed: {NOT_RECORDED}" if readable else None)
 
 
 # ---------------------------------------------------------------------------

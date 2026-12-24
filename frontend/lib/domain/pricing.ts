@@ -11,7 +11,9 @@ import type {
   PriceRecommendation,
   PricingSettings,
   RecommendationStatus,
+  UpdatePricingSettingsRequest,
 } from '@/types';
+import { confidenceLevel, confidenceValue, type ConfidenceLevel } from './confidence';
 
 // Import centralized error handling for API responses
 export { parseApiError, getErrorMessage, isAuthError } from '@/lib/api/errors';
@@ -41,32 +43,82 @@ const ruleActions = [
 /** Actions that don't require a value input */
 const ACTIONS_WITHOUT_VALUE: RuleAction[] = ['match_competitor'];
 
-/**
- * Zod schema for validating a decimal string is valid
- */
-const validDecimalString = z.string().refine((val) => {
-  if (val === '') return true;
-  let cleaned = val.trim().replace(/%/g, '');
-  if (cleaned.startsWith('.')) cleaned = '0' + cleaned;
-  if (cleaned.startsWith('-.')) cleaned = '-0' + cleaned.substring(1);
-  if (cleaned === '' || cleaned === '-') return true;
-  return !isNaN(parseFloat(cleaned));
-}, { message: 'Must be a valid number' });
+/** Actions whose price is the competitor's, whatever ours is. */
+const ACTIONS_ON_THE_COMPETITOR_PRICE: RuleAction[] = ['match_competitor', 'undercut_competitor'];
+
+/** The backend's default for a rule without one. */
+export const DEFAULT_MAX_CHANGE_PERCENT = '15';
+
+/** The largest price the backend stores: numeric(10, 2). */
+const MAX_PRICE = 99_999_999.99;
+/** A year, the longest cooldown. */
+const MAX_HOURS = 8760;
+/** The largest whole number the backend stores. */
+const MAX_WHOLE_NUMBER = 2_147_483_647;
+
+interface NumberField {
+  min: number;
+  max: number;
+  /** min itself is refused. */
+  aboveMin?: boolean;
+  /** max itself is refused. */
+  belowMax?: boolean;
+  whole?: boolean;
+  /** What to tell the merchant. */
+  message: string;
+}
+
+const PERCENT: NumberField = {
+  min: 0, max: 100, aboveMin: true, message: 'Enter a percentage above 0, at most 100',
+};
+/** A price lowered by 100% would be 0. */
+const PERCENT_OFF: NumberField = { ...PERCENT, belowMax: true, message: 'Enter a percentage above 0 and below 100' };
+const PRICE: NumberField = {
+  min: 0, max: MAX_PRICE, aboveMin: true, message: 'Enter a price above 0, at most 99,999,999.99, like 1299.50',
+};
+/** Empty means no limit; the API takes none of 0. */
+const PRICE_LIMIT: NumberField = { ...PRICE, message: `${PRICE.message}, or leave it empty` };
+const COOLDOWN: NumberField = {
+  min: 0, max: MAX_HOURS, whole: true, message: `Enter whole hours from 0 to ${MAX_HOURS}`,
+};
+
+/** What the backend goes by in a volume rule without a threshold: twice the usual mentions. */
+const DEFAULT_VOLUME_PERCENT = 200;
+
+/** What action_value is for each action. Match Competitor takes none. */
+const ACTION_VALUES: Partial<Record<RuleAction, NumberField>> = {
+  increase_percent: PERCENT,
+  decrease_percent: PERCENT_OFF,
+  set_absolute: PRICE,
+  undercut_competitor: PERCENT_OFF,
+};
+
+/** Whether the text is a number the field takes. "29abc" and "$29.99" are none: parseFloat reads the first as 29. */
+function isInField(text: string, { min, max, aboveMin, belowMax, whole }: NumberField): boolean {
+  const cleaned = normalizeDecimal(text);
+  if (cleaned === undefined || !(whole ? /^-?\d+$/ : /^-?\d+(\.\d*)?$/).test(cleaned)) return false;
+  const value = Number(cleaned);
+  return (aboveMin ? value > min : value >= min) && (belowMax ? value < max : value <= max);
+}
 
 /**
- * Form data schema - validates the raw form input
+ * Form data schema - validates the raw form input, as the backend does
+ * (schemas/pricing.py and services/pricing/rule_checks.py)
  */
 export const ruleFormSchema = z.object({
-  name: z.string().min(1, 'Name is required'),
-  description: z.string(),
+  name: z.string().trim().min(1, 'Name is required').max(100, 'Use at most 100 characters'),
+  description: z.string().max(500, 'Use at most 500 characters'),
   rule_type: z.enum(ruleTypes),
   is_active: z.boolean(),
-  priority: z.number().int().min(0).max(100),
+  priority: z.number('Enter a whole number from 0 to 100')
+    .int('Enter a whole number from 0 to 100')
+    .min(0, 'Enter a whole number from 0 to 100')
+    .max(100, 'Enter a whole number from 0 to 100'),
   scope_type: z.enum(['single', 'multiple', 'categories', 'all']),
   product_id: z.string(),
   applies_to_products: z.array(z.string()),
   applies_to_categories: z.array(z.string()),
-  sentiment_threshold: validDecimalString,
+  sentiment_threshold: z.string(),
   sentiment_direction: z.string(),
   competitor_id: z.string(),
   price_position: z.string(),
@@ -75,34 +127,66 @@ export const ruleFormSchema = z.object({
   viral_threshold_reach: z.string(),
   action: z.enum(ruleActions),
   action_value: z.string(),
-  max_change_percent: validDecimalString,
-  min_price: validDecimalString,
-  max_price: validDecimalString,
+  max_change_percent: z.string(),
+  min_price: z.string(),
+  max_price: z.string(),
   cooldown_hours: z.string(),
+  /** The rule the form was filled from, for what the form does not show of it. */
+  stored: z.custom<Partial<PricingRule>>().optional(),
 }).superRefine((data, ctx) => {
-  if (data.scope_type === 'single' && !data.product_id) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Select a product', path: ['product_id'] });
-  }
+  const refuse = (field: keyof typeof data, message: string) =>
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message, path: [field] });
+
+  if (data.scope_type === 'single' && !data.product_id) refuse('product_id', 'Select a product');
   if (data.scope_type === 'multiple' && data.applies_to_products.length === 0) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Select at least one product', path: ['applies_to_products'] });
+    refuse('applies_to_products', 'Select at least one product');
   }
   if (data.scope_type === 'categories' && data.applies_to_categories.length === 0) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Select at least one category', path: ['applies_to_categories'] });
+    refuse('applies_to_categories', 'Select at least one category');
   }
-  if (data.rule_type === 'sentiment_threshold' && !data.sentiment_threshold) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Required', path: ['sentiment_threshold'] });
+
+  switch (data.rule_type) {
+    case 'sentiment_threshold':
+      if (!isInField(data.sentiment_threshold, { min: -1, max: 1, message: '' })) {
+        refuse('sentiment_threshold', 'Enter a number from -1 to 1');
+      }
+      break;
+    case 'time_based':
+      if (parseWeekdays(data.time_days).length === 0) refuse('time_days', 'Select at least one day');
+      break;
+    case 'volume_surge':
+      // 100% is an ordinary day: a rule at or below it would always act.
+      if (!isInField(data.volume_threshold, { min: 100, max: 100_000, aboveMin: true, whole: true, message: '' })) {
+        refuse('volume_threshold', 'Enter a whole percentage above 100, at most 100000');
+      }
+      break;
+    case 'viral_detection': {
+      // A rule stored without a reach counts any, and can stay so.
+      const canBeEmpty = data.stored?.rule_type === 'viral_detection' && !data.stored.viral_threshold_reach;
+      const reach = data.viral_threshold_reach.trim();
+      if ((reach || !canBeEmpty) && !isInField(reach, { min: 1, max: MAX_WHOLE_NUMBER, whole: true, message: '' })) {
+        refuse('viral_threshold_reach', 'Enter a whole number above 0');
+      }
+      break;
+    }
   }
-  if (data.rule_type === 'time_based' && !data.time_days) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Required', path: ['time_days'] });
+
+  const actionValue = ACTION_VALUES[data.action];
+  if (actionValue && !isInField(data.action_value, actionValue)) refuse('action_value', actionValue.message);
+
+  // Optional: empty means no limit, or the default.
+  const optional = [
+    ['max_change_percent', PERCENT],
+    ['min_price', PRICE_LIMIT],
+    ['max_price', PRICE_LIMIT],
+    ['cooldown_hours', COOLDOWN],
+  ] as const;
+  for (const [field, takes] of optional) {
+    if (data[field].trim() && !isInField(data[field], takes)) refuse(field, takes.message);
   }
-  if (data.rule_type === 'volume_surge' && !data.volume_threshold) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Required', path: ['volume_threshold'] });
-  }
-  if (data.rule_type === 'viral_detection' && !data.viral_threshold_reach) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Required', path: ['viral_threshold_reach'] });
-  }
-  if (!ACTIONS_WITHOUT_VALUE.includes(data.action) && !data.action_value.trim()) {
-    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Action value is required', path: ['action_value'] });
+  const [lowest, highest] = [normalizeDecimal(data.min_price), normalizeDecimal(data.max_price)];
+  if (lowest !== undefined && highest !== undefined && Number(lowest) > Number(highest)) {
+    refuse('max_price', 'The maximum price is below the minimum price');
   }
 });
 
@@ -126,7 +210,7 @@ export function normalizeDecimal(value: string | number | undefined | null): str
     if (isNaN(value)) return undefined;
     return value.toString();
   }
-  let cleaned = value.toString().trim().replace(/%/g, '');
+  let cleaned = value.toString().replace(/%/g, '').trim();
   if (cleaned.startsWith('.')) cleaned = '0' + cleaned;
   if (cleaned.startsWith('-.')) cleaned = '-0' + cleaned.substring(1);
   if (cleaned === '' || cleaned === '-') return undefined;
@@ -151,8 +235,43 @@ export function decimalToFormString(value: string | number | null | undefined): 
 }
 
 // ============================================
+// WEEKDAYS OF A TIME-BASED RULE
+// ============================================
+
+/** As the backend stores them, in this order. */
+export const WEEKDAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'] as const;
+
+/**
+ * The days named in "monday,friday", each once and in the week's order. By their first three letters,
+ * as the backend compares them: the form took any text until 2026-12-24, like "Tues, Thurs".
+ */
+export function parseWeekdays(days: string | null | undefined): string[] {
+  const named = (days ?? '').split(',').map((day) => day.trim().toLowerCase().slice(0, 3));
+  return WEEKDAYS.filter((day) => named.includes(day.slice(0, 3)));
+}
+
+/** `days` with `day` added, or without it when it was in. */
+export function toggleWeekday(days: string, day: string): string {
+  const chosen = parseWeekdays(days);
+  return WEEKDAYS.filter((name) => chosen.includes(name) !== (name === day)).join(',');
+}
+
+const capitalize = (word: string) => word.charAt(0).toUpperCase() + word.slice(1);
+
+/** "Monday, Friday". Stored without days the rule acts every day, with a text that names none ("weekends") never. */
+function weekdaysText(days: string | null): string {
+  if (!days) return 'Every day';
+  return parseWeekdays(days).map(capitalize).join(', ') || `No day in "${days}": never acts`;
+}
+
+// ============================================
 // TRANSFORMATIONS: API → Form
 // ============================================
+
+/** How far below the competitor an undercut rule goes, in percent: as the backend works it out. */
+function undercutPercent(rule: Partial<PricingRule>): string {
+  return [rule.competitor_margin_percent, rule.action_value].find((percent) => Number(percent)) ?? '5';
+}
 
 export const DEFAULT_FORM_DATA: RuleFormData = {
   name: '',
@@ -167,7 +286,7 @@ export const DEFAULT_FORM_DATA: RuleFormData = {
   sentiment_threshold: '',
   sentiment_direction: 'above',
   competitor_id: '',
-  price_position: 'below',
+  price_position: '',
   time_days: '',
   volume_threshold: '',
   viral_threshold_reach: '',
@@ -201,16 +320,21 @@ export function ruleToFormData(rule: Partial<PricingRule>): RuleFormData {
     sentiment_threshold: decimalToFormString(rule.sentiment_threshold),
     sentiment_direction: rule.sentiment_direction ?? 'above',
     competitor_id: rule.competitor_id ?? '',
-    price_position: rule.price_position ?? 'below',
-    time_days: rule.time_days ?? '',
-    volume_threshold: decimalToFormString(rule.volume_threshold),
-    viral_threshold_reach: decimalToFormString(rule.viral_threshold_reach),
+    price_position: rule.price_position ?? '',
+    // Stored without days, a time-based rule acts every day.
+    time_days: rule.rule_type === 'time_based' ? parseWeekdays(rule.time_days || WEEKDAYS.join(',')).join(',') : '',
+    volume_threshold: decimalToFormString(
+      rule.volume_threshold || (rule.rule_type === 'volume_surge' ? DEFAULT_VOLUME_PERCENT : null)
+    ),
+    // 0 is none, too.
+    viral_threshold_reach: decimalToFormString(rule.viral_threshold_reach || null),
     action: rule.action ?? 'increase_percent',
-    action_value: decimalToFormString(rule.action_value),
+    action_value: rule.action === 'undercut_competitor' ? undercutPercent(rule) : decimalToFormString(rule.action_value),
     max_change_percent: decimalToFormString(rule.max_change_percent),
     min_price: decimalToFormString(rule.min_price),
     max_price: decimalToFormString(rule.max_price),
     cooldown_hours: rule.cooldown_hours?.toString() ?? '24',
+    stored: rule,
   };
 }
 
@@ -218,71 +342,92 @@ export function ruleToFormData(rule: Partial<PricingRule>): RuleFormData {
 // TRANSFORMATIONS: Form → API
 // ============================================
 
-export function formDataToRequest(form: RuleFormData): CreatePricingRuleRequest {
-  const actionValue = ACTIONS_WITHOUT_VALUE.includes(form.action)
-    ? '0'
-    : (normalizeDecimal(form.action_value) ?? '0');
+/** The scope section of the form, to see whether the merchant changed it. The order of a list says nothing. */
+const scopeOf = (form: RuleFormData) =>
+  JSON.stringify([
+    form.scope_type,
+    form.product_id,
+    [...form.applies_to_products].sort(),
+    [...form.applies_to_categories].sort(),
+  ]);
 
-  const payload: CreatePricingRuleRequest = {
+const isHour = (time: string | null | undefined) => /^([01]\d|2[0-3]):[0-5]\d$/.test(time ?? '');
+
+/**
+ * The conditions of the stored rule for which the form has no field, as long as the rule keeps its
+ * type. An edit would keep them without this; a copy would lose them. What the API refuses today
+ * (stored before it was checked) stays out: sent, it would block every edit of the rule.
+ */
+function conditionsWithoutField({ stored, rule_type }: RuleFormData): Partial<CreatePricingRuleRequest> {
+  if (stored?.rule_type !== rule_type) return {};
+  const { time_start, time_end, volume_window_hours, viral_threshold_engagement, viral_sentiment_min } = stored;
+  const fits = (value: string | number | null | undefined, field: Omit<NumberField, 'message'>) =>
+    isInField(decimalToFormString(value), { ...field, message: '' });
+  switch (rule_type) {
+    case 'time_based': // the backend looks at the hours only when it has both
+      return isHour(time_start) && isHour(time_end) ? { time_start, time_end } : {};
+    case 'volume_surge':
+      return fits(volume_window_hours, { min: 1, max: 720, whole: true }) ? { volume_window_hours } : {};
+    case 'viral_detection':
+      return {
+        ...(fits(viral_threshold_engagement, { min: 0, max: MAX_WHOLE_NUMBER, whole: true }) && { viral_threshold_engagement }),
+        ...(fits(viral_sentiment_min, { min: -1, max: 1 }) && { viral_sentiment_min }),
+      };
+    default:
+      return {};
+  }
+}
+
+/**
+ * The whole rule, for a new one and for an edit. The API keeps what an edit leaves out, so what
+ * the merchant cleared, and what belongs to another scope or rule type, goes as null.
+ *
+ * FIXED (2026-12-24): an edit left all of that out: a cleared limit stayed, and a rule moved
+ * from all products to one kept acting on all of them.
+ */
+export function formDataToRequest(form: RuleFormData): CreatePricingRuleRequest {
+  const forType = <T>(type: RuleType, value: T): T | null => (form.rule_type === type ? value : null);
+  const threshold = normalizeDecimal(form.sentiment_threshold);
+  const asksForPosition = !ACTIONS_ON_THE_COMPETITOR_PRICE.includes(form.action);
+  // The form shows one scope. A stored rule can have more (until 2026-12-24 an edit left the old one), and
+  // acts on the products of each: it keeps them until the merchant changes the scope. Beside all products
+  // they mean nothing.
+  const keepsScopes =
+    form.stored !== undefined && form.scope_type !== 'all' && scopeOf(form) === scopeOf(ruleToFormData(form.stored));
+  const forScope = <T>(scope: ScopeType, value: T): T | null => (keepsScopes || form.scope_type === scope ? value : null);
+  const orNone = (list: string[]) => (list.length > 0 ? list : null);
+
+  return {
     name: form.name.trim(),
-    description: form.description.trim() || undefined,
+    description: form.description.trim() || null,
     rule_type: form.rule_type,
     is_active: form.is_active,
     priority: form.priority,
+
+    product_id: forScope('single', form.product_id || null),
+    applies_to_all_products: form.scope_type === 'all',
+    applies_to_products: forScope('multiple', orNone(form.applies_to_products)),
+    applies_to_categories: forScope('categories', orNone(form.applies_to_categories)),
+
+    sentiment_threshold: forType('sentiment_threshold', threshold ? parseFloat(threshold) : null),
+    sentiment_direction: forType('sentiment_threshold', form.sentiment_direction || null),
+    competitor_id: forType('competitor_relative', form.competitor_id || null),
+    price_position: forType('competitor_relative', asksForPosition ? form.price_position || null : null),
+    time_days: forType('time_based', parseWeekdays(form.time_days).join(',') || null),
+    volume_threshold: forType('volume_surge', parseInteger(form.volume_threshold) ?? null),
+    viral_threshold_reach: forType('viral_detection', parseInteger(form.viral_threshold_reach) ?? null),
+    ...conditionsWithoutField(form),
+
     action: form.action,
-    action_value: actionValue,
+    action_value: ACTIONS_WITHOUT_VALUE.includes(form.action) ? '0' : (normalizeDecimal(form.action_value) ?? '0'),
+    // It would win over action_value, which holds what the merchant typed (undercutPercent).
+    competitor_margin_percent: null,
+
+    max_change_percent: normalizeDecimal(form.max_change_percent) ?? DEFAULT_MAX_CHANGE_PERCENT,
+    min_price: normalizeDecimal(form.min_price) ?? null,
+    max_price: normalizeDecimal(form.max_price) ?? null,
     cooldown_hours: parseInteger(form.cooldown_hours) ?? 24,
   };
-
-  switch (form.scope_type) {
-    case 'single':
-      payload.product_id = form.product_id || undefined;
-      payload.applies_to_all_products = false;
-      break;
-    case 'multiple':
-      payload.applies_to_products = form.applies_to_products;
-      payload.applies_to_all_products = false;
-      break;
-    case 'categories':
-      payload.applies_to_categories = form.applies_to_categories;
-      payload.applies_to_all_products = false;
-      break;
-    case 'all':
-      payload.applies_to_all_products = true;
-      break;
-  }
-
-  switch (form.rule_type) {
-    case 'sentiment_threshold': {
-      const threshold = normalizeDecimal(form.sentiment_threshold);
-      payload.sentiment_threshold = threshold ? parseFloat(threshold) : undefined;
-      payload.sentiment_direction = form.sentiment_direction || undefined;
-      break;
-    }
-    case 'competitor_relative':
-      payload.competitor_id = form.competitor_id || undefined;
-      payload.price_position = form.price_position || undefined;
-      break;
-    case 'time_based':
-      payload.time_days = form.time_days || undefined;
-      break;
-    case 'volume_surge':
-      payload.volume_threshold = parseInteger(form.volume_threshold);
-      break;
-    case 'viral_detection':
-      payload.viral_threshold_reach = parseInteger(form.viral_threshold_reach);
-      break;
-  }
-
-  const maxChangePercent = normalizeDecimal(form.max_change_percent);
-  const minPrice = normalizeDecimal(form.min_price);
-  const maxPrice = normalizeDecimal(form.max_price);
-
-  if (maxChangePercent !== undefined) payload.max_change_percent = maxChangePercent;
-  if (minPrice !== undefined) payload.min_price = minPrice;
-  if (maxPrice !== undefined) payload.max_price = maxPrice;
-
-  return payload;
 }
 
 // ============================================
@@ -387,7 +532,7 @@ export interface RecommendationDisplay {
   changeDirection: 'up' | 'down' | 'flat';
   isAggressive: boolean;
   confidenceScore: number;
-  confidenceLabel: 'low' | 'medium' | 'high';
+  confidenceLabel: ConfidenceLevel;
   reasoning: string;
   factors: Record<string, unknown>;
   status: RecommendationStatus;
@@ -427,30 +572,72 @@ export function toRuleDisplay(rule: PricingRule): RuleDisplay {
 export function toRecommendationDisplay(rec: PriceRecommendation): RecommendationDisplay {
   const current = parseFloat(rec.current_price);
   const recommended = parseFloat(rec.recommended_price);
-  const pct = rec.change_percent;
+  const pct = Number(rec.change_percent);
 
   return {
     id: rec.id,
     productId: rec.product_id,
-    ruleId: rec.rule_id,
+    ruleId: rec.triggered_rule_id,
     currentPrice: current,
     recommendedPrice: recommended,
     changePercent: pct,
     changeDirection: pct > 0.1 ? 'up' : pct < -0.1 ? 'down' : 'flat',
     isAggressive: Math.abs(pct) > 10,
-    confidenceScore: rec.confidence_score,
-    confidenceLabel:
-      rec.confidence_score >= 0.8 ? 'high' :
-      rec.confidence_score >= 0.5 ? 'medium' : 'low',
+    confidenceScore: confidenceValue(rec.confidence_score),
+    confidenceLabel: confidenceLevel(rec.confidence_score),
     reasoning: rec.reasoning,
     factors: rec.factors,
     status: rec.status,
     statusLabel: RECOMMENDATION_STATUS_LABELS[rec.status] ?? rec.status,
     requiresApproval: rec.requires_approval,
-    expiresAt: new Date(rec.expires_at),
+    expiresAt: new Date(rec.valid_until),
     createdAt: new Date(rec.created_at),
     _raw: rec,
   };
+}
+
+// ============================================
+// PRICING SETTINGS PAGE: Form → API
+// ============================================
+
+/** What the settings page edits: the numbers as they are typed. */
+export interface PricingSettingsForm {
+  auto_approve_enabled: boolean;
+  auto_approve_max_increase: string;
+  auto_approve_max_decrease: string;
+  auto_approve_min_confidence: string;
+  global_cooldown_hours: string;
+}
+
+export type PricingSettingsErrors = Partial<Record<keyof PricingSettingsForm, string>>;
+
+const SETTINGS_NUMBERS: Record<Exclude<keyof PricingSettingsForm, 'auto_approve_enabled'>, NumberField> = {
+  auto_approve_max_increase: { min: 0, max: 100, message: 'Enter a percentage from 0 to 100' },
+  auto_approve_max_decrease: { min: 0, max: 100, message: 'Enter a percentage from 0 to 100' },
+  auto_approve_min_confidence: { min: 0, max: 1, message: 'Enter a number from 0 to 1' },
+  global_cooldown_hours: COOLDOWN,
+};
+
+/** Used, and their inputs enabled, only while automatic approval is on. */
+const AUTO_APPROVE_LIMITS: readonly (keyof PricingSettingsForm)[] = ['auto_approve_max_increase', 'auto_approve_max_decrease'];
+
+/**
+ * What the merchant changed, or what is wrong with it by field. A value the page only shows is
+ * neither checked nor sent. Switched off, automatic approval does not wait for its limits: a wrong
+ * one is left out.
+ */
+export function readPricingSettings(form: PricingSettingsForm, saved: PricingSettingsForm):
+  | { success: true; data: UpdatePricingSettingsRequest }
+  | { success: false; errors: PricingSettingsErrors } {
+  const data: UpdatePricingSettingsRequest = {};
+  const errors: PricingSettingsErrors = {};
+  if (form.auto_approve_enabled !== saved.auto_approve_enabled) data.auto_approve_enabled = form.auto_approve_enabled;
+  for (const field of Object.keys(SETTINGS_NUMBERS) as (keyof typeof SETTINGS_NUMBERS)[]) {
+    if (form[field] === saved[field]) continue;
+    if (isInField(form[field], SETTINGS_NUMBERS[field])) data[field] = Number(normalizeDecimal(form[field]));
+    else if (form.auto_approve_enabled || !AUTO_APPROVE_LIMITS.includes(field)) errors[field] = SETTINGS_NUMBERS[field].message;
+  }
+  return Object.keys(errors).length > 0 ? { success: false, errors } : { success: true, data };
 }
 
 // ============================================
@@ -520,24 +707,66 @@ export function formToSettingsPayload(form: SettingsFormValues) {
 // PRIVATE HELPERS
 // ============================================
 
-function buildRuleSummary(rule: PricingRule): string {
-  const action = RULE_ACTION_LABELS[rule.action] ?? rule.action;
-  const val = rule.action_value;
+/** "5.00" as "5": the API sends Decimals with their places. */
+const plain = (value: string | number) => String(Number(value));
 
+/** What the rule does to the price: "Increase by 5%", "Set to 29.99", "5% below the competitor". */
+export function ruleActionText(rule: PricingRule): string {
+  switch (rule.action) {
+    case 'increase_percent':
+      return `Increase by ${plain(rule.action_value)}%`;
+    case 'decrease_percent':
+      return `Decrease by ${plain(rule.action_value)}%`;
+    case 'set_absolute':
+      return `Set to ${rule.action_value}`;
+    case 'match_competitor':
+      return 'Match the competitor';
+    case 'undercut_competitor':
+      return `${plain(undercutPercent(rule))}% below the competitor`;
+    default:
+      return rule.action;
+  }
+}
+
+const POSITION_TEXT: Record<string, string> = {
+  below: "your price is below the competitor's",
+  match: "your price is about the competitor's",
+  above: "your price is above the competitor's",
+};
+
+/** When the rule acts, for each rule type: ["Monday, Friday", "09:00 to 17:00 UTC"]. */
+export function ruleConditionTexts(rule: PricingRule): string[] {
   switch (rule.rule_type) {
     case 'sentiment_threshold':
-      return `${action} ${val}% when sentiment ${rule.sentiment_direction ?? '>'} ${rule.sentiment_threshold ?? '0'}`;
+      return rule.sentiment_threshold === null
+        ? ['No threshold set: never acts']
+        : [`Sentiment ${rule.sentiment_direction ?? 'above'} ${plain(rule.sentiment_threshold)}`];
     case 'competitor_relative':
-      return `${action} ${val}% based on competitor pricing`;
+      return rule.price_position && !ACTIONS_ON_THE_COMPETITOR_PRICE.includes(rule.action)
+        ? [`Only when ${POSITION_TEXT[rule.price_position] ?? rule.price_position}`]
+        : [];
     case 'time_based':
-      return `${action} ${val}% after ${rule.time_days ?? 0} days`;
+      return [
+        weekdaysText(rule.time_days),
+        ...(rule.time_start && rule.time_end ? [`${rule.time_start} to ${rule.time_end} UTC`] : []),
+      ];
     case 'volume_surge':
-      return `${action} ${val}% when volume exceeds ${rule.volume_threshold ?? 0}`;
+      return [`${rule.volume_threshold || DEFAULT_VOLUME_PERCENT}% of the usual mentions`];
     case 'viral_detection':
-      return `${action} ${val}% when reach exceeds ${rule.viral_threshold_reach ?? 0}`;
+      return [
+        ...(rule.viral_threshold_reach ? [`Reach: ${rule.viral_threshold_reach.toLocaleString()}`] : []),
+        ...(rule.viral_threshold_engagement
+          ? [`Engagement: ${rule.viral_threshold_engagement.toLocaleString()}`]
+          : []),
+        ...(rule.viral_sentiment_min !== null ? [`Min sentiment: ${plain(rule.viral_sentiment_min)}`] : []),
+      ];
     default:
-      return `${action} ${val}%`;
+      return [];
   }
+}
+
+function buildRuleSummary(rule: PricingRule): string {
+  return [ruleActionText(rule), ...ruleConditionTexts(rule)].join(' · ');
 }
 
 function buildConstraintsSummary(rule: PricingRule): string {

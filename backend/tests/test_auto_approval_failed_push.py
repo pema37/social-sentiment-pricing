@@ -8,8 +8,9 @@ instance outside the session's own calls raises MissingGreenlet. Until 2026-12-1
 
   * process_auto_approvals read rec.id in its except branch: the batch ended at the first
     failed push, every later recommendation stayed PENDING, and the exception escaped;
-  * PATCH /api/v1/pricing/settings, which runs process_auto_approvals once the settings
-    are saved, then read current_user.id and answered 500; so did
+  * PATCH /api/v1/pricing/settings, which ran process_auto_approvals once the settings
+    were saved (until 2026-12-16, review F-M2: the save applies nothing now), then read
+    current_user.id and answered 500; so did
     POST /api/v1/pricing/recommendations/process-auto-approvals;
   * RecommendationService._try_auto_apply (and CompetitorFallbackService's) read
     recommendation.id in its except branch, and
@@ -105,7 +106,14 @@ TABLES = [
     )
 ]
 
-NOT_LINKED = "Product not linked to any active platform"
+# What the merchant is told for NO_ACTIVE_INTEGRATION_LINK, in the failure note and the failures
+# list as in the routes' answer (apply-b, 2026-12-16: until then the push service's own text,
+# "Product not linked to any active platform").
+NOT_LINKED = "Product is not linked to your store. Go to Products → Edit → Link to Store."
+# And for an apply that ended with an exception of any other kind.
+NOT_APPLIED_BECAUSE_OF_AN_ERROR = (
+    "ActualPrice could not apply this price because of an error on its side. Review it and approve it yourself."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -515,13 +523,14 @@ async def test_an_apply_that_raises_leaves_no_price_change_behind(app, session_f
 
         assert [rec.id for rec in applied] == [store.linked_rec_id]
         assert service.last_auto_approval_failures == [
-            # The exception's type only: its text can carry SQL and its parameters (2026-12-11).
-            failure_of(store, error_code="UNEXPECTED_ERROR", error="Unexpected error (RuntimeError)")
+            # A fixed text: the exception's own can carry SQL and its parameters (2026-12-11), and
+            # its type says nothing to the merchant (2026-12-23).
+            failure_of(store, error_code="UNEXPECTED_ERROR", error=NOT_APPLIED_BECAUSE_OF_AN_ERROR)
         ]
 
     # Until 2026-12-10 the next apply's commit wrote the unlinked product's new price (and
     # its PriceHistory row), although its push had failed.
-    await assert_stored(session_factory, store, reason="Auto-approval error: RuntimeError")
+    await assert_stored(session_factory, store, reason=f"Auto-approval failed: {NOT_APPLIED_BECAUSE_OF_AN_ERROR}")
     assert [product_id for product_id, _data in price_updates(sent)] == [str(store.linked_product_id)]
 
 
@@ -590,7 +599,10 @@ async def api(app, session_factory):
     app.rate_limit.limiter.reset()
 
 
-async def test_saving_the_settings_answers_200_when_an_auto_apply_push_fails(api, session_factory, pushes, sent):
+async def test_saving_the_settings_saves_them_and_applies_nothing(api, session_factory, pushes, sent):
+    """Until 2026-12-16 (review F-M2) the save ran process_auto_approvals, which tried to push
+    both recommendations; until 2026-12-10 the route then answered 500 for the failed one. The
+    hourly job tries them now, as this merchant has active pricing rules."""
     store = await seed(session_factory)
     api.user_id = store.user_id
 
@@ -600,11 +612,18 @@ async def test_saving_the_settings_answers_200_when_an_auto_apply_push_fails(api
     body = response.json()
     assert body["user_id"] == str(store.user_id)
     assert Decimal(body["auto_approve_max_decrease"]) == Decimal("15")
-    assert pushes.attempted == [store.unlinked_product_id, store.linked_product_id]
-    await assert_stored(session_factory, store)
+    assert pushes.attempted == []
+    assert price_updates(sent) == []
     async with session_factory() as db:
         saved = (await db.execute(select(PricingSettings))).scalars().one()
         assert saved.auto_approve_max_decrease == Decimal("15")
+        for rec_id in (store.unlinked_rec_id, store.linked_rec_id):
+            recommendation = await db.get(PriceRecommendation, rec_id)
+            assert (recommendation.status, recommendation.rejection_reason, recommendation.applied_at) == (
+                RecommendationStatus.PENDING,
+                None,
+                None,
+            )
 
 
 async def test_processing_the_auto_approvals_reports_the_applied_and_the_failed_recommendation(
@@ -719,7 +738,7 @@ async def test_generating_all_recommendations_answers_200_when_an_auto_apply_pus
     store = await seed(session_factory, recommendations=False)
     api.user_id = store.user_id
 
-    async def generate_and_auto_apply(self, product, user_id):
+    async def generate_and_auto_apply(self, product, user_id, **kwargs):
         """Stands in for generate_recommendation(): what it does for a matching rule, without
         the signals: reload the product, commit a 2 % decrease, auto-apply it."""
         await self.db.refresh(product)

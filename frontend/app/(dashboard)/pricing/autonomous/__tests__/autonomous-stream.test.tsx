@@ -14,7 +14,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { removeAllTokens, setToken } from '@/lib/auth/token';
 
-const PRODUCT = { id: 'prod-42', name: 'Desk Lamp', sku: 'LAMP-1', current_price: 59.5, category: 'home_goods' };
+const PRODUCT = { id: 'prod-42', name: 'Desk Lamp', sku: 'LAMP-1', current_price: 59.5, category: 'home_goods', cost: 45 };
 
 vi.mock('@/lib/hooks/use-products', () => ({
   useProducts: () => ({ data: { items: [PRODUCT] }, isLoading: false }),

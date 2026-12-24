@@ -11,6 +11,17 @@ AnalystOutput, StrategistOutput evidence chains — same pattern as
 recommendation_service.py, with rule=None. Evidence is stored in
 factors dict → extracted by record_merchant_decision() → stored as
 JSONB on RecommendationOutcome for calibration & backward learning.
+FIX (2026-12-16) BUG-325: the fallback's confidence follows CONFIDENCE_HISTORY_MODE, as the rule
+path's does. It is evaluated on the session (ConfidenceCalculator.evaluate for a recommendation
+without a rule: the product's price history recorded under the merchant and its sentiment, read in
+a SAVEPOINT; rule confidence and historical accuracy are neutral). Shadow mode: the confidence in
+force is the fixed COMPETITOR_CONFIDENCE, with the breakdown and the evidence chain of before,
+and the session-backed one is stored beside it in factors["confidence_shadow"]. Live mode: the
+session-backed one is the confidence, with its breakdown. In both modes a highly volatile market
+sends the change to the merchant, as on the rule path: requires_approval and
+factors["manual_review_required"].
+FIX (2026-12-23, cross): an automatic apply that the daily limit holds back is no failed one in
+the log, and an error met on the way is logged by its type only, as on the rule path.
 """
 
 import logging
@@ -24,6 +35,7 @@ from models.price_recommendation import PriceRecommendation, RecommendationStatu
 from models.pricing_settings import PricingSettings
 from models.product import Product
 
+from .confidence_calculator import LIVE_MODE, ConfidenceCalculator, ConfidenceResult
 from .pipeline_adapter import PipelineAdapter
 from .rule_evaluator import MarketSignals
 from .settings_service import SettingsService
@@ -183,6 +195,15 @@ class CompetitorFallbackService:
 
         factors = self._build_factors(product.current_price, new_price, competitor_id, competitor_price)
 
+        # Confidence (BUG-325), from one evaluation on the session: in shadow mode the fixed
+        # COMPETITOR_CONFIDENCE and the breakdown of before; in live mode the session-backed one
+        # (CONFIDENCE_HISTORY_MODE).
+        evaluation = await self._evaluate_confidence(product.id, user_id, signals, factors["price_impacts"])
+        live = evaluation.mode == LIVE_MODE
+        confidence = evaluation.overall if live else COMPETITOR_CONFIDENCE
+        if live:
+            factors["confidence_breakdown"] = evaluation.breakdown()
+
         # ══════════════════════════════════════════════════════════════
         # INTELLIGENCE ENVIRONMENT: Build typed agent evidence chains
         # Same pattern as recommendation_service.py, with rule=None
@@ -191,18 +212,20 @@ class CompetitorFallbackService:
         try:
             scout_output = PipelineAdapter.build_scout_output(product, signals)
 
-            # Competitor fallback has no confidence_breakdown from
-            # ConfidenceCalculator, so build a minimal one that
-            # PipelineAdapter.build_analyst_output() can consume.
-            confidence_breakdown = {
-                "components": {
-                    "signal_agreement": {"score": 0.5},
-                    "market_stability": {"score": 0.5},
-                    "rule_confidence": {"score": 0.3},  # Lower: no rule matched
-                    "data_quality": {"score": round(scout_output.data_completeness, 4)},
-                    "historical_accuracy": {"score": 0.5},
-                },
-            }
+            if live:
+                confidence_breakdown = factors["confidence_breakdown"]
+            else:
+                # The fallback's confidence in force is fixed, not computed, so build a minimal
+                # breakdown that PipelineAdapter.build_analyst_output() can consume (as before).
+                confidence_breakdown = {
+                    "components": {
+                        "signal_agreement": {"score": 0.5},
+                        "market_stability": {"score": 0.5},
+                        "rule_confidence": {"score": 0.3},  # Lower: no rule matched
+                        "data_quality": {"score": round(scout_output.data_completeness, 4)},
+                        "historical_accuracy": {"score": 0.5},
+                    },
+                }
 
             analyst_output = PipelineAdapter.build_analyst_output(
                 scout_output, confidence_breakdown, signals, rule=None
@@ -212,7 +235,7 @@ class CompetitorFallbackService:
                 product,
                 new_price,
                 change_percent,
-                COMPETITOR_CONFIDENCE,
+                confidence,
                 reasoning,
                 factors,
                 rule=None,
@@ -226,7 +249,9 @@ class CompetitorFallbackService:
 
             logger.debug(f"Built typed evidence chain for competitor fallback product {product.id}")
         except Exception as e:
-            logger.warning(f"Failed to build typed evidence for competitor fallback product {product.id}: {e}")
+            logger.warning(
+                f"Failed to build typed evidence for competitor fallback product {product.id}: {type(e).__name__}"
+            )
             # Graceful degradation: recommendation still works,
             # just without typed evidence. record_merchant_decision()
             # falls back to old-style extraction from match_details/price_impacts.
@@ -235,9 +260,19 @@ class CompetitorFallbackService:
         # END INTELLIGENCE ENVIRONMENT
         # ══════════════════════════════════════════════════════════════
 
-        requires_approval = self.settings_service.check_requires_approval(
-            product, change_percent, COMPETITOR_CONFIDENCE, settings
-        )
+        requires_approval = self.settings_service.check_requires_approval(product, change_percent, confidence, settings)
+
+        # A highly volatile market goes to the merchant, whatever the confidence and the mode
+        # (CLAUDE.md guardrail, BUG-325). Added after the evidence chain: the evidence is as before.
+        manual_review = evaluation.manual_review()
+        if manual_review is not None:
+            requires_approval = True
+            factors["manual_review_required"] = manual_review
+
+        # Shadow mode: the session-backed confidence, beside the one in force, for comparison only
+        confidence_shadow = evaluation.shadow()
+        if confidence_shadow is not None:
+            factors["confidence_shadow"] = confidence_shadow
 
         recommendation = PriceRecommendation(
             user_id=user_id,
@@ -246,7 +281,7 @@ class CompetitorFallbackService:
             current_price=product.current_price,
             recommended_price=new_price,
             change_percent=change_percent,
-            confidence_score=COMPETITOR_CONFIDENCE,
+            confidence_score=confidence,
             reasoning=reasoning,
             factors=factors,
             status=RecommendationStatus.PENDING,
@@ -261,7 +296,7 @@ class CompetitorFallbackService:
         logger.info(
             f"Generated competitor fallback for product {product.id}: "
             f"${product.current_price} → ${new_price} ({change_percent:+.1f}%), "
-            f"requires_approval={requires_approval}, "
+            f"confidence={confidence:.2f}, requires_approval={requires_approval}, "
             f"evidence_chain={'complete' if 'scout_evidence' in factors else 'partial'}"
         )
 
@@ -269,6 +304,33 @@ class CompetitorFallbackService:
         await self._try_auto_apply(recommendation, user_id, settings)
 
         return recommendation
+
+    async def _evaluate_confidence(
+        self, product_id: UUID, user_id: UUID, signals: MarketSignals, price_impacts: dict
+    ) -> ConfidenceResult:
+        """
+        ConfidenceCalculator.evaluate() for the merchant's product, as a recommendation without a
+        rule: rule confidence and historical accuracy are neutral (no outcome is read), and its
+        reads (the price history recorded under the merchant, the sentiment) run in a SAVEPOINT.
+        A failed read is caught outside the `async with` block (see
+        RecommendationService._evaluate_confidence for why) and costs the history only: the
+        confidence is evaluated again without reads (neutral components, no volatility reading,
+        no flag, no shadow record); the automatic apply measures the price history again
+        (ApprovalService._price_is_volatile). Logged with the product and the error's type only.
+        """
+        calculator = ConfidenceCalculator(self.db)
+        try:
+            async with self.db.begin_nested():
+                return await calculator.evaluate(signals, price_impacts, None, user_id=user_id, product_id=product_id)
+        except Exception as exc:
+            logger.warning(
+                "Confidence history unavailable for the competitor fallback of product %s (%s): "
+                "market volatility not measured, not flagged",
+                product_id,
+                type(exc).__name__,
+            )
+        # No ids: nothing is read.
+        return await calculator.evaluate(signals, price_impacts, None)
 
     def _build_factors(
         self, current_price: Decimal, new_price: Decimal, competitor_id: str | None, competitor_price: Decimal
@@ -305,13 +367,19 @@ class CompetitorFallbackService:
         after a failure both are loaded again for the callers.
 
         auto_approve_and_apply() checks again, on the product and the settings as stored at
-        that moment (2026-12-11): a recommendation it leaves for the merchant
-        (REQUIRES_REVIEW) stays PENDING, and nothing was rolled back.
+        that moment (2026-12-11): a recommendation it may not apply now (AUTOMATIC_REFUSALS,
+        the daily limit included since 2026-12-23) stays PENDING, and nothing failed. Both are
+        loaded again then too: a price found changed after the claim rolls the session back.
         """
         if recommendation.requires_approval or not settings.auto_approve_enabled:
             return
 
-        from services.pricing.approval_service import ApprovalError, ApprovalService, reload_after_failed_apply
+        from services.pricing.approval_service import (
+            AUTOMATIC_REFUSALS,
+            ApprovalError,
+            ApprovalService,
+            reload_after_failed_apply,
+        )
 
         recommendation_id, product_id = recommendation.id, recommendation.product_id
         try:
@@ -319,13 +387,13 @@ class CompetitorFallbackService:
             await approval_service.auto_approve_and_apply(recommendation_id, user_id)
             logger.info(f"Auto-applied competitor fallback {recommendation_id}")
         except ApprovalError as e:
-            if e.error_code == "REQUIRES_REVIEW":
-                logger.info(f"Competitor fallback {recommendation_id} left for review: {e.message}")
-                return
-            logger.warning(
-                f"Auto-apply failed for competitor fallback {recommendation_id}: [{e.error_code}] {e.message}"
-            )
+            if e.error_code in AUTOMATIC_REFUSALS:
+                logger.info(f"Competitor fallback {recommendation_id} not applied automatically: {e.message}")
+            else:
+                logger.warning(
+                    f"Auto-apply failed for competitor fallback {recommendation_id}: [{e.error_code}] {e.message}"
+                )
             await reload_after_failed_apply(self.db, recommendation_id, product_id)
         except Exception as e:
-            logger.warning(f"Auto-apply failed for competitor fallback {recommendation_id}: {e}")
+            logger.warning(f"Auto-apply failed for competitor fallback {recommendation_id}: {type(e).__name__}")
             await reload_after_failed_apply(self.db, recommendation_id, product_id)

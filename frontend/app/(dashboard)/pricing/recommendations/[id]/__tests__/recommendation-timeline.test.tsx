@@ -6,11 +6,18 @@
  * that keeps a second apply out), so a recommendation whose apply is running, or failed and
  * was released, read "Applied". The row is shown only for a recommendation whose status is
  * "applied".
+ *
+ * 2026-12-23 (fe-c, review F3 and F6): the recommendations are shaped like the API's (they named
+ * rule_id and expires_at, which it never sent), and the row that read "Reviewed" says who decided.
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, within, fireEvent } from '@testing-library/react';
 import type { PriceRecommendation, RecommendationStatus } from '@/types';
+import {
+  apiRecommendation,
+  type ApiRecommendation,
+} from '@/components/features/pricing/__tests__/recommendation-api';
 
 const mocks = vi.hoisted(() => ({
   recommendation: null as PriceRecommendation | null,
@@ -36,29 +43,12 @@ vi.mock('@/lib/hooks/use-products', () => ({
 
 import RecommendationDetailPage from '@/app/(dashboard)/pricing/recommendations/[id]/page';
 
-function recommendation(fields: Partial<PriceRecommendation>): PriceRecommendation {
-  return {
-    id: 'rec-1',
-    user_id: 'user-1',
-    product_id: 'prod-1',
-    rule_id: null,
-    current_price: '24.99',
-    recommended_price: '27.99',
-    change_percent: 12,
-    confidence_score: 0.82,
-    reasoning: 'Competitors raised their prices.',
-    factors: {},
-    status: 'pending',
-    requires_approval: true,
-    reviewed_by: null,
-    reviewed_at: null,
-    rejection_reason: null,
-    applied_at: null,
-    applied_to_platform: null,
-    expires_at: '2026-12-20T10:00:00Z',
+function recommendation(fields: Partial<ApiRecommendation>): PriceRecommendation {
+  return apiRecommendation({
+    valid_until: '2026-12-20T10:00:00Z',
     created_at: '2026-12-10T10:00:00Z',
     ...fields,
-  };
+  });
 }
 
 /** The Timeline card's rows. */
@@ -75,6 +65,7 @@ describe('RecommendationDetailPage timeline', () => {
   it('shows when an applied recommendation was applied', () => {
     mocks.recommendation = recommendation({
       status: 'applied',
+      reviewed_by: 'user-1',
       reviewed_at: '2026-12-11T09:00:00Z',
       applied_at: '2026-12-11T09:05:00Z',
     });
@@ -83,7 +74,7 @@ describe('RecommendationDetailPage timeline', () => {
 
     expect(timeline().getByText('Applied')).toBeTruthy();
     expect(timeline().getByText('Created')).toBeTruthy();
-    expect(timeline().getByText('Reviewed')).toBeTruthy();
+    expect(timeline().getByText('Approved by you')).toBeTruthy();
   });
 
   it.each<[string, RecommendationStatus]>([
@@ -115,7 +106,7 @@ describe('RecommendationDetailPage timeline', () => {
       status: 'rejected',
       reviewed_at: '2026-12-11T09:00:00Z',
       rejection_reason: 'Too high for our customers',
-      rule_id: 'rule-7',
+      triggered_rule_id: 'rule-7',
     });
 
     render(<RecommendationDetailPage />);

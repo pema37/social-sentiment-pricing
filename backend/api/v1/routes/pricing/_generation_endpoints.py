@@ -9,15 +9,32 @@ get competitor-based recommendations even without explicit pricing rules.
 FIX (2026-12-11, round 2b, pricing-r3-9): generate-all and diagnose answer with fixed
 texts where they answered with an exception's text (str(e): for a database error, the
 SQL and its parameters); the exception is logged.
+
+FIX (2026-12-21, review C1/C-M1/E2): the merchant asks for what these routes generate, so they
+pass requested_by_merchant=True: the merchant's global cooldown holds back the scheduled
+generation only (RecommendationService.generate_recommendation).
+
+FIX (2026-12-23, BUG-922): generate-all and diagnose found a rule by its product_id only, and
+missed the rules for all products, a list of products and categories. Both choose as the hourly
+task does now (PricingRule.applies_to_product; workers/tasks/pricing_tasks.py).
+
+FIX (2026-12-23, BUG-921): diagnose answered 500 for a product with an active competitor: it read
+CompetitorProduct.last_checked_at, which the model does not have. "last_checked_at" in its answer
+is last_price_update, the time the scraper stored the price.
+
+FIX (2026-12-23, review F6, BUG-971): generate-all's answer says which recommendations were applied
+at once: "status" in each result with a recommendation, and "recommendations_applied".
+
+FIX (2026-12-24): diagnose names a rule's cooldown for this product (RuleEvaluator.cooldown_ends)
+and the price position that holds a competitor rule back, and no longer calls a competitor rule
+without a competitor faulty: it goes by the lowest price.
 """
 
 import contextlib
 import logging
-from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -26,11 +43,14 @@ from core.rate_limit import ANALYSIS_RATE_LIMIT, limiter
 from db.session import get_session
 from models.competitor import Competitor
 from models.competitor_product import CompetitorProduct
-from models.pricing_rule import PricingRule
+from models.price_recommendation import RecommendationStatus
+from models.pricing_rule import PricingRule, RuleType
 from models.product import Product
 from models.user import User
 from schemas.pricing import PriceRecommendationResponse
+from services.integration.store_currency import can_be_compared, product_currencies
 from services.pricing.recommendation_service import RecommendationService
+from services.pricing.rule_evaluator import RuleEvaluator, in_force
 from services.pricing.signal_processor import SignalProcessor
 
 router = APIRouter()
@@ -39,6 +59,9 @@ logger = logging.getLogger(__name__)
 # What the answers say when a step failed: the exception itself is logged, never returned.
 _SIGNALS_FAILED = "Could not gather the market signals."
 _GENERATION_FAILED = "Could not generate a recommendation for this product."
+
+# How the diagnosis puts a rule's price position.
+_POSITION_TEXT = {"below": "below", "match": "about the same as", "above": "above"}
 
 
 @router.get("/recommendations/diagnose/{product_id}")
@@ -92,6 +115,7 @@ async def diagnose_product_recommendations(
     if not competitor_products:
         diagnosis["issues"].append("NO_COMPETITOR_PRODUCTS: No competitor products linked to this product")
 
+    own_currency = (await product_currencies(db, [product_id])).get(product_id)
     for cp, competitor in competitor_products:
         diagnosis["competitors"].append(
             {
@@ -99,17 +123,22 @@ async def diagnose_product_recommendations(
                 "competitor_name": competitor.name,
                 "competitor_product_name": cp.competitor_product_name,
                 "current_price": str(cp.current_price) if cp.current_price else None,
-                "last_checked_at": cp.last_checked_at.isoformat() if cp.last_checked_at else None,
+                "last_checked_at": cp.last_price_update.isoformat() if cp.last_price_update else None,
             }
         )
 
         if not cp.current_price:
             diagnosis["issues"].append(f"NO_COMPETITOR_PRICE: Competitor '{competitor.name}' has no price set")
+        elif not can_be_compared(cp.currency, own_currency):
+            diagnosis["issues"].append(
+                f"COMPETITOR_PRICE_IN_ANOTHER_CURRENCY: Competitor '{competitor.name}' sells in {cp.currency} and your "
+                f"store in {own_currency}, so this price is not used"
+            )
 
-    # Check pricing rules for this product
-    stmt = select(PricingRule).where(PricingRule.product_id == product_id).where(PricingRule.user_id == current_user.id)
+    # Check pricing rules for this product: the merchant's rules, inactive ones too, that apply to it
+    stmt = select(PricingRule).where(PricingRule.user_id == current_user.id)
     result = await db.execute(stmt)
-    rules = list(result.scalars().all())
+    rules = [rule for rule in result.scalars().all() if rule.applies_to_product(product.id, product.category)]
 
     if not rules:
         diagnosis["issues"].append(
@@ -121,6 +150,8 @@ async def diagnose_product_recommendations(
     if rules and not active_rules:
         diagnosis["issues"].append("NO_ACTIVE_RULES: Rules exist but none are active")
 
+    evaluator = RuleEvaluator(db)
+    waiting = await evaluator.cooldown_ends(rules, product.id)
     for rule in rules:
         rule_info = {
             "id": str(rule.id),
@@ -129,31 +160,25 @@ async def diagnose_product_recommendations(
             "is_active": rule.is_active,
             "priority": rule.priority,
             "action": rule.action.value if hasattr(rule.action, "value") else rule.action,
-            "action_value": str(rule.action_value),
+            "action_value": str(in_force(rule)["action_value"]),
             "cooldown_hours": rule.cooldown_hours,
             "last_triggered_at": rule.last_triggered_at.isoformat() if rule.last_triggered_at else None,
         }
 
-        # Check if rule is in cooldown
-        if rule.last_triggered_at:
-            cooldown_until = rule.last_triggered_at + timedelta(hours=rule.cooldown_hours)
-            if datetime.now(UTC) < cooldown_until:
-                rule_info["in_cooldown"] = True
-                rule_info["cooldown_until"] = cooldown_until.isoformat()
-                diagnosis["issues"].append(
-                    f"RULE_COOLDOWN: Rule '{rule.name}' is in cooldown until {cooldown_until.isoformat()}"
-                )
+        # Check if rule is in cooldown for this product
+        if rule.id in waiting:
+            cooldown_until = waiting[rule.id].isoformat()
+            rule_info["in_cooldown"] = True
+            rule_info["cooldown_until"] = cooldown_until
+            diagnosis["issues"].append(
+                f"RULE_COOLDOWN: Rule '{rule.name}' is in cooldown for this product until {cooldown_until}"
+            )
 
-        # Check competitor rule has valid competitor_id
+        # Check that the rule's competitor, when it names one, is linked to the product
         rule_type_value = rule.rule_type.value if hasattr(rule.rule_type, "value") else rule.rule_type
         if rule_type_value == "competitor_relative":
             rule_info["competitor_id"] = str(rule.competitor_id) if rule.competitor_id else None
-            if not rule.competitor_id:
-                diagnosis["issues"].append(
-                    f"MISSING_COMPETITOR_ID: Competitor rule '{rule.name}' has no competitor_id set"
-                )
-            else:
-                # Check if competitor_id matches any linked competitor
+            if rule.competitor_id:
                 competitor_ids = [str(cp.competitor_id) for cp, _ in competitor_products]
                 if str(rule.competitor_id) not in competitor_ids:
                     diagnosis["issues"].append(
@@ -186,6 +211,17 @@ async def diagnose_product_recommendations(
                 "Check that CompetitorProduct records have current_price set."
             )
 
+        for rule in active_rules:
+            if rule.rule_type != RuleType.COMPETITOR_RELATIVE:
+                continue
+            details = await evaluator._eval_competitor_relative(rule, signals)
+            if details and not evaluator._in_price_position(rule, product, details):
+                position = _POSITION_TEXT.get(details["price_position"], details["price_position"])
+                diagnosis["issues"].append(
+                    f"PRICE_POSITION: Rule '{rule.name}' acts only while your price is {position} the competitor's. "
+                    f"Yours is {product.current_price}, the competitor's {details['competitor_price']:.2f}"
+                )
+
     except Exception:
         logger.exception(f"Diagnose: gathering the signals of product {product_id} failed")
         diagnosis["signals"] = {"error": _SIGNALS_FAILED}
@@ -194,7 +230,7 @@ async def diagnose_product_recommendations(
     # Try to generate recommendation and capture why it fails
     try:
         service = RecommendationService(db)
-        recommendation = await service.generate_recommendation(product, current_user.id)
+        recommendation = await service.generate_recommendation(product, current_user.id, requested_by_merchant=True)
 
         if recommendation:
             diagnosis["recommendations"].append(
@@ -248,7 +284,7 @@ async def generate_recommendation(
         raise HTTPException(status_code=404, detail="Product not found")
 
     service = RecommendationService(db)
-    recommendation = await service.generate_recommendation(product, current_user.id)
+    recommendation = await service.generate_recommendation(product, current_user.id, requested_by_merchant=True)
     return recommendation
 
 
@@ -263,7 +299,8 @@ async def generate_all_recommendations(
     Generate recommendations for all eligible products.
 
     Eligible products:
-    - Products with active pricing rules, OR
+    - Products an active pricing rule applies to (a rule for one product, a list of products,
+      categories or all products), OR
     - Products with linked competitor products (for competitor fallback)
 
     This enables:
@@ -283,6 +320,10 @@ async def generate_all_recommendations(
     except branch), and the route answered 500. The user id and each product's id and
     name are now read first; generate_recommendation reloads the product it is given,
     and after an error the session is rolled back so that the next product can go on.
+
+    FIX (2026-12-23): each result with a recommendation has its "status" once an automatic apply
+    is over: "applied" when the product's price was changed at once, "pending" when it waits for
+    the merchant. "recommendations_applied" counts the applied ones.
     """
     user_id = current_user.id
 
@@ -292,8 +333,16 @@ async def generate_all_recommendations(
     # Now: Products with rules OR products with competitor products are included
     # ═══════════════════════════════════════════════════════════════════════
 
-    # Subquery: products with active pricing rules
-    has_active_rules = select(PricingRule.product_id).where(PricingRule.is_active).where(PricingRule.user_id == user_id)
+    # The merchant's active rules, loaded once: which products a rule applies to is asked of the
+    # rule (applies_to_product), as the hourly task does.
+    rules_result = await db.execute(
+        select(PricingRule).where(PricingRule.user_id == user_id).where(PricingRule.is_active)
+    )
+    active_rules = rules_result.scalars().all()
+    # These only choose the products. Each generation below reads the rules again, and one still in
+    # the session would come back as it is now, whatever the merchant changes in the meantime.
+    for rule in active_rules:
+        db.expunge(rule)
 
     # Subquery: products with active competitor products that have prices
     has_competitor_products = (
@@ -302,28 +351,34 @@ async def generate_all_recommendations(
         .where(CompetitorProduct.current_price.isnot(None))
     )
 
-    # Get products that match EITHER condition
+    # The merchant's active products, each with whether it has such a competitor product
     stmt = (
-        select(Product)
+        select(Product, Product.id.in_(has_competitor_products))
         .where(Product.user_id == user_id)
         .where(Product.is_active)
-        .where(or_(Product.id.in_(has_active_rules), Product.id.in_(has_competitor_products)))
     )
 
+    # Keep the products that match EITHER condition
     result = await db.execute(stmt)
-    products = [(product, product.id, product.name) for product in result.scalars().all()]
+    products = [
+        (product, product.id, product.name)
+        for product, has_competitor_price in result.all()
+        if has_competitor_price or any(rule.applies_to_product(product.id, product.category) for rule in active_rules)
+    ]
 
     if not products:
         return {
             "message": "No eligible products found. Products need either active pricing rules or linked competitor products with prices.",
             "products_checked": 0,
             "recommendations_created": 0,
+            "recommendations_applied": 0,
             "recommendations_by_source": {"rule_based": 0, "competitor_only": 0},
             "results": [],
         }
 
     results = []
     recommendations_created = 0
+    recommendations_applied = 0
     rule_based_count = 0
     competitor_only_count = 0
 
@@ -331,7 +386,7 @@ async def generate_all_recommendations(
 
     for product, product_id, product_name in products:
         try:
-            recommendation = await service.generate_recommendation(product, user_id)
+            recommendation = await service.generate_recommendation(product, user_id, requested_by_merchant=True)
 
             if recommendation:
                 recommendations_created += 1
@@ -345,6 +400,9 @@ async def generate_all_recommendations(
                 else:
                     rule_based_count += 1
 
+                if recommendation.status == RecommendationStatus.APPLIED:
+                    recommendations_applied += 1
+
                 results.append(
                     {
                         "product_id": str(product_id),
@@ -357,6 +415,7 @@ async def generate_all_recommendations(
                         "confidence_score": str(recommendation.confidence_score),
                         "data_source": data_source,
                         "requires_approval": recommendation.requires_approval,
+                        "status": str(recommendation.status),
                     }
                 )
             else:
@@ -389,6 +448,7 @@ async def generate_all_recommendations(
         "message": f"Processed {len(products)} products, created {recommendations_created} recommendations",
         "products_checked": len(products),
         "recommendations_created": recommendations_created,
+        "recommendations_applied": recommendations_applied,
         "recommendations_by_source": {"rule_based": rule_based_count, "competitor_only": competitor_only_count},
         "results": results,
     }

@@ -50,10 +50,11 @@ async def approve_recommendation(
     or everything is rolled back.
 
     Possible error codes:
-    - DAILY_LIMIT_REACHED: User hit their daily approval limit
     - NO_ACTIVE_INTEGRATION_LINK: Product not linked to any store
+    - INTEGRATION_NOT_ACTIVE (422): The connection of a linked store is in error; nothing pushed
     - VARIANT_PRICES_DIFFER (409): The product's variants have different store prices; nothing pushed
     - PLATFORM_PUSH_FAILED / ALL_PLATFORMS_FAILED / EXCEPTION (502): The store did not take the price
+    - STORE_RATE_LIMITED (429): The store refused the price for its rate limit; try again later
     - METADATA_FLUSH_FAILED (502): The store took the price, but it could not be recorded
     - CREDENTIALS_INVALID_RECONNECT_REQUIRED: The store refused the stored credentials
     - OUT_OF_BOUNDS: The recommended price is outside the product's (or rule's) min/max now
@@ -64,7 +65,10 @@ async def approve_recommendation(
     - NOT_FOUND: Recommendation doesn't exist or belongs to another user
 
     The merchant approves here: the checks of the automatic paths (Auto-Pricing opt-in,
-    approval thresholds) do not apply (automatic=False).
+    approval thresholds) do not apply (automatic=False), nor does the daily limit of automatic
+    price changes (apply-b, 2026-12-16, review F2: it answered DAILY_LIMIT_REACHED, 429, from
+    the merchant's 4th approval of a day with the default limit of 3). The applied
+    recommendation stores the merchant as reviewed_by, so it uses none of that limit.
     """
     service = ApprovalService(db)
 
@@ -128,6 +132,9 @@ async def apply_recommendation(
 
     Note: The /approve endpoint now auto-applies, so this endpoint is mainly
     for edge cases where a recommendation was approved but not applied.
+
+    The merchant applies here: no daily limit of automatic changes, and the applied
+    recommendation stores the merchant as reviewed_by (apply-b, 2026-12-16).
     """
     service = ApprovalService(db)
 

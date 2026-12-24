@@ -227,6 +227,63 @@ describe('OutcomeDashboard', () => {
     expect(screen.getByText('Decision not recorded')).toBeTruthy();
     expect(document.body.textContent).not.toMatch(/undefined|NaN|null/);
   });
+
+  // R7-C (R5-A review): a decision value the card does not know left the cell blank
+  // (decisionLabel[value] was undefined; for "constructor" it was a function React cannot render).
+  it('shows the same dash for a decision value it does not know', () => {
+    const [first] = outcomes;
+    mocks.useOutcomeCardPage.mockReturnValue({
+      data: {
+        cards: [
+          { ...first, merchantDecision: 'escalated' },
+          { ...first, id: 'out-9', merchantDecision: 'constructor' },
+        ],
+        total: 2,
+      },
+      isLoading: false,
+      isError: false,
+    });
+    render(<OutcomeDashboard />, { wrapper: Wrapper });
+
+    expect(screen.getAllByText('Decision not recorded')).toHaveLength(2);
+    expect(document.body.textContent).not.toMatch(/escalated|constructor|function|undefined/);
+  });
+
+  // R7-C: an outcome label the card does not know threw while rendering (labelConfig[label].icon of
+  // undefined), taking the whole card down; now that row's Result cell is a dash, read out.
+  it('shows a dash for a result label it does not know, and the other rows as usual', () => {
+    const [first] = outcomes;
+    mocks.useOutcomeCardPage.mockReturnValue({
+      data: {
+        cards: [
+          first,
+          { ...first, id: 'out-8', outcomeLabel: 'surprising' },
+          { ...first, id: 'out-9', outcomeLabel: 'constructor' },
+        ],
+        total: 3,
+      },
+      isLoading: false,
+      isError: false,
+    });
+    render(<OutcomeDashboard />, { wrapper: Wrapper });
+
+    expect(screen.getAllByText('Result not recorded')).toHaveLength(2);
+    expect(screen.getAllByText('Positive')).toHaveLength(1);
+    expect(document.body.textContent).not.toMatch(/surprising|constructor|undefined/);
+  });
+
+  // R7-C (BUG-491 follow-up): the summary strip rendered nothing when its request failed.
+  it('shows an error with a retry for the summary strip when its request failed', () => {
+    const refetch = vi.fn();
+    mocks.useAccuracyStats.mockReturnValue({ data: undefined, isLoading: false, isError: true, refetch });
+    render(<OutcomeDashboard />, { wrapper: Wrapper });
+
+    expect(screen.getByRole('alert').textContent).toMatch(/Couldn.t load the outcome summary/);
+    expect(document.body.textContent).toMatch(/49\.99/);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(refetch).toHaveBeenCalledTimes(1);
+  });
 });
 
 

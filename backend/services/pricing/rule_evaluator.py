@@ -11,6 +11,11 @@ Updated to support rule scoping:
 PATCHED 2026-01-07: Fixed duplicate competitor UUID issue
 - Added name-based competitor matching when UUID doesn't match directly
 - Handles cases where multiple competitor entries exist with same name (e.g., "Amazon")
+
+FIXED (2026-12-24): the cooldown counts per rule and product (a rule for several products recommended
+a price for one of them per cooldown); the price position is a condition (it was stored and never
+looked at), but not of a rule saved before (in_force); hours may pass midnight; of two rules with the
+same priority the newer one counts.
 """
 
 import logging
@@ -20,13 +25,59 @@ from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
+from sqlmodel import func, select
 
 from models.competitor import Competitor
-from models.pricing_rule import PricingRule, RuleType
+from models.price_recommendation import PriceRecommendation
+from models.pricing_rule import PricingRule, RuleAction, RuleType
 from models.product import Product
 
 logger = logging.getLogger(__name__)
+
+# The longest cooldown the API takes (schemas/pricing.py). One stored before that bound can be so
+# long that its end is past the last date Python knows.
+_LONGEST_COOLDOWN = timedelta(hours=8760)
+
+# Up to this far from the competitor's price, in percent of it, the product's price is about the same.
+_SAME_PRICE_PERCENT = Decimal("1")
+
+# How far an undercut goes below the competitor when the rule names no percentage.
+DEFAULT_UNDERCUT_PERCENT = Decimal("5.00")
+
+# In the rules saved from this day on the price position and an undercut's action_value count (in_force).
+# Where the old form still saved rules after it, this has to be the time of the deploy instead.
+_VALUES_COUNT_FROM = datetime(2026, 12, 24, tzinfo=UTC)
+
+
+def _as_utc(moment: datetime) -> datetime:
+    """Stored times are UTC; SQLite gives them back without a zone."""
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def in_force(rule: PricingRule) -> dict:
+    """
+    The price position and the action_value the rule goes by: the stored ones, except in a rule last
+    saved before 2026-12-24, which goes on as it did: without a position, and with 5 % for an undercut
+    (competitor_margin_percent still wins).
+
+    The engine never looked at the position or at an undercut's value until then, and the form did not
+    say so: it sent "below" with every competitor rule, whatever the merchant did, and asked for an
+    "Action Value (e.g., 29.99)" for an undercut. Read as they are now, they would stop rules, or cut a
+    price by 29.99 %, without anybody having chosen it. An edit stores what is in force first
+    (update_rule in routes/pricing/rules.py), so what the merchant leaves as it is stays, and what
+    they choose counts.
+    """
+    values = {"price_position": rule.price_position, "action_value": rule.action_value}
+    saved = rule.updated_at or rule.created_at
+    if saved and _as_utc(saved) < _VALUES_COUNT_FROM:
+        values["price_position"] = None
+        if rule.action == RuleAction.UNDERCUT_COMPETITOR:
+            values["action_value"] = DEFAULT_UNDERCUT_PERCENT
+    return values
+
+
+def _cooldown(rule: PricingRule) -> timedelta:
+    return min(timedelta(hours=rule.cooldown_hours or 0), _LONGEST_COOLDOWN)
 
 
 @dataclass
@@ -72,7 +123,8 @@ class RuleEvaluator:
         self, product_id: UUID, user_id: UUID, product_category: str | None = None
     ) -> list[PricingRule]:
         """
-        Get all active rules that apply to a product, ordered by priority.
+        Get all active rules that apply to a product, ordered by priority; with the same priority
+        (the form gives every rule 10) the newer one comes first, as in the merchant's list.
 
         A rule applies to a product if ANY of these conditions are true:
         1. applies_to_all_products is True
@@ -81,11 +133,12 @@ class RuleEvaluator:
         4. product_category is in applies_to_categories list
         """
 
-        # Build query for rules that could apply to this product
+        # Build query for rules that could apply to this product. The order is complete: without it
+        # which of two equal rules set a price was chance, and changed with every recommendation.
         stmt = (
             select(PricingRule)
             .where(PricingRule.user_id == user_id, PricingRule.is_active)
-            .order_by(PricingRule.priority.desc())
+            .order_by(PricingRule.priority.desc(), PricingRule.created_at.desc(), PricingRule.id)
         )
 
         result = await self.db.execute(stmt)
@@ -129,14 +182,11 @@ class RuleEvaluator:
 
         # Get rules with category context
         rules = await self.get_active_rules(product.id, user_id, product.category)
+        waiting = await self.cooldown_ends(rules, product.id)
 
         for rule in rules:
-            # Check cooldown
-            if rule.last_triggered_at:
-                last_triggered = rule.last_triggered_at.replace(tzinfo=UTC)
-                cooldown_until = last_triggered + timedelta(hours=rule.cooldown_hours)
-                if datetime.now(UTC) < cooldown_until:
-                    continue
+            if rule.id in waiting:
+                continue
 
             # PATCHED: Now async to support name-based competitor matching
             match_details = await self._evaluate_rule(rule, product, signals)
@@ -148,6 +198,32 @@ class RuleEvaluator:
                 return rule, match_details
 
         return None, None
+
+    async def cooldown_ends(self, rules: list[PricingRule], product_id: UUID) -> dict[UUID, datetime]:
+        """
+        Until when each of the rules waits before it recommends another price for the product. A rule
+        that need not wait is left out.
+
+        The cooldown runs from the rule's latest recommendation for this product, whatever became of
+        it. The rule's last_triggered_at is the latest for any product: when that is over, so is the
+        product's, and nothing is read.
+        """
+        now = datetime.now(UTC)
+        cooldowns = {
+            rule.id: _cooldown(rule)
+            for rule in rules
+            if rule.last_triggered_at and _as_utc(rule.last_triggered_at) + _cooldown(rule) > now
+        }
+        if not cooldowns:
+            return {}
+        result = await self.db.execute(
+            select(PriceRecommendation.triggered_rule_id, func.max(PriceRecommendation.created_at))
+            .where(PriceRecommendation.product_id == product_id)
+            .where(PriceRecommendation.triggered_rule_id.in_(list(cooldowns)))
+            .group_by(PriceRecommendation.triggered_rule_id)
+        )
+        ends = {rule_id: _as_utc(latest) + cooldowns[rule_id] for rule_id, latest in result.all()}
+        return {rule_id: end for rule_id, end in ends.items() if end > now}
 
     def _check_cross_platform_consistency(self, signals: MarketSignals) -> dict | None:
         """
@@ -186,7 +262,8 @@ class RuleEvaluator:
 
         elif rule.rule_type == RuleType.COMPETITOR_RELATIVE:
             # PATCHED: Now async to support name-based matching
-            return await self._eval_competitor_relative(rule, signals)
+            details = await self._eval_competitor_relative(rule, signals)
+            return details if details and self._in_price_position(rule, product, details) else None
 
         elif rule.rule_type == RuleType.TIME_BASED:
             return self._eval_time_based(rule)
@@ -234,19 +311,22 @@ class RuleEvaluator:
         PATCHED: Now matches by competitor NAME when UUID doesn't match directly.
         This handles cases where duplicate competitor entries exist (e.g., multiple "Amazon" UUIDs).
         """
+        # A price of 0 is no price
+        prices = {competitor_id: price for competitor_id, price in signals.competitor_prices.items() if price > 0}
+        position = in_force(rule)["price_position"]
 
         # If a specific competitor is set on the rule
         if rule.competitor_id:
             # First try direct UUID match (fast path)
-            if rule.competitor_id in signals.competitor_prices:
-                competitor_price = signals.competitor_prices[rule.competitor_id]
+            if rule.competitor_id in prices:
+                competitor_price = prices[rule.competitor_id]
                 logger.debug(f"Competitor rule matched by UUID: {rule.competitor_id}")
                 return {
                     "rule_type": "competitor_relative",
                     "competitor_id": str(rule.competitor_id),
                     "competitor_price": float(competitor_price),
                     "margin_percent": float(rule.competitor_margin_percent or 0),
-                    "price_position": rule.price_position,
+                    "price_position": position,
                 }
 
             # UUID didn't match - try matching by competitor NAME
@@ -255,7 +335,7 @@ class RuleEvaluator:
                 f"Competitor UUID {rule.competitor_id} not in signals, "
                 f"attempting name-based match. Available: {list(signals.competitor_prices.keys())}"
             )
-            matched = await self._match_competitor_by_name(rule.competitor_id, signals.competitor_prices)
+            matched = await self._match_competitor_by_name(rule.competitor_id, prices)
             if matched:
                 logger.info(
                     f"Competitor rule matched by NAME: rule uses {rule.competitor_id}, "
@@ -266,29 +346,47 @@ class RuleEvaluator:
                     "competitor_id": str(matched["competitor_id"]),
                     "competitor_price": float(matched["price"]),
                     "margin_percent": float(rule.competitor_margin_percent or 0),
-                    "price_position": rule.price_position,
+                    "price_position": position,
                     "matched_by": "name",  # Flag for debugging
                     "original_competitor_id": str(rule.competitor_id),  # For audit trail
                 }
 
         # If no specific competitor, check if ANY competitor price is available
-        if not rule.competitor_id and signals.competitor_prices:
+        if not rule.competitor_id and prices:
             # Use the lowest competitor price
-            min_price = min(signals.competitor_prices.values())
-            min_competitor_id = next(k for k, v in signals.competitor_prices.items() if v == min_price)
+            min_price = min(prices.values())
+            min_competitor_id = next(k for k, v in prices.items() if v == min_price)
             logger.debug(f"Competitor rule using lowest price from {min_competitor_id}: ${min_price}")
             return {
                 "rule_type": "competitor_relative",
                 "competitor_id": str(min_competitor_id),
                 "competitor_price": float(min_price),
                 "margin_percent": float(rule.competitor_margin_percent or 0),
-                "price_position": rule.price_position,
+                "price_position": position,
             }
 
         logger.debug(
             f"Competitor rule not matched: competitor_id={rule.competitor_id}, available={list(signals.competitor_prices.keys())}"
         )
         return None
+
+    @staticmethod
+    def _in_price_position(rule: PricingRule, product: Product, details: dict) -> bool:
+        """
+        Whether the product's price lies where the rule asks: below, about the same as ("match",
+        within 1 %) or above the competitor's price that matched. Without a position: always.
+
+        details: what _eval_competitor_relative found. Not asked of a rule that matches or undercuts
+        the competitor: its action names the price.
+        """
+        position = details["price_position"]
+        if not position or rule.action in (RuleAction.MATCH_COMPETITOR, RuleAction.UNDERCUT_COMPETITOR):
+            return True
+        competitor_price = Decimal(str(details["competitor_price"]))
+        difference = (product.current_price - competitor_price) / competitor_price * 100
+        if abs(difference) <= _SAME_PRICE_PERCENT:
+            return position == "match"
+        return position == ("below" if difference < 0 else "above")
 
     async def _match_competitor_by_name(
         self, rule_competitor_id: UUID, available_competitor_prices: dict[UUID, Decimal]
@@ -343,18 +441,25 @@ class RuleEvaluator:
         """Evaluate time-based rule."""
 
         now = datetime.now(UTC)
-
-        # Check day of week
-        if rule.time_days:
-            days = [d.strip().lower() for d in rule.time_days.split(",")]
-            current_day = now.strftime("%A").lower()
-            if current_day not in days:
-                return None
+        day = now
 
         # Check time range
         if rule.time_start and rule.time_end:
             current_time = now.strftime("%H:%M")
-            if not (rule.time_start <= current_time <= rule.time_end):
+            if rule.time_start <= rule.time_end:
+                within = rule.time_start <= current_time <= rule.time_end
+            elif current_time <= rule.time_end:  # over midnight, like 22:00 to 06:00: the day before's night
+                within, day = True, now - timedelta(days=1)
+            else:
+                within = current_time >= rule.time_start
+            if not within:
+                return None
+
+        # Check day of week
+        if rule.time_days:
+            # The first three letters: a rule stored before 2026-12-24 can say "Mon"
+            days = [d.strip().lower()[:3] for d in rule.time_days.split(",")]
+            if day.strftime("%A").lower()[:3] not in days:
                 return None
 
         return {
@@ -395,7 +500,7 @@ class RuleEvaluator:
         engagement_ok = signals.viral_engagement >= (rule.viral_threshold_engagement or 0)
 
         sentiment_ok = True
-        if rule.viral_sentiment_min and signals.viral_sentiment:
+        if rule.viral_sentiment_min is not None and signals.viral_sentiment is not None:
             sentiment_ok = signals.viral_sentiment >= rule.viral_sentiment_min
 
         if reach_ok and engagement_ok and sentiment_ok:

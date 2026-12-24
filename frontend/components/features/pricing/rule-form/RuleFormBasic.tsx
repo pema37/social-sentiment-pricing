@@ -37,8 +37,12 @@ export function RuleFormBasic({ data, errors, onChange }: RuleFormSectionProps) 
             onChange={(e) => onChange('description', e.target.value)}
             placeholder="Describe what this rule does..."
             rows={2}
-            className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+            className={cn(
+              'w-full px-3 py-2 border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500',
+              errors.description ? 'border-red-300' : 'border-gray-300'
+            )}
           />
+          {errors.description && <p className="mt-1 text-sm text-red-600">{errors.description}</p>}
         </div>
 
         {/* Priority & Status */}
@@ -49,10 +53,14 @@ export function RuleFormBasic({ data, errors, onChange }: RuleFormSectionProps) 
               type="number"
               value={data.priority}
               onChange={(e) => onChange('priority', parseInt(e.target.value) || 0)}
-              min={1}
+              min={0}
               max={100}
-              className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className={cn(
+                'w-full px-3 py-2 border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500',
+                errors.priority ? 'border-red-300' : 'border-gray-300'
+              )}
             />
+            {errors.priority && <p className="mt-1 text-sm text-red-600">{errors.priority}</p>}
           </div>
 
           <div>

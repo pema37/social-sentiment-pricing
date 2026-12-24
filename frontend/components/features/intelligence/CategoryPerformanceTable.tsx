@@ -6,6 +6,7 @@ import { Card, CardTitle } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { BarChart3, ArrowUpDown, FlaskConical, CheckCircle } from 'lucide-react';
 import type { CategoryPerformance } from '@/types/intelligence';
+import { formatLiftPercent } from '@/lib/domain/outcomes';
 
 interface CategoryPerformanceTableProps {
   categories: CategoryPerformance[];
@@ -24,10 +25,20 @@ function formatPct(val: number | null | undefined, decimals = 1): string {
   return `${(val * 100).toFixed(decimals)}%`;
 }
 
-function formatLift(val: number | null | undefined): string {
+/**
+ * A revenue lift as the API sends it: already a percentage (the view averages
+ * recommendation_outcomes.revenue_lift_*, stored as (after - baseline) / baseline * 100),
+ * so 10 renders "+10.0%", as in the outcome panel (formatLiftPercent). Not multiplied by 100
+ * (it was until 2026-12-16: +10% read "+1000.0%").
+ */
+export function formatLift(val: number | null | undefined): string {
   if (val === null || val === undefined) return '—';
-  const pct = (val * 100).toFixed(1);
-  return val >= 0 ? `+${pct}%` : `${pct}%`;
+  return formatLiftPercent(val).text;
+}
+
+function acceptanceClass(rate: number | null | undefined): string {
+  if (rate === null || rate === undefined) return 'text-gray-400';
+  return rate >= 0.7 ? 'text-green-700' : rate >= 0.4 ? 'text-amber-700' : 'text-red-700';
 }
 
 function DataQualityBar({ score }: { score: number }) {
@@ -100,14 +111,14 @@ export function CategoryPerformanceTable({ categories, isLoading }: CategoryPerf
           <span className="text-xs text-gray-400">{categories.length} categories</span>
         </div>
         <p className="text-sm text-gray-500 mb-4">
-          Per-category acceptance rates, revenue lift, and data quality
+          Revenue lift, confidence and sample size per category, pooled across the merchants selling in it
         </p>
       </div>
 
       {categories.length === 0 ? (
         <div className="text-center py-8 text-sm text-gray-400 px-6 pb-6">
           <BarChart3 className="w-8 h-8 mx-auto mb-2 text-gray-300" />
-          No category data yet. Performance appears after 5+ recommendations per category.
+          No category data yet. A category appears once enough merchants selling in it have measured outcomes.
         </div>
       ) : (
         <div className="overflow-x-auto">
@@ -155,12 +166,9 @@ export function CategoryPerformanceTable({ categories, isLoading }: CategoryPerf
                     {cat.total_recommendations}
                   </td>
 
-                  {/* Acceptance rate */}
+                  {/* Acceptance rate: null while the category benchmark holds no decisions */}
                   <td className="py-3 px-3 text-right">
-                    <span className={
-                      cat.acceptance_rate >= 0.7 ? 'text-green-700' :
-                      cat.acceptance_rate >= 0.4 ? 'text-amber-700' : 'text-red-700'
-                    }>
+                    <span className={acceptanceClass(cat.acceptance_rate)}>
                       {formatPct(cat.acceptance_rate)}
                     </span>
                   </td>

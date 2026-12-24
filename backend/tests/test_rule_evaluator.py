@@ -114,6 +114,7 @@ def make_rule(
     rule.viral_threshold_reach = viral_threshold_reach
     rule.viral_threshold_engagement = viral_threshold_engagement
     rule.viral_sentiment_min = viral_sentiment_min
+    rule.created_at = rule.updated_at = None  # a rule that is not stored yet
     return rule
 
 
@@ -968,21 +969,27 @@ class TestFindMatchingRule:
         assert details is None
 
     @pytest.mark.asyncio
-    async def test_skips_rule_in_cooldown(self):
-        """Rule triggered recently should be skipped."""
+    @pytest.mark.parametrize("this_product", [True, False], ids=["for this product", "for another product"])
+    async def test_skips_rule_in_cooldown(self, this_product):
+        """Rule triggered recently for this product should be skipped; for another one, it should not."""
+        an_hour_ago = datetime.now(UTC) - timedelta(hours=1)
         rule = make_rule(
             rule_type=SENTIMENT_THRESHOLD,
             sentiment_threshold=Decimal("0.5"),
             sentiment_direction="above",
             cooldown_hours=24,
-            last_triggered_at=datetime.now(UTC) - timedelta(hours=1),  # 1h ago, cooldown 24h
+            last_triggered_at=an_hour_ago,
         )
         self.evaluator.get_active_rules = AsyncMock(return_value=[rule])
+        # The latest recommendation of each rule for this product
+        latest = MagicMock()
+        latest.all.return_value = [(rule.id, an_hour_ago)] if this_product else []
         product = make_product()
         signals = make_signals(sentiment_score=Decimal("0.8"))
 
-        result_rule, _details = await self.evaluator.find_matching_rule(product, USER_ID, signals)
-        assert result_rule is None
+        with patch.object(self.evaluator, "db", MagicMock(execute=AsyncMock(return_value=latest))):
+            result_rule, _details = await self.evaluator.find_matching_rule(product, USER_ID, signals)
+        assert result_rule is (None if this_product else rule)
 
     @pytest.mark.asyncio
     async def test_rule_past_cooldown_evaluated(self):

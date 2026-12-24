@@ -3,6 +3,7 @@
 'use client';
 
 import { Card } from '@/components/ui/Card';
+import { DEFAULT_MAX_CHANGE_PERCENT } from '@/lib/domain/pricing';
 import { cn } from '@/lib/utils';
 import type { RuleAction } from '@/types';
 import type { RuleFormSectionProps } from './types';
@@ -14,6 +15,13 @@ const ruleActions: { value: RuleAction; label: string }[] = [
   { value: 'match_competitor', label: 'Match competitor price' },
   { value: 'undercut_competitor', label: 'Undercut competitor' },
 ];
+
+const valuePlaceholders: Partial<Record<RuleAction, string>> = {
+  increase_percent: 'e.g., 10 (for 10%)',
+  decrease_percent: 'e.g., 10 (for 10%)',
+  set_absolute: 'e.g., 29.99',
+  undercut_competitor: 'e.g., 5 (for 5% below the competitor)',
+};
 
 // Actions that don't require a value input
 const ACTIONS_WITHOUT_VALUE = ['match_competitor'];
@@ -36,7 +44,11 @@ export function RuleFormActions({ data, errors, onChange }: RuleFormSectionProps
             <label className="block text-sm font-medium text-gray-700 mb-1">Action Type</label>
             <select
               value={data.action}
-              onChange={(e) => onChange('action', e.target.value)}
+              onChange={(e) => {
+                onChange('action', e.target.value);
+                // The text at the value was about the action before.
+                if (errors.action_value) onChange('action_value', data.action_value);
+              }}
               className={inputClass('action')}
             >
               {ruleActions.map((a) => (
@@ -55,7 +67,7 @@ export function RuleFormActions({ data, errors, onChange }: RuleFormSectionProps
                 type="text"
                 value={data.action_value}
                 onChange={(e) => onChange('action_value', e.target.value)}
-                placeholder={data.action.includes('percent') ? 'e.g., 10 (for 10%)' : 'e.g., 29.99'}
+                placeholder={valuePlaceholders[data.action]}
                 className={inputClass('action_value')}
               />
               {errors.action_value && <p className="mt-1 text-sm text-red-600">{errors.action_value}</p>}
@@ -85,9 +97,11 @@ export function RuleFormActions({ data, errors, onChange }: RuleFormSectionProps
               onChange={(e) => onChange('max_change_percent', e.target.value)}
               min={0}
               max={100}
-              placeholder="20"
+              step="any"
+              placeholder={DEFAULT_MAX_CHANGE_PERCENT}
               className={inputClass('max_change_percent')}
             />
+            {errors.max_change_percent && <p className="mt-1 text-sm text-red-600">{errors.max_change_percent}</p>}
           </div>
 
           <div>
@@ -96,10 +110,12 @@ export function RuleFormActions({ data, errors, onChange }: RuleFormSectionProps
               type="number"
               value={data.cooldown_hours}
               onChange={(e) => onChange('cooldown_hours', e.target.value)}
-              min={1}
+              min={0}
               placeholder="24"
               className={inputClass('cooldown_hours')}
             />
+            <p className="mt-1 text-xs text-gray-500">Per product, after the rule recommended a price for it</p>
+            {errors.cooldown_hours && <p className="mt-1 text-sm text-red-600">{errors.cooldown_hours}</p>}
           </div>
 
           <div>
@@ -107,12 +123,17 @@ export function RuleFormActions({ data, errors, onChange }: RuleFormSectionProps
             <input
               type="number"
               value={data.min_price}
-              onChange={(e) => onChange('min_price', e.target.value)}
+              onChange={(e) => {
+                onChange('min_price', e.target.value);
+                // The text at the maximum can be about this one: a maximum below the minimum.
+                if (errors.max_price) onChange('max_price', data.max_price);
+              }}
               min={0}
               step={0.01}
-              placeholder="0.00"
+              placeholder="No minimum"
               className={inputClass('min_price')}
             />
+            {errors.min_price && <p className="mt-1 text-sm text-red-600">{errors.min_price}</p>}
           </div>
 
           <div>
@@ -123,9 +144,10 @@ export function RuleFormActions({ data, errors, onChange }: RuleFormSectionProps
               onChange={(e) => onChange('max_price', e.target.value)}
               min={0}
               step={0.01}
-              placeholder="999.99"
+              placeholder="No maximum"
               className={inputClass('max_price')}
             />
+            {errors.max_price && <p className="mt-1 text-sm text-red-600">{errors.max_price}</p>}
           </div>
         </div>
       </Card>

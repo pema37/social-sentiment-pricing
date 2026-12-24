@@ -27,6 +27,7 @@ Nothing leaves the process.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import importlib
@@ -258,18 +259,30 @@ def redirect_to(location: str, status_code: int = 302):
 
 
 class FakeRedis:
-    """The two calls the route makes, on a dict."""
+    """The transaction the route sends, on a dict."""
 
     def __init__(self):
         self.counts: dict[str, int] = {}
         self.expiries: dict[str, int] = {}
+        self._answers: list[int | bool | None] = []
 
-    def incr(self, key: str) -> int:
+    @contextlib.contextmanager
+    def pipeline(self):
+        self._answers = []
+        yield self
+
+    def set(self, key: str, value: int, *, ex: int, nx: bool) -> None:
+        new = not (nx and key in self.counts)
+        if new:
+            self.counts[key], self.expiries[key] = value, ex
+        self._answers.append(new or None)
+
+    def incr(self, key: str) -> None:
         self.counts[key] = self.counts.get(key, 0) + 1
-        return self.counts[key]
+        self._answers.append(self.counts[key])
 
-    def expire(self, key: str, seconds: int) -> None:
-        self.expiries[key] = seconds
+    def execute(self) -> list[int | bool | None]:
+        return self._answers
 
 
 class LeadTable:

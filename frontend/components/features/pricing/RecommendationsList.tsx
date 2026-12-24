@@ -1,10 +1,15 @@
 'use client';
 
 // Recommendations List Component
-// List container with filtering, empty states, and loading skeleton
+// The review queue: the recommendations of the status tab shown, as the API filters and pages them
 
-import { useMemo } from 'react';
+import { useState } from 'react';
 import { Inbox, Filter } from 'lucide-react';
+import { Button } from '@/components/ui/Button';
+import { Card } from '@/components/ui/Card';
+import { Pagination } from '@/components/ui/Pagination';
+import { usePricingSettings, useRecommendationQueue } from '@/lib/hooks/use-pricing';
+import { useProductLabels } from '@/lib/hooks/use-products';
 import { RecommendationCard } from './RecommendationCard';
 import { cn } from '@/lib/utils';
 import type { PriceRecommendation, RecommendationStatus } from '@/types';
@@ -14,8 +19,12 @@ import type { PriceRecommendation, RecommendationStatus } from '@/types';
 // ============================================
 
 interface RecommendationsListProps {
-  recommendations: PriceRecommendation[];
-  /** Map of product IDs to product names */
+  /**
+   * Not read (review F3): the list asks the API for the tab shown. The pricing page still passes
+   * its newest 50.
+   */
+  recommendations?: PriceRecommendation[];
+  /** Map of product IDs to product names, for the products the page has loaded; the rest are fetched */
   productNames: Record<string, string>;
   /** Map of product IDs to SKUs */
   productSkus?: Record<string, string | null>;
@@ -96,6 +105,22 @@ function EmptyState({
 }
 
 // ============================================
+// ERROR STATE
+// ============================================
+
+function LoadError({ onRetry }: { onRetry: () => void }) {
+  return (
+    <Card padding="md" className="bg-red-50 border-red-200">
+      <h3 className="text-red-800 font-medium mb-2">Error Loading Recommendations</h3>
+      <p className="text-red-600 text-sm mb-4">Something went wrong while fetching recommendations.</p>
+      <Button variant="secondary" size="sm" onClick={onRetry}>
+        Try Again
+      </Button>
+    </Card>
+  );
+}
+
+// ============================================
 // LOADING SKELETON
 // ============================================
 
@@ -157,16 +182,16 @@ export function RecommendationsListSkeleton({ count = 3 }: { count?: number }) {
 function FilterTabs({
   value,
   onChange,
-  counts,
+  total,
 }: {
   value: RecommendationStatus | 'all';
   onChange: (status: RecommendationStatus | 'all') => void;
-  counts: Record<string, number>;
+  /** How many recommendations the tab shown has, on all its pages */
+  total?: number;
 }) {
   return (
     <div className="flex items-center gap-1 p-1 bg-gray-100 rounded-lg overflow-x-auto scrollbar-hide">
       {filterTabs.map((tab) => {
-        const count = counts[tab.value] ?? 0;
         const isActive = value === tab.value;
 
         return (
@@ -181,15 +206,8 @@ function FilterTabs({
             )}
           >
             {tab.label}
-            {count > 0 && (
-              <span
-                className={cn(
-                  'ml-1 sm:ml-1.5 px-1.5 py-0.5 text-xs rounded-full',
-                  isActive ? 'bg-gray-100' : 'bg-gray-200'
-                )}
-              >
-                {count}
-              </span>
+            {isActive && !!total && (
+              <span className="ml-1 sm:ml-1.5 px-1.5 py-0.5 text-xs rounded-full bg-gray-100">{total}</span>
             )}
           </button>
         );
@@ -203,7 +221,6 @@ function FilterTabs({
 // ============================================
 
 export function RecommendationsList({
-  recommendations,
   productNames,
   productSkus,
   filterStatus = 'all',
@@ -216,22 +233,23 @@ export function RecommendationsList({
   showFilters = true,
   className,
 }: RecommendationsListProps) {
-  // Calculate counts by status
-  const statusCounts = useMemo(() => {
-    const counts: Record<string, number> = { all: recommendations.length };
+  const { data, page, pageSize, setPage, error, retry } = useRecommendationQueue(filterStatus);
+  const recommendations = data?.items ?? [];
+  const { data: settings } = usePricingSettings();
 
-    recommendations.forEach((rec) => {
-      counts[rec.status] = (counts[rec.status] || 0) + 1;
-    });
+  // Approve changes a live price: the card has to say which product it is for.
+  const products = useProductLabels(
+    recommendations.map((recommendation) => recommendation.product_id).filter((id) => !productNames[id])
+  );
+  const nameOf = (id: string) =>
+    productNames[id] ||
+    products[id]?.name ||
+    (products[id]?.isLoading ? 'Loading product name...' : 'Product name unavailable');
 
-    return counts;
-  }, [recommendations]);
-
-  // Filter recommendations based on status
-  const filteredRecommendations = useMemo(() => {
-    if (filterStatus === 'all') return recommendations;
-    return recommendations.filter((rec) => rec.status === filterStatus);
-  }, [recommendations, filterStatus]);
+  // Until the first answer, the skeleton alone, as the page shows it while it loads.
+  const [isOpen, setIsOpen] = useState(false);
+  if (!isOpen && (data || error)) setIsOpen(true);
+  if (!isOpen) return <RecommendationsListSkeleton />;
 
   return (
     <div className={cn('space-y-4', className)}>
@@ -239,31 +257,37 @@ export function RecommendationsList({
       {showFilters && onFilterChange && (
         <div className="flex items-center gap-2 sm:gap-3 overflow-x-auto pb-1">
           <Filter className="h-4 w-4 text-gray-400 shrink-0" />
-          <FilterTabs
-            value={filterStatus}
-            onChange={onFilterChange}
-            counts={statusCounts}
-          />
+          <FilterTabs value={filterStatus} onChange={onFilterChange} total={data?.total} />
         </div>
       )}
 
       {/* Recommendations */}
-      {filteredRecommendations.length === 0 ? (
+      {!data && (error ? <LoadError onRetry={retry} /> : <RecommendationsListSkeleton />)}
+      {data && recommendations.length === 0 && (
         <EmptyState filterStatus={filterStatus} customMessage={emptyMessage} />
-      ) : (
+      )}
+      {data && recommendations.length > 0 && (
         <div className="space-y-4">
-          {filteredRecommendations.map((recommendation) => (
+          {recommendations.map((recommendation) => (
             <RecommendationCard
               key={recommendation.id}
               recommendation={recommendation}
-              productName={productNames[recommendation.product_id] || 'Unknown Product'}
-              productSku={productSkus?.[recommendation.product_id]}
+              productName={nameOf(recommendation.product_id)}
+              productSku={productSkus?.[recommendation.product_id] ?? products[recommendation.product_id]?.sku}
+              settings={settings}
               onApprove={onApprove}
               onReject={onReject}
               onView={onView}
               isLoading={actionLoadingId === recommendation.id}
             />
           ))}
+          <Pagination
+            page={page}
+            totalPages={data.total_pages}
+            total={data.total}
+            pageSize={pageSize}
+            onPageChange={setPage}
+          />
         </div>
       )}
     </div>

@@ -49,9 +49,9 @@ class AnalyticsService:
         result = await self.session.execute(select(func.count(Competitor.id)).where(Competitor.user_id == self.user_id))
         total_competitors = result.scalar_one()
 
-        # Alert counts
+        # Alert counts: unread as the bell has it, until the merchant acknowledges the alert
         result = await self.session.execute(
-            select(func.count(Alert.id)).where(and_(Alert.user_id == self.user_id, Alert.status == AlertStatus.SENT))
+            select(func.count(Alert.id)).where(and_(Alert.user_id == self.user_id, Alert.status == AlertStatus.PENDING))
         )
         unread_alerts = result.scalar_one()
 
@@ -239,11 +239,11 @@ class AnalyticsService:
 
         # Averages
         result = await self.session.execute(
-            select(func.avg(PriceRecommendation.confidence_score)).where(
+            select(func.avg(PriceRecommendation.confidence_score), func.avg(PriceRecommendation.change_percent)).where(
                 and_(PriceRecommendation.user_id == self.user_id, PriceRecommendation.created_at >= since)
             )
         )
-        avg_confidence = result.scalar_one()
+        avg_confidence, avg_change = result.one()
 
         return RecommendationStats(
             total_generated=total,
@@ -252,8 +252,8 @@ class AnalyticsService:
             total_expired=expired,
             total_pending=pending,
             approval_rate=round(approval_rate, 1),
-            avg_confidence=round(float(avg_confidence), 3) if avg_confidence else None,
-            avg_price_change_percent=None,  # Would need adjustment_percent avg
+            avg_confidence=None if avg_confidence is None else round(float(avg_confidence), 3),
+            avg_price_change_percent=None if avg_change is None else round(float(avg_change), 1),
         )
 
     async def get_alert_analytics(self, days: int = 7) -> AlertAnalytics:

@@ -17,8 +17,9 @@ from decimal import Decimal
 from math import sqrt
 from uuid import UUID
 
+from sqlalchemy import case
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
+from sqlmodel import func, select
 
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.pricing_rule import PricingRule
@@ -829,24 +830,30 @@ class OutcomeService:
     # ──────────────────────────────────────────────
 
     async def get_historical_accuracy_for_rule_type(self, user_id: UUID, rule_type: str, days: int = 90) -> Decimal:
-        """Get historical success rate for a rule type (used by confidence calculator)."""
+        """
+        Get historical success rate for a rule type (used by confidence calculator).
+
+        Asked for every recommendation a rule makes, so the database counts: the outcomes hold
+        their evidence, and there are more of them every month (BUG-908).
+        """
 
         cutoff = datetime.now(UTC) - timedelta(days=days)
 
-        stmt = select(RecommendationOutcome).where(
+        stmt = select(
+            func.count(),
+            func.count(case((RecommendationOutcome.outcome_label == OutcomeLabel.POSITIVE, 1))),
+        ).where(
             RecommendationOutcome.user_id == user_id,
             RecommendationOutcome.rule_type == rule_type,
             RecommendationOutcome.created_at >= cutoff,
             RecommendationOutcome.outcome_label != OutcomeLabel.INCONCLUSIVE,
         )
-        result = await self.db.execute(stmt)
-        outcomes = list(result.scalars().all())
+        labelled, positive = (await self.db.execute(stmt)).one()
 
-        if len(outcomes) < 5:
+        if labelled < 5:
             return Decimal("0.5")
 
-        positive = sum(1 for o in outcomes if o.outcome_label == OutcomeLabel.POSITIVE)
-        return Decimal(str(positive / len(outcomes))).quantize(Decimal("0.01"))
+        return (Decimal(positive) / labelled).quantize(Decimal("0.01"))
 
 
 # ──────────────────────────────────────────────

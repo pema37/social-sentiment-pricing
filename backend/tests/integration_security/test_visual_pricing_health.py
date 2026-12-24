@@ -60,7 +60,7 @@ def ai(visual_pricing, monkeypatch):
         svc._using_new_api = new_api and gemini is not None
         svc.gemini_model_name = module.GEMINI_MODEL
         svc.openai_client = openai
-        svc.openai_model = "gpt-4o-mini"
+        svc.openai_model = module.OPENAI_MODEL
         monkeypatch.setattr(module, "ai_generator", svc)
         return svc
 

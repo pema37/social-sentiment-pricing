@@ -10,7 +10,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from models.pricing_rule import PricingRule, RuleAction
 from models.product import Product
 
-from .rule_evaluator import MarketSignals
+from .rule_evaluator import DEFAULT_UNDERCUT_PERCENT, MarketSignals, in_force
 
 _CENT = Decimal("0.01")
 
@@ -22,20 +22,36 @@ def _whole_cents(bound, rounding: str) -> Decimal:
     return value.quantize(_CENT, rounding=rounding)
 
 
+def is_new_price(price: Decimal, product: Product) -> bool:
+    """Whether a price inside the bounds is one to recommend: above 0, and not the product's own."""
+    return price > 0 and price != product.current_price
+
+
 class PriceCalculator:
     """Handles price calculations based on rules."""
 
     @staticmethod
-    def calculate_new_price(product: Product, rule: PricingRule, signals: MarketSignals) -> Decimal | None:
-        """Calculate new price based on rule action."""
+    def calculate_new_price(
+        product: Product, rule: PricingRule, signals: MarketSignals, match_details: dict | None = None
+    ) -> Decimal | None:
+        """
+        Calculate new price based on rule action.
+
+        match_details: what RuleEvaluator found for the rule. It names the competitor whose price
+        matched, which can be another entry than the rule's own ("Any" competitor, or the same name).
+        """
         current = product.current_price
 
+        # A stored rule can ask for a price of 0 or less (the form of before 2026-12-24 stored "$29.99"
+        # as 0). It gives no price: brought to the bounds, it would cut the price at every cooldown.
         action_handlers = {
             RuleAction.INCREASE_PERCENT: lambda: current * (1 + rule.action_value / 100),
-            RuleAction.DECREASE_PERCENT: lambda: current * (1 - rule.action_value / 100),
-            RuleAction.SET_ABSOLUTE: lambda: rule.action_value,
-            RuleAction.MATCH_COMPETITOR: lambda: PriceCalculator._match_competitor(rule, signals),
-            RuleAction.UNDERCUT_COMPETITOR: lambda: PriceCalculator._undercut_competitor(rule, signals),
+            RuleAction.DECREASE_PERCENT: lambda: (
+                current * (1 - rule.action_value / 100) if rule.action_value < 100 else None
+            ),
+            RuleAction.SET_ABSOLUTE: lambda: rule.action_value if rule.action_value > 0 else None,
+            RuleAction.MATCH_COMPETITOR: lambda: PriceCalculator._match_competitor(rule, signals, match_details),
+            RuleAction.UNDERCUT_COMPETITOR: lambda: PriceCalculator._undercut_competitor(rule, signals, match_details),
         }
 
         handler = action_handlers.get(rule.action)
@@ -44,20 +60,41 @@ class PriceCalculator:
         return None
 
     @staticmethod
-    def _match_competitor(rule: PricingRule, signals: MarketSignals) -> Decimal | None:
-        """Match competitor price exactly."""
-        if rule.competitor_id and rule.competitor_id in signals.competitor_prices:
-            return signals.competitor_prices[rule.competitor_id]
-        return None
+    def _competitor_price(
+        rule: PricingRule, signals: MarketSignals, match_details: dict | None = None
+    ) -> Decimal | None:
+        """
+        The competitor's price the rule goes by: of the competitor that matched, else of the rule's
+        own. A rule without a competitor goes by the lowest price. None without such a price.
+        """
+        prices = {str(competitor_id): price for competitor_id, price in signals.competitor_prices.items() if price > 0}
+        for competitor_id in ((match_details or {}).get("competitor_id"), rule.competitor_id):
+            if competitor_id and str(competitor_id) in prices:
+                return prices[str(competitor_id)]
+        return None if rule.competitor_id else min(prices.values(), default=None)
 
     @staticmethod
-    def _undercut_competitor(rule: PricingRule, signals: MarketSignals) -> Decimal | None:
-        """Price below competitor by specified margin."""
-        if rule.competitor_id and rule.competitor_id in signals.competitor_prices:
-            competitor_price = signals.competitor_prices[rule.competitor_id]
-            margin = rule.competitor_margin_percent or Decimal("5.0")
-            return competitor_price * (1 - margin / 100)
-        return None
+    def _match_competitor(
+        rule: PricingRule, signals: MarketSignals, match_details: dict | None = None
+    ) -> Decimal | None:
+        """Match competitor price exactly."""
+        return PriceCalculator._competitor_price(rule, signals, match_details)
+
+    @staticmethod
+    def _undercut_competitor(
+        rule: PricingRule, signals: MarketSignals, match_details: dict | None = None
+    ) -> Decimal | None:
+        """Price below the competitor's by undercut_percent; None at 100 % and more, which leave nothing of it."""
+        competitor_price = PriceCalculator._competitor_price(rule, signals, match_details)
+        percent = PriceCalculator.undercut_percent(rule)
+        if competitor_price is None or percent >= 100:
+            return None
+        return competitor_price * (1 - percent / 100)
+
+    @staticmethod
+    def undercut_percent(rule: PricingRule) -> Decimal:
+        """How far an undercut goes: competitor_margin_percent, else the action's value (the form's), else 5 %."""
+        return rule.competitor_margin_percent or in_force(rule)["action_value"] or DEFAULT_UNDERCUT_PERCENT
 
 
 class BoundaryEnforcer:
@@ -148,7 +185,7 @@ class ReasoningGenerator:
         """Get rule-specific explanation detail."""
         generators = {
             "sentiment_threshold": ReasoningGenerator._sentiment_detail,
-            "competitor_relative": ReasoningGenerator._competitor_detail,
+            "competitor_relative": lambda details: ReasoningGenerator._competitor_detail(details, rule),
             "time_based": ReasoningGenerator._time_based_detail,
             "volume_surge": ReasoningGenerator._volume_detail,
             "viral_detection": ReasoningGenerator._viral_detail,
@@ -168,22 +205,31 @@ class ReasoningGenerator:
         return f"Sentiment score ({sentiment:.2f}) is {direction} threshold ({threshold})."
 
     @staticmethod
-    def _competitor_detail(details: dict) -> str:
+    def _competitor_detail(details: dict, rule: PricingRule) -> str:
         comp_price = details.get("competitor_price", 0)
+        if rule.action == RuleAction.UNDERCUT_COMPETITOR:
+            percent = float(PriceCalculator.undercut_percent(rule))
+            return f"The rule goes {percent:g}% below the competitor's price (${comp_price:.2f})."
         return f"Adjusting relative to competitor price (${comp_price:.2f})."
 
     @staticmethod
     def _time_based_detail(details: dict) -> str:
-        days = details.get("allowed_days", [])
-        return f"Time-based rule active ({', '.join(days)})."
+        days = [day.strip().capitalize() for day in (details.get("time_days") or "").split(",") if day.strip()]
+        when = ", ".join(days) or "every day"
+        if details.get("time_start") and details.get("time_end"):
+            when += f", {details['time_start']} to {details['time_end']} UTC"
+        return f"Time-based rule active ({when})."
 
     @staticmethod
     def _volume_detail(details: dict) -> str:
-        count = details.get("mention_count", 0)
-        threshold = details.get("threshold", 0)
-        return f"Volume surge detected ({count} mentions, threshold: {threshold})."
+        count, usual = details.get("mention_count_24h", 0), details.get("baseline", 0)
+        ratio, threshold = details.get("surge_ratio", 0), details.get("threshold_ratio", 0)
+        return (
+            f"Volume surge detected: {count} mentions in 24 hours, {ratio:.1f} times the usual {usual} "
+            f"(threshold: {threshold:g} times)."
+        )
 
     @staticmethod
     def _viral_detail(details: dict) -> str:
-        reach = details.get("reach", 0)
+        reach = details.get("viral_reach", 0)
         return f"Viral content detected (reach: {reach:,})."

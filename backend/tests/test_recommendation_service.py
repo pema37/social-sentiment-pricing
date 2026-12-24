@@ -12,7 +12,6 @@ Tests cover:
 - _create_rule_based_recommendation calculation + persistence
 - _try_auto_apply auto-approval path
 - get_pending_recommendations query with filters
-- expire_old_recommendations batch update
 - Edge cases: no rule match, pending exists, no price change, auto-apply failure
 - Intelligence Environment layer: _try_ie_recommendation + price/confidence override
 
@@ -48,6 +47,22 @@ RULE_ID = uuid4()
 REC_ID = uuid4()
 
 
+class _Savepoint:
+    """`async with db.begin_nested():` stand-in: counts the blocks and how each ended."""
+
+    def __init__(self):
+        self.entered = 0
+        self.exits = []
+
+    async def __aenter__(self):
+        self.entered += 1
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        self.exits.append(exc_type)
+        return False  # an error leaves the block, as SQLAlchemy's does
+
+
 def make_mock_db():
     """Create a mock AsyncSession with common async methods."""
     db = AsyncMock()
@@ -55,7 +70,23 @@ def make_mock_db():
     db.execute = AsyncMock()
     db.add = MagicMock()
     db.commit = AsyncMock()
+    # The confidence reads run in a SAVEPOINT (BUG-325)
+    db.savepoint = _Savepoint()
+    db.begin_nested = MagicMock(return_value=db.savepoint)
     return db
+
+
+def make_confidence_result(confidence=0.8, breakdown=None, manual_review=None, shadow=None):
+    """
+    ConfidenceCalculator.evaluate() result stand-in (BUG-325): the confidence in force, its
+    breakdown, the manual-review marker of a volatile market, the shadow-mode record.
+    """
+    result = MagicMock()
+    result.overall = confidence
+    result.breakdown.return_value = {"breakdown": True} if breakdown is None else breakdown
+    result.manual_review.return_value = manual_review
+    result.shadow.return_value = shadow
+    return result
 
 
 def make_mock_product(
@@ -244,14 +275,15 @@ class TestRecommendationServiceInit:
     @patch(f"{SERVICE_PATH}.ConfidenceCalculator")
     @patch(f"{SERVICE_PATH}.SignalProcessor")
     @patch(f"{SERVICE_PATH}.RuleEvaluator")
-    def test_creates_confidence_calculator_without_db(
+    def test_creates_confidence_calculator_with_db(
         self, MockRule, MockSignal, MockConf, MockSync, MockSettings, MockFallback
     ):
+        """BUG-325: given the session (it had none: history and stability were always 0.5)."""
         from services.pricing.recommendation_service import RecommendationService
 
         db = make_mock_db()
         RecommendationService(db)
-        MockConf.assert_called_once_with()
+        MockConf.assert_called_once_with(db)
 
     @patch(f"{SERVICE_PATH}.CompetitorFallbackService")
     @patch(f"{SERVICE_PATH}.SettingsService")
@@ -335,6 +367,8 @@ class TestGenerateRecommendation:
         svc.signal_processor.gather_signals = AsyncMock(return_value={"sentiment": 0.5})
         svc.rule_evaluator.find_matching_rule = AsyncMock(return_value=None)
         svc.competitor_fallback.generate = AsyncMock(return_value=None)
+        # The global cooldown holds nothing back (review C1/C-M1/E2, tests/test_r3b_guards_cooldown.py)
+        svc._held_back_by_cooldown = AsyncMock(return_value=None)
 
         return svc, db
 
@@ -365,6 +399,31 @@ class TestGenerateRecommendation:
 
         result = await svc.generate_recommendation(product, USER_ID)
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_returns_none_inside_the_global_cooldown(self):
+        """Review C1/C-M1/E2 (2026-12-16): a scheduled generation inside the merchant's global
+        cooldown stops before the signals (tests/test_r3b_guards_cooldown.py)."""
+        svc, _db = self._build_service()
+        product = make_mock_product()
+        svc._has_pending_recommendation = AsyncMock(return_value=False)
+        svc._held_back_by_cooldown = AsyncMock(return_value="the merchant rejected a recommendation for it")
+
+        assert await svc.generate_recommendation(product, USER_ID) is None
+        svc._held_back_by_cooldown.assert_awaited_once_with(product.id, USER_ID)
+        svc.signal_processor.gather_signals.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_generation_the_merchant_asked_for_is_not_held_back_by_the_cooldown(self):
+        svc, _db = self._build_service()
+        product = make_mock_product()
+        svc._has_pending_recommendation = AsyncMock(return_value=False)
+        svc._held_back_by_cooldown = AsyncMock(return_value="held back")
+
+        await svc.generate_recommendation(product, USER_ID, requested_by_merchant=True)
+
+        svc._held_back_by_cooldown.assert_not_awaited()
+        svc.signal_processor.gather_signals.assert_awaited_once_with(product)
 
     @pytest.mark.asyncio
     async def test_gathers_signals(self):
@@ -519,9 +578,8 @@ class TestCreateRuleBasedRecommendation:
     def _configure_service(self, svc, new_price=Decimal("110.00"), confidence=0.8):
         """Configure sub-service mocks for a standard recommendation flow."""
         svc.signal_processor.calculate_price_impact = MagicMock(return_value={"impact": 0.1})
-        # ConfidenceCalculator.calculate / get_confidence_breakdown are coroutines since BUG-197
-        svc.confidence_calculator.calculate = AsyncMock(return_value=confidence)
-        svc.confidence_calculator.get_confidence_breakdown = AsyncMock(return_value={"breakdown": True})
+        # One evaluation gives the confidence and its breakdown (BUG-325; coroutines since BUG-197)
+        svc.confidence_calculator.evaluate = AsyncMock(return_value=make_confidence_result(confidence))
         svc.settings_service.get_or_create = AsyncMock(return_value=make_mock_settings())
         svc.settings_service.check_requires_approval = MagicMock(return_value=False)
         # These tests cover the rule-based path. The Intelligence Environment layer and the
@@ -598,9 +656,13 @@ class TestCreateRuleBasedRecommendation:
         MockReason.generate.return_value = "Test"
 
         await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, signals)
-        # The coroutine is awaited and its result (not the coroutine object) is stored
-        svc.confidence_calculator.calculate.assert_awaited_once_with(signals, {"impact": 0.1}, "sentiment")
+        # The coroutine is awaited and its result (not the coroutine object) is stored. BUG-325:
+        # evaluated for the merchant and the product, on the session, in a SAVEPOINT.
+        svc.confidence_calculator.evaluate.assert_awaited_once_with(
+            signals, {"impact": 0.1}, "sentiment", user_id=USER_ID, product_id=PRODUCT_ID
+        )
         assert MockRec.call_args.kwargs["confidence_score"] == 0.85
+        assert (_db.savepoint.entered, _db.savepoint.exits) == (1, [None])
 
     @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.ReasoningGenerator")
@@ -620,9 +682,8 @@ class TestCreateRuleBasedRecommendation:
         MockReason.generate.return_value = "Test"
 
         await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, signals)
-        svc.confidence_calculator.get_confidence_breakdown.assert_awaited_once_with(
-            signals, {"impact": 0.1}, "sentiment"
-        )
+        # The breakdown of the same evaluation (BUG-325: it was a second, separate computation)
+        svc.confidence_calculator.evaluate.assert_awaited_once()
         assert MockRec.call_args.kwargs["factors"]["confidence_breakdown"] == {"breakdown": True}
 
     @pytest.mark.asyncio
@@ -785,8 +846,7 @@ class TestAutoApply:
         MockReason.generate.return_value = "Test"
 
         svc.signal_processor.calculate_price_impact = MagicMock(return_value={})
-        svc.confidence_calculator.calculate = AsyncMock(return_value=0.8)
-        svc.confidence_calculator.get_confidence_breakdown = AsyncMock(return_value={})
+        svc.confidence_calculator.evaluate = AsyncMock(return_value=make_confidence_result(0.8, breakdown={}))
         svc._try_ie_recommendation = AsyncMock(return_value=None)
         svc.settings_service.get_or_create = AsyncMock(return_value=make_mock_settings(auto_approve_enabled=True))
         svc.settings_service.check_requires_approval = MagicMock(return_value=False)
@@ -813,8 +873,7 @@ class TestAutoApply:
         MockReason.generate.return_value = "Test"
 
         svc.signal_processor.calculate_price_impact = MagicMock(return_value={})
-        svc.confidence_calculator.calculate = AsyncMock(return_value=0.8)
-        svc.confidence_calculator.get_confidence_breakdown = AsyncMock(return_value={})
+        svc.confidence_calculator.evaluate = AsyncMock(return_value=make_confidence_result(0.8, breakdown={}))
         svc._try_ie_recommendation = AsyncMock(return_value=None)
         svc.settings_service.get_or_create = AsyncMock(return_value=make_mock_settings(auto_approve_enabled=True))
         svc.settings_service.check_requires_approval = MagicMock(return_value=True)
@@ -841,8 +900,7 @@ class TestAutoApply:
         MockReason.generate.return_value = "Test"
 
         svc.signal_processor.calculate_price_impact = MagicMock(return_value={})
-        svc.confidence_calculator.calculate = AsyncMock(return_value=0.8)
-        svc.confidence_calculator.get_confidence_breakdown = AsyncMock(return_value={})
+        svc.confidence_calculator.evaluate = AsyncMock(return_value=make_confidence_result(0.8, breakdown={}))
         svc._try_ie_recommendation = AsyncMock(return_value=None)
         svc.settings_service.get_or_create = AsyncMock(return_value=make_mock_settings(auto_approve_enabled=False))
         svc.settings_service.check_requires_approval = MagicMock(return_value=False)
@@ -954,97 +1012,7 @@ class TestGetPendingRecommendations:
         db.execute.assert_awaited_once()
 
 
-# ============================================================
-# 7. expire_old_recommendations
-# ============================================================
-
-
-@patch(f"{SERVICE_PATH}.PriceRecommendation", _FakePriceRecommendation)
-class TestExpireOldRecommendations:
-    """Tests for the batch expiration of old recommendations."""
-
-    def _build_service(self):
-        db = make_mock_db()
-        with (
-            patch(f"{SERVICE_PATH}.RuleEvaluator"),
-            patch(f"{SERVICE_PATH}.SignalProcessor"),
-            patch(f"{SERVICE_PATH}.ConfidenceCalculator"),
-            patch(f"{SERVICE_PATH}.PriceSyncService"),
-            patch(f"{SERVICE_PATH}.SettingsService"),
-            patch(f"{SERVICE_PATH}.CompetitorFallbackService"),
-        ):
-            from services.pricing.recommendation_service import RecommendationService
-
-            svc = RecommendationService(db)
-        return svc, db
-
-    @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    async def test_returns_count_of_expired(self, mock_select):
-        svc, db = self._build_service()
-        mock_select.return_value.where.return_value.where.return_value = MagicMock()
-        expired_recs = [make_mock_recommendation(), make_mock_recommendation()]
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = expired_recs
-        db.execute.return_value = mock_result
-
-        count = await svc.expire_old_recommendations()
-        assert count == 2
-
-    @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    async def test_returns_zero_when_none_expired(self, mock_select):
-        svc, db = self._build_service()
-        mock_select.return_value.where.return_value.where.return_value = MagicMock()
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = []
-        db.execute.return_value = mock_result
-
-        count = await svc.expire_old_recommendations()
-        assert count == 0
-
-    @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    async def test_commits_after_expiration(self, mock_select):
-        svc, db = self._build_service()
-        mock_select.return_value.where.return_value.where.return_value = MagicMock()
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [make_mock_recommendation()]
-        db.execute.return_value = mock_result
-
-        await svc.expire_old_recommendations()
-        db.commit.assert_awaited()
-
-    @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    async def test_sets_status_to_expired(self, mock_select):
-        svc, db = self._build_service()
-        mock_select.return_value.where.return_value.where.return_value = MagicMock()
-
-        # The status enum exactly as the service module sees it (models.* may be stubbed)
-        from services.pricing.recommendation_service import RecommendationStatus
-
-        rec = make_mock_recommendation()
-
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [rec]
-        db.execute.return_value = mock_result
-
-        await svc.expire_old_recommendations()
-        assert rec.status == RecommendationStatus.EXPIRED
-
-    @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    async def test_adds_each_expired_to_session(self, mock_select):
-        svc, db = self._build_service()
-        mock_select.return_value.where.return_value.where.return_value = MagicMock()
-        recs = [make_mock_recommendation(), make_mock_recommendation(), make_mock_recommendation()]
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = recs
-        db.execute.return_value = mock_result
-
-        await svc.expire_old_recommendations()
-        assert db.add.call_count == 3
+# 7. expire_old_recommendations: tests/test_price_kept_once_the_stores_have_it.py, on a real session
 
 
 # ============================================================
@@ -1068,6 +1036,8 @@ class TestEdgeCases:
             from services.pricing.recommendation_service import RecommendationService
 
             svc = RecommendationService(db)
+        # The global cooldown holds nothing back (review C1/C-M1/E2, tests/test_r3b_guards_cooldown.py)
+        svc._held_back_by_cooldown = AsyncMock(return_value=None)
         return svc, db
 
     @pytest.mark.asyncio
@@ -1143,8 +1113,7 @@ class TestIntelligenceEnvironment:
     def _configure_service(self, svc, ie_result, confidence=0.8):
         """Rule-based flow mocks, with the IE layer returning `ie_result`."""
         svc.signal_processor.calculate_price_impact = MagicMock(return_value={"impact": 0.1})
-        svc.confidence_calculator.calculate = AsyncMock(return_value=confidence)
-        svc.confidence_calculator.get_confidence_breakdown = AsyncMock(return_value={"breakdown": True})
+        svc.confidence_calculator.evaluate = AsyncMock(return_value=make_confidence_result(confidence))
         svc.settings_service.get_or_create = AsyncMock(return_value=make_mock_settings())
         svc.settings_service.check_requires_approval = MagicMock(return_value=False)
         svc._try_ie_recommendation = AsyncMock(return_value=ie_result)
@@ -1279,7 +1248,46 @@ class TestIntelligenceEnvironment:
         assert kwargs["recommended_price"] == expected_price
         assert kwargs["change_percent"] == expected_change
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("current", "ie_price"),
+        [(Decimal("0.40"), 0.004), (Decimal("100.00"), 100.0)],
+        ids=["zero in whole cents", "the price it has"],
+    )
+    @patch(f"{SERVICE_PATH}.ReasoningGenerator")
+    @patch(f"{SERVICE_PATH}.PriceCalculator")
+    @patch(f"{SERVICE_PATH}.PriceRecommendation")
+    async def test_an_ie_price_that_is_no_new_price_is_not_recommended(
+        self, MockRec, MockCalc, MockReason, current, ie_price
+    ):
+        """As for the rule's own price (2026-12-24)."""
+        svc, _db = self._build_service()
+        svc = self._configure_service(svc, ie_result=make_ie_result(suggested_price=ie_price))
+        product = make_mock_product(current_price=current)
+        rule = make_mock_rule()
+        rule.min_price = None
+        rule.max_price = None
+        rule.max_change_percent = Decimal("100")
+
+        MockCalc.calculate_new_price.return_value = current * Decimal("1.10")
+        MockReason.generate.return_value = "Test"
+
+        assert await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {}) is None
+        MockRec.assert_not_called()
+
     # ── _try_ie_recommendation: orchestrator call + graceful degradation ──
+    # Since 2026-12-16 (BUG-319) only for a merchant in ie_flags.IE_ENABLED_MERCHANTS (nobody by
+    # default; tests/test_r3b_guards_ie_gate.py): these tests allowlist the product's merchant.
+
+    @staticmethod
+    def _allowlisted_product():
+        product = make_mock_product()
+        product.user_id = USER_ID
+        return product
+
+    @staticmethod
+    def _ie_enabled():
+        return patch(f"{SERVICE_PATH}.ie_flags.IE_ENABLED_MERCHANTS", frozenset({str(USER_ID)}))
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("status", ["success", "partial"])
@@ -1289,11 +1297,11 @@ class TestIntelligenceEnvironment:
         svc, _db = self._build_service()
         ie_result = make_ie_result(status=status)
 
-        with patch(f"{SERVICE_PATH}.create_ie_orchestrator") as mock_factory:
+        with self._ie_enabled(), patch(f"{SERVICE_PATH}.create_ie_orchestrator") as mock_factory:
             orchestrator = mock_factory.return_value
             orchestrator.generate_recommendation.return_value = ie_result
 
-            result = await svc._try_ie_recommendation(make_mock_product(), MarketSignals(), make_mock_rule())
+            result = await svc._try_ie_recommendation(self._allowlisted_product(), MarketSignals(), make_mock_rule())
 
         assert result is ie_result
         orchestrator.generate_recommendation.assert_called_once()
@@ -1309,10 +1317,10 @@ class TestIntelligenceEnvironment:
 
         svc, _db = self._build_service()
 
-        with patch(f"{SERVICE_PATH}.create_ie_orchestrator") as mock_factory:
+        with self._ie_enabled(), patch(f"{SERVICE_PATH}.create_ie_orchestrator") as mock_factory:
             mock_factory.return_value.generate_recommendation.return_value = make_ie_result(status=status)
 
-            result = await svc._try_ie_recommendation(make_mock_product(), MarketSignals(), make_mock_rule())
+            result = await svc._try_ie_recommendation(self._allowlisted_product(), MarketSignals(), make_mock_rule())
 
         assert result is None
 
@@ -1323,10 +1331,10 @@ class TestIntelligenceEnvironment:
 
         svc, _db = self._build_service()
 
-        with patch(f"{SERVICE_PATH}.create_ie_orchestrator") as mock_factory:
+        with self._ie_enabled(), patch(f"{SERVICE_PATH}.create_ie_orchestrator") as mock_factory:
             mock_factory.return_value.generate_recommendation.side_effect = RuntimeError("scoring engine down")
 
-            result = await svc._try_ie_recommendation(make_mock_product(), MarketSignals(), make_mock_rule())
+            result = await svc._try_ie_recommendation(self._allowlisted_product(), MarketSignals(), make_mock_rule())
 
         assert result is None
         mock_factory.return_value.generate_recommendation.assert_called_once()

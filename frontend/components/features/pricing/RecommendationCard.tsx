@@ -3,21 +3,16 @@
 
 'use client';
 
-import { ComponentType } from 'react';
-import {
-  TrendingUp,
-  TrendingDown,
-  Clock,
-  AlertCircle,
-  CheckCircle2,
-  XCircle,
-  Zap,
-  LucideProps,
-} from 'lucide-react';
+import Link from 'next/link';
+import { TrendingUp, TrendingDown, AlertCircle } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
+import { expiresSoon, expiryText, type AutomationSettings } from '@/lib/domain/recommendation-review';
 import { cn, formatCurrency, formatPercentage, formatRelativeTime } from '@/lib/utils';
 import { ConfidenceIndicator } from './ConfidenceIndicator';
-import type { PriceRecommendation, RecommendationStatus } from '@/types';
+import { RecommendationNote } from './RecommendationNote';
+import { RecommendationStatusBadge } from './RecommendationStatusBadge';
+import { ReviewReasons } from './ReviewReasons';
+import type { PriceRecommendation } from '@/types';
 
 // ============================================
 // TYPES
@@ -27,54 +22,13 @@ interface RecommendationCardProps {
   recommendation: PriceRecommendation;
   productName: string;
   productSku?: string | null;
+  /** The merchant's pricing settings, for why a pending recommendation was not applied automatically */
+  settings?: AutomationSettings;
   onApprove?: (id: string) => void;
   onReject?: (id: string) => void;
   onView?: (id: string) => void;
   isLoading?: boolean;
 }
-
-interface StatusInfo {
-  label: string;
-  color: string;
-  icon: ComponentType<LucideProps>;
-}
-
-// ============================================
-// STATUS CONFIG
-// ============================================
-
-const statusConfig: { [key in RecommendationStatus]: StatusInfo } = {
-  pending: {
-    label: 'Pending Review',
-    color: 'bg-yellow-100 text-yellow-800',
-    icon: Clock,
-  },
-  auto_approved: {
-    label: 'Auto-Approved',
-    color: 'bg-blue-100 text-blue-800',
-    icon: Zap,
-  },
-  approved: {
-    label: 'Approved',
-    color: 'bg-green-100 text-green-800',
-    icon: CheckCircle2,
-  },
-  rejected: {
-    label: 'Rejected',
-    color: 'bg-red-100 text-red-800',
-    icon: XCircle,
-  },
-  applied: {
-    label: 'Applied',
-    color: 'bg-emerald-100 text-emerald-800',
-    icon: CheckCircle2,
-  },
-  expired: {
-    label: 'Expired',
-    color: 'bg-gray-100 text-gray-800',
-    icon: AlertCircle,
-  },
-};
 
 // ============================================
 // HELPERS
@@ -103,6 +57,7 @@ export function RecommendationCard({
   recommendation,
   productName,
   productSku,
+  settings,
   onApprove,
   onReject,
   onView,
@@ -117,7 +72,8 @@ export function RecommendationCard({
     reasoning,
     status,
     applied_to_platform,
-    expires_at,
+    triggered_rule_id,
+    valid_until,
     created_at,
   } = recommendation;
 
@@ -125,16 +81,10 @@ export function RecommendationCard({
   const recommendedPriceNum = Number.isFinite(parseFloat(recommended_price)) ? parseFloat(recommended_price) : 0;
   const isPending = status === 'pending';
   const isApplied = status === 'applied';
-  const isIncrease = change_percent > 0;
-  const statusInfo = statusConfig[status];
-  const StatusIcon = statusInfo.icon;
+  const isIncrease = Number(change_percent) > 0;
 
   // Parse which platforms received the push
   const appliedPlatforms = parsePlatforms(applied_to_platform);
-
-  // Check if expiring soon (within 24 hours)
-  // eslint-disable-next-line
-  const isExpiringSoon = new Date(expires_at).getTime() - Date.now() < 24 * 60 * 60 * 1000;
 
   return (
     <Card padding="sm" className="hover:shadow-md transition-shadow">
@@ -147,15 +97,7 @@ export function RecommendationCard({
           )}
         </div>
         <div className="flex flex-col items-end gap-1">
-          <span
-            className={cn(
-              'inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs font-medium',
-              statusInfo.color
-            )}
-          >
-            <StatusIcon className="h-3 w-3" />
-            {statusInfo.label}
-          </span>
+          <RecommendationStatusBadge recommendation={recommendation} />
 
           {/* Platform badges — only shown for applied recommendations */}
           {isApplied && appliedPlatforms.length > 0 && (
@@ -180,6 +122,9 @@ export function RecommendationCard({
           )}
         </div>
       </div>
+
+      <RecommendationNote recommendation={recommendation} />
+      <ReviewReasons recommendation={recommendation} settings={settings} />
 
       {/* Price Change */}
       <div className="flex items-center gap-4 mb-4">
@@ -233,50 +178,53 @@ export function RecommendationCard({
       {/* Reasoning */}
       <p className="text-sm text-gray-600 mb-4 line-clamp-2">{reasoning}</p>
 
+      {triggered_rule_id && (
+        <p className="text-xs text-gray-500 mb-4">
+          Triggered by a pricing rule.{' '}
+          <Link href={`/pricing/rules/${triggered_rule_id}`} className="text-blue-600 hover:text-blue-800">
+            View Rule
+          </Link>
+        </p>
+      )}
+
       {/* Footer: Time + Actions */}
       <div className="flex items-center justify-between pt-3 border-t border-gray-100">
         <div className="text-xs text-gray-500">
           <span>{formatRelativeTime(created_at)}</span>
           {isPending && (
             <span
-              className={cn('ml-2', isExpiringSoon && 'text-orange-600 font-medium')}
+              className={cn('ml-2', expiresSoon(valid_until) && 'text-orange-600 font-medium')}
             >
-              · Expires {formatRelativeTime(expires_at)}
+              · {expiryText(valid_until)}
             </span>
           )}
         </div>
 
-        {isPending && (onApprove || onReject) && (
-          <div className="flex items-center gap-2">
-            {onReject && (
-              <button
-                onClick={() => onReject(id)}
-                disabled={isLoading}
-                className="px-3 py-1 text-sm text-red-600 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-50"
-              >
-                Reject
-              </button>
-            )}
-            {onApprove && (
-              <button
-                onClick={() => onApprove(id)}
-                disabled={isLoading}
-                className="px-3 py-1 text-sm text-white bg-green-600 hover:bg-green-700 rounded-lg transition-colors disabled:opacity-50"
-              >
-                Approve
-              </button>
-            )}
-          </div>
-        )}
-
-        {!isPending && onView && (
-          <button
-            onClick={() => onView(id)}
-            className="text-sm text-blue-600 hover:text-blue-800"
-          >
-            View Details
-          </button>
-        )}
+        <div className="flex items-center gap-2">
+          {onView && (
+            <button onClick={() => onView(id)} className="px-3 py-1 text-sm text-blue-600 hover:text-blue-800">
+              View Details
+            </button>
+          )}
+          {isPending && onReject && (
+            <button
+              onClick={() => onReject(id)}
+              disabled={isLoading}
+              className="px-3 py-1 text-sm text-red-600 hover:bg-red-50 rounded-lg transition-colors disabled:opacity-50"
+            >
+              Reject
+            </button>
+          )}
+          {isPending && onApprove && (
+            <button
+              onClick={() => onApprove(id)}
+              disabled={isLoading}
+              className="px-3 py-1 text-sm text-white bg-green-600 hover:bg-green-700 rounded-lg transition-colors disabled:opacity-50"
+            >
+              Approve
+            </button>
+          )}
+        </div>
       </div>
     </Card>
   );

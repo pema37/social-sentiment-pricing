@@ -8,26 +8,14 @@
 import { useRouter } from 'next/navigation';
 import { useState, useCallback, useEffect, useMemo } from 'react';
 import { ArrowLeft, Settings, Save, Loader2 } from 'lucide-react';
-import { toast } from 'sonner';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
+import { readPricingSettings, type PricingSettingsErrors, type PricingSettingsForm } from '@/lib/domain/pricing';
 import { cn } from '@/lib/utils';
 import {
   usePricingSettings,
   useUpdatePricingSettings,
 } from '@/lib/hooks/use-pricing';
-
-// ============================================
-// TYPES
-// ============================================
-
-interface FormData {
-  auto_approve_enabled: boolean;
-  auto_approve_max_increase: string;
-  auto_approve_max_decrease: string;
-  auto_approve_min_confidence: string;
-  global_cooldown_hours: string;
-}
 
 // ============================================
 // COMPONENT
@@ -41,7 +29,7 @@ export default function PricingSettingsPage() {
   const updateMutation = useUpdatePricingSettings();
 
   // Compute initial form data from settings - use correct backend field names
-  const initialFormData = useMemo<FormData>(() => ({
+  const initialFormData = useMemo<PricingSettingsForm>(() => ({
     auto_approve_enabled: settings?.auto_approve_enabled ?? false,
     auto_approve_max_increase: (settings?.auto_approve_max_increase ?? 5).toString(),
     auto_approve_max_decrease: (settings?.auto_approve_max_decrease ?? 10).toString(),
@@ -50,41 +38,44 @@ export default function PricingSettingsPage() {
   }), [settings]);
 
   // Form state - re-initialize when settings change
-  const [formData, setFormData] = useState<FormData>(initialFormData);
+  const [formData, setFormData] = useState<PricingSettingsForm>(initialFormData);
+  const [errors, setErrors] = useState<PricingSettingsErrors>({});
   const [hasChanges, setHasChanges] = useState(false);
 
   // Reset form when settings change
   useEffect(() => {
     setFormData(initialFormData);
+    setErrors({});
     setHasChanges(false);
   }, [initialFormData]);
 
   // Handle field changes
   const handleChange = useCallback(
-    (field: keyof FormData, value: string | boolean) => {
+    (field: keyof PricingSettingsForm, value: string | boolean) => {
       setFormData((prev) => ({ ...prev, [field]: value }));
+      setErrors((prev) => ({ ...prev, [field]: undefined }));
       setHasChanges(true);
     },
     []
   );
 
-  // Handle save - send correct backend field names
+  // Handle save - what was changed, once every number is one
   const handleSave = useCallback(async () => {
+    const changes = readPricingSettings(formData, initialFormData);
+    if (!changes.success) {
+      setErrors(changes.errors);
+      return;
+    }
     try {
-      await updateMutation.mutateAsync({
-        auto_approve_enabled: formData.auto_approve_enabled,
-        auto_approve_max_increase: parseFloat(formData.auto_approve_max_increase),
-        auto_approve_max_decrease: parseFloat(formData.auto_approve_max_decrease),
-        auto_approve_min_confidence: parseFloat(formData.auto_approve_min_confidence),
-        global_cooldown_hours: parseInt(formData.global_cooldown_hours),
-      });
-      toast.success('Settings saved successfully');
+      await updateMutation.mutateAsync(changes.data);
       setHasChanges(false);
     } catch (error) {
-      toast.error('Failed to save settings');
       console.error('Save error:', error);
     }
-  }, [formData, updateMutation]);
+  }, [formData, initialFormData, updateMutation]);
+
+  const errorText = (field: keyof PricingSettingsErrors) =>
+    errors[field] && <p className="mt-1 text-sm text-red-600">{errors[field]}</p>;
 
   // Loading state
   if (isLoading) {
@@ -119,7 +110,8 @@ export default function PricingSettingsPage() {
   }
 
   // Error state
-  if (isError) {
+  // Not when a reload in the background fails: the form keeps what was typed.
+  if (isError && !settings) {
     return (
       <div className="p-6 max-w-3xl mx-auto">
         <Button
@@ -218,13 +210,14 @@ export default function PricingSettingsPage() {
 
             {/* Max auto-approve increase */}
             <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
+              <label htmlFor="auto_approve_max_increase" className="block text-sm font-medium text-gray-700 mb-1">
                 Max Auto-Approve Increase (%)
               </label>
               <p className="text-sm text-gray-500 mb-2">
                 Auto-approve price increases up to this percentage
               </p>
               <input
+                id="auto_approve_max_increase"
                 type="number"
                 value={formData.auto_approve_max_increase}
                 onChange={(e) => handleChange('auto_approve_max_increase', e.target.value)}
@@ -238,17 +231,19 @@ export default function PricingSettingsPage() {
                   'disabled:bg-gray-100 disabled:text-gray-500'
                 )}
               />
+              {formData.auto_approve_enabled && errorText('auto_approve_max_increase')}
             </div>
 
             {/* Max auto-approve decrease */}
             <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
+              <label htmlFor="auto_approve_max_decrease" className="block text-sm font-medium text-gray-700 mb-1">
                 Max Auto-Approve Decrease (%)
               </label>
               <p className="text-sm text-gray-500 mb-2">
                 Auto-approve price decreases up to this percentage
               </p>
               <input
+                id="auto_approve_max_decrease"
                 type="number"
                 value={formData.auto_approve_max_decrease}
                 onChange={(e) => handleChange('auto_approve_max_decrease', e.target.value)}
@@ -262,6 +257,7 @@ export default function PricingSettingsPage() {
                   'disabled:bg-gray-100 disabled:text-gray-500'
                 )}
               />
+              {formData.auto_approve_enabled && errorText('auto_approve_max_decrease')}
             </div>
           </div>
         </Card>
@@ -273,13 +269,14 @@ export default function PricingSettingsPage() {
           </h2>
 
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">
+            <label htmlFor="auto_approve_min_confidence" className="block text-sm font-medium text-gray-700 mb-1">
               Minimum Confidence Score
             </label>
             <p className="text-sm text-gray-500 mb-2">
               Only auto-approve recommendations above this confidence level (0.0 - 1.0)
             </p>
             <input
+              id="auto_approve_min_confidence"
               type="number"
               value={formData.auto_approve_min_confidence}
               onChange={(e) => handleChange('auto_approve_min_confidence', e.target.value)}
@@ -288,6 +285,7 @@ export default function PricingSettingsPage() {
               step="0.05"
               className="w-full max-w-xs px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
             />
+            {errorText('auto_approve_min_confidence')}
           </div>
         </Card>
 
@@ -298,21 +296,25 @@ export default function PricingSettingsPage() {
           </h2>
 
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">
+            <label htmlFor="global_cooldown_hours" className="block text-sm font-medium text-gray-700 mb-1">
               Global Cooldown (hours)
             </label>
             <p className="text-sm text-gray-500 mb-2">
-              Minimum time between price changes for the same product
+              After its price changes in ActualPrice, or you reject a recommendation for it, a product gets no automatic
+              price change and no new recommendation for this long. You can still generate and approve recommendations yourself.
+              0 turns it off.
             </p>
             <input
+              id="global_cooldown_hours"
               type="number"
               value={formData.global_cooldown_hours}
               onChange={(e) => handleChange('global_cooldown_hours', e.target.value)}
-              min="1"
-              max="720"
+              min="0"
+              max="8760"
               step="1"
               className="w-full max-w-xs px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
             />
+            {errorText('global_cooldown_hours')}
           </div>
         </Card>
       </div>

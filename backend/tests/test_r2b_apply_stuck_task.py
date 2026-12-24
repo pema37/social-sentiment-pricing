@@ -571,7 +571,10 @@ def test_celery_beat_runs_the_task_every_15_minutes_on_the_celery_queue(pricing_
 
     entries = [entry for entry in celery_app.conf.beat_schedule.values() if entry["task"] == TASK]
 
-    assert entries == [{"task": TASK, "schedule": crontab(minute="*/15"), "options": {"queue": "celery"}}]
+    # expires: a run no worker took in 14 minutes is dropped, the next one does its work (2026-12-23)
+    assert entries == [
+        {"task": TASK, "schedule": crontab(minute="*/15"), "options": {"queue": "celery", "expires": 840}}
+    ]
     assert TASK in celery_app.tasks
 
 

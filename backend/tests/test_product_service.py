@@ -24,6 +24,11 @@ from uuid import uuid4
 
 import pytest
 
+# The real model, imported before the stubs below take the other modules' places: reading an
+# attribute that CompetitorProduct does not have fails a test here, as it does in production
+# (BUG-921: the service read last_checked_at, which only a stand-in class had).
+from models.competitor_product import CompetitorProduct
+
 # ---------------------------------------------------------------------------
 # 1. sys.modules stub isolation
 # ---------------------------------------------------------------------------
@@ -32,11 +37,11 @@ _MOCKED = [
     "models.product",
     "models.user",
     "models.sentiment",
-    "models.competitor_product",
     "models.competitor",
     "schemas.product",
     "services.pricing_engine",
     "services.products.cascade_delete",
+    "services.integration.store_currency",
     "sqlmodel",
 ]
 _originals = {m: sys.modules.get(m) for m in _MOCKED}
@@ -127,16 +132,6 @@ class _FakeSentiment:
             setattr(self, k, v)
 
 
-class _FakeCompetitorProduct:
-    product_id = MagicMock()
-    competitor_id = MagicMock()
-    is_active = MagicMock()
-
-    def __init__(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
-
-
 class _FakeCompetitor:
     id = MagicMock()
 
@@ -156,10 +151,6 @@ sys.modules["models.user"] = _user_mod
 _sentiment_mod = ModuleType("models.sentiment")
 _sentiment_mod.Sentiment = _FakeSentiment
 sys.modules["models.sentiment"] = _sentiment_mod
-
-_cp_mod = ModuleType("models.competitor_product")
-_cp_mod.CompetitorProduct = _FakeCompetitorProduct
-sys.modules["models.competitor_product"] = _cp_mod
 
 _comp_mod = ModuleType("models.competitor")
 _comp_mod.Competitor = _FakeCompetitor
@@ -213,6 +204,11 @@ sys.modules["services.pricing_engine"] = _pricing_stub
 _cascade_stub = ModuleType("services.products.cascade_delete")
 _cascade_stub.cascade_delete_product = AsyncMock(return_value={"sentiments": 5, "alerts": 2})
 sys.modules["services.products.cascade_delete"] = _cascade_stub
+
+# --- Stub store_currency: every price can be compared (the rule itself: integration_security/test_store_currency.py) ---
+_currency_stub = ModuleType("services.integration.store_currency")
+_currency_stub.comparable_prices = AsyncMock(side_effect=lambda session, prices: list(prices))
+sys.modules["services.integration.store_currency"] = _currency_stub
 
 # --- Stub sqlmodel ---
 _sqlmodel_stub = ModuleType("sqlmodel")
@@ -589,9 +585,9 @@ class TestFetchCompetitorPrices:
         session = _make_session()
         svc = ProductService(session)
 
-        cp = _FakeCompetitorProduct(
+        cp = CompetitorProduct(
             current_price=Decimal("24.99"),
-            last_checked_at=datetime.now(UTC),
+            last_price_update=datetime(2026, 12, 20, 8, 30, tzinfo=UTC),
             is_active=True,
         )
         comp = _FakeCompetitor(name="Amazon")
@@ -611,13 +607,38 @@ class TestFetchCompetitorPrices:
         assert len(prices) == 1
         assert prices[0].competitor_name == "Amazon"
         assert prices[0].competitor_price == Decimal("24.99")
+        assert prices[0].last_updated == datetime(2026, 12, 20, 8, 30, tzinfo=UTC)
+
+    @pytest.mark.asyncio
+    async def test_a_price_whose_update_was_not_dated_counts(self):
+        """Only the scraper dates a price: last_price_update is None until it does."""
+        session = _make_session()
+        svc = ProductService(session)
+
+        cp = CompetitorProduct(current_price=Decimal("24.99"), last_price_update=None, is_active=True)
+        comp = _FakeCompetitor(name="Amazon")
+
+        result_mock = MagicMock()
+        result_mock.all.return_value = [(cp, comp)]
+        session.execute = AsyncMock(return_value=result_mock)
+
+        with patch("services.products.product_service.select") as mock_select:
+            mock_q = MagicMock()
+            mock_q.join.return_value = mock_q
+            mock_q.where.return_value = mock_q
+            mock_select.return_value = mock_q
+
+            prices = await svc._fetch_competitor_prices(uuid4())
+
+        assert [price.competitor_price for price in prices] == [Decimal("24.99")]
+        assert isinstance(prices[0].last_updated, datetime)
 
     @pytest.mark.asyncio
     async def test_skips_zero_price(self):
         session = _make_session()
         svc = ProductService(session)
 
-        cp = _FakeCompetitorProduct(current_price=Decimal("0"), last_checked_at=None)
+        cp = CompetitorProduct(current_price=Decimal("0"), last_price_update=None)
         comp = _FakeCompetitor(name="BadStore")
 
         result_mock = MagicMock()
@@ -639,7 +660,7 @@ class TestFetchCompetitorPrices:
         session = _make_session()
         svc = ProductService(session)
 
-        cp = _FakeCompetitorProduct(current_price=Decimal("99999"), last_checked_at=None)
+        cp = CompetitorProduct(current_price=Decimal("99999"), last_price_update=None)
         comp = _FakeCompetitor(name="ErrorStore")
 
         result_mock = MagicMock()
@@ -661,7 +682,7 @@ class TestFetchCompetitorPrices:
         session = _make_session()
         svc = ProductService(session)
 
-        cp = _FakeCompetitorProduct(current_price=None, last_checked_at=None)
+        cp = CompetitorProduct(current_price=None, last_price_update=None)
         comp = _FakeCompetitor(name="NullStore")
 
         result_mock = MagicMock()

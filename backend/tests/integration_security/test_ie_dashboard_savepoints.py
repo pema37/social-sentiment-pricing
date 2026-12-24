@@ -27,12 +27,16 @@ SQLite does not abort a transaction after an error, so these tests run the real 
 engine sends. The session is a real AsyncSession, so the savepoints are SQLAlchemy's own. A failing
 read is answered by the double with the error PostgreSQL gives for it (the statement is not run).
 
-The tables the route reads with raw SQL are stand-ins holding the columns it names: products (its
-user_id holds the text PostgreSQL compares with the str(user.id) the route sends), bandit_state,
-and mv_category_benchmarks as the route reads it, not as migration ie002 creates it (see above).
-users and recommendation_outcomes come from the models. The signed-in user is read through the
-request's own session, as core.deps.get_current_user does, so a section that expired it would turn
-the dashboard into a 500.
+The tables the route reads with raw SQL are stand-ins: products (its user_id holds the text
+PostgreSQL compares with the str(user.id) the route sends), bandit_state, and mv_category_benchmarks
+with the columns migration ie002 creates (the routes read those since 2026-12-16; until then they
+named columns the view does not have, see test_intelligence_category_benchmarks.py). users,
+recommendation_outcomes and price_recommendations come from the models. Since 2026-12-16 an
+experiment counts only when its bandit_state pools at least MIN_MERCHANTS merchants' credited
+outcomes, so the health read also reads recommendation_outcomes and price_recommendations (in the
+same savepoint): cat-a's and cat-b's states are credited with outcomes of enough other merchants.
+The signed-in user is read through the request's own session, as core.deps.get_current_user does,
+so a section that expired it would turn the dashboard into a 500.
 """
 
 import importlib
@@ -209,10 +213,12 @@ STAND_IN_TABLES = (
     "CREATE TABLE bandit_state (id TEXT PRIMARY KEY, category_id TEXT NOT NULL UNIQUE,"
     " arm_states TEXT NOT NULL DEFAULT '{}', total_pulls INTEGER NOT NULL DEFAULT 0, converged_arm TEXT,"
     " convergence_confidence REAL, last_updated TEXT, metadata TEXT)",
-    # mv_category_benchmarks with the columns the route names (migration ie002 creates others).
-    "CREATE TABLE mv_category_benchmarks (category_id TEXT PRIMARY KEY, total_recommendations INTEGER,"
-    " accepted INTEGER, avg_confidence REAL, avg_revenue_lift_7d REAL, avg_revenue_lift_14d REAL,"
-    " avg_revenue_lift_30d REAL, confidence_accuracy_corr REAL)",
+    # mv_category_benchmarks with the columns migration ie002 creates.
+    "CREATE TABLE mv_category_benchmarks (product_category TEXT PRIMARY KEY, merchant_count INTEGER,"
+    " total_outcomes INTEGER, positive_count INTEGER, negative_count INTEGER, success_rate NUMERIC,"
+    " avg_confidence NUMERIC, avg_lift_7d NUMERIC, avg_lift_14d NUMERIC, avg_lift_30d NUMERIC,"
+    " change_p25 NUMERIC, change_median NUMERIC, change_p75 NUMERIC, positive_sample_size INTEGER,"
+    " refreshed_at TEXT)",
 )
 
 PRODUCTS = [
@@ -229,14 +235,17 @@ BANDIT_STATE = [
     {"id": "b3", "category_id": "cat-z", "converged_arm": "premium"},
 ]
 BENCHMARKS = [
-    dict(zip(("category_id", "total", "accepted", "conf", "l7", "l14", "l30", "corr"), row))
+    dict(zip(("category", "merchants", "total", "positive", "conf", "l7", "l14", "l30"), row))
     for row in (
-        ("cat-a", 40, 30, 0.8123, 4.5678, 5.1, 6.2, 0.4567),
-        ("cat-b", 12, 3, 0.55, None, None, None, None),
-        ("cat-c", 3, 1, 0.5, None, None, None, None),  # under the 5 recommendations the routes ask for
-        ("cat-z", 99, 90, 0.9, 9.0, 9.0, 9.0, 0.9),  # another merchant's category
+        ("cat-a", 12, 40, 30, "0.8123", "4.57", "5.10", "6.20"),
+        ("cat-b", 7, 12, 3, "0.5500", None, None, None),
+        ("cat-c", 9, 3, 1, "0.5000", None, None, None),  # under the 5 recommendations the routes ask for
+        ("cat-z", 20, 99, 90, "0.9000", "9.00", "9.00", "9.00"),  # another merchant's category
     )
 ]
+# The merchants whose outcomes bandit_state's rows for cat-a and cat-b were rebuilt from (USER not
+# among them, so the calibration report, which counts USER's outcomes only, is as before).
+CREDITED_MERCHANTS = [uuid.UUID(int=0xC0FFEE00 + n) for n in range(1, 13)]
 # (original_confidence, revenue_lift_7d) of the user's applied, measured outcomes.
 OUTCOMES = [("0.85", 5.0), ("0.85", -2.0), ("0.45", 1.0), ("0.45", 3.0)]
 
@@ -246,23 +255,34 @@ async def database(intelligence):
     """
     A fresh in-memory database per test under PostgreSQL's transaction rule (`database.pg`).
     USER has products in cat-a, cat-b and cat-c, experiments in cat-a (converged) and cat-b, and
-    four applied, measured outcomes; another merchant has cat-z.
+    four applied, measured outcomes; another merchant has cat-z. The experiments in cat-a and cat-b
+    are credited with outcomes of DEFAULT_K_ANONYMITY other merchants, so they are shown.
     """
     pytest.importorskip("aiosqlite", reason="needs the async SQLite driver aiosqlite (requirements-dev.txt)")
     importlib.import_module("models")  # every table, so the foreign keys of recommendation_outcomes resolve
     user_model = importlib.import_module("models.user").User
     outcome_model = importlib.import_module("models.recommendation_outcome").RecommendationOutcome
+    recommendation_model = importlib.import_module("models.price_recommendation").PriceRecommendation
+    min_merchants = importlib.import_module("services.pricing.outcome_benchmarks").DEFAULT_K_ANONYMITY
+    arm = importlib.import_module("services.scoring.experimentation.strategies").StrategyRegistry().list_names()[0]
 
     pg = PostgresTransaction()
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
     engine.dialect.colspecs = {**engine.dialect.colspecs, DateTime: _TimestampTZ}
     pg.attach(engine)
     async with engine.begin() as connection:
-        await connection.run_sync(SQLModel.metadata.create_all, tables=[user_model.__table__, outcome_model.__table__])
+        await connection.run_sync(
+            SQLModel.metadata.create_all,
+            tables=[user_model.__table__, outcome_model.__table__, recommendation_model.__table__],
+        )
         for statement in STAND_IN_TABLES:
             await connection.exec_driver_sql(statement)
 
     sessions = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    created = datetime.now(UTC) - timedelta(days=3)
+    # bandit_state's rows were rebuilt after every credited outcome below was decided (as text in
+    # the stored format of the outcomes' timestamps, which SQLite compares as text).
+    rebuilt = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S.%f")
     async with sessions() as db:
         db.add(user_model(id=USER, email="merchant@example.test", hashed_password="not-used-here"))
         await db.execute(
@@ -270,17 +290,58 @@ async def database(intelligence):
         )
         await db.execute(
             text(
-                "INSERT INTO bandit_state (id, category_id, converged_arm) VALUES (:id, :category_id, :converged_arm)"
+                "INSERT INTO bandit_state (id, category_id, converged_arm, last_updated)"
+                " VALUES (:id, :category_id, :converged_arm, :last_updated)"
             ),
-            BANDIT_STATE,
+            [{**row, "last_updated": rebuilt} for row in BANDIT_STATE],
         )
         await db.execute(
             text(
-                "INSERT INTO mv_category_benchmarks VALUES (:category_id, :total, :accepted, :conf, :l7, :l14, :l30, :corr)"
+                "INSERT INTO mv_category_benchmarks (product_category, merchant_count, total_outcomes, positive_count,"
+                " avg_confidence, avg_lift_7d, avg_lift_14d, avg_lift_30d)"
+                " VALUES (:category, :merchants, :total, :positive, :conf, :l7, :l14, :l30)"
             ),
             BENCHMARKS,
         )
-        created = datetime.now(UTC) - timedelta(days=3)
+        assert len(CREDITED_MERCHANTS) >= min_merchants
+        for category in ("cat-a", "cat-b"):
+            for merchant in CREDITED_MERCHANTS[:min_merchants]:
+                recommendation_id, product_id = uuid.uuid4(), uuid.uuid4()
+                db.add(
+                    recommendation_model(
+                        id=recommendation_id,
+                        user_id=merchant,
+                        product_id=product_id,
+                        current_price=Decimal("50.00"),
+                        recommended_price=Decimal("52.00"),
+                        change_percent=Decimal("4.00"),
+                        confidence_score=Decimal("0.70"),
+                        reasoning="test",
+                        factors={"ie_experiment": {"strategy_name": arm, "is_exploration": False}},
+                        valid_until=created + timedelta(days=1),
+                        created_at=created,
+                    )
+                )
+                db.add(
+                    outcome_model(
+                        user_id=merchant,
+                        recommendation_id=recommendation_id,
+                        product_id=product_id,
+                        price_before=Decimal("50.00"),
+                        price_after=Decimal("52.00"),
+                        price_change_percent=Decimal("4.00"),
+                        original_confidence=Decimal("0.70"),
+                        merchant_decision="accepted",
+                        revenue_lift_7d=2.0,
+                        product_category=category,
+                        measurement_status="measured_7d",
+                        measurement_window_hours=0,
+                        price_applied_at=created,
+                        decided_at=created,
+                        measured_at=created,
+                        created_at=created,
+                    )
+                )
         for confidence, lift_7d in OUTCOMES:
             db.add(
                 outcome_model(
@@ -352,7 +413,8 @@ READ_FAILURES = {
     # the view as migration ie002 creates it
     "top_categories": ("FROM mv_category_benchmarks", UndefinedColumn, "column cb.category_id does not exist"),
     "recent_calibration": (
-        "FROM recommendation_outcomes",
+        # the calibration samples' read only (the health read counts merchants in recommendation_outcomes too)
+        "recommendation_outcomes.original_confidence",
         QueryCanceled,
         "canceling statement due to statement timeout",
     ),
@@ -373,8 +435,15 @@ ERROR_REPORT = {
 def with_fallback(dashboard: dict, section: str) -> dict:
     """The dashboard with `section` as it falls back when its read fails, and nothing else changed."""
     if section == "health":
+        # Every read of bandit_state fails: the categories keep their figures without an experiment
+        # (BUG-622), as the detail does then.
         counts = {"active_experiments": 0, "converged_categories": 0, "total_categories": 0}
-        return {**dashboard, "health": {**dashboard["health"], **counts}}
+        no_experiment = {"active_experiment": False, "converged_strategy": None}
+        return {
+            **dashboard,
+            "health": {**dashboard["health"], **counts},
+            "top_categories": [{**row, **no_experiment} for row in dashboard["top_categories"]],
+        }
     if section == "top_categories":
         return {**dashboard, "top_categories": []}
     return {**dashboard, "recent_calibration": ERROR_REPORT}
@@ -395,36 +464,40 @@ def the_dashboard(response: httpx.Response) -> dict:
 # ---------------------------------------------------------------------------
 
 
+# Since 2026-12-16 from the view's real columns (test_intelligence_category_benchmarks.py): no
+# acceptance and no correlation in the view (null), its merchant_count, the lifts as percentages.
+# Since 2026-12-21 (BUG-622) with the experiment of each category, as the detail reports it: cat-a
+# converged, cat-b running. Every row reported no experiment before.
 EXPECTED_TOP_CATEGORIES = [
     {
         "category_id": "cat-a",
         "category_name": None,
         "total_recommendations": 40,
-        "acceptance_rate": 0.75,
+        "acceptance_rate": None,
         "avg_confidence": 0.812,
-        "avg_revenue_lift_7d": 4.568,
-        "avg_revenue_lift_14d": None,
-        "avg_revenue_lift_30d": None,
-        "confidence_accuracy_corr": 0.457,
+        "avg_revenue_lift_7d": 4.57,
+        "avg_revenue_lift_14d": 5.1,
+        "avg_revenue_lift_30d": 6.2,
+        "confidence_accuracy_corr": None,
         "active_experiment": False,
-        "converged_strategy": None,
+        "converged_strategy": "price_match",
         "data_quality_score": 0.8,
-        "merchant_count": 1,
+        "merchant_count": 12,
     },
     {
         "category_id": "cat-b",
         "category_name": None,
         "total_recommendations": 12,
-        "acceptance_rate": 0.25,
+        "acceptance_rate": None,
         "avg_confidence": 0.55,
         "avg_revenue_lift_7d": None,
         "avg_revenue_lift_14d": None,
         "avg_revenue_lift_30d": None,
         "confidence_accuracy_corr": None,
-        "active_experiment": False,
+        "active_experiment": True,
         "converged_strategy": None,
         "data_quality_score": 0.24,
-        "merchant_count": 1,
+        "merchant_count": 7,
     },
 ]
 
@@ -576,11 +649,32 @@ async def test_each_read_has_its_own_savepoint_which_is_rolled_back_to(database,
                 if f"FROM {table}" in statement
             )
     names = [name for step, name in steps if step == "SAVEPOINT"]
-    assert len(set(names)) == 3
+    # The top categories read their experiments in a savepoint of their own when the view gave rows
+    # (BUG-622).
+    assert len(set(names)) == (3 if failing else 4)
+    # The health read (since 2026-12-16): the merchants behind each arm of bandit_state (one
+    # statement naming bandit_state and recommendation_outcomes), then, if that answered, the stored
+    # arms of the categories with an arm at the minimum, then the experiment counts.
+    health_reads = [("read", "bandit_state"), ("read", "recommendation_outcomes")]
+    if not failing:
+        health_reads += [("read", "bandit_state"), ("read", "bandit_state")]
+    category_reads = [[("read", "mv_category_benchmarks")]]
+    if not failing:
+        # The listed categories' experiments (BUG-622), read as the health section reads them, then
+        # their converged arms.
+        category_reads.append(
+            [
+                ("read", "bandit_state"),
+                ("read", "recommendation_outcomes"),
+                ("read", "bandit_state"),
+                ("read", "bandit_state"),
+            ]
+        )
+    reads = (health_reads, *category_reads, [("read", "recommendation_outcomes")])
     assert steps == [
         step
-        for name, table in zip(names, ("bandit_state", "mv_category_benchmarks", "recommendation_outcomes"))
-        for step in (("SAVEPOINT", name), ("read", table), ("ROLLBACK TO", name))
+        for name, section_reads in zip(names, reads)
+        for step in (("SAVEPOINT", name), *section_reads, ("ROLLBACK TO", name))
     ]
     assert database.pg.refused == []
 
@@ -629,12 +723,11 @@ async def test_a_read_without_a_savepoint_is_not_made(intelligence, caplog):
 
 def expected_detail(category: str, **changed) -> dict:
     [summary] = [row for row in EXPECTED_TOP_CATEGORIES if row["category_id"] == category]
-    lifts = {"cat-a": {"avg_revenue_lift_14d": 5.1, "avg_revenue_lift_30d": 6.2}}.get(category, {})
     experiment = {
         "cat-a": {"active_experiment": False, "converged_strategy": "price_match"},
         "cat-b": {"active_experiment": True, "converged_strategy": None},
     }[category]
-    return {**summary, **lifts, **experiment, **changed}
+    return {**summary, **experiment, **changed}
 
 
 @pytest.mark.asyncio

@@ -16,6 +16,8 @@ from decimal import Decimal
 from unittest.mock import MagicMock
 from uuid import uuid4
 
+import pytest
+
 # === Import isolation ===
 for mod in [
     "db.session",
@@ -101,6 +103,7 @@ def make_rule(
     r.max_price = max_price
     r.max_change_percent = max_change_percent
     r.name = name
+    r.created_at = r.updated_at = None  # a rule that is not stored yet
     return r
 
 
@@ -165,10 +168,11 @@ class TestCalculateNewPrice:
         assert result == Decimal("95")
 
     def test_undercut_competitor_default_margin(self):
-        """Default margin is 5%."""
+        """Default margin is 5%, for a rule with neither a margin nor a value."""
         product = make_product()
         rule = make_rule(
             action=UNDERCUT_COMPETITOR,
+            action_value=Decimal("0"),
             competitor_id=COMP_ID,
             competitor_margin_percent=None,
         )
@@ -196,11 +200,14 @@ class TestCalculateNewPrice:
         result = PriceCalculator.calculate_new_price(product, rule, make_signals())
         assert result == Decimal("100")
 
-    def test_100_percent_decrease(self):
+    @pytest.mark.parametrize(
+        ("action", "value"),
+        [(DECREASE_PERCENT, "100"), (DECREASE_PERCENT, "250"), (SET_ABSOLUTE, "0"), (SET_ABSOLUTE, "-5")],
+    )
+    def test_a_rule_that_asks_for_nothing_or_less_gives_no_price(self, action, value):
         product = make_product(current_price=Decimal("100"))
-        rule = make_rule(action=DECREASE_PERCENT, action_value=Decimal("100"))
-        result = PriceCalculator.calculate_new_price(product, rule, make_signals())
-        assert result == Decimal("0")
+        rule = make_rule(action=action, action_value=Decimal(value))
+        assert PriceCalculator.calculate_new_price(product, rule, make_signals()) is None
 
 
 # ============================================================
@@ -215,11 +222,11 @@ class TestMatchCompetitor:
         result = PriceCalculator._match_competitor(rule, signals)
         assert result == Decimal("55.50")
 
-    def test_no_competitor_id(self):
+    def test_without_a_competitor_the_lowest_price_counts(self):
         rule = make_rule(competitor_id=None)
-        signals = make_signals(competitor_prices={COMP_ID: Decimal("55.50")})
+        signals = make_signals(competitor_prices={COMP_ID: Decimal("55.50"), uuid4(): Decimal("60.00")})
         result = PriceCalculator._match_competitor(rule, signals)
-        assert result is None
+        assert result == Decimal("55.50")
 
     def test_competitor_not_in_prices(self):
         rule = make_rule(competitor_id=uuid4())
@@ -249,30 +256,38 @@ class TestUndercutCompetitor:
         result = PriceCalculator._undercut_competitor(rule, signals)
         assert result == Decimal("90")
 
+    def test_undercut_by_the_action_value(self):
+        """What the merchant types in the form."""
+        rule = make_rule(competitor_id=COMP_ID, competitor_margin_percent=None, action_value=Decimal("20"))
+        signals = make_signals(competitor_prices={COMP_ID: Decimal("100")})
+        result = PriceCalculator._undercut_competitor(rule, signals)
+        assert result == Decimal("80")
+
     def test_default_margin_5_percent(self):
         rule = make_rule(
             competitor_id=COMP_ID,
             competitor_margin_percent=None,
+            action_value=Decimal("0"),
         )
         signals = make_signals(competitor_prices={COMP_ID: Decimal("80")})
         result = PriceCalculator._undercut_competitor(rule, signals)
         assert result == Decimal("76")  # 80 * 0.95
 
-    def test_no_competitor_id_returns_none(self):
-        rule = make_rule(competitor_id=None)
-        signals = make_signals(competitor_prices={COMP_ID: Decimal("100")})
+    def test_without_a_competitor_the_lowest_price_counts(self):
+        rule = make_rule(competitor_id=None, competitor_margin_percent=Decimal("10"))
+        signals = make_signals(competitor_prices={COMP_ID: Decimal("100"), uuid4(): Decimal("120")})
         result = PriceCalculator._undercut_competitor(rule, signals)
-        assert result is None
+        assert result == Decimal("90")
 
-    def test_zero_margin_falls_back_to_default(self):
-        """Decimal('0') is falsy, so `or Decimal('5.0')` kicks in → 5% undercut."""
+    def test_zero_margin_falls_back_to_the_action_value(self):
         rule = make_rule(
             competitor_id=COMP_ID,
             competitor_margin_percent=Decimal("0"),
+            action_value=Decimal("5"),
         )
         signals = make_signals(competitor_prices={COMP_ID: Decimal("100")})
         result = PriceCalculator._undercut_competitor(rule, signals)
-        assert result == Decimal("95.00")  # Default 5% applied
+        assert result == Decimal("95.00")
 
 
 # ============================================================
@@ -502,7 +517,7 @@ class TestGetRuleTypeDetail:
     def test_time_based_detail(self):
         details = {
             "rule_type": "time_based",
-            "allowed_days": ["Monday", "Friday"],
+            "time_days": "monday,friday",
         }
         result = ReasoningGenerator._get_rule_type_detail("time_based", details, make_rule())
         assert "Monday" in result
@@ -511,8 +526,10 @@ class TestGetRuleTypeDetail:
     def test_volume_detail(self):
         details = {
             "rule_type": "volume_surge",
-            "mention_count": 500,
-            "threshold": 200,
+            "mention_count_24h": 500,
+            "baseline": 100,
+            "surge_ratio": 5.0,
+            "threshold_ratio": 2.0,
         }
         result = ReasoningGenerator._get_rule_type_detail("volume_surge", details, make_rule())
         assert "500" in result
@@ -520,7 +537,7 @@ class TestGetRuleTypeDetail:
     def test_viral_detail(self):
         details = {
             "rule_type": "viral_detection",
-            "reach": 50000,
+            "viral_reach": 50000,
         }
         result = ReasoningGenerator._get_rule_type_detail("viral_detection", details, make_rule())
         assert "50,000" in result
@@ -574,7 +591,7 @@ class TestEdgeCases:
         result = ReasoningGenerator.generate(
             product,
             rule,
-            {"rule_type": "time_based", "allowed_days": []},
+            {"rule_type": "time_based", "time_days": None},
             Decimal("100"),
             Decimal("0.00"),
             make_signals(),

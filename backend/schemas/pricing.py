@@ -5,96 +5,164 @@ Pricing Schemas - DTOs for rules, recommendations, and settings.
 
 from datetime import datetime
 from decimal import Decimal
+from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from models.price_recommendation import RecommendationStatus
 from models.pricing_rule import RuleAction, RuleType
 from models.recommendation_outcome import OutcomeLabel
+from schemas.product import MAX_PRICE
 
 # ═══════════════════════════════════════════════════════════════
 # PRICING RULE SCHEMAS
 # ═══════════════════════════════════════════════════════════════
 
 
-class PricingRuleCreate(BaseModel):
-    # Legacy single product (now optional)
+# The largest value an INTEGER column holds; a larger one used to fail at the commit (503).
+MAX_INTEGER = 2_147_483_647
+# Far above a store's revenue in a week. The change in percent of 1e30, or from 1e-20, failed (500):
+# a revenue is bounded and in whole cents.
+MAX_REVENUE = Decimal("999999999999.99")
+# A year. The evaluator reads a longer cooldown stored earlier as this one.
+MAX_COOLDOWN_HOURS = 8760
+
+_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_HOUR = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
+
+RuleName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
+Category = Annotated[str, StringConstraints(min_length=1, max_length=100)]
+
+
+class _RuleValues(BaseModel):
+    """
+    What a new rule and an edit have in common: the products, the conditions and the price bounds.
+
+    Each value is checked by itself here, so that the answer names the field. What depends on
+    several values: services/pricing/rule_checks.py.
+    """
+
+    # Which products: one, chosen ones, categories, or all (applies_to_all_products)
     product_id: UUID | None = None
-
-    # NEW: Scoping options
-    applies_to_all_products: bool = False
     applies_to_products: list[str] | None = None  # List of UUID strings
-    applies_to_categories: list[str] | None = None
+    applies_to_categories: list[Category] | None = None
 
-    name: str = Field(max_length=100)
     description: str | None = Field(default=None, max_length=500)
+
+    sentiment_threshold: Decimal | None = Field(default=None, ge=-1, le=1)
+    sentiment_direction: Literal["above", "below"] | None = None
+
+    competitor_id: UUID | None = Field(
+        default=None, description="The competitor whose price counts; without one, the lowest competitor price"
+    )
+    competitor_margin_percent: Decimal | None = Field(
+        default=None,
+        ge=0,
+        lt=100,
+        description="Percent below the competitor for undercut_competitor, else action_value",
+    )
+    price_position: Literal["below", "match", "above"] | None = Field(
+        default=None,
+        description=(
+            "Only while the product's price is below, about the same as (within 1 %) or above the competitor's. "
+            "Not looked at for match_competitor and undercut_competitor"
+        ),
+    )
+
+    time_days: str | None = Field(
+        default=None, max_length=200, description="Weekdays in UTC, like monday,friday or mon,fri; none means every day"
+    )
+    time_start: str | None = Field(default=None, pattern=_HOUR, description="HH:MM in UTC, with time_end")
+    time_end: str | None = Field(default=None, pattern=_HOUR, description="HH:MM in UTC; may lie after midnight")
+
+    volume_threshold: int | None = Field(
+        default=None, ge=1, le=100_000, description="Percent of the usual mentions a day: 200 is twice as many"
+    )
+
+    viral_threshold_reach: int | None = Field(default=None, ge=0, le=MAX_INTEGER)
+    viral_threshold_engagement: int | None = Field(default=None, ge=0, le=MAX_INTEGER)
+    viral_sentiment_min: Decimal | None = Field(default=None, ge=-1, le=1)
+
+    min_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
+    max_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
+
+    @field_validator("applies_to_products")
+    @classmethod
+    def _product_ids(cls, value: list[str] | None) -> list[str] | None:
+        """Each id once and as the evaluator compares it: str(product.id)."""
+        return None if value is None else list(dict.fromkeys(str(UUID(product_id)) for product_id in value))
+
+    @field_validator("time_days")
+    @classmethod
+    def _weekdays(cls, value: str | None) -> str | None:
+        """
+        "Mon, friday" as "monday,friday"; None, which means every day, for none and for all seven
+        (their names do not fit the column).
+        """
+        if value is None:
+            return None
+        chosen = set()
+        for part in filter(None, (part.strip().lower() for part in value.split(","))):
+            day = next((day for day in _DAYS if part in (day, day[:3])), None)
+            if day is None:
+                raise ValueError(f"'{part[:20]}' is not a day of the week. Use monday, tuesday, ... or mon, tue, ...")
+            chosen.add(day)
+        return ",".join(day for day in _DAYS if day in chosen) if 0 < len(chosen) < 7 else None
+
+
+class PricingRuleCreate(_RuleValues):
+    applies_to_all_products: bool = False
+
+    name: RuleName
     rule_type: RuleType
-    priority: int = 0
+    is_active: bool = True
+    priority: int = Field(default=0, ge=0, le=100)
 
-    sentiment_threshold: Decimal | None = None
-    sentiment_direction: str | None = None
-
-    competitor_id: UUID | None = None
-    competitor_margin_percent: Decimal | None = None
-    price_position: str | None = None
-
-    time_days: str | None = None
-    time_start: str | None = None
-    time_end: str | None = None
-
-    volume_threshold: int | None = None
-    volume_window_hours: int | None = 24
-
-    viral_threshold_reach: int | None = None
-    viral_threshold_engagement: int | None = None
-    viral_sentiment_min: Decimal | None = None
+    volume_window_hours: int | None = Field(default=24, ge=1, le=720)
 
     action: RuleAction
     action_value: Decimal
 
-    min_price: Decimal | None = None
-    max_price: Decimal | None = None
-    max_change_percent: Decimal = Decimal("15.0")
-    cooldown_hours: int = 24
+    max_change_percent: Decimal = Field(default=Decimal("15.0"), gt=0, le=100)
+    cooldown_hours: int = Field(default=24, ge=0, le=MAX_COOLDOWN_HOURS)
 
 
-class PricingRuleUpdate(BaseModel):
-    # NEW: Scoping options
+class PricingRuleUpdate(_RuleValues):
+    """The values to change. null empties one; what every rule has cannot be emptied."""
+
     applies_to_all_products: bool | None = None
-    applies_to_products: list[str] | None = None
-    applies_to_categories: list[str] | None = None
 
-    name: str | None = Field(default=None, max_length=100)
-    description: str | None = None
+    name: RuleName | None = None
+    rule_type: RuleType | None = None
     is_active: bool | None = None
-    priority: int | None = None
+    priority: int | None = Field(default=None, ge=0, le=100)
 
-    sentiment_threshold: Decimal | None = None
-    sentiment_direction: str | None = None
-
-    competitor_id: UUID | None = None
-    competitor_margin_percent: Decimal | None = None
-    price_position: str | None = None
-
-    time_days: str | None = None
-    time_start: str | None = None
-    time_end: str | None = None
-
-    volume_threshold: int | None = None
-    volume_window_hours: int | None = None
-
-    viral_threshold_reach: int | None = None
-    viral_threshold_engagement: int | None = None
-    viral_sentiment_min: Decimal | None = None
+    volume_window_hours: int | None = Field(default=None, ge=1, le=720)
 
     action: RuleAction | None = None
     action_value: Decimal | None = None
 
-    min_price: Decimal | None = None
-    max_price: Decimal | None = None
-    max_change_percent: Decimal | None = None
-    cooldown_hours: int | None = None
+    max_change_percent: Decimal | None = Field(default=None, gt=0, le=100)
+    cooldown_hours: int | None = Field(default=None, ge=0, le=MAX_COOLDOWN_HOURS)
+
+    @field_validator(
+        "applies_to_all_products",
+        "name",
+        "rule_type",
+        "is_active",
+        "priority",
+        "action",
+        "action_value",
+        "max_change_percent",
+        "cooldown_hours",
+    )
+    @classmethod
+    def _every_rule_has_one(cls, value):
+        """Runs for a value that was sent, not for the default: None is a null in the request."""
+        if value is None:
+            raise ValueError("This value cannot be empty")
+        return value
 
 
 class PricingRuleResponse(BaseModel):
@@ -207,25 +275,28 @@ class RecommendationListParams(BaseModel):
 
 
 class PricingSettingsUpdate(BaseModel):
+    """The settings to change. null empties one of the optional settings; for another the route answers 422."""
+
     auto_approve_enabled: bool | None = None
-    auto_approve_max_increase: Decimal | None = None
-    auto_approve_max_decrease: Decimal | None = None
-    auto_approve_min_confidence: Decimal | None = None
-    min_margin_percent: Decimal | None = None
+    auto_approve_max_increase: Decimal | None = Field(default=None, ge=0, le=100)
+    auto_approve_max_decrease: Decimal | None = Field(default=None, ge=0, le=100)
+    auto_approve_min_confidence: Decimal | None = Field(default=None, ge=0, le=1)
+    min_margin_percent: Decimal | None = Field(default=None, ge=0, le=100)
 
-    max_auto_changes_per_day: int | None = None
-    global_cooldown_hours: int | None = None
+    max_auto_changes_per_day: int | None = Field(default=None, ge=0, le=100_000)
+    global_cooldown_hours: int | None = Field(default=None, ge=0, le=MAX_COOLDOWN_HOURS, description="0 turns it off")
 
-    blackout_hours_start: int | None = None
-    blackout_hours_end: int | None = None
+    blackout_hours_start: int | None = Field(default=None, ge=0, le=23)
+    blackout_hours_end: int | None = Field(default=None, ge=0, le=23)
 
-    require_approval_above_price: Decimal | None = None
-    recommendation_valid_hours: int | None = None
+    require_approval_above_price: Decimal | None = Field(default=None, ge=0, le=MAX_PRICE)
+    recommendation_valid_hours: int | None = Field(default=None, ge=1, le=8760)
 
     notify_on_auto_apply: bool | None = None
     notify_on_pending: bool | None = None
-    notification_email: str | None = None
-    notification_slack_webhook: str | None = None
+    # As long as the columns are: PostgreSQL refuses a longer text at the commit (503).
+    notification_email: str | None = Field(default=None, max_length=255)
+    notification_slack_webhook: str | None = Field(default=None, max_length=500)
 
 
 class PricingSettingsResponse(BaseModel):
@@ -327,12 +398,12 @@ class SimulationResponse(BaseModel):
 class OutcomeRecordRequest(BaseModel):
     """Request to record outcome metrics."""
 
-    sales_count_before: int = Field(ge=0)
-    units_sold_before: int = Field(ge=0)
-    revenue_before: Decimal = Field(ge=0)
-    sales_count_after: int = Field(ge=0)
-    units_sold_after: int = Field(ge=0)
-    revenue_after: Decimal = Field(ge=0)
+    sales_count_before: int = Field(ge=0, le=MAX_INTEGER)
+    units_sold_before: int = Field(ge=0, le=MAX_INTEGER)
+    revenue_before: Decimal = Field(ge=0, le=MAX_REVENUE, decimal_places=2)
+    sales_count_after: int = Field(ge=0, le=MAX_INTEGER)
+    units_sold_after: int = Field(ge=0, le=MAX_INTEGER)
+    revenue_after: Decimal = Field(ge=0, le=MAX_REVENUE, decimal_places=2)
     measurement_window_hours: int = Field(default=48, ge=1, le=168)
 
 

@@ -16,6 +16,10 @@ ORDER BY. For a product with several active links at different store prices (var
 or stores) the row order could change between syncs, so current_price flipped between
 the prices and each flip wrote a SYNC row. The link is the oldest now (created_at, then
 id): the one whose price the store sync gave the product when it created it.
+FIX (2026-12-23, BUG-012): a store whose saved credentials cannot be read is set to ERROR, as
+one to reconnect; recommendations silently kept starting from the last known price.
+FIX (2026-12-23, BUG-824): when the store of a product's link is in ERROR, there is no live price.
+It was read from the product's next store, and stored as the product's price.
 """
 
 import logging
@@ -44,20 +48,31 @@ class PriceSyncService:
         Fetch current live price from the connected e-commerce store.
 
         Returns:
-            Live price as Decimal, or None if unable to fetch
+            Live price as Decimal, or None if unable to fetch. When the store's saved
+            credentials cannot be read, the store is set to ERROR (committed), as one to
+            reconnect.
         """
+        from services.integration.exceptions import CredentialsInvalidError
+        from services.integration.stored_credentials import record_reconnect_required
+
         try:
             link, integration = await self._get_active_link(product.id, user_id)
             if not link:
                 return None
 
-            live_price = await self._fetch_from_platform(link, integration)
+            try:
+                live_price = await self._fetch_from_platform(link, integration)
+            except CredentialsInvalidError:
+                logger.error("Live price: the saved credentials of integration %s cannot be used", integration.id)
+                await record_reconnect_required(self.db, integration)
+                await self.db.commit()
+                return None
             if live_price:
                 logger.debug(f"Fetched live price for product {product.id}: ${live_price}")
             return live_price
 
         except Exception as e:
-            logger.warning(f"Failed to fetch live price for product {product.id}: {e}")
+            logger.warning(f"Failed to fetch live price for product {product.id} ({type(e).__name__})")
             return None
 
     async def sync_product_price(self, product: Product, user_id: UUID) -> bool:
@@ -104,15 +119,17 @@ class PriceSyncService:
         audit-r2-2: always the same link when there are several: the oldest (created_at, then
         id). The store sync (ProductSyncHandler._create_or_link) gives a new product the price
         of the variant whose link it creates first, so this is the variant the price came from.
+        BUG-824: a store in ERROR counts for the choice, and then there is no link: the next one
+        is of another store, whose price is not this one's.
         """
-        from models.integration import Integration, ProductIntegrationLink
+        from models.integration import Integration, IntegrationStatus, ProductIntegrationLink
 
         stmt = (
             select(ProductIntegrationLink, Integration)
             .join(Integration, ProductIntegrationLink.integration_id == Integration.id)
             .where(ProductIntegrationLink.product_id == product_id)
             .where(Integration.user_id == user_id)
-            .where(Integration.status == "active")
+            .where(Integration.status.in_((IntegrationStatus.ACTIVE, IntegrationStatus.ERROR)))
             .where(ProductIntegrationLink.sync_enabled)
             .order_by(ProductIntegrationLink.created_at.asc(), ProductIntegrationLink.id.asc())
         )
@@ -121,6 +138,9 @@ class PriceSyncService:
 
         if not row:
             logger.debug(f"No active integration link for product {product_id}")
+            return None, None
+        if row[1].status == IntegrationStatus.ERROR:
+            logger.debug(f"No live price for product {product_id}: the connection of its store is in error")
             return None, None
 
         return row
@@ -139,10 +159,13 @@ class PriceSyncService:
         """Fetch price from Shopify."""
         from core.encryption import decrypt_token
         from services.integration.shopify_service import ShopifyService
+        from services.integration.stored_credentials import credential_reader
         from services.integration.token_manager import get_access_token
 
         service = ShopifyService()
-        access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
+        access_token = await get_access_token(
+            self.db, integration, decrypt=credential_reader(integration, decrypt_token)
+        )
         product = await service.fetch_single_product(
             store_url=integration.store_url,
             access_token=access_token,
@@ -166,10 +189,11 @@ class PriceSyncService:
     async def _fetch_woocommerce_price(self, link, integration) -> Decimal | None:
         """Fetch price from WooCommerce."""
         from core.encryption import decrypt_token
+        from services.integration.stored_credentials import credential_reader
         from services.integration.woocommerce_service import WooCommerceService
 
         service = WooCommerceService()
-        access_token = decrypt_token(integration.access_token_encrypted)
+        access_token = credential_reader(integration, decrypt_token)(integration.access_token_encrypted)
         product = await service.fetch_single_product(
             store_url=integration.store_url,
             access_token=access_token,

@@ -4,6 +4,12 @@ Product schemas for API request/response validation.
 
 FIX (2026-02-21): Added PlatformLink and platforms_linked to ProductRead
 to support multi-platform badges in the product list UI. See BUG-005.
+
+FIX (2026-12-21, round 3b small-b): the price fields of the request schemas had no upper bound.
+The columns are NUMERIC(10,2) (models/product.py): on PostgreSQL a larger price failed at the
+commit (numeric field overflow), and main.py's database handler answered 503 without naming the
+field and logged a CRITICAL database error. They take at most MAX_PRICE now: pydantic answers 422
+and names the field. There is no limit on decimal places ("19.990" is accepted as before).
 """
 
 from datetime import datetime
@@ -12,6 +18,10 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+# The largest value products.base_price, current_price, min_price, max_price and cost hold
+# (NUMERIC(10,2)). The CSV import checks the same bound per row (services/products/import_service.py).
+MAX_PRICE = Decimal("99999999.99")
+
 # ============== Request Schemas ==============
 
 
@@ -19,13 +29,13 @@ class ProductCreate(BaseModel):
     name: str = Field(..., max_length=255)
     sku: str | None = Field(default=None, max_length=100)
     description: str | None = None
-    base_price: Decimal = Field(..., gt=0)
+    base_price: Decimal = Field(..., gt=0, le=MAX_PRICE)
     category: str | None = Field(default=None, max_length=100)
     image_url: str | None = None
     is_active: bool = True
-    cost: Decimal | None = Field(default=None, ge=0, description="Cost to acquire/produce")
-    min_price: Decimal | None = Field(default=None, gt=0)
-    max_price: Decimal | None = Field(default=None, gt=0)
+    cost: Decimal | None = Field(default=None, ge=0, le=MAX_PRICE, description="Cost to acquire/produce")
+    min_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
+    max_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
     sentiment_multiplier: Decimal = Field(default=Decimal("0.2"), ge=0, le=1)
     auto_pricing_enabled: bool = False
     keywords: list[str] = []
@@ -38,11 +48,11 @@ class ProductUpdate(BaseModel):
     is_active: bool | None = None
     sku: str | None = Field(default=None, max_length=100)
     description: str | None = None
-    base_price: Decimal | None = Field(default=None, gt=0)
-    current_price: Decimal | None = Field(default=None, gt=0)
-    cost: Decimal | None = Field(default=None, ge=0)
-    min_price: Decimal | None = Field(default=None, gt=0)
-    max_price: Decimal | None = Field(default=None, gt=0)
+    base_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
+    current_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
+    cost: Decimal | None = Field(default=None, ge=0, le=MAX_PRICE)
+    min_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
+    max_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
     sentiment_multiplier: Decimal | None = Field(default=None, ge=0, le=1)
     auto_pricing_enabled: bool | None = None
     keywords: list[str] | None = None
@@ -58,6 +68,11 @@ class PlatformLink(BaseModel):
     store_url: str | None = None
     external_price: float | None = None
     sync_enabled: bool = False
+    # The store's state, a value of models.integration.IntegrationStatus: "active", "error", "paused"
+    # or "disconnected" (a store the merchant disconnected keeps its links, sync_enabled included).
+    # PATCH /products/{id} refuses a new price when a sync_enabled link's store is in one of the first
+    # three (ProductService._price_comes_from_a_store); the screens offer no Apply then (BUG-527).
+    integration_status: str | None = None
 
 
 class ProductRead(BaseModel):

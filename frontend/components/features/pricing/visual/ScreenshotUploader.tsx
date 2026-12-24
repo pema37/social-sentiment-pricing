@@ -2,9 +2,14 @@
 
 import React, { useState, useCallback, useRef, useMemo, useEffect } from "react";
 import Image from "next/image";
+import {
+  VISUAL_PRICING_SCREENSHOT_TYPES,
+  visualPricingScreenshotError,
+} from "@/lib/domain/visual-pricing";
 
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
-const ACCEPTED_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+// R9-H (2026-12-16): the checks are lib/domain/visual-pricing.ts's (the route's bounds, the
+// texts the page showed before); the refusal is announced (role="alert") and the drop zone
+// can be used with the keyboard.
 
 interface ScreenshotUploaderProps {
   onFileSelect: (file: File) => void;
@@ -34,19 +39,9 @@ export function ScreenshotUploader({
     };
   }, [previewUrl]);
 
-  const validateFile = useCallback((file: File): string | null => {
-    if (!ACCEPTED_TYPES.includes(file.type)) {
-      return "Invalid file type. Please upload PNG, JPEG, WebP, or GIF.";
-    }
-    if (file.size > MAX_FILE_SIZE) {
-      return `File too large (${(file.size / 1024 / 1024).toFixed(1)}MB). Maximum is 10MB.`;
-    }
-    return null;
-  }, []);
-
   const handleFileSelect = useCallback(
     (file: File) => {
-      const error = validateFile(file);
+      const error = visualPricingScreenshotError(file);
       if (error) {
         setFileError(error);
         return;
@@ -54,7 +49,7 @@ export function ScreenshotUploader({
       setFileError(null);
       onFileSelect(file);
     },
-    [onFileSelect, validateFile]
+    [onFileSelect]
   );
 
   const handleDrag = useCallback((e: React.DragEvent) => {
@@ -130,6 +125,15 @@ export function ScreenshotUploader({
         onDragOver={handleDrag}
         onDrop={handleDrop}
         onClick={() => !disabled && inputRef.current?.click()}
+        onKeyDown={(e) => {
+          if (disabled || (e.key !== "Enter" && e.key !== " ")) return;
+          e.preventDefault();
+          inputRef.current?.click();
+        }}
+        role="button"
+        tabIndex={disabled ? -1 : 0}
+        aria-disabled={disabled}
+        aria-label="Upload competitor screenshot"
         className={`
           cursor-pointer rounded-xl border-2 border-dashed p-8 text-center transition-all
           ${isDragging ? "border-primary bg-primary/5" : "border-border hover:border-muted-foreground hover:bg-accent/30"}
@@ -139,13 +143,14 @@ export function ScreenshotUploader({
         <input
           ref={inputRef}
           type="file"
-          accept="image/png,image/jpeg,image/webp,image/gif"
+          accept={VISUAL_PRICING_SCREENSHOT_TYPES.join(",")}
+          aria-label="Competitor screenshot"
           onChange={handleChange}
           className="hidden"
           disabled={disabled}
         />
         <div className="flex flex-col items-center gap-3">
-          <div className={`rounded-full px-4 py-2 text-sm font-medium ${isDragging ? "bg-primary/20 text-primary" : "bg-muted text-muted-foreground"}`}>
+          <div className={`rounded-full px-4 py-2 text-sm font-medium ${isDragging ? "bg-primary/20 text-blue-700" : "bg-muted text-muted-foreground"}`}>
             {isDragging ? "Drop here" : "IMAGE"}
           </div>
           <div>
@@ -159,7 +164,7 @@ export function ScreenshotUploader({
         </div>
       </div>
       {fileError && (
-        <div className="mt-2 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2">
+        <div role="alert" className="mt-2 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-2">
           <p className="text-sm text-destructive">{fileError}</p>
         </div>
       )}

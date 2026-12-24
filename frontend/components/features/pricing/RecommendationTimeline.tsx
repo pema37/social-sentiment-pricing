@@ -5,7 +5,8 @@
 import { ExternalLink } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
-import { formatDate } from '@/lib/utils';
+import { merchantDecision, recommendationStatusLabel } from '@/lib/domain/recommendation-review';
+import { cn, formatDate } from '@/lib/utils';
 import type { PriceRecommendation } from '@/types';
 
 interface RecommendationTimelineProps {
@@ -35,10 +36,17 @@ function TimelineRow({ label, value }: { label: string; value: string }) {
   );
 }
 
-/** The recommendation detail page's Timeline card: its dates, the rejection reason and the rule. */
+/**
+ * The recommendation detail page's Timeline card: its dates, the rejection reason and the rule.
+ *
+ * FIXED (2026-12-23, review F3 and F6): it read rule_id and expires_at, which the API never sent,
+ * and called an automatic apply "Reviewed" (it set reviewed_at too until that day).
+ */
 export function RecommendationTimeline({ recommendation, onViewRule }: RecommendationTimelineProps) {
+  const { triggered_rule_id: ruleId, rejection_reason: reason } = recommendation;
   const appliedAt = appliedAtOf(recommendation);
-  const ruleId = recommendation.rule_id;
+  const decision = merchantDecision(recommendation);
+  const isRejected = recommendation.status === 'rejected';
 
   return (
     <Card padding="md">
@@ -48,19 +56,25 @@ export function RecommendationTimeline({ recommendation, onViewRule }: Recommend
 
       <div className="space-y-4">
         <TimelineRow label="Created" value={formatDate(recommendation.created_at)} />
-        <TimelineRow label="Expires" value={formatDate(recommendation.expires_at)} />
+        <TimelineRow label="Expires" value={formatDate(recommendation.valid_until)} />
 
-        {recommendation.reviewed_at && (
-          <TimelineRow label="Reviewed" value={formatDate(recommendation.reviewed_at)} />
+        {decision && recommendation.reviewed_at && (
+          <TimelineRow label={decision} value={formatDate(recommendation.reviewed_at)} />
         )}
 
-        {appliedAt && <TimelineRow label="Applied" value={formatDate(appliedAt)} />}
+        {appliedAt && <TimelineRow label={recommendationStatusLabel(recommendation)} value={formatDate(appliedAt)} />}
 
-        {recommendation.rejection_reason && (
+        {/* On any but a rejected one it is the backend's note about an apply that failed. */}
+        {reason && (
           <div className="pt-3 border-t border-gray-100">
-            <p className="text-sm text-gray-500 mb-1">Rejection Reason</p>
-            <p className="text-sm text-red-700 bg-red-50 p-3 rounded-lg">
-              {recommendation.rejection_reason}
+            <p className="text-sm text-gray-500 mb-1">{isRejected ? 'Rejection Reason' : 'Last apply attempt'}</p>
+            <p
+              className={cn(
+                'text-sm p-3 rounded-lg',
+                isRejected ? 'text-red-700 bg-red-50' : 'text-amber-700 bg-amber-50'
+              )}
+            >
+              {reason}
             </p>
           </div>
         )}

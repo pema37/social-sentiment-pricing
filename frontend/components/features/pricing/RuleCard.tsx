@@ -17,8 +17,9 @@ import {
   LucideProps,
 } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
+import { DEFAULT_MAX_CHANGE_PERCENT, ruleActionText, ruleConditionTexts } from '@/lib/domain/pricing';
 import { cn } from '@/lib/utils';
-import type { PricingRule, RuleType, RuleAction } from '@/types';
+import type { PricingRule, RuleType } from '@/types';
 
 // ============================================
 // TYPES
@@ -73,14 +74,6 @@ const ruleTypeConfig: { [key in RuleType]: RuleTypeInfo } = {
   },
 };
 
-const actionLabels: { [key in RuleAction]: string } = {
-  increase_percent: 'Increase by %',
-  decrease_percent: 'Decrease by %',
-  set_absolute: 'Set to price',
-  match_competitor: 'Match competitor',
-  undercut_competitor: 'Undercut competitor',
-};
-
 // ============================================
 // COMPONENT
 // ============================================
@@ -102,21 +95,12 @@ export function RuleCard({
     rule_type,
     is_active,
     priority,
-    action,
-    action_value,
     cooldown_hours,
+    product_id,
     applies_to_all_products,
     applies_to_products,
     applies_to_categories,
     competitor_id,
-    competitor_margin_percent,
-    sentiment_threshold,
-    sentiment_direction,
-    volume_threshold,
-    volume_window_hours,
-    viral_threshold_reach,
-    viral_threshold_engagement,
-    viral_sentiment_min,
     min_price,
     max_price,
     max_change_percent,
@@ -124,82 +108,35 @@ export function RuleCard({
 
   const typeInfo = ruleTypeConfig[rule_type];
   const TypeIcon = typeInfo.icon;
-  const actionLabel = actionLabels[action];
 
   // Build scope text — now shows actual names
+  const productName = (pid: string) => productNames[pid] || pid.slice(0, 8) + '…';
   const getScopeText = () => {
     if (applies_to_all_products) {
       return 'All products';
     }
-    if (applies_to_products?.length) {
-      const names = applies_to_products
-        .map((pid) => productNames[pid] || pid.slice(0, 8) + '…')
-        .slice(0, 3);
-      const remaining = applies_to_products.length - 3;
-      if (remaining > 0) {
-        return `${names.join(', ')} +${remaining} more`;
-      }
-      return names.join(', ');
-    }
-    if (applies_to_categories?.length) {
-      return applies_to_categories.join(', ');
-    }
-    return 'All products';
+    // A rule can have several (until 2026-12-24 an edit left the old one), and acts on the products of each.
+    const productIds = [...new Set([...(applies_to_products ?? []), ...(product_id ? [product_id] : [])])];
+    const more = productIds.length > 3 ? ` +${productIds.length - 3} more` : '';
+    const products = productIds.slice(0, 3).map(productName).join(', ') + more;
+    const categories = applies_to_categories?.join(', ');
+    if (products && categories) return `${products}; categories: ${categories}`;
+    return products || categories || 'No products';
   };
 
   // Build condition details based on rule type
   const getConditionDetails = (): string[] => {
-    const details: string[] = [];
-
-    switch (rule_type) {
-      case 'sentiment_threshold':
-        if (sentiment_threshold) {
-          const dir = sentiment_direction === 'above' ? '>' : sentiment_direction === 'below' ? '<' : '';
-          details.push(`Sentiment ${dir} ${sentiment_threshold}`);
-        }
-        break;
-
-      case 'competitor_relative':
-        if (competitor_id) {
-          const compName = competitorNames[competitor_id];
-          details.push(`Competitor: ${compName || competitor_id.slice(0, 8) + '…'}`);
-        }
-        if (competitor_margin_percent) {
-          details.push(`Margin: ${competitor_margin_percent}%`);
-        }
-        break;
-
-      case 'volume_surge':
-        if (volume_threshold) {
-          details.push(`Threshold: ${volume_threshold} mentions`);
-        }
-        if (volume_window_hours) {
-          details.push(`Window: ${volume_window_hours}h`);
-        }
-        break;
-
-      case 'viral_detection':
-        if (viral_threshold_reach) {
-          details.push(`Reach: ${viral_threshold_reach.toLocaleString()}`);
-        }
-        if (viral_threshold_engagement) {
-          details.push(`Engagement: ${viral_threshold_engagement.toLocaleString()}`);
-        }
-        if (viral_sentiment_min) {
-          details.push(`Min sentiment: ${viral_sentiment_min}`);
-        }
-        break;
-
-      case 'time_based':
-        // time_days, time_start, time_end are available
-        break;
+    const details = ruleConditionTexts(rule);
+    if (rule_type === 'competitor_relative') {
+      const competitor = competitor_id ? competitorNames[competitor_id] || competitor_id.slice(0, 8) + '…' : 'Any';
+      details.unshift(`Competitor: ${competitor}`);
     }
 
     // Guardrails — show if set
     if (min_price) details.push(`Floor: $${min_price}`);
     if (max_price) details.push(`Ceiling: $${max_price}`);
-    if (max_change_percent && max_change_percent !== '15.0') {
-      details.push(`Max change: ${max_change_percent}%`);
+    if (max_change_percent && Number(max_change_percent) !== Number(DEFAULT_MAX_CHANGE_PERCENT)) {
+      details.push(`Max change: ${Number(max_change_percent)}%`);
     }
 
     return details;
@@ -248,7 +185,7 @@ export function RuleCard({
         <div>
           <p className="text-gray-500 text-xs uppercase tracking-wide mb-1">Action</p>
           <p className="text-gray-900 font-medium">
-            {actionLabel}: {action_value}
+            {ruleActionText(rule)}
           </p>
         </div>
         <div>

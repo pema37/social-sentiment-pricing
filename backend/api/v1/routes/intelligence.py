@@ -25,6 +25,15 @@ FIXED (2026-12-14): Each optional read (the health section's experiment
   detail's experiment) runs in its own SAVEPOINT (see _optional_read). On
   PostgreSQL a failed statement aborts the transaction, so one failed read
   made every later read of the request fail as well.
+
+FIXED (2026-12-16): The category routes read mv_category_benchmarks by the columns migration
+  ie002 creates (product_category, merchant_count, total_outcomes, avg_lift_7d, ...); they named
+  columns the view does not have, so on a migrated database the top categories were always [] and
+  a category's detail always 500. The view and bandit_state pool every merchant's outcomes in a
+  category, so a merchant sees a category's pooled figures, or its experiment, only when at least
+  MIN_MERCHANTS merchants contributed to them (k-anonymity, as services/pricing/outcome_benchmarks.py).
+  Each arm of an experiment holds the outcomes credited to that arm only, so the minimum holds for
+  every arm that holds outcomes (_experiment_categories_shown): one arm below it hides the experiment.
 """
 
 from __future__ import annotations
@@ -39,11 +48,19 @@ from pydantic import BaseModel, Field
 
 from core.deps import get_current_user
 from db.session import get_session
+from services.pricing.outcome_benchmarks import DEFAULT_K_ANONYMITY
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.sql import Select
 
 logger = logging.getLogger(__name__)
+
+# k-anonymity. mv_category_benchmarks and bandit_state each pool the outcomes of every merchant
+# selling in a category. A merchant is shown a category's pooled figures (or its experiment) only
+# when at least this many merchants contributed to them: the minimum outcome_benchmarks applies to
+# the same view, so that no merchant sees figures pooled from fewer merchants.
+MIN_MERCHANTS = DEFAULT_K_ANONYMITY
 
 router = APIRouter(prefix="/intelligence", tags=["Intelligence Environment"])
 
@@ -110,21 +127,36 @@ class DriftAlert(BaseModel):
 
 
 class CategoryPerformance(BaseModel):
-    """Performance summary for a product category."""
+    """
+    Performance summary for a product category, from mv_category_benchmarks (migration ie002).
+
+    The figures pool every merchant's outcomes in the category over the last 90 days (inconclusive
+    outcomes left out). A category is listed only when at least MIN_MERCHANTS merchants have
+    outcomes in it.
+    """
 
     category_id: str
     category_name: str | None = None
-    total_recommendations: int
-    acceptance_rate: float
-    avg_confidence: float
-    avg_revenue_lift_7d: float | None = None
-    avg_revenue_lift_14d: float | None = None
-    avg_revenue_lift_30d: float | None = None
-    confidence_accuracy_corr: float | None = None
+    total_recommendations: int = Field(
+        description="Recommendations with a positive, negative or neutral outcome in the category (all merchants)"
+    )
+    acceptance_rate: float | None = Field(
+        default=None,
+        description="Always null: the benchmark holds no merchant decisions (positive outcomes are not acceptances)",
+    )
+    avg_confidence: float = Field(description="Average confidence of those recommendations, 0-1")
+    avg_revenue_lift_7d: float | None = Field(
+        default=None, description="Average 7-day revenue lift, percent (10.0 = +10%)"
+    )
+    avg_revenue_lift_14d: float | None = Field(default=None, description="Average 14-day revenue lift, percent")
+    avg_revenue_lift_30d: float | None = Field(default=None, description="Average 30-day revenue lift, percent")
+    confidence_accuracy_corr: float | None = Field(
+        default=None, description="Always null: the benchmark holds no confidence/accuracy correlation"
+    )
     active_experiment: bool
     converged_strategy: str | None = None
-    data_quality_score: float = Field(description="0-1 score based on data completeness")
-    merchant_count: int = Field(description="Merchants with outcomes in this category")
+    data_quality_score: float = Field(description="0-1: the outcomes counted / 50, at most 1 (sample size)")
+    merchant_count: int = Field(description=f"Merchants with outcomes in this category (at least {MIN_MERCHANTS})")
 
 
 class IEHealthStatus(BaseModel):
@@ -243,9 +275,21 @@ async def get_experiment_statuses(
     Get Thompson Sampling experiment status for all (or specific) categories.
 
     Returns per-arm statistics including expected reward, pull counts,
-    and convergence detection.
+    and convergence detection. bandit_state pools every merchant's outcomes in a category: a
+    category is shown only when each of its arms that holds outcomes was built from at least
+    MIN_MERCHANTS merchants' outcomes (_experiment_categories_shown); none is shown when that
+    cannot be read.
     """
-    from sqlalchemy import text
+    from sqlalchemy import JSON, bindparam, text
+
+    shown = await _optional_read(
+        db,
+        "the merchants behind bandit_state (experiments)",
+        lambda: _experiment_categories_shown(db, category_id),
+        set,
+    )
+    if not shown:
+        return []
 
     base_sql = """
         SELECT
@@ -264,10 +308,12 @@ async def get_experiment_statuses(
     """
     if category_id:
         base_sql += " AND bs.category_id = :category_id"
+    base_sql += " AND bs.category_id IN :shown"
     base_sql += " ORDER BY bs.total_pulls DESC"
-    query = text(base_sql)
+    # JSON-typed, so the JSONB documents arrive as dicts whatever the driver (asyncpg decodes them itself).
+    query = text(base_sql).bindparams(bindparam("shown", expanding=True)).columns(arm_states=JSON, metadata=JSON)
 
-    params: dict[str, Any] = {"user_id": str(current_user.id)}
+    params: dict[str, Any] = {"user_id": str(current_user.id), "shown": sorted(shown)}
     if category_id:
         params["category_id"] = category_id
 
@@ -297,7 +343,8 @@ async def get_experiment_statuses(
             )
 
         for arm in arms:
-            if arm.expected_reward == max_reward and max_reward > 0:
+            # expected_reward is rounded to 4 places: compare it with the rounded maximum.
+            if arm.expected_reward == round(max_reward, 4) and max_reward > 0:
                 arm.is_leader = True
                 break
 
@@ -396,39 +443,45 @@ async def get_category_detail(
     db: AsyncSession = Depends(get_session),
     current_user: Any = Depends(get_current_user),
 ):
-    """Get detailed performance for a specific category."""
+    """
+    Get detailed performance for a specific category.
+
+    404 as well when fewer than MIN_MERCHANTS merchants have outcomes in it (k-anonymity: the
+    figures pool every merchant's outcomes). The experiment is reported only when the category's
+    bandit_state was built from at least MIN_MERCHANTS merchants' outcomes.
+    """
     from sqlalchemy import text
 
     query = text("""
         SELECT
-            cb.category_id,
-            cb.total_recommendations,
-            cb.accepted,
+            cb.product_category,
+            cb.merchant_count,
+            cb.total_outcomes,
             cb.avg_confidence,
-            cb.avg_revenue_lift_7d,
-            cb.avg_revenue_lift_14d,
-            cb.avg_revenue_lift_30d,
-            cb.confidence_accuracy_corr
+            cb.avg_lift_7d,
+            cb.avg_lift_14d,
+            cb.avg_lift_30d
         FROM mv_category_benchmarks cb
-        WHERE cb.category_id = :category_id
-        AND cb.category_id IN (
+        WHERE cb.product_category = :category_id
+        AND cb.merchant_count >= :min_merchants
+        AND cb.product_category IN (
             SELECT DISTINCT p.category FROM products p
             WHERE p.user_id = :user_id AND p.category IS NOT NULL
         )
-        ORDER BY cb.total_recommendations DESC
-        LIMIT 1
     """)
 
-    result = await db.execute(query, {"category_id": category_id, "user_id": str(current_user.id)})
+    result = await db.execute(
+        query, {"category_id": category_id, "min_merchants": MIN_MERCHANTS, "user_id": str(current_user.id)}
+    )
     row = result.fetchone()
 
     if not row:
         raise HTTPException(status_code=404, detail=f"No data for category {category_id}")
 
-    total = row.total_recommendations or 1
-    acceptance_rate = (row.accepted or 0) / total
-
     async def read_experiment():
+        # bandit_state pools every merchant's outcomes too: below the minimum, no experiment is reported.
+        if category_id not in await _experiment_categories_shown(db, category_id):
+            return None
         exp_result = await db.execute(
             text("SELECT converged_arm FROM bandit_state WHERE category_id = :cid"),
             {"cid": category_id},
@@ -438,19 +491,10 @@ async def get_category_detail(
     # Optional, as in the health section: an unreadable bandit_state counts as no experiment.
     exp_row = await _optional_read(db, "bandit_state (category detail)", read_experiment, lambda: None)
 
-    return CategoryPerformance(
-        category_id=row.category_id,
-        total_recommendations=total,
-        acceptance_rate=round(acceptance_rate, 3),
-        avg_confidence=round(row.avg_confidence or 0, 3),
-        avg_revenue_lift_7d=round(row.avg_revenue_lift_7d, 3) if row.avg_revenue_lift_7d else None,
-        avg_revenue_lift_14d=round(row.avg_revenue_lift_14d, 3) if row.avg_revenue_lift_14d else None,
-        avg_revenue_lift_30d=round(row.avg_revenue_lift_30d, 3) if row.avg_revenue_lift_30d else None,
-        confidence_accuracy_corr=(round(row.confidence_accuracy_corr, 3) if row.confidence_accuracy_corr else None),
+    return _category_from_benchmark(
+        row,
         active_experiment=(exp_row is not None and exp_row.converged_arm is None if exp_row else False),
         converged_strategy=exp_row.converged_arm if exp_row else None,
-        data_quality_score=min(1.0, total / 50),
-        merchant_count=1,
     )
 
 
@@ -501,9 +545,144 @@ async def _optional_read(
     return fallback() if value is _NOT_READ else value
 
 
+def _rounded(value: Any) -> float | None:
+    """A numeric figure of the view (Decimal) as a float rounded to 3 places; None stays None (0 stays 0)."""
+    return None if value is None else round(float(value), 3)
+
+
+def _category_from_benchmark(
+    row: Any, *, active_experiment: bool = False, converged_strategy: str | None = None
+) -> CategoryPerformance:
+    """
+    One mv_category_benchmarks row (the columns migration ie002 creates) as a CategoryPerformance.
+
+    avg_lift_* are percentages (the average of recommendation_outcomes.revenue_lift_*, which
+    OutcomeMeasurementService stores as (after - baseline) / baseline * 100): sent as they are.
+    acceptance_rate and confidence_accuracy_corr have no source in the view: null. positive_count
+    counts positive outcomes, not accepted recommendations, so it is not sent as an acceptance.
+    """
+    total = int(row.total_outcomes or 0)
+    return CategoryPerformance(
+        category_id=row.product_category,
+        total_recommendations=total,
+        acceptance_rate=None,
+        avg_confidence=_rounded(row.avg_confidence) or 0.0,
+        avg_revenue_lift_7d=_rounded(row.avg_lift_7d),
+        avg_revenue_lift_14d=_rounded(row.avg_lift_14d),
+        avg_revenue_lift_30d=_rounded(row.avg_lift_30d),
+        confidence_accuracy_corr=None,
+        active_experiment=active_experiment,
+        converged_strategy=converged_strategy,
+        data_quality_score=min(1.0, total / 50),
+        merchant_count=int(row.merchant_count),
+    )
+
+
+def _experiment_arms_query(category_id: str | None = None) -> Select:
+    """
+    (category_id, strategy_name) of the bandit_state arms credited with outcomes of at least MIN_MERCHANTS merchants.
+
+    bandit_state has one row per category, rebuilt daily (persist_bandit_state) from every merchant's
+    outcomes credited to an arm (experiment_tasks.attributed_outcomes_query); each arm of arm_states
+    (alpha, beta, pulls, wins) comes from the outcomes credited to that arm only. The row records no
+    merchant, so the merchants are counted on the same query, per arm: distinct user_id among the
+    outcomes credited to the arm and decided no later than the row's last_updated (the last
+    rebuild). An outcome decided after it is not in the stored state and is not counted; one without
+    decided_at is not counted either. The count can be too low (the arm then counts as below the
+    minimum), never too high for outcomes that still exist.
+    """
+    from sqlalchemy import and_, distinct, func, select
+
+    from models.recommendation_outcome import RecommendationOutcome
+    from services.scoring.experimentation.bandit_state_store import BANDIT_STATE
+    from services.scoring.experimentation.experiment_tasks import attributed_outcomes_query
+    from services.scoring.experimentation.strategies import StrategyRegistry
+
+    credited = (
+        attributed_outcomes_query(StrategyRegistry().list_names())
+        .add_columns(
+            RecommendationOutcome.user_id.label("merchant_id"),
+            RecommendationOutcome.decided_at.label("decided_at"),
+        )
+        .order_by(None)
+        .subquery("credited")
+    )
+    state = BANDIT_STATE.c
+    query = (
+        select(state.category_id, credited.c.strategy_name)
+        .select_from(
+            BANDIT_STATE.join(
+                credited,
+                and_(credited.c.category == state.category_id, credited.c.decided_at <= state.last_updated),
+            )
+        )
+        .group_by(state.category_id, credited.c.strategy_name)
+        .having(func.count(distinct(credited.c.merchant_id)) >= MIN_MERCHANTS)
+    )
+    if category_id is not None:
+        query = query.where(state.category_id == category_id)
+    return query
+
+
+# The figures of a stored arm (stored_arm: ArmState.to_dict() plus pulls and wins) that are non-zero
+# once an outcome has been credited to it.
+_ARM_OUTCOME_FIGURES = ("pulls", "wins", "n_selections", "n_rewards", "n_updates", "total_reward")
+
+
+def _arm_holds_outcomes(stored: Any) -> bool:
+    """True when a stored arm holds credited outcomes, or cannot be read (then it is assumed to)."""
+    if not isinstance(stored, dict):
+        return True
+    for figure in _ARM_OUTCOME_FIGURES:
+        value = stored.get(figure)
+        if value is None:
+            continue
+        try:
+            if float(value) != 0:
+                return True
+        except (TypeError, ValueError):
+            return True
+    return False
+
+
+async def _experiment_categories_shown(db: AsyncSession, category_id: str | None = None) -> set[str]:
+    """
+    The categories whose bandit_state may be shown; raises if unreadable.
+
+    k-anonymity per arm, since each arm's figures come from the outcomes credited to it alone: a
+    category is shown only when at least one arm is credited with outcomes of MIN_MERCHANTS merchants
+    (_experiment_arms_query; so is the category) and every stored arm that holds outcomes is. A
+    category with one arm below the minimum is hidden whole: its total_pulls, converged_arm and
+    convergence_confidence pool that arm's figures too. An arm at the prior (no outcome) does not count.
+    """
+    from sqlalchemy import select
+
+    from services.scoring.experimentation.bandit_state_store import BANDIT_STATE
+
+    arms_result = await db.execute(_experiment_arms_query(category_id))
+    arms_at_minimum: dict[str, set[str]] = {}
+    for row_category, strategy_name in arms_result.all():
+        arms_at_minimum.setdefault(row_category, set()).add(strategy_name)
+    if not arms_at_minimum:
+        return set()
+
+    state = BANDIT_STATE.c
+    states_result = await db.execute(
+        select(state.category_id, state.arm_states).where(state.category_id.in_(sorted(arms_at_minimum)))
+    )
+    shown = set()
+    for row_category, arm_states in states_result.all():
+        if not isinstance(arm_states, dict):
+            continue
+        counted = arms_at_minimum[row_category]
+        if all(name in counted for name, stored in arm_states.items() if _arm_holds_outcomes(stored)):
+            shown.add(row_category)
+    return shown
+
+
 async def _build_health_status(db: AsyncSession, user: Any) -> IEHealthStatus:
     """Build the IE health status by checking component availability."""
-    from sqlalchemy import text
+    from sqlalchemy import bindparam, text
 
     scoring_healthy = True
     try:
@@ -530,6 +709,10 @@ async def _build_health_status(db: AsyncSession, user: Any) -> IEHealthStatus:
         context_healthy = False
 
     async def count_experiments() -> tuple[int, int]:
+        # Only the experiments the experiment routes show (pooled from at least MIN_MERCHANTS merchants).
+        shown = await _experiment_categories_shown(db)
+        if not shown:
+            return (0, 0)
         result = await db.execute(
             text("""
                 SELECT COUNT(*) as total, COUNT(converged_arm) as converged
@@ -538,13 +721,14 @@ async def _build_health_status(db: AsyncSession, user: Any) -> IEHealthStatus:
                     SELECT DISTINCT p.category FROM products p
                     WHERE p.user_id = :user_id AND p.category IS NOT NULL
                 )
-            """),
-            {"user_id": str(user.id)},
+                AND category_id IN :shown
+            """).bindparams(bindparam("shown", expanding=True)),
+            {"user_id": str(user.id), "shown": sorted(shown)},
         )
         row = result.fetchone()
         return (row.total, row.converged) if row else (0, 0)
 
-    # No experiment counted when bandit_state cannot be read.
+    # No experiment counted when bandit_state (or the merchants behind it) cannot be read.
     total_cats, converged_cats = await _optional_read(db, "bandit_state (IE health)", count_experiments, lambda: (0, 0))
     active_experiments = total_cats - converged_cats
 
@@ -569,53 +753,77 @@ async def _build_health_status(db: AsyncSession, user: Any) -> IEHealthStatus:
 async def _get_top_categories(
     db: AsyncSession, user: Any, limit: int = 10, min_recommendations: int = 5
 ) -> list[CategoryPerformance]:
-    """Read category performance from mv_category_benchmarks; [] when it cannot be read."""
-    from sqlalchemy import text
+    """
+    Read category performance from mv_category_benchmarks; [] when it cannot be read.
 
-    async def read_categories() -> list[CategoryPerformance]:
+    The user's categories (products.category) with at least `min_recommendations` outcomes and at
+    least MIN_MERCHANTS merchants (k-anonymity: the view pools every merchant's outcomes), most
+    outcomes first.
+
+    The experiment fields are read as the category detail reads them: from bandit_state, only for
+    the categories _experiment_categories_shown allows, in one query for the whole list; an
+    unreadable bandit_state counts as no experiment. FIX (2026-12-21, BUG-622): they were never
+    read here, so every row of the list and of the dashboard reported no experiment.
+    """
+    from sqlalchemy import select, text
+
+    from services.scoring.experimentation.bandit_state_store import BANDIT_STATE
+
+    async def read_categories() -> list[Any]:
         result = await db.execute(
             text("""
                 SELECT
-                    cb.category_id,
-                    cb.total_recommendations,
-                    cb.accepted,
+                    cb.product_category,
+                    cb.merchant_count,
+                    cb.total_outcomes,
                     cb.avg_confidence,
-                    cb.avg_revenue_lift_7d,
-                    cb.confidence_accuracy_corr
+                    cb.avg_lift_7d,
+                    cb.avg_lift_14d,
+                    cb.avg_lift_30d
                 FROM mv_category_benchmarks cb
-                WHERE cb.total_recommendations >= :min_recs
-                AND cb.category_id IN (
+                WHERE cb.total_outcomes >= :min_recs
+                AND cb.merchant_count >= :min_merchants
+                AND cb.product_category IN (
                     SELECT DISTINCT p.category FROM products p
                     WHERE p.user_id = :user_id AND p.category IS NOT NULL
                 )
-                ORDER BY cb.total_recommendations DESC
+                ORDER BY cb.total_outcomes DESC, cb.product_category
                 LIMIT :lim
             """),
-            {"min_recs": min_recommendations, "lim": limit, "user_id": str(user.id)},
+            {
+                "min_recs": min_recommendations,
+                "min_merchants": MIN_MERCHANTS,
+                "lim": limit,
+                "user_id": str(user.id),
+            },
         )
+        return result.fetchall()
 
-        rows = result.fetchall()
-        categories = []
-        for row in rows:
-            total = row.total_recommendations or 1
-            categories.append(
-                CategoryPerformance(
-                    category_id=row.category_id,
-                    total_recommendations=total,
-                    acceptance_rate=round((row.accepted or 0) / total, 3),
-                    avg_confidence=round(row.avg_confidence or 0, 3),
-                    avg_revenue_lift_7d=(round(row.avg_revenue_lift_7d, 3) if row.avg_revenue_lift_7d else None),
-                    confidence_accuracy_corr=(
-                        round(row.confidence_accuracy_corr, 3) if row.confidence_accuracy_corr else None
-                    ),
-                    active_experiment=False,
-                    data_quality_score=min(1.0, total / 50),
-                    merchant_count=1,
-                )
-            )
-        return categories
+    rows = await _optional_read(db, "mv_category_benchmarks", read_categories, list)
+    if not rows:
+        return []
 
-    return await _optional_read(db, "mv_category_benchmarks", read_categories, list)
+    async def read_experiments() -> dict[str, str | None]:
+        """category_id -> converged_arm (None while the experiment runs), for the listed categories
+        whose experiment may be shown."""
+        shown = {row.product_category for row in rows} & await _experiment_categories_shown(db)
+        if not shown:
+            return {}
+        state = BANDIT_STATE.c
+        result = await db.execute(
+            select(state.category_id, state.converged_arm).where(state.category_id.in_(sorted(shown)))
+        )
+        return {category: arm for category, arm in result.all()}
+
+    experiments = await _optional_read(db, "bandit_state (category list)", read_experiments, dict)
+    return [
+        _category_from_benchmark(
+            row,
+            active_experiment=row.product_category in experiments and experiments[row.product_category] is None,
+            converged_strategy=experiments.get(row.product_category),
+        )
+        for row in rows
+    ]
 
 
 async def _get_active_drift_alerts(db: AsyncSession, user: Any, severity: str | None = None) -> list[DriftAlert]:

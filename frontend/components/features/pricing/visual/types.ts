@@ -1,22 +1,11 @@
-export interface AgentMessage {
-  agent: "scout" | "analyst" | "strategist";
-  thought_type: string | null;
-  content: string;
-  is_final: boolean;
-  metadata?: Record<string, unknown>;
-}
+// R9-H (2026-12-16): the shapes come from the stream's reader (lib/api/visual-pricing.ts) and
+// the page's hook (lib/hooks/use-visual-pricing.ts); the page parsed the raw frames itself.
+import type { VisualPricingAgent, VisualPricingRecommendation } from "@/lib/api/visual-pricing";
+import type { VisualPricingMessage, VisualPricingStatus } from "@/lib/hooks/use-visual-pricing";
 
-export interface PricingRecommendation {
-  recommended_price: number;
-  confidence: number;
-  reasoning: string;
-  price_change_percent: number;
-  strategy: string;
-  risk_level: string;
-  key_factors: string[];
-}
-
-export type AnalysisStatus = "idle" | "uploading" | "analyzing" | "complete" | "error";
-export type AgentKey = "scout" | "analyst" | "strategist";
+export type AgentMessage = VisualPricingMessage;
+export type PricingRecommendation = VisualPricingRecommendation;
+export type AnalysisStatus = VisualPricingStatus;
+export type AgentKey = VisualPricingAgent;
 
 

@@ -596,6 +596,8 @@ def weekly_analyst_feedback(self):
 # Beat schedule entries to merge into celery_app.py
 # ===================================================================
 
+# options.expires, in seconds, is a little less than the time to an entry's next run, as in
+# celery_app.py: a job no worker took by then is dropped (2026-12-23).
 IE_BEAT_SCHEDULE = {
     # Phase 3 Block A: Tier 2 Batch Learning (Sunday)
     "ie-weekly-feature-compute": {
@@ -605,6 +607,7 @@ IE_BEAT_SCHEDULE = {
             "hour": 4,
             "day_of_week": 0,  # Sunday
         },
+        "options": {"expires": 518400},
     },
     "ie-weekly-prior-update": {
         "task": "ie.weekly_prior_update",
@@ -613,6 +616,7 @@ IE_BEAT_SCHEDULE = {
             "hour": 5,
             "day_of_week": 0,
         },
+        "options": {"expires": 518400},
     },
     "ie-refresh-context-cache": {
         "task": "ie.refresh_context_cache",
@@ -621,6 +625,7 @@ IE_BEAT_SCHEDULE = {
             "hour": 5,
             "day_of_week": 0,
         },
+        "options": {"expires": 518400},
     },
     # Phase 3 Block B: Thompson Sampling (Daily / Sunday)
     "ie-daily-bandit-update": {
@@ -629,6 +634,7 @@ IE_BEAT_SCHEDULE = {
             "minute": 0,
             "hour": 6,
         },
+        "options": {"expires": 82800},
     },
     "ie-weekly-convergence-check": {
         "task": "ie.weekly_convergence_check",
@@ -637,6 +643,7 @@ IE_BEAT_SCHEDULE = {
             "hour": 6,
             "day_of_week": 0,
         },
+        "options": {"expires": 518400},
     },
     "ie-persist-bandit-state": {
         "task": "ie.persist_bandit_state",
@@ -644,6 +651,7 @@ IE_BEAT_SCHEDULE = {
             "minute": 0,
             "hour": 7,
         },
+        "options": {"expires": 82800},
     },
     # Phase 3 Block C: Backward Learning (Sunday)
     "ie-weekly-calibration": {
@@ -653,6 +661,7 @@ IE_BEAT_SCHEDULE = {
             "hour": 7,
             "day_of_week": 0,
         },
+        "options": {"expires": 518400},
     },
     "ie-weekly-drift-detection": {
         "task": "ie.weekly_drift_detection",
@@ -661,6 +670,7 @@ IE_BEAT_SCHEDULE = {
             "hour": 8,
             "day_of_week": 0,
         },
+        "options": {"expires": 518400},
     },
     "ie-weekly-scout-feedback": {
         "task": "ie.weekly_scout_feedback",
@@ -669,6 +679,7 @@ IE_BEAT_SCHEDULE = {
             "hour": 8,
             "day_of_week": 0,
         },
+        "options": {"expires": 518400},
     },
     "ie-weekly-analyst-feedback": {
         "task": "ie.weekly_analyst_feedback",
@@ -677,6 +688,7 @@ IE_BEAT_SCHEDULE = {
             "hour": 9,
             "day_of_week": 0,
         },
+        "options": {"expires": 518400},
     },
 }
 
@@ -707,6 +719,7 @@ def register_ie_beat_schedule(app_instance) -> None:
                 hour=sched.get("hour", 0),
                 day_of_week=sched.get("day_of_week", "*"),
             ),
+            "options": dict(config.get("options", {})),
         }
 
     app_instance.conf.beat_schedule = existing

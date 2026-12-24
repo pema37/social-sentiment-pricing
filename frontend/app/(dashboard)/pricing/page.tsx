@@ -5,6 +5,7 @@
 
 import { useState, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
+import { useQueryClient } from '@tanstack/react-query';
 import { DollarSign, Settings, RefreshCw, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/Button';
@@ -20,7 +21,7 @@ import {
   useRejectRecommendation,
   usePricingRecommendationStats,
 } from '@/lib/hooks/use-pricing';
-import { useProducts } from '@/lib/hooks/use-products';
+import { productKeys, useProducts } from '@/lib/hooks/use-products';
 import { api } from '@/lib/api/client';
 import type { RecommendationStatus } from '@/types';
 
@@ -52,6 +53,7 @@ function StatCard({ label, value, highlight }: StatCardProps) {
 
 export default function PricingPage() {
   const router = useRouter();
+  const queryClient = useQueryClient();
   const [filterStatus, setFilterStatus] = useState<RecommendationStatus | 'all'>('pending');
   const [actionLoadingId, setActionLoadingId] = useState<string | undefined>();
   const [isGenerating, setIsGenerating] = useState(false);
@@ -72,10 +74,8 @@ export default function PricingPage() {
   // Fetch stats
   const { data: stats, refetch: refetchStats } = usePricingRecommendationStats();
 
-  // Fetch products for names
-  const { data: productsData, isLoading: isLoadingProducts } = useProducts({
-    page_size: 100,
-  });
+  // Fetch products for names. One page: the list asks for the names it does not find among them.
+  const { data: productsData, isLoading: isLoadingProducts } = useProducts({ page_size: 100 });
 
   // Mutations
   const approveMutation = useApproveRecommendation();
@@ -100,6 +100,8 @@ export default function PricingPage() {
         message: string;
         products_checked: number;
         recommendations_created: number;
+        /** Of those, how many an automatic rule applied at once. */
+        recommendations_applied?: number;
         results: Array<{
           product_id: string;
           product_name: string;
@@ -111,8 +113,12 @@ export default function PricingPage() {
       }>('/api/v1/pricing/recommendations/generate-all', {});
 
       if (result.recommendations_created > 0) {
+        const applied = result.recommendations_applied ?? 0;
         toast.success(
-          `Generated ${result.recommendations_created} recommendation${result.recommendations_created > 1 ? 's' : ''} from ${result.products_checked} products`
+          `Generated ${result.recommendations_created} recommendation${result.recommendations_created > 1 ? 's' : ''} from ${result.products_checked} products`,
+          applied > 0
+            ? { description: `${applied} ${applied > 1 ? 'prices were' : 'price was'} changed automatically.` }
+            : undefined
         );
       } else {
         toast.info(
@@ -123,9 +129,10 @@ export default function PricingPage() {
         );
       }
 
-      // Refresh data
+      // Refresh data. The products' price suggestions come from the same run.
       refetchRecommendations();
       refetchStats();
+      void queryClient.invalidateQueries({ queryKey: productKeys.all });
     } catch (error) {
       console.error('Generate error:', error);
       toast.error('Failed to generate recommendations', {
@@ -134,7 +141,7 @@ export default function PricingPage() {
     } finally {
       setIsGenerating(false);
     }
-  }, [refetchRecommendations, refetchStats]);
+  }, [refetchRecommendations, refetchStats, queryClient]);
 
   // Handle approve
   const handleApprove = useCallback(
@@ -142,10 +149,8 @@ export default function PricingPage() {
       setActionLoadingId(id);
       try {
         await approveMutation.mutateAsync({ id });
-        toast.success('Recommendation approved');
         refetchRecommendations();
       } catch (error) {
-        toast.error('Failed to approve recommendation');
         console.error('Approve error:', error);
       } finally {
         setActionLoadingId(undefined);
@@ -173,11 +178,9 @@ export default function PricingPage() {
     setActionLoadingId(rejectModalId);
     try {
       await rejectMutation.mutateAsync({ id: rejectModalId, data: { reason: trimmed } });
-      toast.success('Recommendation rejected');
       setRejectModalId(null);
       refetchRecommendations();
     } catch (error) {
-      toast.error('Failed to reject recommendation');
       console.error('Reject error:', error);
     } finally {
       setActionLoadingId(undefined);
@@ -200,8 +203,8 @@ export default function PricingPage() {
   // Loading state
   const isLoading = isLoadingRecommendations || isLoadingProducts;
 
-  // Error state
-  if (isRecommendationsError) {
+  // Error state. Not when a reload in the background fails: the page keeps what was typed.
+  if (isRecommendationsError && !recommendationsData) {
     return (
       <div className="p-6">
         <Card padding="md" className="bg-red-50 border-red-200">

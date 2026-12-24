@@ -12,13 +12,14 @@
 
 import React, { useState, useRef, useEffect } from "react";
 import {
-  AgentMessage,
-  AgentKey,
-  PricingRecommendation,
-  SourceLink,
-  AnalysisStatus,
-} from "./types";
-import { API_BASE, AGENT_CONFIG, THOUGHT_LABELS, CURRENCY_OPTIONS } from "./constants";
+  isMarketFormComplete,
+  marketFormError,
+  marketRangePosition,
+  type MarketIntelligenceForm,
+} from "@/lib/domain/market-intelligence";
+import { useMarketIntelligence } from "@/lib/hooks/use-market-intelligence";
+import { formatCurrency } from "@/lib/utils";
+import { AGENT_CONFIG, THOUGHT_LABELS, CURRENCY_OPTIONS } from "./constants";
 
 export default function MarketIntelligenceDemo() {
   // ─── Form state ───
@@ -29,16 +30,18 @@ export default function MarketIntelligenceDemo() {
   const [category, setCategory] = useState("");
   const [features, setFeatures] = useState("");
 
-  // ─── Analysis state ───
-  const [status, setStatus] = useState<AnalysisStatus>("idle");
-  const [messages, setMessages] = useState<AgentMessage[]>([]);
-  const [activeAgent, setActiveAgent] = useState<AgentKey | null>(null);
-  const [recommendation, setRecommendation] = useState<PricingRecommendation | null>(null);
-  const [sources, setSources] = useState<SourceLink[]>([]);
-  const [error, setError] = useState<string | null>(null);
-
-  const abortRef = useRef<AbortController | null>(null);
+  // The run of the dashboard's Market Intelligence page: signed in, and a refused run says why.
+  // The page asked with a fetch() of its own, without credentials (BUG-714), and did not send
+  // the currency chosen here (BUG-653).
+  const { status, messages, activeAgent, recommendation, sources, error, run, stop, reset } =
+    useMarketIntelligence();
   const streamEndRef = useRef<HTMLDivElement>(null);
+
+  const form: MarketIntelligenceForm = { productName, currentPrice, currency, brand, category, features };
+  const formError = marketFormError(form);
+  const isAnalyzing = status === "analyzing";
+  const canAnalyze = isMarketFormComplete(form) && formError === null && !isAnalyzing;
+  const failure = formError ?? error;
 
   // Auto-scroll as events arrive
   useEffect(() => {
@@ -47,152 +50,14 @@ export default function MarketIntelligenceDemo() {
 
   // ─── Handlers ───
 
-  const handleAnalyze = async () => {
-    if (!productName.trim()) {
-      setError("Product name is required");
-      return;
-    }
-
-    setStatus("analyzing");
-    setMessages([]);
-    setActiveAgent(null);
-    setRecommendation(null);
-    setSources([]);
-    setError(null);
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-
-    try {
-      const body: Record<string, unknown> = {
-        product_name: productName.trim(),
-      };
-      if (currentPrice) body.current_price = parseFloat(currentPrice);
-      if (brand.trim()) body.brand = brand.trim();
-      if (category.trim()) body.category = category.trim();
-      if (features.trim()) {
-        body.features = features.split(",").map((f) => f.trim()).filter(Boolean);
-      }
-
-      const response = await fetch(`${API_BASE}/market-intelligence/analyze`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        const errData = await response.json().catch(() => null);
-        throw new Error(errData?.detail || `Analysis failed: ${response.statusText}`);
-      }
-
-      const reader = response.body?.getReader();
-      if (!reader) throw new Error("No response body");
-
-      const decoder = new TextDecoder();
-      let buffer = "";
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        buffer += decoder.decode(value, { stream: true });
-        const lines = buffer.split("\n\n");
-        buffer = lines.pop() || "";
-
-        for (const line of lines) {
-          if (line.startsWith("data: ")) {
-            try {
-              const data = JSON.parse(line.slice(6));
-
-              if (data.done) {
-                setStatus("complete");
-                setActiveAgent(null);
-                continue;
-              }
-
-              if (data.error) {
-                throw new Error(data.error);
-              }
-
-              if (data.agent) {
-                setActiveAgent(data.agent as AgentKey);
-                setMessages((prev) => [...prev, data as AgentMessage]);
-
-                // Extract sources from scout final event
-                if (
-                  data.agent === "scout" &&
-                  data.is_final &&
-                  data.metadata?.sources
-                ) {
-                  setSources(data.metadata.sources as SourceLink[]);
-                }
-
-                // Extract recommendation from strategist final event
-                if (
-                  data.agent === "strategist" &&
-                  data.is_final &&
-                  data.metadata?.recommendation
-                ) {
-                  const rec = data.metadata.recommendation;
-                  setRecommendation({
-                    ...rec,
-                    recommended_price: Number(rec.recommended_price),
-                    confidence: Number(rec.confidence),
-                    price_range_low: Number(rec.price_range_low),
-                    price_range_high: Number(rec.price_range_high),
-                    price_change_percent: Number(rec.price_change_percent),
-                    sources_used: Number(rec.sources_used || 0),
-                  } as PricingRecommendation);
-                }
-              }
-            } catch (e) {
-              if (e instanceof SyntaxError) {
-                console.error("SSE parse error:", e);
-              } else {
-                throw e;
-              }
-            }
-          }
-        }
-      }
-
-      setStatus("complete");
-      setActiveAgent(null);
-    } catch (err) {
-      if ((err as Error).name === "AbortError") {
-        setStatus("idle");
-      } else {
-        setError(err instanceof Error ? err.message : "Analysis failed");
-        setStatus("error");
-      }
-      setActiveAgent(null);
-    }
-  };
-
-  const handleStop = () => {
-    abortRef.current?.abort();
-    setStatus("idle");
-    setActiveAgent(null);
-  };
-
   const handleReset = () => {
-    abortRef.current?.abort();
     setProductName("");
     setCurrentPrice("");
     setBrand("");
     setCategory("");
     setFeatures("");
-    setStatus("idle");
-    setMessages([]);
-    setActiveAgent(null);
-    setRecommendation(null);
-    setSources([]);
-    setError(null);
+    reset();
   };
-
-  const isAnalyzing = status === "analyzing";
-  const canAnalyze = productName.trim() && !isAnalyzing;
 
   // ─── Render ───
 
@@ -244,10 +109,14 @@ export default function MarketIntelligenceDemo() {
                 {/* Price + Currency */}
                 <div className="grid grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-sm font-medium text-gray-300 mb-2">
+                    <label
+                      htmlFor="market-demo-price"
+                      className="block text-sm font-medium text-gray-300 mb-2"
+                    >
                       Current Price
                     </label>
                     <input
+                      id="market-demo-price"
                       type="number"
                       value={currentPrice}
                       onChange={(e) => setCurrentPrice(e.target.value)}
@@ -259,10 +128,14 @@ export default function MarketIntelligenceDemo() {
                     />
                   </div>
                   <div>
-                    <label className="block text-sm font-medium text-gray-300 mb-2">
+                    <label
+                      htmlFor="market-demo-currency"
+                      className="block text-sm font-medium text-gray-300 mb-2"
+                    >
                       Currency
                     </label>
                     <select
+                      id="market-demo-currency"
                       value={currency}
                       onChange={(e) => setCurrency(e.target.value)}
                       disabled={isAnalyzing}
@@ -329,10 +202,10 @@ export default function MarketIntelligenceDemo() {
             </div>
 
             {/* Error */}
-            {error && (
-              <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-4">
+            {failure && (
+              <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 p-4">
                 <p className="font-medium text-red-400">Error</p>
-                <p className="text-sm text-red-300/80">{error}</p>
+                <p className="text-sm text-red-300/80">{failure}</p>
               </div>
             )}
 
@@ -340,14 +213,14 @@ export default function MarketIntelligenceDemo() {
             <div className="flex gap-3">
               {isAnalyzing ? (
                 <button
-                  onClick={handleStop}
+                  onClick={stop}
                   className="flex-1 rounded-lg border border-red-500/50 bg-red-500/10 px-6 py-3 font-semibold text-red-400 transition-all hover:bg-red-500/20"
                 >
                   ■ Stop Analysis
                 </button>
               ) : (
                 <button
-                  onClick={handleAnalyze}
+                  onClick={() => run(form)}
                   disabled={!canAnalyze}
                   className="flex-1 rounded-lg bg-linear-to-r from-blue-500 to-purple-500 px-6 py-3 font-semibold text-white transition-all hover:from-blue-600 hover:to-purple-600 disabled:opacity-50 disabled:cursor-not-allowed"
                 >
@@ -399,8 +272,8 @@ export default function MarketIntelligenceDemo() {
                 <div className="space-y-3 max-h-125 overflow-y-auto pr-2">
                   {messages.map((msg, i) => {
                     const config = AGENT_CONFIG[msg.agent];
-                    const thoughtLabel = msg.thought_type
-                      ? THOUGHT_LABELS[msg.thought_type] || msg.thought_type
+                    const thoughtLabel = msg.thoughtType
+                      ? THOUGHT_LABELS[msg.thoughtType] || msg.thoughtType
                       : null;
 
                     return (
@@ -419,7 +292,7 @@ export default function MarketIntelligenceDemo() {
                               • {thoughtLabel}
                             </span>
                           )}
-                          {msg.is_final && (
+                          {msg.isFinal && (
                             <span className="text-xs text-green-500 ml-auto">
                               ✓ Complete
                             </span>
@@ -463,7 +336,7 @@ export default function MarketIntelligenceDemo() {
                 {/* Price */}
                 <div className="text-center mb-6">
                   <p className="text-4xl font-bold text-white">
-                    ${recommendation.recommended_price.toFixed(2)}
+                    {formatCurrency(recommendation.recommended_price, recommendation.currency)}
                   </p>
                   <p className="text-sm text-gray-400 mt-1">
                     {recommendation.strategy}
@@ -504,7 +377,9 @@ export default function MarketIntelligenceDemo() {
                           ? "text-green-400"
                           : recommendation.risk_level === "high"
                           ? "text-red-400"
-                          : "text-amber-400"
+                          : recommendation.risk_level === "medium"
+                          ? "text-amber-400"
+                          : "text-gray-400" // "unknown": the AI gave no level
                       }`}
                     >
                       {recommendation.risk_level}
@@ -517,28 +392,17 @@ export default function MarketIntelligenceDemo() {
                   <p className="text-xs text-gray-400 mb-2">Suggested Range</p>
                   <div className="flex items-center justify-between text-sm">
                     <span className="text-gray-300">
-                      ${recommendation.price_range_low.toFixed(2)}
+                      {formatCurrency(recommendation.price_range_low, recommendation.currency)}
                     </span>
                     <div className="flex-1 mx-3 h-1 bg-gray-700 rounded-full relative">
                       <div
                         className="absolute h-3 w-3 bg-emerald-500 rounded-full top-1/2 -translate-y-1/2"
-                        style={{
-                          left: `${
-                            recommendation.price_range_high -
-                              recommendation.price_range_low >
-                            0
-                              ? ((recommendation.recommended_price -
-                                  recommendation.price_range_low) /
-                                  (recommendation.price_range_high -
-                                    recommendation.price_range_low)) *
-                                100
-                              : 50
-                          }%`,
-                        }}
+                        // Kept on the bar: a price outside its range put the dot past an end.
+                        style={{ left: `${marketRangePosition(recommendation)}%` }}
                       />
                     </div>
                     <span className="text-gray-300">
-                      ${recommendation.price_range_high.toFixed(2)}
+                      {formatCurrency(recommendation.price_range_high, recommendation.currency)}
                     </span>
                   </div>
                 </div>

@@ -1,30 +1,13 @@
-export interface AgentMessage {
-  agent: "scout" | "analyst" | "strategist";
-  thought_type: string | null;
-  content: string;
-  is_final: boolean;
-  metadata?: Record<string, unknown>;
-}
+// R9-H (2026-12-16): the shapes come from the stream's reader (lib/api/market-intelligence.ts)
+// and the page's hook (lib/hooks/use-market-intelligence.ts); the page parsed the raw frames
+// itself.
+import type { MarketAgent, MarketRecommendation, MarketSource } from "@/lib/api/market-intelligence";
+import type { MarketAnalysisStatus, MarketMessage } from "@/lib/hooks/use-market-intelligence";
 
-export interface PricingRecommendation {
-  recommended_price: number;
-  confidence: number;
-  price_range_low: number;
-  price_range_high: number;
-  risk_level: string;
-  strategy: string;
-  reasoning: string;
-  key_factors: string[];
-  price_change_percent: number;
-  sources_used: number;
-}
-
-export interface SourceLink {
-  title: string;
-  url: string;
-}
-
-export type AnalysisStatus = "idle" | "analyzing" | "complete" | "error";
-export type AgentKey = "scout" | "analyst" | "strategist";
+export type AgentMessage = MarketMessage;
+export type PricingRecommendation = MarketRecommendation;
+export type SourceLink = MarketSource;
+export type AnalysisStatus = MarketAnalysisStatus;
+export type AgentKey = MarketAgent;
 
 

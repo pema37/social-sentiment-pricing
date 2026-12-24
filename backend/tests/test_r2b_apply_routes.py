@@ -413,7 +413,14 @@ async def seed(session_factory, *, store_prices=(40.00,), automatic=False) -> Se
             "Generate a new recommendation, or change the bounds.",
             id="out of bounds keeps the prices it names",
         ),
-        pytest.param("SOMETHING_NEW", "A new failure.", 400, "A new failure.", id="an unmapped code"),
+        # apply-b (2026-12-16): one generic text, not the service's own message.
+        pytest.param(
+            "SOMETHING_NEW",
+            "A new failure: shopify answered HTTP 500 (request id 7f3a).",
+            400,
+            "This recommendation could not be processed. Please try again.",
+            id="an unmapped code",
+        ),
     ],
 )
 def test_an_approval_error_answers_with_its_status_and_text(app, code, raw, status, message):
@@ -427,25 +434,21 @@ def test_an_approval_error_answers_with_its_status_and_text(app, code, raw, stat
     [
         "Daily limit reached (3/3). Go to Settings → Pricing to increase your limit.",
         "Daily limit reached (3/3 price changes today). Try again tomorrow.",
+        "Daily limit of automatic price changes reached (3/3 today).",
     ],
 )
 def test_the_daily_limit_answer_names_no_plan(app, raw):
+    """apply-b (2026-12-16, review F2): the limit holds back automatic changes only, so the text
+    says the merchant can still approve the change (it said "Try again tomorrow")."""
     answer = app.helpers.approval_error_to_http(app.ApprovalError(raw, "DAILY_LIMIT_REACHED"))
 
     assert answer.status_code == 429
     assert answer.detail == {
-        "message": "You've reached today's limit of price changes. Try again tomorrow.",
+        "message": (
+            "Today's limit of automatic price changes has been reached. You can still approve this change yourself."
+        ),
         "error_code": "DAILY_LIMIT_REACHED",
     }
-
-
-def test_the_daily_limit_error_names_no_plan(app):
-    error = app.helpers.DailyLimitReachedError(limit=3)
-
-    assert (error.status_code, error.message) == (
-        429,
-        "You've reached today's limit of 3 price changes. Try again tomorrow.",
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -512,7 +515,7 @@ async def test_generating_all_recommendations_does_not_return_the_text_of_an_err
     seeded = await seed(session_factory)
     api.user_id = seeded.user_id
 
-    async def generate_recommendation(self, product, user_id):
+    async def generate_recommendation(self, product, user_id, **kwargs):
         raise RuntimeError(SECRET)
 
     with patch.object(app.RecommendationService, "generate_recommendation", generate_recommendation):
@@ -574,3 +577,36 @@ async def test_a_value_error_is_answered_without_its_text(
     assert response.status_code == 400, response.text
     assert response.json() == {"detail": message}
     assert "s3cret" not in json.dumps(response.json())
+
+
+@pytest.mark.parametrize("button", ["approve", "apply"])
+async def test_a_push_that_one_store_took_names_it(app, api, session_factory, store, monkeypatch, button):
+    """BUG-913 (2026-12-24): the answer said that the price was not updated, though one link took it."""
+    seeded = await seed(session_factory, store_prices=(40.00, 40.00))
+    api.user_id = seeded.user_id
+    if button == "apply":
+        async with session_factory() as db:
+            (await db.get(PriceRecommendation, seeded.rec_id)).status = RecommendationStatus.APPROVED
+            await db.commit()
+    results = iter(
+        [
+            {"platform": "shopify", "success": True, "store_url": "test-store.myshopify.com"},
+            {"platform": "shopify", "success": False, "error": "HTTP 500", "error_code": "API_ERROR"},
+        ]
+    )
+
+    async def push_to_platform(self, product, link, **kwargs):
+        return next(results)
+
+    monkeypatch.setattr(app.ecommerce_push.EcommercePushService, "_push_to_platform", push_to_platform)
+
+    response = await api.client.post(f"/api/v1/pricing/recommendations/{seeded.rec_id}/{button}")
+
+    assert response.status_code == 502, response.text
+    assert response.json()["detail"] == {
+        "message": (
+            f"{PUSH_FAILED} Stores that already have the new price: test-store.myshopify.com. "
+            "ActualPrice kept the old price."
+        ),
+        "error_code": "ALL_PLATFORMS_FAILED",
+    }

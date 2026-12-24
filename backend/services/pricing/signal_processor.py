@@ -15,6 +15,7 @@ from models.integration import Integration, ProductIntegrationLink
 from models.product import Product
 from models.sentiment import Sentiment
 from models.social_mention import SocialMention
+from services.integration.store_currency import comparable_prices
 
 from .rule_evaluator import MarketSignals
 
@@ -190,12 +191,12 @@ class SignalProcessor:
         return viral_detected, total_reach, total_engagement, viral_sentiment
 
     async def _get_competitor_prices(self, product_id: UUID) -> dict[UUID, Decimal]:
-        """Get current competitor prices for the product."""
+        """Get current competitor prices for the product, without those in another currency (BUG-625)."""
 
         stmt = select(CompetitorProduct).where(CompetitorProduct.product_id == product_id, CompetitorProduct.is_active)
 
         result = await self.db.execute(stmt)
-        competitor_products = result.scalars().all()
+        competitor_products = await comparable_prices(self.db, result.scalars().all())
 
         prices = {}
         for cp in competitor_products:

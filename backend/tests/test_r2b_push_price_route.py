@@ -45,7 +45,8 @@ import pytest
 import pytest_asyncio
 from fastapi import Depends, FastAPI
 from slowapi.errors import RateLimitExceeded
-from sqlalchemy import DateTime, select
+from sqlalchemy import DateTime, event, select
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.dialects.sqlite import DATETIME as SQLITE_DATETIME
@@ -81,6 +82,10 @@ VARIANTS_DIFFER_TEXT = (
 SYNC_OFF_TEXT = "Price sync is turned off for this product link. Turn it on to push prices to it."
 PUSH_FAILED_TEXT = "The price could not be updated in every linked store. Check your store and try again."
 RECONNECT_TEXT = "Your store refused ActualPrice's credentials. Reconnect your store in Settings → Integrations."
+RATE_LIMITED_TEXT = (
+    "Your store is limiting how fast ActualPrice can send it changes, so the new price could not be applied. "
+    "Wait a few minutes, then try again."
+)
 DECRYPT_FAILED_TEXT = "Stored credentials are invalid. Please reconnect your integration."
 
 
@@ -427,6 +432,26 @@ async def test_the_pushed_price_becomes_the_products_price_with_its_manual_audit
     ]
 
 
+async def test_the_product_is_locked_before_its_price_is_read(api, session_factory, stores):
+    """What Postgres is asked, since SQLite has no row locks. Another change of the price (a sync, an
+    apply) waits, or is waited for, so the history row names the price that was replaced."""
+    seeded = await seed(session_factory, [Variant("shopify", 10.0)])
+    api.user_id = seeded.user_id
+    engine, asked = session_factory.kw["bind"].sync_engine, []
+
+    def executed(_connection, statement, *_):
+        asked.append(" ".join(str(statement.compile(dialect=postgresql.dialect())).split()))
+
+    event.listen(engine, "before_execute", executed)
+    try:
+        assert (await push(api, seeded, new_price="12.00")).status_code == 200
+    finally:
+        event.remove(engine, "before_execute", executed)
+
+    first_read = next(sql for sql in asked if "FROM products" in sql)
+    assert first_read.endswith("FOR NO KEY UPDATE")
+
+
 async def test_every_variant_at_one_price_gets_the_new_price(api, session_factory, stores):
     seeded = await seed(session_factory, [Variant("shopify", 10.0), Variant("shopify", 10.0)])
     api.user_id = seeded.user_id
@@ -578,16 +603,21 @@ async def test_a_store_failure_changes_nothing_and_does_not_return_the_stores_te
     await assert_nothing_changed(session_factory, seeded, stores, [10.0])
 
 
-async def test_a_store_that_rejects_the_credentials_asks_to_reconnect(api, session_factory, stores):
+@pytest.mark.parametrize(
+    ("answer", "text"),
+    [(("UNAUTHORIZED", "HTTP 401"), RECONNECT_TEXT), (("RATE_LIMITED", "THROTTLED"), RATE_LIMITED_TEXT)],
+    ids=["credentials refused", "rate limited"],
+)
+async def test_a_failure_the_merchant_can_end_says_how(api, session_factory, stores, answer, text):
     seeded = await seed(session_factory, [Variant("shopify", 10.0)])
     api.user_id = seeded.user_id
-    stores.answer["shopify"] = ("UNAUTHORIZED", "HTTP 401")
+    stores.answer["shopify"] = answer
 
     response = await push(api, seeded)
 
     assert response.status_code == 200, response.text
     body = response.json()
-    assert (body["success"], body["error"]) == (False, RECONNECT_TEXT)
+    assert (body["success"], body["error"]) == (False, text)
     await assert_nothing_changed(session_factory, seeded, stores, [10.0])
 
 
@@ -616,4 +646,83 @@ async def test_one_store_failing_changes_nothing_in_actualprice_and_names_the_st
         f"{text} Stores that already have the new price: flour-0.myshopify.com. ActualPrice kept the old price.",
     )
     assert [platform for platform, *_ in stores.sent] == ["shopify", "woocommerce"]
+    await assert_nothing_changed(session_factory, seeded, stores, [10.0, 10.0])
+
+
+# ---------------------------------------------------------------------------
+# A price every store took, which cannot be recorded (BUG-930, 2026-12-24)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("times", [1, 99], ids=["once", "always"])
+async def test_the_price_stands_when_only_the_links_push_data_cannot_be_written(api, session_factory, stores, times):
+    """It is written after the commit."""
+    seeded = await seed(session_factory, [Variant("shopify", 10.0)])
+    api.user_id = seeded.user_id
+    engine, left = session_factory.kw["bind"].sync_engine, [times]
+
+    def refuse(_connection, _cursor, statement, parameters, _context, _executemany):
+        if left[0] and statement.startswith("UPDATE product_integration_links"):
+            left[0] -= 1
+            return "UPDATE no_such_table SET id = 1", ()
+        return statement, parameters
+
+    event.listen(engine, "before_cursor_execute", refuse, retval=True)
+    try:
+        response = await push(api, seeded, compare_at_price="15.00")
+    finally:
+        event.remove(engine, "before_cursor_execute", refuse)
+
+    assert (response.status_code, response.json()["success"]) == (200, True), response.text
+    after = await state(session_factory, seeded)
+    assert after.price == Decimal("12.00")
+    assert after.history == [(Decimal("10.00"), Decimal("12.00"), "manual", seeded.user_id)]
+    recorded = times == 1
+    assert (after.link_prices, after.compare_at_prices) == (([12.0], [15.0]) if recorded else ([10.0], [None]))
+    assert (after.pushed_at[0] is not None) == recorded
+    assert len(stores.events) == 1
+
+
+async def test_a_price_that_cannot_be_committed_is_answered_with_its_own_text(
+    api, session_factory, stores, monkeypatch
+):
+    seeded = await seed(session_factory, [Variant("shopify", 10.0)])
+    api.user_id = seeded.user_id
+
+    async def commit(self):
+        raise ConnectionResetError("connection lost: secret")
+
+    monkeypatch.setattr(AsyncSession, "commit", commit)
+    response = await push(api, seeded)
+    monkeypatch.undo()
+
+    assert response.status_code == 200, response.text
+    assert (response.json()["success"], response.json()["error"]) == (
+        False,
+        "The store took the new price, but ActualPrice could not record the push. Try again.",
+    )
+    assert stores.sent == [("shopify", "variant-0", 12.0, None)]
+    await assert_nothing_changed(session_factory, seeded, stores, [10.0])
+
+
+async def test_a_failed_push_on_a_lost_connection_still_names_the_stores(api, session_factory, stores, monkeypatch):
+    """The rollback raises on a connection that was lost while the stores were called."""
+    seeded = await seed(session_factory, [Variant("shopify", 10.0), Variant("woocommerce", 10.0)])
+    api.user_id = seeded.user_id
+    stores.answer["woocommerce"] = ("FAILED", "remote text")
+    rollback = AsyncSession.rollback
+
+    async def lost(self):
+        await rollback(self)
+        raise ConnectionResetError("connection lost: secret")
+
+    monkeypatch.setattr(AsyncSession, "rollback", lost)
+    response = await push(api, seeded)
+    monkeypatch.undo()
+
+    assert response.status_code == 200, response.text
+    assert response.json()["error"] == (
+        f"{PUSH_FAILED_TEXT} Stores that already have the new price: flour-0.myshopify.com. "
+        "ActualPrice kept the old price."
+    )
     await assert_nothing_changed(session_factory, seeded, stores, [10.0, 10.0])

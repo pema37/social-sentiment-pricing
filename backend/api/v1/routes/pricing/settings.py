@@ -6,11 +6,19 @@ FIX (2026-01-24): After updating settings, re-process pending recommendations
 with the new thresholds. This ensures that when a user changes auto-approve
 thresholds (e.g., from 10% to 75%), existing PENDING recommendations are
 immediately evaluated against the new settings instead of staying stuck.
+
+CHANGED (2026-12-16, apply-b, review F-M2): saving the settings changes the settings and
+nothing else. The 2026-01-24 re-processing applied, and pushed to the store, every pending
+recommendation the new thresholds let through while the page said "Settings saved". The
+hourly job checks pending recommendations again only for the merchants with an active pricing
+rule (see update_settings).
+
+FIX (2026-12-16, apply-b): a first save stores the nulls it is sent (the blackout hours the
+merchant cleared were stored as 0-6 UTC), and a null for a setting that cannot be empty is
+refused (422).
 """
 
-import logging
-
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -26,7 +34,12 @@ from schemas.pricing import (
 from services.pricing.approval_service import ApprovalService
 
 router = APIRouter()
-logger = logging.getLogger(__name__)
+
+# The settings that cannot be empty (their columns are NOT NULL): a null posted for one is
+# refused before anything is written.
+_SETTINGS_THAT_CANNOT_BE_EMPTY = frozenset(
+    column.name for column in PricingSettings.__table__.columns if not column.nullable
+)
 
 
 @router.get("/settings", response_model=PricingSettingsResponse)
@@ -58,54 +71,53 @@ async def update_settings(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Update pricing settings.
+    Update pricing settings: the settings, and nothing else. Answers with the saved settings.
 
-    FIX: After saving new settings, automatically re-process any PENDING
-    recommendations to check if they now qualify for auto-approval under
-    the updated thresholds.
+    No price is applied here (review F-M2). What the scheduled jobs (workers/celery_app.py) apply
+    later, under the settings as saved:
+      * workers.tasks.pricing_tasks.generate_all_recommendations (hourly, at minute 0), for the
+        merchants with an active pricing rule only: their PENDING recommendations that qualify
+        now (ApprovalService.process_auto_approvals), and those it generates that qualify;
+      * workers.tasks.pricing_tasks.check_competitor_prices (at minutes 15 and 45): the
+        recommendations it has generated (generate_recommendation_for_product) that qualify. A
+        product with a PENDING recommendation gets no new one until the merchant decides or it
+        expires (recommendation_valid_hours, 48 by default);
+      * workers.tasks.pricing_tasks.apply_stuck_recommendations (every 15 minutes): only
+        recommendations already AUTO_APPROVED.
+    So for a merchant without an active pricing rule, no job checks a PENDING recommendation
+    again: one the saved settings now let through waits for the merchant, or expires.
 
-    FIX (2026-12-10): a failed push inside process_auto_approvals rolls the session
-    back, which expires every instance loaded in it, current_user and settings
-    included; reading them afterwards raised MissingGreenlet and the route answered
-    500 although the settings were saved. The user id and the response are now
-    taken before.
+    A first save writes the new row before the posted values, so they go out as an UPDATE, which
+    stores a null as NULL. In an INSERT the ORM leaves out a None whose column has a default:
+    blackout hours cleared on a first save were stored as 0-6 UTC, and automatic applies were
+    held back every night. (blackout_hours_start and blackout_hours_end are the only settings
+    that may be empty and default to a value.) A null for a setting that cannot be empty is
+    refused (422) before anything is written: a first save stored the default in its place, and
+    a later save failed the commit (500).
     """
     user_id = current_user.id
+    update_data = data.model_dump(exclude_unset=True)
+
+    empty = [key for key, value in update_data.items() if value is None and key in _SETTINGS_THAT_CANNOT_BE_EMPTY]
+    if empty:
+        raise HTTPException(status_code=422, detail=f"These settings cannot be empty: {', '.join(empty)}.")
+
     stmt = select(PricingSettings).where(PricingSettings.user_id == user_id)
     result = await db.execute(stmt)
     settings = result.scalars().first()
 
     if not settings:
         settings = PricingSettings(user_id=user_id)
+        db.add(settings)
+        await db.flush()
 
-    update_data = data.model_dump(exclude_unset=True)
     for key, value in update_data.items():
         setattr(settings, key, value)
 
     db.add(settings)
     await db.commit()
     await db.refresh(settings)
-    response = PricingSettingsResponse.model_validate(settings)
-
-    # ═══════════════════════════════════════════════════════════════════════════
-    # FIX: Re-process pending recommendations with new settings
-    #
-    # When user updates thresholds (e.g., max_decrease from 10% to 75%),
-    # existing PENDING recommendations should be re-evaluated immediately.
-    # Without this, recommendations created before the settings change would
-    # remain stuck as PENDING even though they now qualify for auto-approval.
-    # ═══════════════════════════════════════════════════════════════════════════
-    if response.auto_approve_enabled:
-        try:
-            service = ApprovalService(db)
-            applied = await service.process_auto_approvals(user_id)
-            if applied:
-                logger.info(f"Auto-applied {len(applied)} recommendations after settings update for user {user_id}")
-        except Exception as e:
-            # Log but don't fail the settings update - the settings were saved successfully
-            logger.warning(f"Failed to process auto-approvals after settings update for user {user_id}: {e}")
-
-    return response
+    return PricingSettingsResponse.model_validate(settings)
 
 
 @router.get("/stats")

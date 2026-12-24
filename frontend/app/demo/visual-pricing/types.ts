@@ -1,27 +1,12 @@
 /**
- * Visual Pricing Demo - Shared Types
+ * Visual Pricing Demo - Shared Types: the page's names for the types of the analysis.
  */
 
-export interface AgentMessage {
-  agent: "scout" | "analyst" | "strategist";
-  thought_type: string | null;
-  content: string;
-  is_final: boolean;
-  metadata?: Record<string, unknown>;
-}
+import type { VisualPricingAgent, VisualPricingRecommendation } from "@/lib/api/visual-pricing";
+import type { VisualPricingMessage } from "@/lib/hooks/use-visual-pricing";
 
-export interface PricingRecommendation {
-  recommended_price: number;
-  confidence: number;
-  reasoning: string;
-  price_change_percent: number;
-  strategy: string;
-  risk_level: string;
-  key_factors: string[];
-}
+export type AgentMessage = VisualPricingMessage;
 
-export type AnalysisStatus = "idle" | "uploading" | "analyzing" | "complete" | "error";
+export type PricingRecommendation = VisualPricingRecommendation;
 
-export type AgentKey = "scout" | "analyst" | "strategist";
-
-
+export type AgentKey = VisualPricingAgent;

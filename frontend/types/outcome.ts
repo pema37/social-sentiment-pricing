@@ -110,6 +110,10 @@ export interface RecommendationOutcome {
   units_7d_after: number | null;
   units_14d_after: number | null;
   units_30d_after: number | null;
+  /**
+   * Revenue lift against the baseline, as a percentage: 10.0 is +10%, not a fraction (the backend's
+   * _calculate_lift returns round(change * 100, 2)). Format it as is: lib/domain/outcomes.ts formatLiftPercent.
+   */
   revenue_lift_7d: number | null;
   revenue_lift_14d: number | null;
   revenue_lift_30d: number | null;
@@ -305,6 +309,7 @@ export interface CategoryBenchmark {
   merchant_count: number;
   total_outcomes: number;
   success_rate: number;
+  /** The average of the outcomes' revenue_lift_7d, so a percentage too (10.0 is +10%). */
   avg_revenue_lift_7d: number | null;
   avg_confidence: number;
   optimal_price_change_range: { min: number; max: number; median: number } | null;
@@ -362,6 +367,10 @@ export interface OutcomeWindowData {
   window: '7d' | '14d' | '30d';
   revenue: number | null;
   units: number | null;
+  /**
+   * Revenue lift as a percentage (10.0 is +10%), from revenue_lift_<window>. Null until the window is
+   * measured, and for a window measured without a baseline (no revenue before the price change).
+   */
   lift: number | null;
   measured: boolean;
 }

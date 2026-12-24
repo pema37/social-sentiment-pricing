@@ -20,7 +20,7 @@ import pytest
 from models.price_recommendation import RecommendationStatus
 
 # Import real enums — these work fine
-from models.recommendation_outcome import OutcomeLabel
+from models.recommendation_outcome import OutcomeLabel, RecommendationOutcome
 
 SERVICE_PATH = "services.pricing.outcome_service"
 
@@ -520,40 +520,33 @@ class TestGetRulePerformance:
 
 
 class TestGetHistoricalAccuracy:
-    @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    async def test_not_enough_data(self, mock_select):
+    """What the query counts is in test_r3b_confidence_history.py, which runs it on a database."""
+
+    @pytest.fixture(autouse=True)
+    def _real_outcome_model(self, _fake_outcome_model):
+        with patch(f"{SERVICE_PATH}.RecommendationOutcome", RecommendationOutcome):
+            yield
+
+    @staticmethod
+    async def _accuracy(labelled: int, positive: int):
         db = make_mock_db()
-        mock_chain = MagicMock()
-        mock_chain.where.return_value = mock_chain
-        mock_select.return_value = mock_chain
-
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [MagicMock(), MagicMock()]
-        db.execute.return_value = mock_result
-
-        svc = OutcomeService(db)
-        result = await svc.get_historical_accuracy_for_rule_type(USER_ID, "sentiment")
-        assert result == Decimal("0.5")
+        db.execute.return_value = MagicMock(one=MagicMock(return_value=(labelled, positive)))
+        rate = await OutcomeService(db).get_historical_accuracy_for_rule_type(USER_ID, "sentiment")
+        return rate, db
 
     @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    async def test_calculates_rate(self, mock_select):
-        db = make_mock_db()
-        mock_chain = MagicMock()
-        mock_chain.where.return_value = mock_chain
-        mock_select.return_value = mock_chain
+    @pytest.mark.parametrize(
+        ("labelled", "positive", "expected"),
+        [(0, 0, "0.5"), (4, 4, "0.5"), (5, 0, "0.00"), (10, 7, "0.70"), (3, 1, "0.5"), (7, 2, "0.29"), (9, 9, "1.00")],
+    )
+    async def test_rate(self, labelled, positive, expected):
+        rate, _ = await self._accuracy(labelled, positive)
+        assert rate == Decimal(expected)
 
-        outcomes = []
-        for i in range(10):
-            o = MagicMock()
-            o.outcome_label = OutcomeLabel.POSITIVE if i < 7 else OutcomeLabel.NEGATIVE
-            outcomes.append(o)
-
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = outcomes
-        db.execute.return_value = mock_result
-
-        svc = OutcomeService(db)
-        result = await svc.get_historical_accuracy_for_rule_type(USER_ID, "sentiment")
-        assert result == Decimal("0.70")
+    @pytest.mark.asyncio
+    async def test_the_database_counts(self):
+        """No row of an outcome is read, and none of its evidence (BUG-908)."""
+        _, db = await self._accuracy(5, 5)
+        [[statement]] = [call.args for call in db.execute.await_args_list]
+        assert {column.type.python_type for column in statement.selected_columns} == {int}
+        assert "evidence" not in str(statement)

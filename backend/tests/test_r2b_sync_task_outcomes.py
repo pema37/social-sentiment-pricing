@@ -425,7 +425,8 @@ class TestTheSinglePass:
 
         result = single_pass(sync_tasks, database, store)
 
-        text = "Failed to fetch products: The store could not be reached"  # the sync's own text
+        # The sync's own text, a fixed one since 2026-12-21 (sync-a): it ended with the client's error
+        text = "Could not fetch products from your store. Try again in a few minutes."
         assert result == {"success": False, "mode": "single_pass", "integration_id": store.integration, "error": text}
         integration = database.get(Integration, store.integration)
         assert (integration.sync_status, integration.error_message) == ("error", text)
@@ -699,16 +700,21 @@ class TestAdoptBySkuIsPassedOn:
     def test_the_task_takes_it(self, sync_tasks, worker_thread, monkeypatch):
         seen = []
 
-        async def orchestrate_sync(task_self, integration_id, user_id, sync_log_id=None, adopt_by_sku=False):
-            seen.append((integration_id, user_id, sync_log_id, adopt_by_sku))
+        async def orchestrate_sync(task_self, integration_id, user_id, sync_log_id, *, adopt_by_sku, confirm_missing):
+            seen.append((integration_id, user_id, sync_log_id, adopt_by_sku, confirm_missing))
             return {"success": True}
 
         monkeypatch.setattr(sync_tasks, "_orchestrate_sync", orchestrate_sync)
 
         sync_tasks.sync_integration_products("integration-id", "user-id", sync_log_id="log-id", adopt_by_sku=True)
         sync_tasks.sync_integration_products("integration-id", "user-id")
+        sync_tasks.sync_integration_products("integration-id", "user-id", sync_log_id="log-id", confirm_missing=12)
 
-        assert seen == [("integration-id", "user-id", "log-id", True), ("integration-id", "user-id", None, False)]
+        assert seen == [
+            ("integration-id", "user-id", "log-id", True, None),
+            ("integration-id", "user-id", None, False, None),
+            ("integration-id", "user-id", "log-id", False, 12),
+        ]
 
     def test_every_chunk_gets_it(self, sync_tasks, shopify, database, tasks_use):
         store = database.a_store()
