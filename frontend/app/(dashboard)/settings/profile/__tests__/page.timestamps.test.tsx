@@ -49,7 +49,9 @@ describe('Profile settings "Member Since"', () => {
   });
 
   it('prints a valid timestamp exactly as before', () => {
-    const value = '2026-01-05T12:00:00Z';
+    // Noon on Jan 5 in the runner's time zone, as the API sends it (UTC ISO 8601): its local day
+    // is Jan 5 in every zone, so the literal holds wherever the test runs.
+    const value = new Date(2026, 0, 5, 12).toISOString();
     mocks.auth.user = signedInUser(value);
     render(<ProfileSettingsPage />);
 

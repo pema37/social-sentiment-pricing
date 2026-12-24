@@ -3,9 +3,9 @@
 /**
  * Retrospective Audit Report hooks: download the audit as a PDF, or e-mail it.
  *
- * Component state, not useMutation: the app's MutationCache (app/providers.tsx) toasts every
- * failed mutation, and these two report their failures the way the audit page always has: the
- * e-mail modal shows the message, a failed export is logged.
+ * Component state, not useMutation: these two report their failures the way the audit page
+ * always has: the e-mail modal shows the message, a failed export is logged. (The app's
+ * MutationCache in app/providers.tsx toasts only mutations flagged meta: { toastErrors: true }.)
  */
 import { useState } from 'react';
 import {

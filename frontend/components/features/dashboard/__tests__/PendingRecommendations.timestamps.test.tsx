@@ -22,11 +22,11 @@ function recommendationWith(createdAt: unknown, id = 'rec-1'): PriceRecommendati
     id,
     user_id: 'user-1',
     product_id: 'prod-1',
-    rule_id: null,
+    triggered_rule_id: null,
     current_price: '20.00',
     recommended_price: '22.00',
     change_percent: 10,
-    confidence_score: 0.8,
+    confidence_score: '0.8',
     reasoning: 'Competitors raised their prices',
     factors: {},
     status: 'pending',
@@ -36,7 +36,7 @@ function recommendationWith(createdAt: unknown, id = 'rec-1'): PriceRecommendati
     rejection_reason: null,
     applied_at: null,
     applied_to_platform: null,
-    expires_at: '2026-12-12T09:30:00Z',
+    valid_until: '2026-12-12T09:30:00Z',
     created_at: createdAt,
   };
   // The widget's prop type promises a string created_at; the API response does not.

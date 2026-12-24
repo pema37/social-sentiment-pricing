@@ -30,6 +30,10 @@ vi.mock('@/lib/hooks/use-shopify-billing', () => {
   return {
     useShopifyPlans: () => ({ data: { plans: [] }, isLoading: false }),
     useShopifyBillingStatus: () => ({ data: mocks.shopifyStatus.data, isLoading: false, refetch: vi.fn() }),
+    // R9-F: the page's status alert reads the (absent) error through this helper.
+    billingStatusProblem: () => null,
+    // R9-F review follow-up: the plans card asks it whether the status is unknown (it is read here).
+    billingStatusUnknown: () => false,
     useShopifySubscribe: mutation,
     useShopifyChangePlan: mutation,
     useShopifyCancelSubscription: mutation,
@@ -54,7 +58,9 @@ type ShopifyStatusFromApi = Omit<ShopifyBillingStatusResponse, 'current_period_e
 };
 type SubscriptionFromApi = Omit<Subscription, 'current_period_end'> & { current_period_end?: unknown };
 
-const VALID = '2026-12-10T12:00:00Z';
+// Noon on Dec 10 in the runner's time zone, as the API sends it (UTC ISO 8601): its local day is
+// Dec 10 in every zone (UTC-12 to UTC+14), so "Renews Dec 10, 2026" holds wherever the tests run.
+const VALID = new Date(2026, 11, 10, 12).toISOString();
 const SHORT_DATE = { year: 'numeric', month: 'short', day: 'numeric' } as const;
 
 function shopifyStatus(periodEnd: unknown): ShopifyBillingStatusResponse {

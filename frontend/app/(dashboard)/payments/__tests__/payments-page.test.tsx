@@ -32,7 +32,6 @@ vi.mock('@/lib/web3/config', () => ({
 
 // The page's cards are tested on their own: here only which of them it shows.
 vi.mock('@/components/features/payments/EthWalletCard', () => ({ EthWalletCard: () => <p>Ethereum wallet card</p> }));
-vi.mock('@/components/features/payments/BsvWalletCard', () => ({ BsvWalletCard: () => <p>BSV wallet card</p> }));
 vi.mock('@/components/features/payments/CurrentPlan', () => ({ CurrentPlan: () => <p>Current plan card</p> }));
 vi.mock('@/components/features/payments/PaymentHistory', () => ({ PaymentHistory: () => <p>Payment history card</p> }));
 vi.mock('@/components/features/payments/SubscriptionPlans', () => ({
@@ -66,7 +65,6 @@ describe('PaymentsPage', () => {
     render(<PaymentsPage />);
 
     expect(screen.queryByRole('button', { name: /BSV/ })).toBeNull();
-    expect(screen.queryByText('BSV wallet card')).toBeNull();
     expect(document.body.textContent).not.toMatch(/BSV|Lower fees, faster transactions|HandCash|RelayX/);
   });
 

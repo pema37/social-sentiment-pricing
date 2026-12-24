@@ -22,11 +22,11 @@ import RegisterPage from '@/app/(auth)/register/page';
 
 const CLAIM = '/integrations/claim?integration_id=7f3c&platform=shopify';
 
-function fillAndSubmit() {
+function fillAndSubmit(password = 'long-enough-1', again = password) {
   fireEvent.change(screen.getByLabelText(/full name/i), { target: { value: 'Dana' } });
   fireEvent.change(screen.getByLabelText(/^email address/i), { target: { value: 'dana@example.com' } });
-  fireEvent.change(screen.getByLabelText(/^password/i), { target: { value: 'long-enough-1' } });
-  fireEvent.change(screen.getByLabelText(/confirm password/i), { target: { value: 'long-enough-1' } });
+  fireEvent.change(screen.getByLabelText(/^password/i), { target: { value: password } });
+  fireEvent.change(screen.getByLabelText(/confirm password/i), { target: { value: again } });
   fireEvent.click(screen.getByRole('button', { name: /create account/i }));
 }
 
@@ -81,5 +81,37 @@ describe('RegisterPage keeps where to go after signing in', () => {
 
     const href = screen.getByRole('link', { name: /sign in/i }).getAttribute('href') ?? '';
     expect(new URL(href, 'https://app.example').searchParams.get('redirect')).toBe(CLAIM);
+  });
+});
+
+describe('RegisterPage checks the password as the API does', () => {
+  beforeEach(() => {
+    mocks.push.mockReset();
+    mocks.register.mockReset();
+    mocks.register.mockResolvedValue({ success: true });
+    mocks.search = '';
+  });
+
+  // Until BUG-1097 one of more than 128 characters was sent, and the form showed the API's own text.
+  it.each([
+    ['too long', 'x'.repeat(129), undefined, 'Password must be at most 128 characters.'],
+    ['too short', 'short-1', undefined, 'Password must be at least 8 characters.'],
+    ['typed in two ways', 'long-enough-1', 'long-enough-2', 'Passwords do not match.'],
+  ])('refuses one that is %s, and sends nothing', (_, password, again, text) => {
+    render(<RegisterPage />);
+
+    fillAndSubmit(password, again);
+
+    expect(screen.getByText(text)).toBeTruthy();
+    expect(mocks.register).not.toHaveBeenCalled();
+  });
+
+  it('takes one of 128 characters', async () => {
+    render(<RegisterPage />);
+
+    fillAndSubmit('x'.repeat(128));
+
+    await waitFor(() => expect(mocks.push).toHaveBeenCalled());
+    expect(mocks.register).toHaveBeenCalledWith('dana@example.com', 'x'.repeat(128), 'Dana');
   });
 });

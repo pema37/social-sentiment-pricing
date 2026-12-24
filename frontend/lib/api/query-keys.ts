@@ -1,6 +1,8 @@
 // Centralized React Query key registry
 // All hooks should import keys from here - never define keys inline
 
+import type { ProductListParams } from '@/types';
+
 export const authKeys = {
   all: ['auth'] as const,
   user: () => [...authKeys.all, 'user'] as const,
@@ -10,12 +12,14 @@ export const authKeys = {
 export const productKeys = {
   all: ['products'] as const,
   lists: () => [...productKeys.all, 'list'] as const,
-  list: (params?: { page?: number; page_size?: number; search?: string }) =>
-    [...productKeys.lists(), params] as const,
+  list: (params?: ProductListParams | 'all') => [...productKeys.lists(), params] as const,
   details: () => [...productKeys.all, 'detail'] as const,
   detail: (id: string) => [...productKeys.details(), id] as const,
+  // Every price-history query of the product, whatever its params: invalidate this one. The key
+  // of priceHistory(id) alone ends in `undefined`, which does not match a query with params.
+  priceHistoryAll: (id: string) => [...productKeys.all, 'price-history', id] as const,
   priceHistory: (id: string, params?: { days?: number; limit?: number }) =>
-    [...productKeys.all, 'price-history', id, params] as const,
+    [...productKeys.priceHistoryAll(id), params] as const,
   priceSuggestion: (id: string) => [...productKeys.all, 'suggestion', id] as const,
   syncStatus: () => [...productKeys.all, 'sync-status'] as const,
   syncStatusDetail: (id: string) => [...productKeys.syncStatus(), id] as const,
@@ -41,7 +45,7 @@ export const pricingKeys = {
 export const competitorKeys = {
   all: ['competitors'] as const,
   lists: () => [...competitorKeys.all, 'list'] as const,
-  list: (params?: { page?: number; page_size?: number; is_active?: boolean }) =>
+  list: (params?: { page?: number; page_size?: number; is_active?: boolean } | 'all') =>
     [...competitorKeys.lists(), params] as const,
   details: () => [...competitorKeys.all, 'detail'] as const,
   detail: (id: string) => [...competitorKeys.details(), id] as const,
@@ -100,7 +104,6 @@ export const analyticsKeys = {
 
 export const paymentKeys = {
   all: ['payments'] as const,
-  wallet: () => [...paymentKeys.all, 'wallet'] as const,
   balance: (address: string) => [...paymentKeys.all, 'balance', address] as const,
   subscription: () => [...paymentKeys.all, 'subscription'] as const,
   plans: () => [...paymentKeys.all, 'plans'] as const,

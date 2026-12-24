@@ -77,12 +77,12 @@ describe('priceHistoryRows', () => {
     expect(rows[1].changePercent).toBeCloseTo(25.013, 3);
   });
 
-  it('takes the price before a change from the older entry when the entry does not say it', () => {
-    const rows = priceHistoryRows([{ id: 'a', price: '20' }, { id: 'b', price: '16' }]);
+  it('knows no price for an entry without new_price and old_price: nothing stands in for them', () => {
+    const rows = priceHistoryRows([{ id: 'a', price: '20' }, apiEntry({ id: 'b', old_price: undefined }), apiEntry({})]);
 
-    expect(rows.map((row) => [row.price, row.previousPrice, row.changePercent])).toEqual([
-      [20, 16, 25],
-      [16, null, null],
+    expect(rows.slice(0, 2).map((row) => [row.price, row.previousPrice, row.changePercent])).toEqual([
+      [null, null, null],
+      [29.99, null, null],
     ]);
   });
 

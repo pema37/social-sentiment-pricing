@@ -29,6 +29,7 @@ export * from './intelligence';
 export * from './outcome';
 export * from './trend-analysis';
 export * from './autonomous';
+export * from './realtime';
 
 // Re-export generated types for direct access if needed
 // Usage: import type { components } from '@/types/api-generated';

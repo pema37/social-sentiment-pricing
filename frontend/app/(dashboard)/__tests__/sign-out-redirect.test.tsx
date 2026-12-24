@@ -3,7 +3,7 @@
 /**
  * After Sign Out the tab ends on plain /login, without ?redirect=<the last page>.
  *
- * DashboardAuthGate sends a visitor who is not signed in to /login?redirect=<this page>, so that
+ * The standalone gate sends a visitor who is not signed in to /login?redirect=<this page>, so that
  * signing in brings them back (the Shopify claim page needs its integration_id). Sign Out also
  * leaves the store signed out, and the gate took that for the same case: useSignOut pushed
  * /login, then the gate pushed /login?redirect=<the page>, and Next's router keeps the newer of
@@ -33,12 +33,7 @@ vi.mock('next/navigation', () => ({
 
 vi.mock('@/lib/context/shopify-embedded', () => ({
   ShopifyEmbeddedProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
-  useShopifyEmbedded: () => ({
-    isEmbedded: false,
-    isSessionReady: false,
-    sessionError: null,
-    shopDomain: null,
-  }),
+  useShopifyEmbedded: () => ({ mode: 'standalone', isEmbedded: false, shopDomain: null, session: null }),
 }));
 
 vi.mock('@/components/features/alerts', () => ({
@@ -94,12 +89,18 @@ const SIGN_OUT_BUTTONS: Array<[string, Finder]> = [
   ],
 ];
 
-describe('DashboardAuthGate after Sign Out (real gate and store)', () => {
+describe('the standalone gate after Sign Out (real gate and store)', () => {
   beforeEach(() => {
     mocks.push.mockReset();
     vi.stubEnv('NEXT_PUBLIC_API_URL', 'http://localhost:8000');
     // A fresh tab: nothing known yet, no Sign Out on it.
-    useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: true, signedOut: false });
+    useAuthStore.setState({
+      user: null,
+      isAuthenticated: false,
+      isLoading: true,
+      signedOut: false,
+      sessionCheckFailed: false,
+    });
     window.history.replaceState({}, '', LAST_PAGE);
     server.use(http.get(`${API}/auth/me`, () => HttpResponse.json(MERCHANT)));
   });

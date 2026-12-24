@@ -1,40 +1,14 @@
 'use client';
 
 // Profile Settings Page
-import { useState } from 'react';
 import { Card, CardTitle } from '@/components/ui';
-import { Button } from '@/components/ui/Button';
-import { Input } from '@/components/ui/Input';
-import { User, Mail, Calendar, Save } from 'lucide-react';
+import { ProfileForm } from '@/components/features/settings/ProfileForm';
+import { User, Calendar } from 'lucide-react';
 import { useAuthStore } from '@/lib/stores/auth-store';
-import { useUpdateProfile } from '@/lib/hooks/use-user';
 import { formatLocaleDate } from '@/lib/domain/dates';
 
 export default function ProfileSettingsPage() {
   const { user } = useAuthStore();
-  const updateProfile = useUpdateProfile();
-
-  const [fullName, setFullName] = useState(user?.full_name || '');
-  const [email, setEmail] = useState(user?.email || '');
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    
-    const updates: { full_name?: string; email?: string } = {};
-    
-    if (fullName !== user?.full_name) {
-      updates.full_name = fullName;
-    }
-    if (email !== user?.email) {
-      updates.email = email;
-    }
-
-    if (Object.keys(updates).length > 0) {
-      updateProfile.mutate(updates);
-    }
-  };
-
-  const hasChanges = fullName !== user?.full_name || email !== user?.email;
 
   // 'N/A' for a created_at that is missing or does not parse, never "Invalid Date" (BUG-492).
   const formatDate = (dateString: string | undefined) =>
@@ -42,59 +16,7 @@ export default function ProfileSettingsPage() {
 
   return (
     <div className="space-y-6">
-      {/* Profile Information */}
-      <Card>
-        <CardTitle>Profile Information</CardTitle>
-        <p className="text-sm text-gray-500 mt-1">
-          Update your personal information
-        </p>
-
-        <form onSubmit={handleSubmit} className="mt-6 space-y-4">
-          <div>
-            <label htmlFor="fullName" className="block text-sm font-medium text-gray-700 mb-1">
-              Full Name
-            </label>
-            <div className="relative">
-              <User className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-              <Input
-                id="fullName"
-                type="text"
-                value={fullName}
-                onChange={(e) => setFullName(e.target.value)}
-                className="pl-10"
-                placeholder="Enter your full name"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label htmlFor="email" className="block text-sm font-medium text-gray-700 mb-1">
-              Email Address
-            </label>
-            <div className="relative">
-              <Mail className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-              <Input
-                id="email"
-                type="email"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="pl-10"
-                placeholder="Enter your email"
-              />
-            </div>
-          </div>
-
-          <div className="pt-4">
-            <Button
-              type="submit"
-              disabled={!hasChanges || updateProfile.isPending}
-            >
-              <Save className="w-4 h-4 mr-2" />
-              {updateProfile.isPending ? 'Saving...' : 'Save Changes'}
-            </Button>
-          </div>
-        </form>
-      </Card>
+      <ProfileForm />
 
       {/* Account Information */}
       <Card>

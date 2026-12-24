@@ -3,7 +3,7 @@
 export const dynamic = 'force-dynamic';
 // frontend/app/(dashboard)/settings/billing/page.tsx
 
-import { Suspense, useEffect, useState } from 'react';
+import { Suspense, useEffect, useId, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
 import { Card, CardTitle } from '@/components/ui';
 import { Button } from '@/components/ui/Button';
@@ -37,10 +37,12 @@ import {
   useShopifySubscribe,
   useShopifyChangePlan,
   useShopifyCancelSubscription,
+  billingStatusUnknown,
 } from '@/lib/hooks/use-shopify-billing';
 import { verifyShopifyCharge } from '@/lib/api/shopify-billing';
 import type { ShopifyPlanInfo } from '@/lib/api/shopify-billing';
 import { formatLocaleDate } from '@/lib/domain/dates';
+import { ShopifyBillingStatusAlert, PLANS_NEED_STATUS_TEXT } from '@/components/features/settings/ShopifyBillingStatusAlert';
 
 // =============================================================================
 // PLAN DISPLAY CONFIG (shared)
@@ -95,7 +97,13 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
   }>({ status: chargeId ? 'verifying' : 'idle', tier: null, message: null });
 
   const { data: plans, isLoading: plansLoading } = useShopifyPlans();
-  const { data: status, isLoading: statusLoading, refetch: refetchStatus } = useShopifyBillingStatus(shop || undefined);
+  const {
+    data: status,
+    isLoading: statusLoading,
+    error: statusError,
+    isFetching: statusFetching,
+    refetch: refetchStatus,
+  } = useShopifyBillingStatus(shop || undefined);
   const subscribeMutation = useShopifySubscribe();
   const changePlanMutation = useShopifyChangePlan();
   const cancelMutation = useShopifyCancelSubscription();
@@ -123,6 +131,14 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
           });
           // Refresh billing status after successful verification
           refetchStatus();
+        } else if (result.status === 'error') {
+          // BUG-507: the charge could not be verified (the store must be reconnected, or
+          // Shopify could not be asked): not a declined charge. The API's text says which.
+          setVerifyState({
+            status: 'error',
+            tier: null,
+            message: result.message,
+          });
         } else {
           setVerifyState({
             status: 'declined',
@@ -150,8 +166,12 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
   const isLoading = plansLoading || statusLoading;
   const currentTier = status?.tier || null;
   const hasActiveSub = status?.has_active_subscription || false;
+  // The status could not be read: the store may already pay for a plan, so no plan is offered.
+  const statusUnknown = billingStatusUnknown(statusError, status);
+  const plansNoteId = useId();
 
   const handleSubscribe = (tier: ShopifyBillingTier) => {
+    if (statusUnknown) return;
     if (hasActiveSub) {
       changePlanMutation.mutate({ new_tier: tier, shop_domain: shop });
     } else {
@@ -228,6 +248,9 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
         </div>
       )}
 
+      {/* The status could not be read (BUG-507 follow-up): the API's text, and how to reconnect */}
+      <ShopifyBillingStatusAlert error={statusError} onRetry={() => void refetchStatus()} isRetrying={statusFetching} />
+
       {/* Current Shopify Plan */}
       <Card>
         <div className="flex items-start justify-between">
@@ -241,7 +264,9 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
                 {status?.test && <span className="text-orange-500 ml-1">(test mode)</span>}
               </p>
             ) : (
-              <p className="text-sm text-gray-500 mt-1">No active subscription</p>
+              <p className="text-sm text-gray-500 mt-1">
+                {statusUnknown ? 'Subscription status unavailable' : 'No active subscription'}
+              </p>
             )}
           </div>
           <div className="flex items-center gap-2">
@@ -303,12 +328,14 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
       <Card>
         <div>
           <CardTitle>
-            {hasActiveSub ? 'Change Plan' : 'Choose a Plan'}
+            {statusUnknown ? 'Plans' : hasActiveSub ? 'Change Plan' : 'Choose a Plan'}
           </CardTitle>
-          <p className="text-sm text-gray-500 mt-1">
-            {hasActiveSub
-              ? 'Upgrade or downgrade your plan. Changes take effect immediately.'
-              : 'All plans include a 14-day free trial. Cancel anytime.'}
+          <p id={plansNoteId} className="text-sm text-gray-500 mt-1">
+            {statusUnknown
+              ? PLANS_NEED_STATUS_TEXT
+              : hasActiveSub
+                ? 'Upgrade or downgrade your plan. Changes take effect immediately.'
+                : 'All plans include a 14-day free trial. Cancel anytime.'}
           </p>
         </div>
 
@@ -380,13 +407,16 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
                       onClick={() =>
                         handleSubscribe(plan.tier as ShopifyBillingTier)
                       }
-                      disabled={isCurrent || isPending}
+                      disabled={isCurrent || isPending || statusUnknown}
+                      aria-describedby={statusUnknown ? plansNoteId : undefined}
                       variant={config?.popular ? 'primary' : 'secondary'}
                       size="sm"
                       className={`w-full ${config?.popular ? 'bg-purple-600 hover:bg-purple-700' : ''}`}
                       isLoading={isPending}
                     >
-                      {isCurrent
+                      {statusUnknown
+                        ? 'Unavailable'
+                        : isCurrent
                         ? 'Current Plan'
                         : plan.tier === 'free'
                           ? hasActiveSub ? 'Downgrade to Free' : 'Start for Free'

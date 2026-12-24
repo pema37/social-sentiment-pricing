@@ -4,6 +4,10 @@
 // Updated Mar 02, 2026 — Added Pricing Audit link
 // FIXED (2026-12-11): the Admin link showed for every user, and /admin answers "Access Denied" to
 // anyone but an admin. It shows for an admin only (role "ADMIN"), and not while the user loads.
+// FIXED (2026-12-23): "Competitors" is back (2026-03-23 put "Launch Detector" in its place), and
+// "API Keys" is gone until its page does something. A click on the entry of the section that is open
+// leads to its page again (from /products/42, "Products" did nothing), and one entry is marked, not
+// two ("Alerts" and "Crisis Detector" on /alerts/crisis; see lib/domain/navigation.ts).
 
 'use client';
 
@@ -12,15 +16,16 @@ import { usePathname } from 'next/navigation';
 import { cn } from '@/lib/utils';
 import { useShopifyEmbedded } from '@/lib/context/shopify-embedded';
 import { useAuthStore } from '@/lib/stores/auth-store';
+import { activeMenuHref } from '@/lib/domain/navigation';
 import {
   LayoutDashboard,
   Package,
   MessageSquare,
   DollarSign,
   Settings,
-  Key,
   Shield,
   Plug,
+  Users,
   Sliders,
   ListChecks,
   Bell,
@@ -61,6 +66,7 @@ const navItems: NavItem[] = [
   { label: 'Pricing Audit', href: '/analytics/audit', icon: SearchX },
   { label: 'Products', href: '/products', icon: Package },
   { label: 'Integrations', href: '/integrations', icon: Plug },
+  { label: 'Competitors', href: '/competitors', icon: Users },
   { label: 'Launch Detector', href: '/competitors/launches', icon: Rocket },
   { label: 'Sentiment', href: '/sentiment', icon: MessageSquare },
   { label: 'Trust Scoring', href: '/sentiment/trust', icon: ShieldCheck },
@@ -85,7 +91,6 @@ const pricingItems: NavItem[] = [
 
 const systemItems: NavItem[] = [
   { label: 'Settings', href: '/settings', icon: Settings },
-  { label: 'API Keys', href: '/api-keys', icon: Key },
   { label: 'Admin', href: '/admin', icon: Shield, adminOnly: true },
 ];
 
@@ -131,32 +136,18 @@ export function Sidebar({ onLogout, onLinkClick }: SidebarProps) {
       return true;
     });
 
-  const isActive = (href: string) => {
-    if (href === '/pricing') {
-      return pathname === '/pricing' || pathname?.startsWith('/pricing/recommendations');
-    }
-    if (href === '/sentiment/trust') {
-      return pathname === '/sentiment/trust';
-    }
-    if (href === '/sentiment') {
-      return pathname === '/sentiment';
-    }
-    // Pricing Audit: exact match so it doesn't conflict with /analytics
-    if (href === '/analytics/audit') {
-      return pathname === '/analytics/audit';
-    }
-    if (href === '/analytics') {
-      return pathname === '/analytics';
-    }
-    return pathname === href || pathname?.startsWith(`${href}/`);
-  };
+  const activeHref = activeMenuHref(
+    pathname,
+    filterItems([...navItems, ...pricingItems, ...systemItems]).map((item) => item.href)
+  );
 
   const renderNavItem = (item: NavItem) => {
-    const active = isActive(item.href);
+    const active = item.href === activeHref;
 
     const handleNavItemClick = (event: React.MouseEvent<HTMLAnchorElement>) => {
-      // Same-route clicks won't trigger navigation, so close the mobile drawer explicitly.
-      if (active) {
+      // A click on the open page's own entry leads nowhere, so close the mobile drawer explicitly.
+      // From a page under it (/products/42), the entry leads to its own page.
+      if (pathname === item.href) {
         event.preventDefault();
       }
       onLinkClick?.();
@@ -167,6 +158,8 @@ export function Sidebar({ onLogout, onLinkClick }: SidebarProps) {
         <Link
           href={item.href}
           onClick={handleNavItemClick}
+          // 'page' only on the entry's own page: from /products/42, "Products" leads to another one.
+          aria-current={active ? (pathname === item.href ? 'page' : 'true') : undefined}
           className={cn(
             'flex items-center gap-3 px-3 py-2.5 rounded-lg',
             'text-sm font-medium transition-colors duration-200',

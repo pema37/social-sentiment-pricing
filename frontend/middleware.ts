@@ -20,6 +20,12 @@
  * tokens, not cookies or localStorage. The matcher config below excludes
  * the Shopify auth callback routes.
  *
+ * 2026-12-21 (R10-E, design R9 4.3): the app inside the Shopify admin has no
+ * cookie, so a request that may be it passes without one (isEmbeddedRequest:
+ * embedded=1 with a shop, Sec-Fetch-Dest iframe or empty). And Shopify's
+ * top-level install request at "/" goes on to the backend's install route with
+ * its query unchanged.
+ *
  * FIXED (2026-03-08): /integrations/claim is a public route — it handles
  * its own auth after the Shopify install flow. Middleware must not block it.
  *
@@ -31,6 +37,12 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { afterLoginPath, loginPathFor } from '@/lib/domain/redirects';
+import {
+  isEmbeddedRequest,
+  isShopifyInstallRequest,
+  shopDomainOrNull,
+  shopifyInstallUrl,
+} from '@/lib/domain/embedded';
 
 // Routes that don't require authentication
 const PUBLIC_ROUTES = [
@@ -70,18 +82,16 @@ function isPublicRoute(pathname: string): boolean {
 
 const SHOPIFY_ADMIN = 'https://admin.shopify.com';
 
-// A DNS label is at most 63 characters. No `u` flag: with it, `i` would also let
-// non-ASCII letters such as U+017F (long s) or U+212A (Kelvin sign) match [a-z].
-const SHOP_DOMAIN = /^[a-z0-9][a-z0-9-]{0,62}\.myshopify\.com$/i;
+// The shop pattern (<name>.myshopify.com, a DNS label of at most 63 characters, ASCII
+// only) is SHOP_DOMAIN_PATTERN in lib/domain/embedded.ts, read through shopDomainOrNull.
 
 // The Content-Security-Policy in next.config.ts up to its frame-ancestors directive.
 // Keep them identical: __tests__/frame-ancestors.test.ts fails when they differ.
-const CSP_WITHOUT_FRAME_ANCESTORS = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.shopify.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; style-src-elem 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https: http:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' http://localhost:* ws://localhost:* https://*.railway.app https://*.sentry.io wss://*.railway.app https://*.walletconnect.org https://*.walletconnect.com https://api.web3modal.org https://pulse.walletconnect.org https://rpc.sepolia.org https://eth.merkle.io https://*.infura.io https://*.alchemy.com https://cloudflare-eth.com https://ethereum.publicnode.com https://sepolia.publicnode.com;";
+const CSP_WITHOUT_FRAME_ANCESTORS = "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.shopify.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; style-src-elem 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob: https: http:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' http://localhost:* ws://localhost:* https://*.railway.app https://*.sentry.io wss://*.railway.app https://*.walletconnect.org https://*.walletconnect.com https://api.web3modal.org https://pulse.walletconnect.org https://rpc.sepolia.org https://eth.merkle.io https://*.infura.io https://*.alchemy.com https://cloudflare-eth.com https://ethereum.publicnode.com https://sepolia.publicnode.com https://ethereum-sepolia-rpc.publicnode.com wss://relay.walletconnect.org;";
 
 /** The shop named in ?shop=, in lower case, or null if it is not a myshopify.com shop. */
 function shopFrom(request: NextRequest): string | null {
-  const shop = request.nextUrl.searchParams.get('shop');
-  return shop && SHOP_DOMAIN.test(shop) ? shop.toLowerCase() : null;
+  return shopDomainOrNull(request.nextUrl.searchParams.get('shop'));
 }
 
 function contentSecurityPolicyFor(request: NextRequest): string {
@@ -99,6 +109,18 @@ export function middleware(request: NextRequest): NextResponse {
 function authGuard(request: NextRequest): NextResponse {
   const { pathname } = request.nextUrl;
 
+  // Shopify's top-level install request at "/" (shop, hmac and timestamp, no embedded=1),
+  // signed in or not: on to the backend's install route with the query string exactly as
+  // it came, so the signature over it still verifies there. The host and path are fixed by
+  // NEXT_PUBLIC_API_URL; only the query is the visitor's, and the backend checks it. This
+  // is reached once the app's address at Shopify is the frontend (the owner's decision D1).
+  if (pathname === '/' && isShopifyInstallRequest(request.nextUrl.searchParams)) {
+    const target = shopifyInstallUrl(process.env.NEXT_PUBLIC_API_URL, request.nextUrl.search.replace(/^\?/, ''));
+    if (target) {
+      return NextResponse.redirect(target, 302);
+    }
+  }
+
   // Skip middleware for public routes
   if (isPublicRoute(pathname)) {
     // A signed-in user who opens /login goes where ?redirect= asks (a path on this
@@ -115,6 +137,22 @@ function authGuard(request: NextRequest): NextResponse {
 
   // Check for auth cookie
   const hasAuth = request.cookies.get('ssp_auth')?.value === '1';
+
+  // The app inside the Shopify admin has no cookie (it signs in with the shop's ID token,
+  // in the browser): embedded=1 with a shop host, a frame's document (Sec-Fetch-Dest:
+  // iframe) or a fetch (Sec-Fetch-Dest: empty, Next's client navigation and prefetch) pass.
+  // A top-level document without the cookie is still sent to login. The pages are shells
+  // that get their data from the API in the browser; the client gate decides who sees
+  // what (lib/domain/embedded.ts, isEmbeddedRequest).
+  if (
+    !hasAuth &&
+    isEmbeddedRequest({
+      searchParams: request.nextUrl.searchParams,
+      secFetchDest: request.headers.get('sec-fetch-dest'),
+    })
+  ) {
+    return NextResponse.next();
+  }
 
   if (!hasAuth) {
     // Preserve the full path + search so login can redirect back after auth.

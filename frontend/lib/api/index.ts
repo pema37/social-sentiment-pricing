@@ -16,4 +16,5 @@ export * from './payments';
 export * from './intelligence';
 export { retrospectiveAuditApi } from './retrospective-audit';
 export { autonomousApi } from './autonomous';
+export { realtimeApi } from './realtime';
 

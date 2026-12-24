@@ -5,6 +5,7 @@ import { Suspense, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import Link from 'next/link';
 import { useAuthStore } from '@/lib/stores/auth-store';
+import { validateNewPassword } from '@/lib/domain/password-reset';
 import { loginPathFor } from '@/lib/domain/redirects';
 import { Button, Input } from '@/components/ui';
 
@@ -39,15 +40,9 @@ function RegisterForm() {
     e.preventDefault();
     setError('');
 
-    // Validate passwords match
-    if (password !== confirmPassword) {
-      setError('Passwords do not match');
-      return;
-    }
-
-    // Validate password length
-    if (password.length < 8) {
-      setError('Password must be at least 8 characters');
+    const problem = validateNewPassword(password, confirmPassword);
+    if (problem) {
+      setError(problem);
       return;
     }
 

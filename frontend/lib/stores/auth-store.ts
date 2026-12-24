@@ -22,11 +22,27 @@
  * sends the tab to plain /login. The gate sends a visitor who is not signed in to
  * /login?redirect=<this page>, and it took a Sign Out for that case too: the next account
  * signed in on the tab landed on the previous account's last page.
+ *
+ * FIXED (2026-12-23): checkAuth() took every failure of GET /auth/me for the end of the
+ * session: while the server restarted, or without a network, opening the dashboard cleared the
+ * hint cookie and sent a signed-in merchant to /login. Only the API's refusal ends the session
+ * now (401, or 403 for a deactivated account). Anything else keeps it and sets
+ * `sessionCheckFailed`: the dashboard gate then offers to try again. Of two checks at once
+ * only the later one counts, whichever answers first.
+ * Every checkAuth() call now ends with the newest check: one that a later check overtook
+ * ended before that one had answered, so a caller that read the store next (the sign-in
+ * inside the Shopify admin) saw the state from before both.
+ *
+ * FIXED (2026-12-23): login() and logout() tell the API client that the session before is over
+ * (leaveSession). It applied the answers to that session's requests to the new one: a late
+ * refresh signed the new account out or gave its requests the old account's token, and a
+ * request refused late was sent again as the new account.
  */
 
 import { create } from 'zustand';
 import { isAuthenticated as hasAuth, setTokens, removeAllTokens } from '@/lib/auth/token';
 import { authApi, ApiError } from '@/lib/api';
+import { leaveSession } from '@/lib/api/client';
 import type { User } from '@/types';
 
 // Define the shape of our auth state
@@ -39,6 +55,11 @@ interface AuthState {
    * finds a session). A session that expired or was never there is not a Sign Out.
    */
   signedOut: boolean;
+  /**
+   * True when the last checkAuth() got no answer about the session (no network, a 5xx, a 429):
+   * the session is kept, and `user` and `isAuthenticated` are what they were before.
+   */
+  sessionCheckFailed: boolean;
 
   login: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
   register: (email: string, password: string, fullName: string) => Promise<{ success: boolean; error?: string }>;
@@ -60,8 +81,44 @@ function getErrorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
+/** True when the API refused the session: 401 (none, or over) or 403 (a deactivated account). */
+function refusesTheSession(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 401 || error.status === 403);
+}
+
 // The server call of the last Sign Out while it runs (see logout and login).
 let logoutRequest: Promise<void> | null = null;
+
+// Counts this tab's sign-ins and Sign Outs: the answer to a checkAuth() that was sent before
+// one of them says nothing about the session after it.
+let sessionNumber = 0;
+
+// Counts the checkAuth() calls: a later one makes the answer to an earlier one an old one.
+let checkNumber = 0;
+
+/** What every checkAuth() call waits for while a check runs: the end of the newest one. */
+interface NewestCheck {
+  ended: Promise<void>;
+  /** Ends every waiting call as `check` (the newest one, over by now) ended. */
+  end: (check: Promise<void>) => void;
+}
+
+let newestCheck: NewestCheck | null = null;
+
+function waitForNewestCheck(): NewestCheck {
+  let end: NewestCheck['end'] = () => {};
+  const ended = new Promise<void>((resolve) => (end = resolve));
+  return { ended, end };
+}
+
+/** What GET /auth/me answers: the account, or the error. */
+async function readAccount(): Promise<{ user: User } | { error: unknown }> {
+  try {
+    return { user: await authApi.me() };
+  } catch (error: unknown) {
+    return { error };
+  }
+}
 
 // Create the store
 export const useAuthStore = create<AuthState>((set) => ({
@@ -69,6 +126,7 @@ export const useAuthStore = create<AuthState>((set) => ({
   isLoading: true,
   isAuthenticated: false,
   signedOut: false,
+  sessionCheckFailed: false,
 
   login: async (email, password) => {
     try {
@@ -80,13 +138,15 @@ export const useAuthStore = create<AuthState>((set) => ({
       const response = await authApi.login(email, password);
       
       // Backend sets httpOnly cookies. Set hint cookie for middleware.
+      leaveSession();
       setTokens(response.access_token, response.refresh_token);
+      sessionNumber += 1; // from here on, an answer about the session before is an old one
       
       // Fetch the user's profile data
       const user = await authApi.me();
       
       // Update state with user data
-      set({ user, isAuthenticated: true, signedOut: false });
+      set({ user, isAuthenticated: true, signedOut: false, sessionCheckFailed: false });
       
       return { success: true };
     } catch (error: unknown) {
@@ -108,8 +168,10 @@ export const useAuthStore = create<AuthState>((set) => ({
   logout: async () => {
     // What JavaScript holds goes at once: the hint cookie, the in-memory token, the user.
     // In the same update, so that the dashboard gate never sees this as an ended session.
+    sessionNumber += 1;
+    leaveSession();
     removeAllTokens();
-    set({ user: null, isAuthenticated: false, signedOut: true });
+    set({ user: null, isAuthenticated: false, signedOut: true, sessionCheckFailed: false });
     // The httpOnly session cookies only the backend can clear. The request is bounded
     // (authApi.logout times out), and nothing should wait for it.
     const request = (async () => {
@@ -124,22 +186,50 @@ export const useAuthStore = create<AuthState>((set) => ({
     if (logoutRequest === request) logoutRequest = null;
   },
 
-  checkAuth: async () => {
-    if (!hasAuth()) {
-      set({ isLoading: false, isAuthenticated: false });
-      return;
-    }
-    
-    try {
+  checkAuth: () => {
+    checkNumber += 1;
+    const [thisCheck, thisSession] = [checkNumber, sessionNumber];
+
+    const check = async (): Promise<void> => {
+      if (!hasAuth()) {
+        set({ isLoading: false, isAuthenticated: false, sessionCheckFailed: false });
+        return;
+      }
+
       // Token exists - verify it's still valid
       // Note: If token is expired, the API client will auto-refresh it
-      const user = await authApi.me();
-      set({ user, isAuthenticated: true, isLoading: false, signedOut: false });
-    } catch {
-      // Token is invalid and refresh failed - clear everything
-      removeAllTokens();
-      set({ user: null, isAuthenticated: false, isLoading: false });
-    }
+      const answer = await readAccount();
+      if (thisCheck !== checkNumber) return; // checked again meanwhile: that check says how it is
+      if (thisSession !== sessionNumber) {
+        set({ isLoading: false }); // signed in or out meanwhile: an answer about the old session
+        return;
+      }
+      if ('user' in answer) {
+        const { user } = answer;
+        set({ user, isAuthenticated: true, isLoading: false, signedOut: false, sessionCheckFailed: false });
+        return;
+      }
+      if (refusesTheSession(answer.error)) {
+        // Token is invalid and refresh failed - clear everything
+        removeAllTokens();
+        set({ user: null, isAuthenticated: false, isLoading: false, sessionCheckFailed: false });
+        return;
+      }
+      // No answer about the session (the server restarting, no network): keep it.
+      set({ isLoading: false, sessionCheckFailed: true });
+    };
+
+    // Every call made while a check runs waits on one promise, which only the newest check
+    // ends: an earlier one waits for nothing of its own, so none can wait for another in turn.
+    const waiting = (newestCheck ??= waitForNewestCheck());
+    const running = check();
+    const ended = () => {
+      if (thisCheck !== checkNumber) return; // a later check ends it
+      newestCheck = null;
+      waiting.end(running);
+    };
+    running.then(ended, ended);
+    return waiting.ended;
   },
 }));
 

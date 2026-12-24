@@ -8,7 +8,8 @@ import { Button } from '@/components/ui/Button';
 import { Bell, Mail, MessageSquare, Zap, TrendingDown, Users, Save } from 'lucide-react';
 import { toast } from '@/lib/hooks/use-toast';
 import { useAlertConfigurations, useCreateAlertConfiguration, useUpdateAlertConfiguration } from '@/lib/hooks/use-alerts';
-import type { AlertType, AlertChannel, AlertConfiguration } from '@/types';
+import { alertTypeNeedsSocialData, switchedChannels } from '@/lib/domain/alerts';
+import type { AlertType, AlertConfiguration } from '@/types';
 
 interface NotificationSettingDef {
   id: string;
@@ -114,13 +115,12 @@ export default function NotificationSettingsPage() {
 
       for (const def of settingDefs) {
         const toggle = toggles[def.id];
-        const channels: AlertChannel[] = [];
-        if (toggle.email) channels.push('email');
-        if (toggle.inApp) channels.push('in_app');
-
         const existing = configs.find((c) => c.alert_type === def.alertType);
+        const channels = switchedChannels(existing?.channels ?? [], toggle);
 
         if (existing) {
+          const stored = buildTogglesFromConfigs(configs)[def.id];
+          if (toggle.email === stored.email && toggle.inApp === stored.inApp) continue;
           promises.push(
             updateConfig.mutateAsync({ id: existing.id, data: { channels } })
           );
@@ -180,6 +180,9 @@ export default function NotificationSettingsPage() {
                     <div>
                       <p className="text-sm font-medium text-gray-900">{def.label}</p>
                       <p className="text-xs text-gray-500">{def.description}</p>
+                      {alertTypeNeedsSocialData(def.alertType) && (
+                        <p className="text-xs text-amber-700">Not sent yet: needs social data</p>
+                      )}
                     </div>
                   </div>
 

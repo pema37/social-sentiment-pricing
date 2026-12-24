@@ -83,7 +83,7 @@ export function AIFeaturesCard() {
           </div>
           <CardTitle>AI Features</CardTitle>
           <span className="px-2 py-0.5 text-xs font-medium bg-purple-100 text-purple-700 rounded-full">
-            Gemini 2.0
+            Gemini
           </span>
         </div>
       </div>
@@ -121,7 +121,7 @@ export function AIFeaturesCard() {
 
       <div className="mt-4 pt-4 border-t border-gray-100">
         <p className="text-xs text-gray-500 text-center">
-          Powered by Google Gemini 2.0 Flash • All features work with or without AI
+          Powered by Google Gemini • All features work with or without AI
         </p>
       </div>
     </Card>

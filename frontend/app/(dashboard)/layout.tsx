@@ -6,11 +6,20 @@
  * Dashboard Layout
  * Wraps all dashboard pages with auth protection + shell.
  *
- * Two auth paths:
- * 1. Embedded (Shopify Admin iframe) → App Bridge session token, no login redirect
+ * Two auth paths, chosen by the document's mode (useShopifyEmbedded().mode):
+ * 1. Embedded (a framed document: the Shopify admin) → EmbeddedGate: the app renders only once
+ *    the sign-in with Shopify's ID token is ready; every other state is a card, and nothing
+ *    navigates (no /login, no reload)
  * 2. Standalone (direct browser)     → JWT from httpOnly cookie, redirect to /login if missing
+ * Until the mode is known (the server render and the first render of a hydration): a loading card.
  *
  * Updated Feb 21, 2026 — Shopify App Store compliance
+ * CHANGED (2026-12-21, R10-D2; BUG-902's frontend half, design R9 4.4): the embedded branch was
+ * two cards in this file ("Connecting to Shopify..." and a "Reload App" error), decided by the
+ * URL's parameters. It is EmbeddedGate now (components/features/embedded), by "framed"; the
+ * standalone branch is unchanged, and runs only once the document is known to be top-level.
+ * CHANGED (2026-12-23): when the session cannot be checked (the server restarting, no network) the
+ * standalone branch shows SessionCheckFailed instead of sending a signed-in merchant to /login.
  */
 
 import { Suspense, useEffect } from 'react';
@@ -20,8 +29,9 @@ import {
   ShopifyEmbeddedProvider,
   useShopifyEmbedded,
 } from '@/lib/context/shopify-embedded';
-import { DashboardShell } from '@/components/layout';
+import { DashboardShell, SessionCheckFailed } from '@/components/layout';
 import { ErrorBoundary } from '@/components/ui';
+import { EmbeddedGate, EmbeddedSessionBanner } from '@/components/features/embedded';
 import { loginPathFor } from '@/lib/domain/redirects';
 
 // ─── Outer wrapper: provides Shopify context + Suspense boundary ─────
@@ -43,73 +53,66 @@ export default function DashboardLayout({
 // ─── Inner gate: handles auth for both embedded & standalone ─────────
 
 function DashboardAuthGate({ children }: { children: React.ReactNode }) {
+  const { mode, session } = useShopifyEmbedded();
+
+  // Embedded: the shell and the page only once the sign-in is ready (its hook reads the account).
+  if (mode === 'embedded') {
+    return (
+      <EmbeddedGate session={session}>
+        <DashboardShell>
+          <EmbeddedSessionBanner session={session} />
+          <ErrorBoundary>
+            {children}
+          </ErrorBoundary>
+        </DashboardShell>
+      </EmbeddedGate>
+    );
+  }
+
+  // Not known yet: nothing may ask the API or redirect before it is.
+  if (mode !== 'standalone') {
+    return <LoadingScreen />;
+  }
+
+  return <StandaloneAuthGate>{children}</StandaloneAuthGate>;
+}
+
+// ─── Standalone gate (a top-level document) ──────────────────────────
+
+function StandaloneAuthGate({ children }: { children: React.ReactNode }) {
   const router = useRouter();
-  const { isAuthenticated, isLoading, signedOut, checkAuth } = useAuthStore();
-  const { isEmbedded, isSessionReady, sessionError } = useShopifyEmbedded();
+  const { isAuthenticated, isLoading, signedOut, sessionCheckFailed, checkAuth } = useAuthStore();
 
   // Standalone path: check existing JWT on mount
-  // (Embedded path: ShopifyEmbeddedProvider calls checkAuth after token acquisition)
   useEffect(() => {
-    if (!isEmbedded) {
-      checkAuth();
-    }
-  }, [isEmbedded, checkAuth]);
+    checkAuth();
+  }, [checkAuth]);
 
   // Standalone path: redirect to login if not authenticated, asking it to come back
   // here (with the query string: /integrations/claim needs its integration_id).
   // After a Sign Out, plain /login: the next account to sign in on this tab must not
   // land on the previous one's last page (useSignOut has pushed /login already, and
   // Next's router keeps the newer of two pending navigations).
+  // Not when nothing answered (sessionCheckFailed): the visitor may well be signed in.
   useEffect(() => {
-    if (!isEmbedded && !isLoading && !isAuthenticated) {
+    if (!isLoading && !isAuthenticated && !sessionCheckFailed) {
       router.push(
         signedOut ? '/login' : loginPathFor(window.location.pathname + window.location.search)
       );
     }
-  }, [isEmbedded, isLoading, isAuthenticated, signedOut, router]);
+  }, [isLoading, isAuthenticated, signedOut, sessionCheckFailed, router]);
 
   // ── Loading states ──────────────────────────────────────────────────
 
-  // Embedded: wait for App Bridge session token
-  if (isEmbedded && !isSessionReady) {
-    return <LoadingScreen message="Connecting to Shopify..." />;
-  }
-
-  // Embedded: session token failed — show error, don't redirect to login
-  if (isEmbedded && isSessionReady && !isAuthenticated) {
-    return (
-      <div className="min-h-screen bg-gray-50 flex items-center justify-center">
-        <div className="text-center max-w-md mx-auto px-4">
-          <div className="w-12 h-12 bg-red-100 rounded-full flex items-center justify-center mx-auto mb-4">
-            <svg className="w-6 h-6 text-red-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-            </svg>
-          </div>
-          <h2 className="text-lg font-semibold text-gray-900 mb-2">
-            Connection Error
-          </h2>
-          <p className="text-sm text-gray-600 mb-4">
-            {sessionError || 'Unable to authenticate with Shopify. Please try reloading the app from your Shopify Admin.'}
-          </p>
-          <button
-            onClick={() => window.location.reload()}
-            className="px-4 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-700 transition-colors"
-          >
-            Reload App
-          </button>
-        </div>
-      </div>
-    );
-  }
-
   // Standalone: still checking auth
-  if (!isEmbedded && isLoading) {
+  if (isLoading) {
     return <LoadingScreen />;
   }
 
-  // Standalone: not authenticated (will redirect via useEffect above)
-  if (!isEmbedded && !isAuthenticated) {
-    return null;
+  // Standalone: no answer about the session (try again), or not authenticated (will redirect
+  // via useEffect above)
+  if (!isAuthenticated) {
+    return sessionCheckFailed ? <SessionCheckFailed onRetry={checkAuth} /> : null;
   }
 
   // ── Authenticated — render dashboard ────────────────────────────────

@@ -108,6 +108,8 @@ export interface AuthTokens {
 export interface UpdateProfileRequest {
   full_name?: string | null;
   email?: string | null;
+  /** The account's current password: needed with a new email address, never sent otherwise. */
+  current_password?: string;
 }
 
 /**

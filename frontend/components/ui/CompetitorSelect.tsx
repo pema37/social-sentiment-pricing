@@ -17,7 +17,7 @@ export function CompetitorSelect({
   placeholder = 'Select a competitor',
   allowAny = true,
 }: CompetitorSelectProps) {
-  const { data: competitorsData, isLoading } = useCompetitors({ page_size: 100 });
+  const { data: competitorsData, isLoading } = useCompetitors('all');
   const competitors = competitorsData?.items ?? [];
 
   return (

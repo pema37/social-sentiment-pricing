@@ -6,7 +6,7 @@
  * Until 2026-12-11 every signed-in user saw "Admin" under System, and /admin answers "Access
  * Denied" to anyone but an admin. An admin is role "ADMIN", compared exactly: the check of
  * app/(dashboard)/admin/page.tsx and of the backend (core/deps.py require_admin). No role, another
- * role, or no user yet (still loading) is no admin. The other System links stay for everyone.
+ * role, or no user yet (still loading) is no admin. Settings, the other System link, stays for everyone.
  *
  * Real Sidebar, real auth store (Zustand); next/navigation and the Shopify context mocked.
  */
@@ -93,12 +93,11 @@ describe('Sidebar: the Admin link', () => {
     expect(adminLink()).toBeNull();
   });
 
-  it('keeps the other System links for everyone', () => {
+  it('keeps the other System link for everyone', () => {
     signedIn(MERCHANT);
 
     render(<Sidebar />);
 
     expect(screen.getByRole('link', { name: 'Settings' }).getAttribute('href')).toBe('/settings');
-    expect(screen.getByRole('link', { name: 'API Keys' }).getAttribute('href')).toBe('/api-keys');
   });
 });

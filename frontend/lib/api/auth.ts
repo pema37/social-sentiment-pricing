@@ -42,6 +42,11 @@ export const authApi = {
 
   me: () => api.get<User>('/api/v1/auth/me'),
 
+  // The account of an access token that is not the session's (the linking card inside the Shopify
+  // admin): sent for this one request, never stored.
+  accountOf: (accessToken: string) =>
+    apiClient<User>('/api/v1/auth/me', { method: 'GET', bearer: accessToken }),
+
   // Clear the httpOnly session cookies: only the backend can (Set-Cookie on the answer).
   // Bounded: a stalled request is aborted after LOGOUT_TIMEOUT_MS.
   logout: () =>

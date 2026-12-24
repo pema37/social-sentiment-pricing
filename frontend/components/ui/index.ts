@@ -6,6 +6,7 @@ export { Card, CardHeader, CardTitle } from './Card';
 export { ErrorBoundary } from './error-boundary';
 export { Input } from './Input';
 export { Pagination } from './Pagination';
+export { ProductSelect } from './ProductSelect';
 export { SectionHeader } from './SectionHeader';
 export { Toaster } from './Toaster';
 export { AIBadge } from './ai-badge';

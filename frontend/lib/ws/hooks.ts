@@ -11,6 +11,10 @@
  * connect() again (which, while the socket was CONNECTING, opened a second one). The
  * callbacks are now read through a ref; the connection follows only `enabled` (and the
  * product, for sentiment), and is closed when the effect is cleaned up.
+ *
+ * FIXED (2026-12-23): what was sent while the socket was down is lost, and the unread count and
+ * the lists stayed as they were. Every reconnect now refreshes what the channel's messages
+ * refresh.
  */
 
 import { useEffect, useState, useCallback, useRef } from 'react';
@@ -154,10 +158,13 @@ export function useRealtimeAlerts(
 
     const client = createAlertsClient();
     clientRef.current = client;
+    let wasConnected = false;
 
     // Connection handlers
     const unsubConnect = client.onConnect(() => {
       setIsConnected(true);
+      if (wasConnected) queryClient.invalidateQueries({ queryKey: alertKeys.all });
+      wasConnected = true;
       callbacks.current.onConnect?.();
       
       // Subscribe to alerts
@@ -248,9 +255,12 @@ export function useRealtimePrices(
 
     const client = createPricesClient();
     clientRef.current = client;
+    let wasConnected = false;
 
     const unsubConnect = client.onConnect(() => {
       setIsConnected(true);
+      if (wasConnected) queryClient.invalidateQueries({ queryKey: productKeys.all });
+      wasConnected = true;
       callbacks.current.onConnect?.();
       client.send({ type: 'subscribe' });
     });
@@ -341,9 +351,12 @@ export function useRealtimeSentiment(
 
     const client = createSentimentClient(productId);
     clientRef.current = client;
+    let wasConnected = false;
 
     const unsubConnect = client.onConnect(() => {
       setIsConnected(true);
+      if (wasConnected) queryClient.invalidateQueries({ queryKey: sentimentKeys.all });
+      wasConnected = true;
       callbacks.current.onConnect?.();
     });
 

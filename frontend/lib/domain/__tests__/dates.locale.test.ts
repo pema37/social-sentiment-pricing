@@ -10,9 +10,11 @@
 import { describe, it, expect } from 'vitest';
 import { formatLocaleDate, formatLocaleTime, formatLocaleDateTime } from '@/lib/domain/dates';
 
-// Noon UTC: the same calendar day in every time zone from UTC-11 to UTC+11.
-const VALID = '2026-12-10T12:00:00Z';
-const VALID_AS_PYDANTIC_SENDS_IT = '2026-12-10T12:00:00.123456+00:00';
+// Noon on Dec 10, 2026 in the runner's time zone, sent as the API sends timestamps (UTC ISO 8601).
+// Its local day is Dec 10 in every zone (UTC-12 to UTC+14), so the literal checks below hold
+// wherever the tests run. A fixed instant such as noon UTC is Dec 11 east of UTC+11.
+const VALID = new Date(2026, 11, 10, 12).toISOString();
+const VALID_AS_PYDANTIC_SENDS_IT = VALID.replace(/\.\d{3}Z$/, '.123456+00:00');
 
 /** Values that are not a usable timestamp, whatever the field's type says. */
 const NOT_A_TIMESTAMP: ReadonlyArray<readonly [string, unknown]> = [

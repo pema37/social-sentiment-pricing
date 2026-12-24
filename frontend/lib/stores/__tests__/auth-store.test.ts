@@ -11,6 +11,12 @@
  * instead: its answer clears the session cookies, and must not land after the new session's.
  * onSignedInUserChange tells the app when a different account signs in, to forget the cached
  * data of the previous one.
+ *
+ * checkAuth() (2026-12-23): only the API's refusal (401, or 403 for a deactivated account) ends the
+ * session. It took every failure for one, so a signed-in merchant who opened the dashboard while
+ * the server restarted was signed out here (the hint cookie cleared) and sent to /login. Setup
+ * changed on purpose: the ApiError stand-in has a status, as the real one does, and the "expired
+ * session" case rejects with the 401 the client gives for it (it was an Error without a status).
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -26,7 +32,14 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@/lib/api', () => ({
   authApi: { logout: mocks.logout, login: mocks.login, me: mocks.me },
-  ApiError: class ApiError extends Error {},
+  ApiError: class ApiError extends Error {
+    constructor(
+      public status: number,
+      message: string
+    ) {
+      super(message);
+    }
+  },
 }));
 
 vi.mock('@/lib/auth/token', () => ({
@@ -35,6 +48,7 @@ vi.mock('@/lib/auth/token', () => ({
   removeAllTokens: mocks.removeAllTokens,
 }));
 
+import { ApiError } from '@/lib/api';
 import { onSignedInUserChange, useAuthStore } from '@/lib/stores/auth-store';
 import type { User } from '@/types';
 
@@ -202,11 +216,368 @@ describe('useAuthStore.signedOut (an explicit Sign Out, for the dashboard gate)'
   });
 
   it('is not set by checkAuth finding an expired session', async () => {
-    mocks.me.mockRejectedValue(new Error('Your session has expired. Please log in again.'));
+    mocks.me.mockRejectedValue(new ApiError(401, 'Your session has expired. Please log in again.'));
 
     await useAuthStore.getState().checkAuth();
 
     expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: false, signedOut: false });
+  });
+});
+
+describe('useAuthStore.checkAuth: refused, or no answer', () => {
+  const OTHER: User = { ...MERCHANT, id: 'u-2', email: 'other@example.com', full_name: 'Other' };
+
+  beforeEach(() => {
+    mocks.hasAuth = true;
+    mocks.removeAllTokens.mockReset();
+    mocks.logout.mockReset().mockResolvedValue({ message: 'Logged out' });
+    mocks.login.mockReset().mockResolvedValue({ access_token: 'access', refresh_token: 'refresh' });
+    mocks.me.mockReset();
+    // The page has just loaded: nothing is known yet.
+    useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: true, signedOut: false, sessionCheckFailed: false });
+  });
+
+  const NO_ANSWER: Array<[string, Error]> = [
+    ['no network', new ApiError(0, 'Unable to connect to server. Please check your internet connection.')],
+    ['a 404 (the host answers for a server that is down)', new ApiError(404, 'Resource not found.')],
+    ['a 429', new ApiError(429, 'Too many attempts. Please wait a moment and try again.')],
+    ['a 500', new ApiError(500, 'Server error. Please try again later.')],
+    ['a 502', new ApiError(502, 'Server is starting up. Please try again in a moment.')],
+    ['a session that cannot be refreshed now (503)', new ApiError(503, 'Service temporarily unavailable.')],
+    ['an error that is not the API\'s', new TypeError('x is not a function')],
+  ];
+
+  it.each([
+    [401, 'Your session has expired. Please log in again.'],
+    [403, 'This account has been deactivated. Please contact support.'],
+  ])('a %s ends the session', async (status, message) => {
+    useAuthStore.setState({ user: MERCHANT, isAuthenticated: true });
+    mocks.me.mockRejectedValue(new ApiError(status, message));
+
+    await useAuthStore.getState().checkAuth();
+
+    expect(mocks.removeAllTokens).toHaveBeenCalledTimes(1);
+    expect(useAuthStore.getState()).toMatchObject({
+      user: null,
+      isAuthenticated: false,
+      isLoading: false,
+      sessionCheckFailed: false,
+    });
+  });
+
+  it.each(NO_ANSWER)('%s keeps the session, and says that it could not be checked', async (_name, error) => {
+    mocks.me.mockRejectedValue(error);
+
+    await useAuthStore.getState().checkAuth();
+
+    expect(mocks.removeAllTokens).not.toHaveBeenCalled(); // the hint cookie stays: still signed in
+    expect(useAuthStore.getState()).toMatchObject({
+      user: null,
+      isAuthenticated: false,
+      isLoading: false,
+      signedOut: false,
+      sessionCheckFailed: true,
+    });
+  });
+
+  it('no answer for a merchant who is using the app changes nothing on screen', async () => {
+    useAuthStore.setState({ user: MERCHANT, isAuthenticated: true, isLoading: false });
+    mocks.me.mockRejectedValue(NO_ANSWER[0][1]);
+
+    await useAuthStore.getState().checkAuth();
+
+    expect(useAuthStore.getState()).toMatchObject({ user: MERCHANT, isAuthenticated: true, sessionCheckFailed: true });
+  });
+
+  it('is over with the next check that is answered, either way', async () => {
+    mocks.me.mockRejectedValueOnce(NO_ANSWER[0][1]);
+    await useAuthStore.getState().checkAuth();
+    mocks.me.mockResolvedValueOnce(MERCHANT);
+    await useAuthStore.getState().checkAuth();
+    expect(useAuthStore.getState()).toMatchObject({ user: MERCHANT, isAuthenticated: true, sessionCheckFailed: false });
+
+    mocks.me.mockRejectedValueOnce(NO_ANSWER[0][1]);
+    await useAuthStore.getState().checkAuth();
+    mocks.me.mockRejectedValueOnce(new ApiError(401, 'Your session has expired. Please log in again.'));
+    await useAuthStore.getState().checkAuth();
+    expect(useAuthStore.getState()).toMatchObject({ user: null, isAuthenticated: false, sessionCheckFailed: false });
+  });
+
+  it('is over without a session to check, after a Sign Out, and after a sign-in', async () => {
+    useAuthStore.setState({ sessionCheckFailed: true });
+    mocks.hasAuth = false;
+    await useAuthStore.getState().checkAuth();
+    expect(useAuthStore.getState().sessionCheckFailed).toBe(false);
+    expect(mocks.me).not.toHaveBeenCalled();
+
+    useAuthStore.setState({ sessionCheckFailed: true });
+    await useAuthStore.getState().logout();
+    expect(useAuthStore.getState()).toMatchObject({ signedOut: true, sessionCheckFailed: false });
+
+    useAuthStore.setState({ sessionCheckFailed: true });
+    mocks.me.mockResolvedValue(MERCHANT);
+    await useAuthStore.getState().login('merchant@example.com', 'pw');
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: true, sessionCheckFailed: false });
+  });
+
+  describe('an answer about the session before a Sign Out or a sign-in', () => {
+    let answer: { resolve: (user: User) => void; reject: (error: Error) => void };
+    let checking: Promise<void>;
+
+    beforeEach(() => {
+      useAuthStore.setState({ user: MERCHANT, isAuthenticated: true });
+      mocks.me.mockReturnValueOnce(new Promise<User>((resolve, reject) => (answer = { resolve, reject })));
+      checking = useAuthStore.getState().checkAuth();
+    });
+
+    it('does not sign the merchant in again after the Sign Out', async () => {
+      await useAuthStore.getState().logout();
+
+      answer.resolve(MERCHANT);
+      await checking;
+
+      expect(useAuthStore.getState()).toMatchObject({
+        user: null,
+        isAuthenticated: false,
+        isLoading: false,
+        signedOut: true,
+      });
+    });
+
+    it.each([
+      ['a refusal', new ApiError(401, 'Your session has expired. Please log in again.')],
+      ['no answer', new ApiError(0, 'Unable to connect to server.')],
+    ])('%s does not touch the next account, signed in meanwhile', async (_name, error) => {
+      await useAuthStore.getState().logout();
+      mocks.me.mockResolvedValueOnce(OTHER);
+      await useAuthStore.getState().login('other@example.com', 'pw');
+      mocks.removeAllTokens.mockReset();
+
+      answer.reject(error);
+      await checking;
+
+      expect(mocks.removeAllTokens).not.toHaveBeenCalled();
+      expect(useAuthStore.getState()).toMatchObject({
+        user: OTHER,
+        isAuthenticated: true,
+        isLoading: false,
+        sessionCheckFailed: false,
+      });
+    });
+  });
+
+  // Signing in without a Sign Out first: the hint cookie of an ended session keeps a check
+  // running while the login form is used.
+  describe('an answer about the old session while another account signs in', () => {
+    const REFUSAL = new ApiError(401, 'Your session has expired. Please log in again.');
+
+    function pendingMe(): { resolve: (user: User) => void; reject: (error: Error) => void } {
+      let answer!: { resolve: (user: User) => void; reject: (error: Error) => void };
+      mocks.me.mockReturnValueOnce(new Promise<User>((resolve, reject) => (answer = { resolve, reject })));
+      return answer;
+    }
+
+    it('a refusal does not end the session the sign-in has just begun', async () => {
+      const oldAnswer = pendingMe();
+      const checking = useAuthStore.getState().checkAuth();
+      const newAnswer = pendingMe();
+      const signingIn = useAuthStore.getState().login('other@example.com', 'pw');
+      await vi.waitFor(() => expect(mocks.me).toHaveBeenCalledTimes(2)); // the new tokens are set
+
+      oldAnswer.reject(REFUSAL);
+      await checking;
+      expect(mocks.removeAllTokens).not.toHaveBeenCalled();
+
+      newAnswer.resolve(OTHER);
+      expect(await signingIn).toEqual({ success: true });
+      expect(useAuthStore.getState()).toMatchObject({ user: OTHER, isAuthenticated: true, sessionCheckFailed: false });
+    });
+
+    it('the old account does not come back after the sign-in', async () => {
+      const oldAnswer = pendingMe();
+      const checking = useAuthStore.getState().checkAuth();
+      mocks.me.mockResolvedValueOnce(OTHER);
+      await useAuthStore.getState().login('other@example.com', 'pw');
+
+      oldAnswer.resolve(MERCHANT);
+      await checking;
+
+      expect(useAuthStore.getState()).toMatchObject({ user: OTHER, isAuthenticated: true, isLoading: false });
+    });
+  });
+
+  // The app in the Shopify admin signs in again when the shop is linked to another account
+  // meanwhile, and a saved profile is read again: a slow answer to the earlier check, about the
+  // previous account or the previous name, must not land on top of the later one.
+  describe('two checks at once: the later one counts', () => {
+    interface Answer {
+      resolve: (user: User) => void;
+      reject: (error: Error) => void;
+    }
+
+    function check(): { answer: Answer; done: Promise<void> } {
+      let answer!: Answer;
+      mocks.me.mockReturnValueOnce(new Promise<User>((resolve, reject) => (answer = { resolve, reject })));
+      return { answer, done: useAuthStore.getState().checkAuth() };
+    }
+
+    it.each<[string, (answer: Answer) => void]>([
+      ["the previous account's data", (answer) => answer.resolve(MERCHANT)],
+      ['a refusal', (answer) => answer.reject(new ApiError(401, 'Your session has expired. Please log in again.'))],
+      ['no answer', (answer) => answer.reject(new ApiError(0, 'Unable to connect to server.'))],
+    ])('%s from the earlier check, arriving last, changes nothing', async (_name, arrive) => {
+      const earlier = check();
+      const later = check();
+      later.answer.resolve(OTHER);
+      await later.done;
+
+      arrive(earlier.answer);
+      await earlier.done;
+
+      expect(mocks.removeAllTokens).not.toHaveBeenCalled();
+      expect(useAuthStore.getState()).toMatchObject({
+        user: OTHER,
+        isAuthenticated: true,
+        isLoading: false,
+        sessionCheckFailed: false,
+      });
+    });
+
+    it('the earlier answer, arriving first, does not show: the page waits for the later one', async () => {
+      const earlier = check();
+      const later = check();
+      earlier.answer.resolve(MERCHANT);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(useAuthStore.getState()).toMatchObject({ user: null, isAuthenticated: false, isLoading: true });
+
+      later.answer.resolve(OTHER);
+      await later.done;
+      expect(useAuthStore.getState()).toMatchObject({ user: OTHER, isAuthenticated: true, isLoading: false });
+    });
+
+    // The sign-in inside the Shopify admin reads the store as soon as its checkAuth() has ended.
+    describe('every call ends with the newest check', () => {
+      /** Records the name of each call that has ended, and the user the store had then. */
+      function ends(calls: Record<string, Promise<void>>): string[] {
+        const seen: string[] = [];
+        for (const [name, done] of Object.entries(calls)) {
+          void done.then(
+            () => seen.push(`${name}: ${useAuthStore.getState().user?.id ?? 'nobody'}`),
+            () => seen.push(`${name} failed`)
+          );
+        }
+        return seen;
+      }
+      const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+      it('an overtaken call whose own answer has come waits for the later one', async () => {
+        const [earlier, later] = [check(), check()];
+        const seen = ends({ earlier: earlier.done, later: later.done });
+
+        earlier.answer.resolve(MERCHANT);
+        await tick();
+        expect(seen).toEqual([]);
+
+        later.answer.resolve(OTHER);
+        await tick();
+        expect(seen.sort()).toEqual(['earlier: u-2', 'later: u-2']);
+      });
+
+      it('an overtaken call does not wait for its own answer', async () => {
+        const [earlier, later] = [check(), check()];
+        const seen = ends({ earlier: earlier.done, later: later.done });
+
+        later.answer.resolve(OTHER); // the earlier request never answers
+        await tick();
+
+        expect(seen.sort()).toEqual(['earlier: u-2', 'later: u-2']);
+      });
+
+      it('of three calls, all end with the third, in whatever order the answers come', async () => {
+        const [first, second, third] = [check(), check(), check()];
+        const seen = ends({ first: first.done, second: second.done, third: third.done });
+
+        second.answer.resolve(MERCHANT);
+        await tick();
+        first.answer.reject(new ApiError(401, 'Your session has expired. Please log in again.'));
+        await tick();
+        expect(seen).toEqual([]);
+
+        third.answer.resolve(OTHER);
+        await tick();
+        expect(seen.sort()).toEqual(['first: u-2', 'second: u-2', 'third: u-2']);
+        expect(mocks.removeAllTokens).not.toHaveBeenCalled();
+      });
+
+      it('a check without a session ends the earlier call too, at once', async () => {
+        const earlier = check();
+        const seen = ends({ earlier: earlier.done });
+        mocks.hasAuth = false;
+
+        await useAuthStore.getState().checkAuth();
+        await tick();
+
+        expect(seen).toEqual(['earlier: nobody']);
+        expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: false, isLoading: false });
+      });
+
+      it('a check after all of them ended is a new one: it waits for its own answer', async () => {
+        const [earlier, later] = [check(), check()];
+        later.answer.resolve(OTHER);
+        await later.done;
+
+        const next = check();
+        const seen = ends({ next: next.done });
+        earlier.answer.resolve(MERCHANT); // late: it must not end the new one either
+        await tick();
+        expect(seen).toEqual([]);
+
+        next.answer.resolve(MERCHANT);
+        await tick();
+        expect(seen).toEqual(['next: u-1']);
+      });
+
+      it('a Sign Out meanwhile: the calls still end, and nobody is signed in again', async () => {
+        const [earlier, later] = [check(), check()];
+        const seen = ends({ earlier: earlier.done, later: later.done });
+        await useAuthStore.getState().logout();
+
+        earlier.answer.resolve(MERCHANT);
+        later.answer.resolve(MERCHANT);
+        await tick();
+
+        expect(seen.sort()).toEqual(['earlier: nobody', 'later: nobody']);
+        expect(useAuthStore.getState()).toMatchObject({ user: null, isAuthenticated: false, signedOut: true });
+      });
+
+      it('an error of the newest check (a subscriber that throws) reaches every call, and the next check runs', async () => {
+        const [earlier, later] = [check(), check()];
+        const seen = ends({ earlier: earlier.done, later: later.done });
+        const unsubscribe = useAuthStore.subscribe(() => {
+          throw new Error('a subscriber failed');
+        });
+        later.answer.resolve(OTHER);
+        await tick();
+        unsubscribe();
+        expect(seen.sort()).toEqual(['earlier failed', 'later failed']);
+
+        const next = check();
+        next.answer.resolve(MERCHANT);
+        await next.done;
+        expect(useAuthStore.getState()).toMatchObject({ user: MERCHANT, isAuthenticated: true });
+      });
+    });
+
+    it('a check that finds no session makes the earlier answer an old one', async () => {
+      const earlier = check();
+      mocks.hasAuth = false;
+      await useAuthStore.getState().checkAuth();
+
+      earlier.answer.resolve(MERCHANT);
+      await earlier.done;
+
+      expect(useAuthStore.getState()).toMatchObject({ user: null, isAuthenticated: false, isLoading: false });
+    });
   });
 });
 

@@ -36,9 +36,7 @@ import { productKeys } from '@/lib/api/query-keys';
 import { useApplyPriceSuggestion } from '@/lib/hooks/use-products';
 
 const API = 'http://localhost:8000';
-const STORE_MANAGED_PRICE_MESSAGE =
-  "This product's price comes from your store. Change the price in your store; " +
-  'ActualPrice picks it up at the next sync.';
+const STORE_MANAGED_PRICE_MESSAGE = "This product's price comes from your store. Change the price in your store.";
 
 function setup() {
   const queryClient = new QueryClient({

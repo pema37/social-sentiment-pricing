@@ -164,6 +164,9 @@ export function useWeightedSentiment() {
 export function useQuickSpamCheck() {
   return useMutation({
     mutationFn: (data: QuickSpamCheckRequest) => trustScoringApi.checkSpam(data),
+    // The trust page's quick check shows nothing when it fails: the app-wide toast says why
+    // (app/providers.tsx, R8-F1).
+    meta: { toastErrors: true },
   });
 }
 

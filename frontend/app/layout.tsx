@@ -1,7 +1,5 @@
 import type { Metadata } from 'next';
-import Script from 'next/script';
 import { Providers } from './providers';
-import { Toaster } from '@/components/ui/Toaster';
 import './globals.css';
 
 export const metadata: Metadata = {
@@ -21,15 +19,19 @@ export default function RootLayout({
           name="shopify-api-key"
           content={process.env.NEXT_PUBLIC_SHOPIFY_API_KEY || ''}
         />
-        <Script
-          src="https://cdn.shopify.com/shopifycloud/app-bridge.js"
-          strategy="beforeInteractive"
-        />
+        {/* App Bridge, for the app inside the Shopify admin (lib/hooks/use-embedded-session.ts).
+            An ordinary blocking tag, after the api key it reads and before any other blocking
+            script (Next's own async ones come first in the HTML; App Bridge does not count
+            them): it refuses to run as async, defer or type="module", and next/script adds its
+            scripts as async ones. Without a shop (the standalone pages) it stops with one
+            console error and defines nothing; a top-level page whose address names a shop is
+            moved into that shop's admin. */}
+        {/* eslint-disable-next-line @next/next/no-sync-scripts */}
+        <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js" />
       </head>
       <body>
         <Providers>
           {children}
-          <Toaster />
         </Providers>
       </body>
     </html>

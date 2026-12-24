@@ -5,8 +5,7 @@
  * product page shows them. Pure functions.
  *
  * The API sends each change as {old_price, new_price, change_percent, change_reason,
- * created_at, ...}, its Decimals as text ("29.99"). Some entries carry `price` (the shape the
- * frontend's PriceHistoryEntry type still names); it is read when new_price is not there.
+ * created_at, ...}, its Decimals as text ("29.99").
  *
  * FIXED (2026-12-11, audit-r2-3): the card parsed `price` as it came, so a price that was missing
  * (every row of the API, which has no `price`) or not a number read "$NaN". Such a price is
@@ -46,11 +45,6 @@ function fieldsOf(entry: unknown): Record<string, unknown> {
   return entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : {};
 }
 
-/** The price after the change: new_price, else price. */
-function priceAfter(fields: Record<string, unknown>): number | null {
-  return 'new_price' in fields ? priceValue(fields.new_price) : priceValue(fields.price);
-}
-
 function textOf(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null;
 }
@@ -59,21 +53,12 @@ function dateOf(value: unknown): string | null {
   return typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? value : null;
 }
 
-/**
- * The rows of `entries`, newest first as the API sends them. The price before a change is the
- * entry's old_price; an entry without one (the `price` shape) takes the price of the entry
- * after it in the list (the change before it), as the card always did.
- */
+/** The rows of `entries`, newest first as the API sends them. */
 export function priceHistoryRows(entries: readonly unknown[]): PriceHistoryRow[] {
-  return entries.map((entry, index) => {
+  return entries.map((entry) => {
     const fields = fieldsOf(entry);
-    const price = priceAfter(fields);
-    const previousPrice =
-      'old_price' in fields
-        ? priceValue(fields.old_price)
-        : index + 1 < entries.length
-          ? priceAfter(fieldsOf(entries[index + 1]))
-          : null;
+    const price = priceValue(fields.new_price);
+    const previousPrice = priceValue(fields.old_price);
     const changePercent =
       price !== null && previousPrice !== null && previousPrice !== 0
         ? ((price - previousPrice) / previousPrice) * 100

@@ -33,7 +33,7 @@ export function formatPercentage(value: number | string, decimals = 1): string {
   return `${numValue >= 0 ? '+' : ''}${numValue.toFixed(decimals)}%`;
 }
 
-// Format date (e.g., "2024-01-15" → "Jan 15, 2024")
+// Format date (e.g., "2024-01-15" → "Jan 15, 2024"). 'N/A' and 'Date unknown' as in formatRelativeTime.
 export function formatDate(date: string | Date | null | undefined): string {
   if (!date) {
     return 'N/A';
@@ -42,7 +42,7 @@ export function formatDate(date: string | Date | null | undefined): string {
   const dateObj = new Date(date);
   
   if (isNaN(dateObj.getTime())) {
-    return 'Invalid date';
+    return 'Date unknown';
   }
   
   return new Intl.DateTimeFormat('en-US', {
@@ -52,16 +52,20 @@ export function formatDate(date: string | Date | null | undefined): string {
   }).format(dateObj);
 }
 
-// Format relative time (e.g., "5m ago", "2h ago", "3d ago")
+// Format relative time (e.g., "5m ago", "2h ago", "3d ago").
+// A missing value gives 'N/A'. A value that does not parse gives 'Date unknown' (BUG-505: it was
+// the literal 'Invalid date'), which reads as a value on its own ("Last Sync", "Connected", table
+// cells) like BUG-481/492's fallbacks do. For a time in the past: a later one is 'just now', as the
+// server's clock can be a little ahead. For one still to come: formatTimeAgo in lib/domain/dates.
 export function formatRelativeTime(date: string | Date | null | undefined): string {
   if (!date) {
     return 'N/A';
   }
-  
+
   const then = new Date(date);
-  
+
   if (isNaN(then.getTime())) {
-    return 'Invalid date';
+    return 'Date unknown';
   }
   
   const now = new Date();
