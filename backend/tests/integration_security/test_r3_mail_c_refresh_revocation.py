@@ -88,7 +88,7 @@ REDIS_HOST = "redis.internal.actualprice.test"
 
 class FakeRedis:
     """
-    Redis as core.token_revocation uses it: SET with EX, and EXISTS. Entries expire against
+    Redis as core.token_revocation uses it: SET with EX, and MGET. Entries expire against
     `now` (seconds, moved by the tests). `down` makes every command fail as an unreachable
     Redis does, `stalled` makes every command wait for ever. `calls` records the commands.
     """
@@ -112,14 +112,18 @@ class FakeRedis:
         self.entries[name] = (value, math.inf if ex is None else self.now + ex)
         return True
 
-    async def exists(self, *names):
-        await self._send("EXISTS", *names)
-        return sum(1 for name in names if name in self.entries and self.entries[name][1] > self.now)
+    async def mget(self, *names):
+        """The values as Redis gives them: bytes, and None for a key it does not have."""
+        await self._send("MGET", *names)
+        held = [self.entries.get(name, (None, 0)) for name in names]
+        return [str(value).encode() if expiry > self.now else None for value, expiry in held]
 
     def revoked_families(self) -> frozenset[str]:
         """The families on the denylist now."""
         return frozenset(
-            name.removeprefix(FAMILY_KEY) for name, (_, expiry) in self.entries.items() if expiry > self.now
+            name.removeprefix(FAMILY_KEY)
+            for name, (_, expiry) in self.entries.items()
+            if name.startswith(FAMILY_KEY) and expiry > self.now
         )
 
 
@@ -300,7 +304,8 @@ def api_error(response) -> tuple[int, dict]:
     """The status and the error body of an answer, its correlation id (checked) left out."""
     body = response.json()
     correlation_id = body.pop("correlation_id", None)
-    assert isinstance(correlation_id, str) and correlation_id, body
+    # The names only: an answer that should have been an error may hold tokens.
+    assert isinstance(correlation_id, str) and correlation_id, (response.status_code, sorted(body))
     return response.status_code, body
 
 
@@ -437,11 +442,11 @@ class TestTheTokensNameTheirSession:
         One session from sign-in on: a refresh hands its fid on. Every token has a jti of its
         own (two tokens minted in the same second were identical) and the time it was issued.
         """
-        before = int(time.time())
+        before = time.time()
         browser, login = await signed_in(site, people.merchant)
         refreshed = (await browser.post(REFRESH)).json()
         _, another_login = await signed_in(site, people.merchant)
-        after = int(time.time())
+        after = time.time()
 
         tokens = [login["access_token"], login["refresh_token"], refreshed["access_token"], refreshed["refresh_token"]]
         session = [claims(token) for token in tokens]
@@ -451,7 +456,7 @@ class TestTheTokensNameTheirSession:
         assert {token["fid"] for token in session} == {session[0]["fid"]}
         assert re.fullmatch(r"[A-Za-z0-9_-]{22}", session[0]["fid"])
         assert len({token["jti"] for token in session}) == 4
-        assert all(isinstance(token["iat"], int) and before <= token["iat"] <= after for token in session)
+        assert all(isinstance(token["iat"], float) and before <= token["iat"] <= after for token in session)
         assert claims(another_login["refresh_token"])["fid"] != session[0]["fid"]
 
     async def test_no_token_is_ever_stored(self, site, people, store):
@@ -728,7 +733,7 @@ class Failing:
     async def set(self, *args, **kwargs):
         raise self.error
 
-    async def exists(self, *args, **kwargs):
+    async def mget(self, *args, **kwargs):
         raise self.error
 
 
@@ -742,16 +747,16 @@ class TestTheDenylist:
         assert store.calls == [("SET", f"{FAMILY_KEY}family-1", "1", WEEK_AND_A_MINUTE)]
         assert revocation.FAMILY_REVOCATION_SECONDS == security.REFRESH_TOKEN_EXPIRE_DAYS * 24 * 60 * 60 + 60
         store.now = WEEK_AND_A_MINUTE - 1
-        assert await revocation.is_family_revoked("family-1") is True
+        assert await revocation.read_marks("family-1", "user-1") == (True, None)
         store.now = WEEK_AND_A_MINUTE
-        assert await revocation.is_family_revoked("family-1") is False
+        assert await revocation.read_marks("family-1", "user-1") == (False, None)
 
     async def test_only_the_family_revoked_is_on_it(self, revocation, store):
         await revocation.revoke_family("family-1")
 
-        assert await revocation.is_family_revoked("family-1") is True
-        assert await revocation.is_family_revoked("family-2") is False
-        assert store.calls[-1] == ("EXISTS", f"{FAMILY_KEY}family-2")
+        assert await revocation.read_marks("family-1", "user-1") == (True, None)
+        assert await revocation.read_marks("family-2", "user-1") == (False, None)
+        assert store.calls[-1] == ("MGET", f"{FAMILY_KEY}family-2", "auth:valid_after:user-1")
 
     def test_the_family_of_a_token(self, revocation):
         """
@@ -797,7 +802,11 @@ class TestTheDenylist:
         """Any failure raises RevocationStoreError, whose text is the class of the failure only."""
         monkeypatch.setattr(revocation, "_get_client", lambda: Failing(error))
 
-        for call in (revocation.is_family_revoked("family-1"), revocation.revoke_family("family-1")):
+        for call in (
+            revocation.read_marks("family-1", "user-1"),
+            revocation.revoke_family("family-1"),
+            revocation.end_sessions("user-1"),
+        ):
             with pytest.raises(revocation.RevocationStoreError) as raised:
                 await call
             assert str(raised.value) == type(error).__name__
@@ -806,7 +815,11 @@ class TestTheDenylist:
         monkeypatch.setattr(revocation, "STORE_CALL_TIMEOUT_SECONDS", 0.05)
         store.stalled = True
 
-        for call in (revocation.is_family_revoked("family-1"), revocation.revoke_family("family-1")):
+        for call in (
+            revocation.read_marks("family-1", "user-1"),
+            revocation.revoke_family("family-1"),
+            revocation.end_sessions("user-1"),
+        ):
             started = time.monotonic()
             with pytest.raises(revocation.RevocationStoreError):
                 await call

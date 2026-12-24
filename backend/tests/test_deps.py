@@ -2,9 +2,12 @@
 Test Suite: backend/core/deps.py
 Covers: oauth2_scheme config, get_current_user, require_admin.
 
-get_current_user resolves the JWT from the httpOnly ``ssp_access_token``
-cookie first and falls back to the Authorization header (BUG-001), so every
-call needs the incoming Request alongside the header token.
+get_current_user takes the JWT from the Authorization header when the request
+carries a bearer token, and from the httpOnly ``ssp_access_token`` cookie (BUG-001)
+only when it carries none, so every call needs the incoming Request alongside the
+header token. Until 2026-12-15 the cookie came first (review F1: inside the Shopify
+admin the app signs in with a bearer token, and a cookie of the standalone site, of
+whichever account, must not answer in its place).
 
 NOTE: db/session.py creates async engines at import time, which fails
 in test environments without asyncpg. We mock the module in sys.modules
@@ -44,7 +47,7 @@ from core.deps import get_current_user, oauth2_scheme, require_admin
 ACCESS_COOKIE = "ssp_access_token"
 
 
-def make_request(cookies=None, authorization=None):
+def make_request(cookies=None, authorization=None, method="GET"):
     """Build a real Starlette Request carrying the given cookies / Authorization header."""
     headers = []
     if cookies:
@@ -52,7 +55,7 @@ def make_request(cookies=None, authorization=None):
         headers.append((b"cookie", cookie_header.encode()))
     if authorization:
         headers.append((b"authorization", authorization.encode()))
-    return Request({"type": "http", "method": "GET", "path": "/", "headers": headers})
+    return Request({"type": "http", "method": method, "path": "/", "headers": headers})
 
 
 def make_mock_user(user_id=None, is_active=True, role="USER"):
@@ -130,7 +133,11 @@ class TestGetCurrentUser:
 
     @pytest.mark.asyncio
     @patch("core.deps.decode_access_token")
-    async def test_cookie_takes_precedence_over_header(self, mock_decode):
+    async def test_header_takes_precedence_over_cookie(self, mock_decode):
+        """
+        A request with a bearer token is that token's, and the cookie is not read.
+        (Until 2026-12-15 this test pinned the opposite: test_cookie_takes_precedence_over_header.)
+        """
         user_id = uuid4()
         mock_decode.return_value = {"sub": str(user_id), "type": "access"}
         user = make_mock_user(user_id=user_id)
@@ -139,7 +146,78 @@ class TestGetCurrentUser:
 
         result = await get_current_user(request=request, token="header-token", db=db)
         assert result.id == user_id
-        mock_decode.assert_called_once_with("cookie-token")
+        mock_decode.assert_called_once_with("header-token")
+
+    @pytest.mark.asyncio
+    @patch("core.deps.decode_access_token")
+    async def test_invalid_header_token_is_not_rescued_by_the_cookie(self, mock_decode):
+        """An invalid or expired bearer is 401 even when the cookie is valid."""
+        user_id = uuid4()
+        mock_decode.side_effect = lambda token: (
+            {"sub": str(user_id), "type": "access"} if token == "cookie-token" else None
+        )
+        db = make_mock_db(user=make_mock_user(user_id=user_id))
+        request = make_request(cookies={ACCESS_COOKIE: "cookie-token"})
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(request=request, token="bad-header-token", db=db)
+        assert exc_info.value.status_code == 401
+        mock_decode.assert_called_once_with("bad-header-token")
+        db.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @patch("core.deps.decode_access_token")
+    async def test_empty_header_token_is_not_rescued_by_the_cookie(self, mock_decode):
+        """``Authorization: Bearer`` with nothing after it (oauth2_scheme gives "") is a bad bearer."""
+        user_id = uuid4()
+        mock_decode.return_value = {"sub": str(user_id), "type": "access"}
+        db = make_mock_db(user=make_mock_user(user_id=user_id))
+        request = make_request(cookies={ACCESS_COOKIE: "cookie-token"})
+
+        with pytest.raises(HTTPException) as exc_info:
+            await get_current_user(request=request, token="", db=db)
+        assert exc_info.value.status_code == 401
+        mock_decode.assert_not_called()
+        db.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @patch("core.deps.refuse_cross_site_origin")
+    @patch("core.deps.decode_access_token")
+    async def test_origin_is_checked_when_the_cookie_authenticates(self, mock_decode, mock_refuse):
+        user_id = uuid4()
+        mock_decode.return_value = {"sub": str(user_id), "type": "access"}
+        db = make_mock_db(user=make_mock_user(user_id=user_id))
+        request = make_request(cookies={ACCESS_COOKIE: "cookie-token"}, method="POST")
+
+        await get_current_user(request=request, token=None, db=db)
+        mock_refuse.assert_called_once_with(request)
+
+    @pytest.mark.asyncio
+    @patch("core.deps.refuse_cross_site_origin")
+    @patch("core.deps.decode_access_token")
+    async def test_origin_is_not_checked_when_the_header_authenticates(self, mock_decode, mock_refuse):
+        """The cookie is on the request but is not what authenticates it: its rule does not apply."""
+        user_id = uuid4()
+        mock_decode.return_value = {"sub": str(user_id), "type": "access"}
+        db = make_mock_db(user=make_mock_user(user_id=user_id))
+        request = make_request(cookies={ACCESS_COOKIE: "cookie-token"}, method="POST")
+
+        result = await get_current_user(request=request, token="header-token", db=db)
+        assert result.id == user_id
+        mock_refuse.assert_not_called()
+        mock_decode.assert_called_once_with("header-token")
+
+    @pytest.mark.asyncio
+    @patch("core.deps.refuse_cross_site_origin")
+    @patch("core.deps.decode_access_token")
+    async def test_origin_is_not_checked_for_reading_with_the_cookie(self, mock_decode, mock_refuse):
+        user_id = uuid4()
+        mock_decode.return_value = {"sub": str(user_id), "type": "access"}
+        db = make_mock_db(user=make_mock_user(user_id=user_id))
+        request = make_request(cookies={ACCESS_COOKIE: "cookie-token"}, method="GET")
+
+        await get_current_user(request=request, token=None, db=db)
+        mock_refuse.assert_not_called()
 
     @pytest.mark.asyncio
     @patch("core.deps.decode_access_token")

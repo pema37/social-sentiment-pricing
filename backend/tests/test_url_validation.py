@@ -57,8 +57,8 @@ INVALID_HOST = "URL has an invalid hostname"
 MALFORMED = "URL is malformed"
 READ_DIFFERENTLY = "URL host is read differently by HTTP clients"
 
-# 5,000 different CJK ideographs, all valid in IDNA 2008: one label the idna package (3.11,
-# pinned in requirements-lock.txt) took about 7 s to convert, its time quadratic in the length.
+# 5,000 different CJK ideographs, all valid in IDNA 2008: one label the idna package
+# (3.11) took about 7 s to convert, its time quadratic in the length.
 LONG_LABEL = "".join(chr(0x4E00 + i) for i in range(5000))
 UE = "\N{LATIN SMALL LETTER U WITH DIAERESIS}"
 IDEOGRAPHIC_FULL_STOP = "\N{IDEOGRAPHIC FULL STOP}"
@@ -523,8 +523,8 @@ class TestHostSpelling:
             httpx.Request("GET", url)
         assert validate_webhook_url(url) == MALFORMED  # the autouse fixture fails any lookup
 
-    # The idna package converts a label in time quadratic in its length (3.11, the release
-    # requirements-lock.txt pins: 7 s for 5,000 characters, minutes for 20,000), and httpx
+    # The idna package converts a label in time quadratic in its length (release 3.11: 7 s
+    # for 5,000 characters, minutes for 20,000; newer releases bound it), and httpx
     # hands it every non-ASCII host it reads. A host too long to be a name in any spelling
     # (over 254 characters, or a label over 63) is refused before anything converts it.
 

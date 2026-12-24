@@ -99,15 +99,14 @@ async def send_slack_alert(
                 logger.info("Slack alert sent", title=title, severity=severity.value)
                 return True
             else:
-                logger.error(
-                    "Slack alert failed",
-                    status_code=response.status_code,
-                    response=response.text,
-                )
+                logger.error("Slack alert failed", status_code=response.status_code)
                 return False
 
     except Exception as e:
-        logger.error("Failed to send Slack alert", error=str(e))
+        # FIXED (2026-12-23): the exception's class name, not its text, which can name the
+        # address the alert went to; whoever has a webhook's address can post to it. The line
+        # above had the text of Slack's answer.
+        logger.error("Failed to send Slack alert", error_type=type(e).__name__)
         return False
 
 
@@ -119,6 +118,10 @@ async def send_email_alert(
 ) -> bool:
     """
     Send an alert via email using SendGrid.
+
+    FIXED (2026-12-23): through services/notification/sendgrid_client.py, the one way e-mail
+    leaves the application (BUG-353, BUG-588), which checks the address and the header text.
+    This function had a call to SendGrid of its own.
 
     Args:
         subject: Email subject
@@ -144,42 +147,30 @@ async def send_email_alert(
 
     emoji = SEVERITY_EMOJI.get(severity, "")
 
-    payload = {
-        "personalizations": [{"to": [{"email": recipient}]}],
-        "from": {"email": settings.SENDGRID_FROM_EMAIL},
-        "subject": f"{emoji} [{severity.value.upper()}] {subject}",
-        "content": [
-            {
-                "type": "text/plain",
-                "value": f"{message}\n\n---\nEnvironment: {settings.ENVIRONMENT}\nApp: {settings.APP_NAME}",
-            }
-        ],
-    }
-
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.post(
-                "https://api.sendgrid.com/v3/mail/send",
-                json=payload,
-                headers={
-                    "Authorization": f"Bearer {settings.SENDGRID_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-            )
+        # Imported here: with the client comes its package (the models, the other channels), and
+        # this module is loaded before the logging is configured, and by the worker supervisor.
+        from services.notification import sendgrid_client
 
-            # FIXED (2026-12-11): no e-mail address in these log lines. They held the recipient,
-            # SendGrid's answer (which can quote the addresses it was sent) and the exception's
-            # text: now the subject, the HTTP status, the exception's class name.
-            if response.status_code in (200, 202):
-                logger.info("Email alert sent", subject=subject)
-                return True
-            else:
-                logger.error("Email alert failed", status_code=response.status_code)
-                return False
-
+        result = await sendgrid_client.send_mail(
+            to=recipient,
+            subject=f"{emoji} [{severity.value.upper()}] {subject}",
+            text=f"{message}\n\n---\nEnvironment: {settings.ENVIRONMENT}\nApp: {settings.APP_NAME}",
+        )
     except Exception as e:
         logger.error("Failed to send email alert", error_type=type(e).__name__)
         return False
+
+    # FIXED (2026-12-11): no e-mail address in these log lines. They held the recipient, SendGrid's
+    # answer (which can quote the addresses it was sent) and the exception's text: now the subject,
+    # the HTTP status, or one of the client's fixed texts (its own line has the exception's class name).
+    if result.success:
+        logger.info("Email alert sent", subject=subject)
+    elif result.status_code is not None:
+        logger.error("Email alert failed", status_code=result.status_code)
+    else:
+        logger.error("Failed to send email alert", error=result.error)
+    return result.success
 
 
 async def send_alert(

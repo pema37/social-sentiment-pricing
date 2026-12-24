@@ -829,7 +829,7 @@ def _readable_location(request_url: httpx.URL, location: str) -> bool:
     request for `request_url`. httpx reads the Location of every such answer, followed or
     not, and converts the host it names with the idna package on the event loop, in time
     quadratic in a label's length: a hostile store's 15 KB host name held the loop for
-    17 s (idna 3.11, the release requirements-lock.txt pins). So, first and in linear
+    17 s (idna 3.11; newer releases bound it). So, first and in linear
     time: the Location must be at most MAX_LOCATION_LENGTH characters, hold at most
     MAX_NON_ASCII_IN_LOCATION that are not ASCII (fetch() hands it to urllib, which
     normalises a non-ASCII host part in quadratic time) and name no host too long to be a

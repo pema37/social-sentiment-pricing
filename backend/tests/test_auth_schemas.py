@@ -62,15 +62,40 @@ class TestRegisterRequest:
         with pytest.raises(ValidationError):
             RegisterRequest(email="", password="secret123")
 
-    def test_empty_password_accepted(self):
-        """Pydantic won't reject empty string — that's business logic."""
-        req = RegisterRequest(email="user@example.com", password="")
-        assert req.password == ""
+    @pytest.mark.parametrize("length", [0, 1, 7, 129])
+    def test_password_of_another_length_raises(self, length):
+        """8 to 128 characters, as the sign-up form and ResetPasswordRequest."""
+        with pytest.raises(ValidationError):
+            RegisterRequest(email="user@example.com", password="x" * length)
+
+    @pytest.mark.parametrize("length", [8, 128])
+    def test_password_of_8_to_128_characters(self, length):
+        assert len(RegisterRequest(email="user@example.com", password="x" * length).password) == length
 
     def test_email_normalized(self):
         """Pydantic EmailStr lowercases domain."""
-        req = RegisterRequest(email="User@EXAMPLE.COM", password="pw")
+        req = RegisterRequest(email="User@EXAMPLE.COM", password="secret123")
         assert "example.com" in req.email
+
+
+# =====================================================================
+# The secrets of the requests
+# =====================================================================
+
+
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        RegisterRequest(email="user@example.com", password="s3cret-typed"),
+        LoginRequest(email="user@example.com", password="s3cret-typed"),
+        RefreshRequest(refresh_token="s3cret-typed"),
+        ResetPasswordRequest(token="s3cret-typed", new_password="s3cret-typed"),
+    ],
+    ids=lambda request_body: type(request_body).__name__,
+)
+def test_no_secret_in_the_repr(request_body):
+    assert "s3cret-typed" not in repr(request_body)
+    assert "s3cret-typed" not in str(request_body)
 
 
 # =====================================================================

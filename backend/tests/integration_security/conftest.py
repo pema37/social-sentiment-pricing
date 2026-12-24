@@ -36,15 +36,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from slowapi.errors import RateLimitExceeded
-from sqlalchemy import DateTime, event
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy import JSON, DateTime, Uuid, event
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.dialects.sqlite import DATETIME as SQLITE_DATETIME
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -258,6 +258,17 @@ class Network:
         """
         self._addresses[host] = list(answers)
 
+    def answer_webhook_registration(self, store: str) -> None:
+        """
+        The WooCommerce store at `store` has no webhook yet and takes new ones: what registering
+        its webhooks asks (WooCommerceService.register_webhooks), the list and a POST per topic.
+        """
+        webhooks = f"{store}/wp-json/wc/v3/webhooks"
+        self.answer(
+            "GET", f"{webhooks}?per_page=100&page=1", httpx.Response(200, json=[], headers={"X-WP-TotalPages": "1"})
+        )
+        self.answer("POST", webhooks, lambda _request: httpx.Response(201, json={"id": 7}))
+
     # -- what the code under test did --------------------------------------
     @property
     def sent(self) -> list[tuple[str, str]]:
@@ -421,6 +432,24 @@ class _TimestampTZ(SQLITE_DATETIME):
             return value if value is None else value.replace(tzinfo=UTC)
 
         return as_utc if self.timezone else process
+
+
+@compiles(ARRAY, "sqlite")
+def _array_on_sqlite(type_, compiler, **kw):
+    """The alert tables have lists in ARRAY columns; SQLite has none (see SQLITE_TYPES)."""
+    return "JSON"
+
+
+class _UuidOrText(Uuid):
+    """A UUID column takes an id as text too, as on Postgres: the trend analysis sends text."""
+
+    def bind_processor(self, dialect):
+        process = super().bind_processor(dialect)
+        return lambda value: process(UUID(value) if isinstance(value, str) else value)
+
+
+# For the dialect.colspecs of an engine whose database has every table of the application.
+SQLITE_TYPES = {DateTime: _TimestampTZ, Uuid: _UuidOrText, ARRAY: JSON}
 
 
 @pytest.fixture(scope="module")

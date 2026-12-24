@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from core import safe_fetch
+from core.sentry import address_origin
 
 logger = logging.getLogger(__name__)
 
@@ -266,10 +267,8 @@ class WebhookService:
         return headers
 
     def _mask_url(self, url: str) -> str:
-        """Mask webhook URL for logging (hide sensitive parts)."""
-        if len(url) > 30:
-            return url[:20] + "..." + url[-10:]
-        return url
+        """The scheme, host and port of a webhook URL, for logging: the rest can be its secret (BUG-1015)."""
+        return address_origin(url)
 
     async def _sleep(self, seconds: float) -> None:
         """Async sleep for retry backoff."""

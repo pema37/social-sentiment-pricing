@@ -24,6 +24,7 @@ import json
 import logging
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import structlog
@@ -34,6 +35,7 @@ CORE = Path(__file__).resolve().parents[1] / "core"
 TOKEN = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.c2lnbmF0dXJl"
 HANDSHAKE = '%s - "WebSocket %s" [accepted]'  # what uvicorn logs on "uvicorn.error"
 REQUEST_PATH_LOGGERS = ("uvicorn.error", "uvicorn.access", "uvicorn.asgi")
+HTTP_CLIENT_LOGGERS = ("httpx", "httpcore", "httpx2", "httpcore2")
 
 
 def load(name: str, path: Path):
@@ -54,7 +56,7 @@ def core_logging(mock_core_config):
 @pytest.fixture
 def logging_left_as_it_was():
     """configure_logging() changes the process: put the loggers it touches and structlog back."""
-    names = ("", "uvicorn", *REQUEST_PATH_LOGGERS, "sqlalchemy.engine", "httpx", "httpcore")
+    names = ("", "uvicorn", *REQUEST_PATH_LOGGERS, "sqlalchemy.engine", *HTTP_CLIENT_LOGGERS)
     saved = {
         name: (
             list(logging.getLogger(name).handlers),
@@ -218,9 +220,110 @@ def test_configure_logging_adds_one_filter_per_logger_however_often_it_runs(core
     assert any(isinstance(f, core_logging.TokenRedactingFilter) for f in root_handler.filters)
 
 
+@pytest.mark.usefixtures("logging_left_as_it_was")
+@pytest.mark.parametrize("name", HTTP_CLIENT_LOGGERS)
+def test_an_http_client_logs_warnings_but_no_line_per_request(core_logging, capsys, name):
+    """httpx2 and httpcore2 are what google-genai 3 and openai 3 send their requests with (2026-12-23)."""
+    core_logging.configure_logging()
+    logging.getLogger(name).info("HTTP Request: POST https://api.example/v1/models")
+    logging.getLogger(name).warning("the connection was closed")
+
+    out, _ = capsys.readouterr()
+    assert "HTTP Request" not in out
+    assert "the connection was closed" in out
+
+
+# =====================================================================
+# The exception of a line (BUG-941)
+# =====================================================================
+
+
+def fail(text: str):
+    raise ValueError(text)
+
+
+def standard(error):
+    logging.getLogger("logging_redaction_tests").exception("The sync failed")
+
+
+def standard_given_the_exception(error):
+    logging.getLogger("logging_redaction_tests").error("The sync failed", exc_info=error)
+
+
+def structured(error):
+    structlog.get_logger("logging_redaction_tests").exception("The sync failed")
+
+
+def structured_given_the_exception(error):
+    structlog.get_logger("logging_redaction_tests").error("The sync failed", exc_info=error)
+
+
+def line_of(capsys) -> dict:
+    out, err = capsys.readouterr()
+    assert "Logging error" not in err
+    [line] = [json.loads(line) for line in out.splitlines() if "The sync failed" in line]
+    return line
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was", "core_sentry_of_the_app")
+@pytest.mark.parametrize(
+    "log",
+    [standard, standard_given_the_exception, structured, structured_given_the_exception],
+    ids=lambda f: f.__name__,
+)
+def test_a_line_logged_with_its_exception_says_where_it_happened(core_logging, capsys, log):
+    core_logging.configure_logging()
+    try:
+        fail(f"no answer to /ws?token={TOKEN}")
+    except ValueError as error:
+        log(error)
+
+    line = line_of(capsys)
+    told = line["exception"].splitlines()
+    assert told[0] == "Traceback (most recent call last):"
+    assert any("test_logging_redaction.py" in place and "in fail" in place for place in told)
+    assert told[-1] == "ValueError: no answer to /ws?token=[REDACTED]"
+    assert "exc_info" not in line
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was", "core_sentry_of_the_app")
+def test_a_librarys_text_stays_out_of_the_line(core_logging, capsys):
+    """It can hold what the library was given: a statement's parameters, a URL with its key (BUG-711)."""
+    core_logging.configure_logging()
+    library_error = type("DatabaseError", (Exception,), {"__module__": "some_library"})("owner@example.com is taken")
+    logging.getLogger("logging_redaction_tests").error("The sync failed", exc_info=library_error)
+
+    line = line_of(capsys)
+    assert line["exception"].strip() == "some_library.DatabaseError"
+    assert "owner@example.com" not in json.dumps(line)
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was", "core_sentry_of_the_app")
+def test_a_line_without_an_exception_has_no_such_field(core_logging, capsys):
+    core_logging.configure_logging()
+    logging.getLogger("logging_redaction_tests").error("The sync failed", exc_info=True)  # outside an except block
+
+    assert "exception" not in line_of(capsys)
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was")
+def test_the_line_is_not_lost_when_the_exception_cannot_be_described(core_logging, capsys, monkeypatch):
+    monkeypatch.setitem(sys.modules, "core.sentry", SimpleNamespace(describe_traceback=lambda error: fail("broken")))
+    core_logging.configure_logging()
+    logging.getLogger("logging_redaction_tests").error("The sync failed", exc_info=KeyError("x"))
+
+    assert line_of(capsys)["exception"] == "KeyError"
+
+
 # =====================================================================
 # Sentry
 # =====================================================================
+
+
+@pytest.fixture
+def core_sentry_of_the_app(core_sentry, monkeypatch):
+    """core/sentry.py from its file, where core/logging.py imports it from."""
+    monkeypatch.setitem(sys.modules, "core.sentry", core_sentry)
 
 
 @pytest.fixture

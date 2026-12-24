@@ -15,9 +15,13 @@ assigned from it in that block. The one use allowed is an attribute named public
 fixed text the exception carries by design (autonomous_pipeline.py's 502 answers
 e.public_message).
 
-The market trends visual streams (api/v1/routes/market_trends_visual/router.py) answer 200
-and report a failure in an event of the stream ({"error": ...}); the last test holds that file's
-error events to the same rule.
+The streams under api/ (crisis and launch detection, market intelligence, market trends
+visual, visual pricing) answer 200 and report a failure in an event of the stream
+({"error": ...}); test_the_api_streams_send_no_exception_text holds the error events of every
+module under api/ to the same rule (BUG-525). Until 2026-12-21 it read
+market_trends_visual/router.py only. No module is left out: the four others were fixed before
+the check was widened (crisis and launch detection and market intelligence on 2026-12-15, visual
+pricing on 2026-12-16, BUG-499).
 """
 
 from __future__ import annotations
@@ -187,10 +191,26 @@ def test_the_check_reads_the_routes():
     assert raised >= 20
 
 
-def test_the_market_trends_visual_streams_send_no_exception_text():
-    found = stream_events_with_exception_text(
-        TRENDS_VISUAL_ROUTER.read_text(encoding="utf-8"), str(TRENDS_VISUAL_ROUTER.relative_to(BACKEND))
-    )
+# The streams BUG-525 named: the check must read them (a move would otherwise drop one unseen).
+KNOWN_STREAMS = frozenset(
+    {
+        "api/v1/routes/crisis_detection.py",
+        "api/v1/routes/launch_detection.py",
+        "api/v1/routes/market_intelligence.py",
+        str(TRENDS_VISUAL_ROUTER.relative_to(BACKEND)),
+        "api/v1/routes/visual_pricing.py",
+    }
+)
+
+
+def test_the_api_streams_send_no_exception_text():
+    """Every module under api/ (tests/test_streams_send_no_exception_text.py also reads services/)."""
+    modules = {str(path.relative_to(BACKEND)): path for path in _api_modules()}
+    assert KNOWN_STREAMS <= modules.keys(), sorted(KNOWN_STREAMS - modules.keys())
+
+    found = []
+    for name, path in modules.items():
+        found += stream_events_with_exception_text(path.read_text(encoding="utf-8"), name)
 
     assert found == [], "stream error events that carry the exception's text:\n" + "\n".join(found)
 

@@ -39,7 +39,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlsplit
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -153,8 +153,8 @@ def signed_out_sessions(real_application_modules, monkeypatch) -> set[str]:
             revoked.add(name)
             return True
 
-        async def exists(self, *names):
-            return sum(name in revoked for name in names)
+        async def mget(self, *names):
+            return [b"1" if name in revoked else None for name in names]
 
     monkeypatch.setattr(importlib.import_module("core.token_revocation"), "_get_client", InMemory)
     return revoked
@@ -1136,7 +1136,8 @@ class TestSessionPlantedFromAnotherSite:
         response = await browser.get(CALLBACK, params=signed_callback(signed, state=state, host=HOST))
 
         assert response.status_code == 302, response.text
-        assert location(response).path == "/integrations/claim"
+        # the install route's state: back into the app inside the admin (R10-A; conftest.CLIENT_ID)
+        assert response.headers["location"] == "https://admin.shopify.com/store/victim-store/apps/test-client-id"
         await self.assert_the_attacker_got_nothing(site, db, tables, people.attacker)
 
     async def test_d3_the_claim_flow(self, site, signed, db, tables, people):
@@ -1145,8 +1146,11 @@ class TestSessionPlantedFromAnotherSite:
         await plant_the_attackers_session(browser, people.attacker)
 
         response = await browser.get(CALLBACK, params=signed_callback(signed))
-        claim_page = urlsplit(location(response).query["redirect"])
-        unclaimed = UUID(dict(parse_qsl(claim_page.query))["integration_id"])
+        # No state: back into the admin (R10-A; conftest.CLIENT_ID), not to the claim page with
+        # the id. The id is the one integration the install created.
+        assert response.headers["location"] == "https://admin.shopify.com/store/victim-store/apps/test-client-id"
+        [installed] = await integrations(db, tables)
+        unclaimed = installed.id
         claim = await browser.post(f"/api/v1/integrations/{unclaimed}/claim")
 
         assert claim.status_code == 401  # the browser is signed in to nobody
@@ -1156,7 +1160,11 @@ class TestSessionPlantedFromAnotherSite:
         await self.assert_the_attacker_got_nothing(site, db, tables, people.attacker)
 
     async def test_a_merchant_who_already_uses_the_app(self, site, signed, db, tables, people):
-        """The verifier's v3_csrf_existing: the merchant's own integration is ACTIVE and holds a token."""
+        """
+        The verifier's v3_csrf_existing: the merchant's own integration is ACTIVE and holds a token.
+        Until 2026-12-23 the code was exchanged, which retired that token, and the new one waited
+        for a claim (BUG-814). Now the merchant's connection stays as it is.
+        """
         own = tables.Integration(
             user_id=people.merchant.id,
             platform=tables.EcommercePlatform.SHOPIFY,
@@ -1173,10 +1181,25 @@ class TestSessionPlantedFromAnotherSite:
 
         response = await browser.get(CALLBACK, params=signed_callback(signed, state=state))
 
-        assert location(response).path == "/integrations/claim"
-        await self.assert_the_attacker_got_nothing(site, db, tables, people.attacker)
-        [mine] = [row for row in await integrations(db, tables) if row.id == own_id]
+        assert response.status_code == 302, response.text
+        assert location(response).path == "/integrations"
+        assert location(response).query == {
+            "error": "oauth_failed",
+            "message": "This store is already connected to ActualPrice. If you are not signed in, sign in and start "
+            "again. If you are, disconnect the store first in the ActualPrice account that uses it: opening "
+            "ActualPrice in your Shopify admin brings you to that account.",
+            "reason": "connected_elsewhere",
+            "platform": "shopify",
+        }
+        assert site.network.requests == []  # the code was not exchanged
+        rows = await integrations(db, tables)
+        assert {row.user_id for row in rows} == {people.merchant.id, people.attacker.id}
+        assert len(rows) == 2  # and no token waits for a claim
+        [mine] = [row for row in rows if row.id == own_id]
         assert (mine.status, decrypt(mine.access_token_encrypted)) == (tables.IntegrationStatus.ACTIVE, OLD_TOKEN)
+        [attackers] = [row for row in rows if row.id != own_id]
+        assert attackers.oauth_state is None  # used up
+        await self.assert_the_attacker_got_nothing(site, db, tables, people.attacker)
 
     async def test_the_merchant_signed_in_from_the_frontend_keeps_their_own_session(
         self, site, signed, db, tables, people

@@ -379,9 +379,11 @@ def test_without_an_email_service_every_address_gets_the_same_503_before_any_loo
     answers = {}
     for number, address in enumerate((UNKNOWN, INACTIVE, ACTIVE), start=1):
         response = _ask(client, address, number)
-        answers[address] = (response.status_code, response.json())
+        body = response.json()
+        assert body.pop("correlation_id")  # the request's own
+        answers[address] = (response.status_code, body)
 
-    assert answers[ACTIVE] == (503, {"detail": UNAVAILABLE})
+    assert answers[ACTIVE] == (503, {"detail": UNAVAILABLE, "error": UNAVAILABLE, "status_code": 503})
     assert answers[UNKNOWN] == answers[ACTIVE]
     assert answers[INACTIVE] == answers[ACTIVE]
     assert signed == []  # nothing signed: the route stopped before the address was looked at

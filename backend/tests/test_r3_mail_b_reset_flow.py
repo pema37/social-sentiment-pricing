@@ -114,6 +114,7 @@ def app_modules():
             security=importlib.import_module("core.security"),
             settings=importlib.import_module("core.config").settings,
             sendgrid_client=importlib.import_module("services.notification.sendgrid_client"),
+            token_revocation=importlib.import_module("core.token_revocation"),
             User=importlib.import_module("models.user").User,
         )
     finally:
@@ -260,8 +261,27 @@ def _application(auth, session_dependency) -> FastAPI:
     return app
 
 
+class SessionStore:
+    """Redis, in memory, as POST /reset-password uses it: it records when it ended the account's sessions."""
+
+    def __init__(self):
+        self.written: list[str] = []
+
+    async def set(self, name, value, ex=None):
+        self.written.append(name)
+        return True
+
+
+@pytest.fixture
+def session_store(app_modules, monkeypatch):
+    """What it does to the sessions is tested in integration_security/test_password_change_ends_sessions.py."""
+    store = SessionStore()
+    monkeypatch.setattr(app_modules.token_revocation, "_get_client", lambda: store)
+    return store
+
+
 @pytest_asyncio.fixture
-async def api(app_modules, database, provider):
+async def api(app_modules, database, provider, session_store):
     auth = app_modules.auth
 
     async def session():
@@ -419,7 +439,7 @@ def _tokens_that_are_refused(modules, user_id) -> dict[str, str]:
     }
 
 
-async def test_every_other_token_is_refused_with_a_400(api, accounts, app_modules):
+async def test_every_other_token_is_refused_with_a_400(api, accounts, app_modules, session_store):
     user_id = await accounts.add()
 
     answers = {}
@@ -428,6 +448,7 @@ async def test_every_other_token_is_refused_with_a_400(api, accounts, app_module
         answers[what] = response.status_code
 
     assert answers == dict.fromkeys(answers, 400)  # never 401: see the module docstring
+    assert session_store.written == []  # a refused token ends no session
     assert await accounts.password_is(user_id, OLD_PASSWORD)
 
 

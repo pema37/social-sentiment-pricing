@@ -12,6 +12,7 @@ import types
 from unittest.mock import MagicMock, NonCallableMock
 
 import pytest
+from celery.app import base as celery_app_base
 from cryptography.fernet import Fernet
 
 # A real (throwaway) Fernet key for the mocked settings object.
@@ -26,6 +27,12 @@ from cryptography.fernet import Fernet
 # This removes that import-time error only. A test that then calls the real
 # decrypt_token still has to supply real ciphertext or patch the function itself.
 TEST_ENCRYPTION_KEY = Fernet.generate_key().decode()
+
+# Celery gives every task to each app that is finalized later in the process, too. Production has
+# one app. Here several test files import workers.celery_app and the task modules anew, and such an
+# app took an earlier file's copy of a task, which the patches of the file being run do not reach:
+# 15 tests failed when one process ran all files, as in CI (2026-12-24). A task stays in its own app.
+celery_app_base.connect_on_app_finalize = lambda callback: callback
 
 # ─────────────────────────────────────────────────────────────────
 # AUTOUSE FIXTURES — core.logging + core.config only

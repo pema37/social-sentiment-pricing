@@ -23,6 +23,18 @@ token names its session (claim fid, handed on by each refresh); POST /logout put
 session on a denylist in Redis, and POST /refresh refuses its tokens (core.token_revocation).
 Until then a copy of a refresh token outlived Sign Out and could be renewed indefinitely.
 Access tokens are not revoked: they stay valid until they expire (60 minutes).
+
+SECURITY (2026-12-23, BUG-590): a password reset or change ends the account's other sessions.
+POST /reset-password and POST /users/me/change-password record the time (store_new_password),
+and POST /refresh refuses a refresh token issued before it. Until then whoever had taken a session
+over kept it, and its refresh token renewed itself. Access tokens stay valid until they expire,
+as after Sign Out.
+
+FIXED (2026-12-23): a password the hasher raises for (a NUL, more than 4096 characters, text with
+no UTF-8 form) made /login and /login/oauth answer 500, only for an address that has an account:
+it is a wrong password (_password_matches). /register and /reset-password refuse it
+(_password_hash). A 422 of these routes no longer repeats the input, which may be a password or a
+token (core.routing.NoInputInErrorsRoute).
 """
 
 import json
@@ -52,6 +64,7 @@ from core.rate_limit import (
     limiter,
     reset_mail_quota_ok,
 )
+from core.routing import NoInputInErrorsRoute
 from core.security import (
     ALGORITHM,
     SECRET_KEY,
@@ -66,10 +79,12 @@ from core.security import (
 from core.token_revocation import (
     FAMILY_CLAIM,
     RevocationStoreError,
+    end_sessions,
     family_of,
-    is_family_revoked,
     is_legacy_family,
+    issued_before,
     new_family_id,
+    read_marks,
     revoke_family,
 )
 from db.session import get_session
@@ -87,7 +102,7 @@ from services.notification.password_reset_email import reset_mail_available, sen
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/auth", tags=["auth"])
+router = APIRouter(prefix="/auth", tags=["auth"], route_class=NoInputInErrorsRoute)
 
 # Cookie settings for httpOnly JWT storage (BUG-001 fix)
 _COOKIE_SECURE = settings.ENVIRONMENT != "development"
@@ -152,66 +167,169 @@ async def _refuse_refresh(request: Request, status_code: int, detail: str) -> JS
 # The answer of POST /refresh when the list of signed-out sessions cannot be read (Redis down).
 REFRESH_UNAVAILABLE = "The session could not be refreshed right now. Please try again."
 
+# The answer to a new password when the account's sessions cannot be ended (Redis down).
+PASSWORD_NOT_CHANGED = "The password could not be changed right now. Please try again."
 
-def _refresh_unavailable() -> JSONResponse:
+
+def service_unavailable(detail: str) -> JSONResponse:
     """
-    503 REFRESH_UNAVAILABLE in the error body main.py's handler gives every HTTPException, no
-    cookie touched: the session is not refused, only not renewed now.
+    503 `detail` in the error body main.py's handler gives every HTTPException, no cookie touched.
 
     Answered, not raised: main.py's handler logs a raised 5xx at ERROR, and that event (like
-    the one Sentry's FastAPI integration makes of a raised 5xx) carries the request's body,
-    where API clients send their refresh token.
+    the one Sentry's FastAPI integration makes of a raised 5xx) may carry the request's body,
+    where these routes get passwords, tokens and addresses.
     """
     return JSONResponse(
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         content={
-            "detail": REFRESH_UNAVAILABLE,
-            "error": REFRESH_UNAVAILABLE,
+            "detail": detail,
+            "error": detail,
             "status_code": status.HTTP_503_SERVICE_UNAVAILABLE,
             "correlation_id": get_correlation_id(),
         },
     )
 
 
-def _issue_tokens(user: User, family_id: str, refresh_lifetime: timedelta | None = None) -> tuple[str, str]:
+def _issue_tokens(
+    user: User, family_id: str, issued_at: float, refresh_lifetime: timedelta | None = None
+) -> tuple[str, str]:
     """
     An access token and a refresh token for `user`, in the session (family) `family_id`. The
     refresh token lives `refresh_lifetime`, or by default REFRESH_TOKEN_EXPIRE_DAYS.
+
+    `issued_at` (iat, seconds since the epoch, with their fraction) is the time the caller began
+    to check what it issues them on, the password or the marks of the old token, not the time of
+    this call: a password reset that ran meanwhile then ends this session too
+    (core.token_revocation).
 
     Besides sub and role, both carry the session (fid), the time they were issued (iat) and an
     id of their own (jti): before 2026-12-11 two tokens minted for one user in the same second
     were identical. POST /logout revokes the session of a refresh token; the fid of an access
     token is not checked (an access token is valid until it expires).
     """
-    claims = {"sub": str(user.id), "role": user.role, FAMILY_CLAIM: family_id, "iat": int(time.time())}
+    claims = {"sub": str(user.id), "role": user.role, FAMILY_CLAIM: family_id, "iat": issued_at}
     access_token = create_access_token({**claims, "jti": secrets.token_urlsafe(16)})
     refresh_token = create_refresh_token({**claims, "jti": secrets.token_urlsafe(16)}, expires_delta=refresh_lifetime)
     return access_token, refresh_token
 
 
+def start_session(response: Response, user: User, issued_at: float) -> tuple[str, str]:
+    """Sign `user` in: tokens of a new session (_issue_tokens), set as the session cookies of `response`."""
+    access_token, refresh_token = _issue_tokens(user, new_family_id(), issued_at)
+    _set_auth_cookies(response, access_token, refresh_token)
+    return access_token, refresh_token
+
+
+def _password_matches(user: User, password: str) -> bool:
+    """
+    Whether `password` is the user's. One the hasher raises a ValueError for (a NUL, more than
+    4096 characters, text with no UTF-8 form) is not: no stored hash can come from it. Nor is
+    any when the stored hash cannot be read.
+    """
+    try:
+        return verify_password(password, user.hashed_password)
+    except ValueError as exc:
+        logger.warning("The password of user %s could not be checked: %s", user.id, type(exc).__name__)
+        return False
+
+
+def _password_hash(password: str) -> str | None:
+    """The hash of a new password, or None for one the hasher does not take (see _password_matches)."""
+    try:
+        return hash_password(password)
+    except ValueError:
+        return None
+
+
+async def store_new_password(session: AsyncSession, user: User, hashed_password: str, superseded: str) -> bool:
+    """
+    Store the hash of a new password of `user` and end the sessions opened before it, for
+    refreshing (core.token_revocation.end_sessions). False when they cannot be ended: nothing
+    is changed then. Access tokens stay valid until they expire (60 minutes).
+
+    What let the caller in (the old password, a reset token) was checked a while ago: when another
+    request has stored a new password since, this one is refused with a 400 `superseded`, and that
+    password and the sessions opened with it stay. The row is locked until the commit.
+
+    The time is recorded twice. Before the password is stored, so that a store that cannot be
+    written refuses the change. And after it: until then a sign-in with the old password, or a
+    refresh that found no record, could still issue a token later than the first record. Their
+    tokens are dated before they read the password or the record, so the second one refuses
+    them. When just the second cannot be written, the password is changed and the first stands.
+    """
+    user_id = str(user.id)
+    replaced = user.hashed_password
+    await session.refresh(user, attribute_names=["hashed_password"], with_for_update={"key_share": True})
+    if user.hashed_password != replaced:
+        logger.warning("A new password of user %s was refused: another one was stored meanwhile", user_id)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=superseded)
+
+    try:
+        await end_sessions(user_id)
+    except RevocationStoreError as exc:
+        logger.warning("The password of user %s was not changed: its sessions could not be ended (%s)", user_id, exc)
+        return False
+
+    user.hashed_password = hashed_password
+    session.add(user)
+    await session.commit()
+
+    try:
+        await end_sessions(user_id)
+    except RevocationStoreError as exc:
+        logger.warning(
+            "The password of user %s was changed, but a session opened or renewed while it was "
+            "being stored may not be ended (%s)",
+            user_id,
+            exc,
+        )
+    return True
+
+
 def _remaining_life(token_payload: Mapping[str, Any]) -> timedelta:
     """
     The time a refresh token has left: a refresh token minted to live that long expires with it
-    (to the second). python-jose has checked that its exp, which security.py sets on every
-    refresh token, is not in the past; a token without one is given no time.
+    (to the second). python-jose has checked its exp, which security.py sets on every refresh
+    token, against the time in whole seconds: in the token's last second the time left is 0 or
+    less, and POST /refresh refuses the token (a lifetime of 0 is none to create_refresh_token,
+    which then gives 7 days). A token without an exp has no time left.
     """
     return timedelta(seconds=int(token_payload.get("exp", 0)) - time.time())
+
+
+def _decoded(decode: Callable[[str], Any], raw_token: str, kind: str) -> Any:
+    """
+    `decode`, a decoder of core.security, for text taken from a request: what it gives for a
+    valid `kind` token, or None, for any text. Text python-jose cannot parse is no token:
+    whatever it raises (an Exception, not a BaseException such as a cancellation) is taken for
+    None, with a warning that names the exception's class and nothing of the token.
+
+    The decoders catch python-jose's JWTError only, and python-jose raises more, before it
+    checks the signature: it encodes the token as UTF-8 outside its own error handling
+    (UnicodeEncodeError for text with no UTF-8 form, a lone surrogate "\\ud800", which JSON can
+    spell), and it json-loads the header catching only ValueError (RecursionError for a header
+    of JSON nested too deep: on Python 3.11, fewer than its recursion limit of 1,000 levels,
+    1.3 KB of base64).
+    """
+    try:
+        return decode(raw_token)
+    except Exception as exc:
+        logger.warning("A %s token python-jose cannot parse (%s) is taken for no token", kind, type(exc).__name__)
+        return None
 
 
 def _refresh_claims(raw_token: str) -> dict[str, Any] | None:
     """
     decode_refresh_token for text taken from a request: the claims of a valid refresh token,
-    or None, for any text.
+    or None, for any text (text python-jose cannot parse is no token: _decoded).
 
-    FIX (2026-12-11): JSON can spell text that has no UTF-8 form (a lone surrogate, "\\ud800"),
-    which python-jose encodes before its own error handling: the UnicodeEncodeError went
-    through, and POST /refresh and POST /logout answered 500 to such a body (and Sign Out then
-    deleted no cookie).
+    FIX (2026-12-11): a token with no UTF-8 form went through as UnicodeEncodeError: POST
+    /refresh and POST /logout answered 500 to such a body, and Sign Out then deleted no cookie.
+    FIX (2026-12-21): only UnicodeEncodeError was caught: a token with a deeply nested header,
+    in the body or the cookie, made both routes answer 500 the same way, and in production
+    main.py's handler sent an alert (Slack and e-mail) for each such request.
     """
-    try:
-        return decode_refresh_token(raw_token)
-    except UnicodeEncodeError:
-        return None
+    return _decoded(decode_refresh_token, raw_token, "refresh")
 
 
 # The largest body POST /logout reads a refresh token from: a larger one is not read.
@@ -263,8 +381,9 @@ ROLE_HIERARCHY = {
 
 # ───────────────────── Current user helpers ───────────────────── #
 #
-# get_current_user is core.deps.get_current_user (imported above): the session cookie
-# first, then the bearer token. Until 2026-12-10 this module had its own bearer-only
+# get_current_user is core.deps.get_current_user (imported above): the bearer token when
+# the request carries one (since 2026-12-15), else the session cookie. Until 2026-12-10
+# this module had its own bearer-only
 # copy, so /me, /user/data, /admin/data and the admin routes of users.py (require_role)
 # ignored the cookie: after a page reload the browser, whose access token lives in
 # memory only, got a 401 on /me and reached it only by refreshing and retrying.
@@ -312,9 +431,16 @@ async def register(
             detail="User already exists",
         )
 
+    hashed_password = _password_hash(payload.password)
+    if hashed_password is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password has characters that cannot be used",
+        )
+
     user = User(
         email=email,
-        hashed_password=hash_password(payload.password),
+        hashed_password=hashed_password,
         full_name=payload.full_name,
     )
 
@@ -334,11 +460,12 @@ async def login(
     session: AsyncSession = Depends(get_session),
 ):
     """Login and receive JWT tokens (JSON body + httpOnly cookies)."""
+    issued_at = time.time()  # before the password is read (_issue_tokens)
     email = payload.email.lower()
     result = await session.execute(select(User).where(User.email == email))
     user = result.scalars().first()
 
-    if not user or not verify_password(payload.password, user.hashed_password):
+    if not user or not _password_matches(user, payload.password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
@@ -350,9 +477,7 @@ async def login(
             detail="User account is deactivated",
         )
 
-    access_token, refresh_token = _issue_tokens(user, new_family_id())
-
-    _set_auth_cookies(response, access_token, refresh_token)
+    access_token, refresh_token = start_session(response, user, issued_at)
 
     return TokenResponse(
         access_token=access_token,
@@ -375,11 +500,14 @@ async def login_oauth(
     so a cookie set here would let any page sign its visitors in to an account of its
     choosing (see the module docstring).
     """
+    issued_at = time.time()  # before the password is read (_issue_tokens)
     email = form_data.username.lower()
-    result = await session.execute(select(User).where(User.email == email))
-    user = result.scalars().first()
+    user = None
+    if "\x00" not in email:  # any text gets here, and the database's driver raises for a NUL
+        result = await session.execute(select(User).where(User.email == email))
+        user = result.scalars().first()
 
-    if not user or not verify_password(form_data.password, user.hashed_password):
+    if not user or not _password_matches(user, form_data.password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect email or password",
@@ -391,7 +519,7 @@ async def login_oauth(
             detail="User account is deactivated",
         )
 
-    access_token, refresh_token = _issue_tokens(user, new_family_id())
+    access_token, refresh_token = _issue_tokens(user, new_family_id(), issued_at)
 
     return TokenResponse(
         access_token=access_token,
@@ -419,17 +547,28 @@ async def refresh_tokens(
 
     The new tokens stay in the session of the token presented (its fid, or for a token minted
     before sessions existed, a name derived from it: core.token_revocation.family_of). A token
-    of a session that was signed out (POST /logout) is refused like a dead one. When the list
-    of signed-out sessions cannot be read (Redis down), 503 REFRESH_UNAVAILABLE and the cookies
-    stay: fail closed. It is read last, so the other refusals do not depend on Redis.
+    of a session that was signed out (POST /logout) is refused like a dead one, and so is one
+    issued before the account's password was last reset or changed. When the list of signed-out
+    sessions and that time cannot be read (Redis down), 503 REFRESH_UNAVAILABLE and the cookies
+    stay: fail closed. They are read after every other check but one, so those refusals do not
+    depend on Redis. The one after it refuses a token from before sessions existed that has no
+    time left, measured right before the new tokens are made: during an outage such a token
+    gets the 503, and within a second python-jose refuses it as expired.
 
     A session started before sessions existed keeps the expiry of the token it started from:
     the new refresh token expires with the token presented, so every such session ends at most
-    7 days after the deploy. A session started since gets REFRESH_TOKEN_EXPIRE_DAYS at each
-    refresh, as before.
+    7 days after the deploy. Such a token with no time left is refused like a dead one. A
+    session started since gets REFRESH_TOKEN_EXPIRE_DAYS at each refresh, as before.
+
+    Text python-jose cannot parse, in the cookie or the body, is refused like a dead token
+    (_refresh_claims).
 
     FIXED (2026-12-11, follow-up of BUG-385): every signed, unexpired refresh token was renewed,
     so a copy of one outlived Sign Out and could be renewed indefinitely.
+    FIXED (2026-12-21): at the expiry instant of a token from before sessions existed, the time
+    it had left was timedelta(0), and that refresh minted a token of 7 days (in the second
+    after, one that had expired already); and a token with a header of JSON nested too deep
+    answered 500.
     """
     # Prefer httpOnly cookie, fall back to request body
     raw_token = request.cookies.get("ssp_refresh_token")
@@ -466,21 +605,29 @@ async def refresh_tokens(
     if not user.is_active:
         return await _refuse_refresh(request, status.HTTP_403_FORBIDDEN, "User account is deactivated")
 
-    # Was the token's session signed out? Never log the token.
+    # Was the token's session signed out, or ended by a new password? Never log the token. The
+    # new tokens are dated before the store is read: a password changed from now on ends them.
     family = family_of(token_payload, raw_token)
+    issued_at = time.time()
     try:
-        revoked = await is_family_revoked(family)
+        marks = await read_marks(family, str(user.id))
     except RevocationStoreError as exc:
         logger.warning("Session refresh answered 503: the signed-out sessions could not be read (%s)", exc)
-        return _refresh_unavailable()
-    if revoked:
+        return service_unavailable(REFRESH_UNAVAILABLE)
+    if marks.signed_out:
         logger.warning("Refused a refresh token of a signed-out session (user %s)", user.id)
+        return await _refuse_refresh(request, status.HTTP_401_UNAUTHORIZED, "Invalid or expired refresh token")
+    if issued_before(token_payload, marks.valid_after):
+        logger.warning("Refused a refresh token issued before the last change of the password (user %s)", user.id)
         return await _refuse_refresh(request, status.HTTP_401_UNAUTHORIZED, "Invalid or expired refresh token")
 
     # Create new tokens, in the same session; a session from before sessions existed is not
-    # renewed past the token it started from.
+    # renewed past the token it started from, and one with no time left is refused like a dead
+    # token: create_refresh_token takes a lifetime of 0 for none given (7 days).
     lifetime = _remaining_life(token_payload) if is_legacy_family(family) else None
-    new_access_token, new_refresh_token = _issue_tokens(user, family, refresh_lifetime=lifetime)
+    if lifetime is not None and lifetime <= timedelta(0):
+        return await _refuse_refresh(request, status.HTTP_401_UNAUTHORIZED, "Invalid or expired refresh token")
+    new_access_token, new_refresh_token = _issue_tokens(user, family, issued_at, refresh_lifetime=lifetime)
 
     _set_auth_cookies(response, new_access_token, new_refresh_token)
 
@@ -514,6 +661,9 @@ async def logout(request: Request, response: Response):
 
     FIXED (2026-12-11, follow-up of BUG-385): only the cookies were deleted, and a copy of the
     refresh token kept renewing the session.
+    FIXED (2026-12-21): a token python-jose raised other errors on (a header of JSON nested too
+    deep), in the body or the cookie, made Sign Out answer 500 before the cookies were deleted
+    and anything was revoked; it is taken for no token now (_refresh_claims).
     """
     sessions: dict[str, str] = {}
     for raw_token in (request.cookies.get("ssp_refresh_token"), await _refresh_token_in_body(request)):
@@ -564,8 +714,8 @@ _NO_ACCOUNT = UUID(int=0)
 # The answer of POST /forgot-password when no reset e-mail can be sent: the same for every address.
 RESET_MAIL_UNAVAILABLE = "Password reset by e-mail is not available right now. Please contact support."
 
-# Every refusal of POST /reset-password. A 400, never a 401: the frontend's API client answers a
-# 401 by refreshing the session and then sending the browser to the login page as "expired".
+# Every refusal of a token by POST /reset-password. A 400, never a 401: the frontend's API client
+# answers a 401 by refreshing the session and then sending the browser to the login page as "expired".
 _RESET_REFUSED = "Invalid or expired reset token"
 
 
@@ -596,14 +746,12 @@ async def forgot_password(
     a link had been sent: nothing was ever sent.
     """
     if not reset_mail_available():
-        # Answered, not raised: Sentry's FastAPI integration reports every raised 5xx, and
-        # main.py's handler logs it at ERROR, which reaches Sentry too. Both events carried
-        # the request body, so each request sent the address typed to Sentry. A warning is
-        # only a breadcrumb there, and it names no address.
+        # Answered, not raised (service_unavailable): each raised 503 sent the address typed to
+        # Sentry, in the request body. A warning is only a breadcrumb there, and it names no address.
         logger.warning(
             "Password reset e-mail cannot be sent: SendGrid or FRONTEND_URL is not configured (answered 503)"
         )
-        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={"detail": RESET_MAIL_UNAVAILABLE})
+        return service_unavailable(RESET_MAIL_UNAVAILABLE)
 
     email = payload.email.lower()
     result = await session.execute(select(User).where(User.email == email))
@@ -630,8 +778,24 @@ async def forgot_password(
     return {"message": "If that email exists, a reset link has been sent"}
 
 
+def _reset_token_subject(raw_token: str) -> str | None:
+    """
+    decode_reset_token for text taken from a request: the account id of a valid reset token,
+    or None, for any text (text python-jose cannot parse is no token: _decoded).
+
+    FIX (2026-12-21): POST /reset-password called decode_reset_token itself, so a token with no
+    UTF-8 form or with a header of JSON nested too deep made it answer 500 instead of its 400,
+    and in production main.py's handler sent an alert (Slack and e-mail) for each such request.
+    """
+    return _decoded(decode_reset_token, raw_token, "reset")
+
+
 def _issued_at(token: str) -> int | float | None:
-    """The `iat` claim of a token decode_reset_token accepted; None when it has none."""
+    """
+    The `iat` claim of a token decode_reset_token accepted; None when it has none. Catching
+    JWTError is enough here: python-jose has parsed this text and checked its signature already,
+    so the only error left is that it has expired since, a JWTError.
+    """
     try:
         issued_at = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM]).get("iat")
     except JWTError:
@@ -653,12 +817,21 @@ async def reset_password(
 
     A token works once, for an active account: it is refused when the account has changed
     since the token was signed (users.updated_at later than its iat), which the reset itself
-    does (BUG-126). Every refusal is a 400.
+    does (BUG-126). Every refusal of the token is a 400. A new password that cannot be used is a
+    422, whatever is wrong with it: the reset page takes a 400 for a dead link.
+
+    A reset ends the account's sessions: no refresh token issued before it is renewed any more
+    (store_new_password). It signs nobody in. Not ended: access tokens, valid until they expire
+    (60 minutes). When the sessions cannot be ended (Redis down), 503 PASSWORD_NOT_CHANGED: the
+    password stays as it was, and the token can be used again.
 
     FIXED (2026-12-11, BUG-352): an inactive account could set a new password, and a token
     without iat skipped the check that it had not been used.
+    FIXED (2026-12-21): a token python-jose cannot parse (no UTF-8 form, a header of JSON nested
+    too deep) answered 500; it is no token now (_reset_token_subject), refused with the 400.
+    FIXED (2026-12-23, BUG-590): the account's sessions stayed signed in, a thief's included.
     """
-    user_id = decode_reset_token(payload.token)
+    user_id = _reset_token_subject(payload.token)
 
     if not user_id:
         raise HTTPException(
@@ -693,9 +866,21 @@ async def reset_password(
             detail=_RESET_REFUSED,
         )
 
-    user.hashed_password = hash_password(payload.new_password)
-    session.add(user)
-    await session.commit()
+    hashed_password = _password_hash(payload.new_password)
+    if hashed_password is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="New password has characters that cannot be used",
+        )
+
+    if not await store_new_password(session, user, hashed_password, _RESET_REFUSED):
+        return service_unavailable(PASSWORD_NOT_CHANGED)
     logger.info("Password reset for user %s", user.id)
 
     return {"message": "Password reset successfully"}
+
+
+# Sign-in from inside the Shopify admin (POST /auth/shopify/session) lives in auth_shopify.py.
+from api.v1.routes.auth_shopify import router as shopify_session_router  # noqa: E402
+
+router.include_router(shopify_session_router)

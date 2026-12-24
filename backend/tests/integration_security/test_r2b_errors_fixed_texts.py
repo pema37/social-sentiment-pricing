@@ -147,6 +147,7 @@ async def app_for(session_factory, merchant):
     rate_limit = importlib.import_module("core.rate_limit")
     handlers = importlib.import_module("core.exception_handlers")
     get_session = importlib.import_module("db.session").get_session
+    get_current_user = importlib.import_module("core.deps").get_current_user
     clients = []
 
     def build(module, prefix="/api/v1", session=None, overrides=None):
@@ -166,8 +167,7 @@ async def app_for(session_factory, merchant):
                 yield request_session
 
         app.dependency_overrides[get_session] = _get_session
-        if hasattr(module, "get_current_user"):
-            app.dependency_overrides[module.get_current_user] = lambda: merchant
+        app.dependency_overrides[get_current_user] = lambda: merchant
         app.dependency_overrides.update(overrides or {})
         rate_limit.limiter.reset()
         client = _REAL_ASYNC_CLIENT(
@@ -210,6 +210,18 @@ def assert_logged_once(logger):
     assert not any(leak in repr(logger.exception.call_args) for leak in LEAKS)
 
 
+def assert_logged_once_by_type(logger):
+    """
+    One logger.error call that names the exception's type, and no traceback (it ends with the
+    exception's text). The webhook routes, since 2026-12-23: logger.exception before.
+    """
+    assert logger.exception.call_count == 0
+    assert logger.error.call_count == 1
+    call = logger.error.call_args
+    assert "RuntimeError" in call.args and "exc_info" not in call.kwargs
+    assert not any(leak in repr(call) for leak in LEAKS)
+
+
 # ---------------------------------------------------------------------------
 # Products
 # ---------------------------------------------------------------------------
@@ -234,10 +246,10 @@ async def test_a_failed_product_import(routes, app_for, logged):
     response = await client.post("/api/v1/products/import", json={"products": [{"name": "Serum", "base_price": "40"}]})
 
     assert_fixed_answer(response, 500, "Failed to import the products.")
-    assert_logged_once(logger)
+    assert_logged_once_by_type(logger)
 
 
-async def test_an_import_whose_commit_fails(routes, app_for, logged, sqlite, db, tables, merchant):
+async def test_an_import_whose_commit_fails(routes, app_for, caplog, sqlite, db, tables, merchant):
     """
     The commit of the import fails: here a trigger refuses the row; on Postgres, for example, a
     price beyond the NUMERIC(10, 2) column. ProductImportService rolls the request's session
@@ -246,6 +258,9 @@ async def test_an_import_whose_commit_fails(routes, app_for, logged, sqlite, db,
     It read the user's id from the expired user in its except block, which raised
     MissingGreenlet: the database handler answered 503 (and alerts in production), and nothing
     was logged by the route.
+
+    Nothing the merchant sent is in the log, nor what the database answered (2026-12-23): the
+    route logged the exception's traceback, which ends with the statement and its rows.
     """
     from fastapi import Depends
     from sqlalchemy import select, text
@@ -263,14 +278,15 @@ async def test_an_import_whose_commit_fails(routes, app_for, logged, sqlite, db,
         # What core.deps.get_current_user does: the user, loaded in the request's own session.
         return (await session.execute(select(tables.User).where(tables.User.id == merchant.id))).scalars().first()
 
-    logger = logged(routes.products)
     client = app_for(routes.products, overrides={routes.products.get_current_user: user_of_the_request_session})
+    row = {"name": "Serum", "base_price": "40", "sku": "MERCHANT-SKU-9", "description": "A private note"}
 
-    response = await client.post("/api/v1/products/import", json={"products": [{"name": "Serum", "base_price": "40"}]})
+    response = await client.post("/api/v1/products/import", json={"products": [row]})
 
     assert_fixed_answer(response, 500, "Failed to import the products.")
-    assert_logged_once(logger)
-    assert logger.exception.call_args.args[1:] == (merchant.id,)
+    assert f"Product import failed for user {merchant.id}: IntegrityError" in caplog.text
+    in_the_log = [text for text in (row["sku"], row["description"], "sk-live-0000", "[SQL:") if text in caplog.text]
+    assert in_the_log == []
     assert (await db.execute(select(tables.Product))).scalars().all() == []
 
 
@@ -315,6 +331,38 @@ async def test_a_failed_description(routes, app_for, monkeypatch, caplog):
     assert "jane@example.com" not in caplog.text
     assert str(product_id) in record.getMessage()
     assert "ValueError <- _ProviderError(status_code=400)" in record.getMessage()
+
+
+class _Unreachable(Exception):
+    status_code = 503
+
+
+@pytest.mark.parametrize(
+    ("gemini", "openai", "status", "text"),
+    [
+        (_Unreachable, _Unreachable, 503, "AI service is temporarily unavailable. Please try again later."),
+        (_Unreachable, None, 503, "AI service is temporarily unavailable. Please try again later."),
+        (_Unreachable, _ProviderError, 500, "Failed to generate the product description."),
+        (_ProviderError, _Unreachable, 500, "Failed to generate the product description."),
+        (_ProviderError, None, 500, "Failed to generate the product description."),
+    ],
+)
+async def test_a_description_no_provider_answers_is_a_503(
+    routes, app_for, monkeypatch, caplog, gemini, openai, status, text
+):
+    ai_generator = importlib.import_module("services.ai_generator").ai_generator
+    monkeypatch.setattr(ai_generator, "gemini_client", object())
+    monkeypatch.setattr(ai_generator, "openai_client", object() if openai else None)
+    monkeypatch.setattr(ai_generator, "_call_gemini", AsyncMock(side_effect=gemini(PROMPT_ECHO)))
+    monkeypatch.setattr(ai_generator, "_call_openai", AsyncMock(side_effect=openai and openai(PROMPT_ECHO)))
+    product = SimpleNamespace(name="Serum", category="Skin", keywords=[], description=None)
+    service = SimpleNamespace(get_by_id=AsyncMock(return_value=product))
+    client = app_for(routes.products, overrides={routes.products.get_product_service: lambda: service})
+
+    response = await client.post(f"/api/v1/products/{uuid4()}/generate-description", json={})
+
+    assert_fixed_answer(response, status, text)
+    assert "Jane Doe" not in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -626,7 +674,7 @@ async def test_a_shopify_webhook_that_fails_to_process(routes, app_for, logged, 
     )
 
     assert_fixed_answer(response, 500, "Failed to process the webhook.")
-    assert_logged_once(logger)
+    assert_logged_once_by_type(logger)
 
 
 async def test_a_woocommerce_webhook_that_fails_to_process(routes, app_for, logged, monkeypatch, tables):
@@ -661,4 +709,4 @@ async def test_a_woocommerce_webhook_that_fails_to_process(routes, app_for, logg
     )
 
     assert_fixed_answer(response, 500, "Failed to process the webhook.")
-    assert_logged_once(logger)
+    assert_logged_once_by_type(logger)

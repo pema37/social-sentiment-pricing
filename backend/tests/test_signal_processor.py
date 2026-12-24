@@ -29,56 +29,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 # === Import isolation ===
-for mod in [
-    "db.session",
-    "models.product",
-    "models.sentiment",
-    "models.social_mention",
-    "models.competitor_product",
-]:
-    if mod not in sys.modules:
-        sys.modules[mod] = MagicMock()
+# Every table first (BUG-522). This file put stand-ins in sys.modules for models.product,
+# models.sentiment, models.social_mention and models.competitor_product, and the import of
+# models.sentiment then ran the `models` package with a MagicMock as models.product: Product
+# never reached SQLAlchemy's registry, and a file collected after this one
+# (test_sync_orchestrator_chord.py) failed to configure the mappers ("expression 'Product'
+# failed to locate a name"). The service now uses the real models, as it already did in a
+# full run, where an earlier file imports them first.
+import models  # noqa: F401
 
-# Fix MagicMock comparison operators for model columns used with datetime/bool.
-# MagicMock.__ge__ returns NotImplemented by default → TypeError when compared with real types.
-# Must directly configure the exact model class attributes that signal_processor.py imports.
-
-from models.sentiment import Sentiment
-
-for _col in ["analyzed_at", "compound_score", "product_id"]:
-    _c = getattr(Sentiment, _col)
-    try:
-        _c.__ge__ = MagicMock(return_value=MagicMock())
-        _c.__le__ = MagicMock(return_value=MagicMock())
-        _c.__lt__ = MagicMock(return_value=MagicMock())
-        _c.__gt__ = MagicMock(return_value=MagicMock())
-        _c.__eq__ = MagicMock(return_value=MagicMock())
-    except (AttributeError, TypeError):
-        pass  # Real SQLAlchemy model — operators already work
-
-from models.social_mention import SocialMention
-
-for _col in ["published_at", "product_id", "id", "engagement_count"]:
-    _c = getattr(SocialMention, _col)
-    try:
-        _c.__ge__ = MagicMock(return_value=MagicMock())
-        _c.__le__ = MagicMock(return_value=MagicMock())
-        _c.__lt__ = MagicMock(return_value=MagicMock())
-        _c.__gt__ = MagicMock(return_value=MagicMock())
-        _c.__eq__ = MagicMock(return_value=MagicMock())
-        _c.desc = MagicMock(return_value=MagicMock())
-    except (AttributeError, TypeError):
-        pass  # Real SQLAlchemy model — operators already work
-
-from models.competitor_product import CompetitorProduct
-
-for _col in ["product_id", "is_active", "competitor_id", "current_price"]:
-    _c = getattr(CompetitorProduct, _col)
-    try:
-        _c.__ge__ = MagicMock(return_value=MagicMock())
-        _c.__eq__ = MagicMock(return_value=MagicMock())
-    except (AttributeError, TypeError):
-        pass  # Real SQLAlchemy model — operators already work
+if "db.session" not in sys.modules:
+    sys.modules["db.session"] = MagicMock()
 
 import pytest
 

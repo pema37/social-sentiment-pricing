@@ -259,6 +259,9 @@ class _RecordingBreaker:
         return False
 
 
+_COUNTED_ANSWERS = [(status, httpx.HTTPStatusError) for status in (400, 401, 403, 429, 500, 503)]
+
+
 class TestRefusalsAndTheCircuitBreaker:
     """
     The transport refuses a host whose addresses are not public (StoreUrlNotAllowedError)
@@ -290,6 +293,21 @@ class TestRefusalsAndTheCircuitBreaker:
         assert await rc._request("GET", "https://s.myshopify.com/x", "op") == "ok"
 
         assert breaker.outcomes == [httpx.ConnectError, ValueError, None]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("status", "outcome"), [(404, None), (410, None), *_COUNTED_ANSWERS])
+    async def test_what_the_store_does_not_have_is_no_failure_of_the_store(self, status, outcome):
+        """BUG-831: a deleted product. The call itself fails as before."""
+        request = httpx.Request("GET", "https://s.myshopify.com/x")
+        error = httpx.HTTPStatusError("", request=request, response=httpx.Response(status, request=request))
+        rc = RetryableClient("https://s.myshopify.com", "shopify")
+        rc._circuit_breaker = breaker = _RecordingBreaker()
+        rc._do_request_with_retry = AsyncMock(side_effect=error)
+
+        with pytest.raises(httpx.HTTPStatusError):
+            await rc._request("GET", "https://s.myshopify.com/x", "op")
+
+        assert breaker.outcomes == [outcome]
 
 
 class TestDoRequestWithRetry:

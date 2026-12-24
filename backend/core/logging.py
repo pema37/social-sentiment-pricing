@@ -6,6 +6,9 @@ FIX (2026-12-10): tokens in request paths are redacted (TokenRedactingFilter). T
 WebSocket endpoints take the JWT in the query string (?token=...), and uvicorn logs
 every handshake with its path and query string: each connection wrote a valid token
 into the logs, and into the Sentry breadcrumbs made from them.
+
+FIX (2026-12-24): a JSON line logged with its exception (logger.exception) has the traceback
+(describe_logged_exception, BUG-941). It had `<traceback object at 0x...>`, or only `true`.
 """
 
 import logging
@@ -139,6 +142,25 @@ def add_app_context(logger: logging.Logger, method_name: str, event_dict: dict[s
     return event_dict
 
 
+def describe_logged_exception(logger: logging.Logger, method_name: str, event_dict: dict[str, Any]) -> dict[str, Any]:
+    """
+    The exception a line was logged with, as `exception`: its traceback, with the texts that
+    core/sentry.py lets an event tell (a library's text can hold what the library was given).
+    """
+    exc_info = event_dict.pop("exc_info", None)
+    if exc_info and not isinstance(exc_info, (BaseException, tuple)):  # True: the one being handled
+        exc_info = sys.exc_info()
+    error = exc_info[1] if isinstance(exc_info, tuple) else exc_info
+    if error is not None:
+        try:
+            from core.sentry import describe_traceback  # it imports this module
+
+            event_dict["exception"] = redact_tokens(describe_traceback(error))
+        except Exception:  # the line itself must not be lost
+            event_dict["exception"] = type(error).__name__
+    return event_dict
+
+
 def configure_logging() -> None:
     """Configure structured logging for the application."""
 
@@ -160,10 +182,10 @@ def configure_logging() -> None:
     # Format-specific processors
     if settings.LOG_FORMAT == "json":
         # JSON format for production
-        renderer = structlog.processors.JSONRenderer()
+        rendering = [describe_logged_exception, structlog.processors.JSONRenderer()]
     else:
-        # Console format for development
-        renderer = structlog.dev.ConsoleRenderer(colors=True)
+        # Console format for development; it prints an exception itself
+        rendering = [structlog.dev.ConsoleRenderer(colors=True)]
 
     structlog.configure(
         processors=[*shared_processors, structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
@@ -177,7 +199,7 @@ def configure_logging() -> None:
         foreign_pre_chain=shared_processors,
         processors=[
             structlog.stdlib.ProcessorFormatter.remove_processors_meta,
-            renderer,
+            *rendering,
         ],
     )
 
@@ -197,6 +219,9 @@ def configure_logging() -> None:
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    # Their successors: google-genai 3 and openai 3 send every request with httpx2
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
+    logging.getLogger("httpcore2").setLevel(logging.WARNING)
 
     # No tokens from request paths in the logs (uvicorn has configured its loggers by now)
     install_token_redaction()

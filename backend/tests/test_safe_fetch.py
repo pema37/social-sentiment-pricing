@@ -67,8 +67,8 @@ PUBLIC = "93.184.216.34"
 OTHER_PUBLIC = "93.184.216.35"
 PUBLIC_V6 = "2606:4700:4700::1111"
 ONE_PRODUCT = {"products": [{"title": "Test Product", "variants": [{"price": "29.99", "sku": "TEST-001"}]}]}
-# 5,000 different CJK ideographs, all valid in IDNA 2008: one label the idna package (3.11,
-# pinned in requirements-lock.txt) took about 7 s to convert, its time quadratic in the length.
+# 5,000 different CJK ideographs, all valid in IDNA 2008: one label the idna package
+# (3.11) took about 7 s to convert, its time quadratic in the length.
 LONG_LABEL = "".join(chr(0x4E00 + i) for i in range(5000))
 UE = "\N{LATIN SMALL LETTER U WITH DIAERESIS}"
 
@@ -972,8 +972,8 @@ class TestRedirectLocations:
     httpx reads the Location of every 301/302/303/307/308 answer, followed or not, and
     hands the host it names to the idna package, which converts (or decodes) a label in
     time quadratic in its length, on the event loop: a store answering 302 to 5,000
-    different CJK characters held the loop for 17 s through the prospect audit (idna 3.11,
-    the release requirements-lock.txt pins; newer releases bound it). PinnedTransport
+    different CJK characters held the loop for 17 s through the prospect audit (idna 3.11;
+    newer releases bound it). PinnedTransport
     checks the Location before httpx sees it.
     """
 

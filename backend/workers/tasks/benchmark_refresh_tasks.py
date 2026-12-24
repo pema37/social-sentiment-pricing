@@ -16,51 +16,14 @@ Place at: backend/workers/tasks/benchmark_refresh_tasks.py
 Then add to celery_app.py include list and beat_schedule.
 """
 
-import re
-
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import NullPool
 
-from core.config import settings
 from core.logging import get_logger
 from workers.celery_app import celery_app
 from workers.event_loop import run_async
+from workers.task_database import get_task_session_maker
 
 logger = get_logger(__name__)
-
-
-# ──────────────────────────────────────────────
-# HELPERS (same pattern as outcome_measurement_tasks.py)
-# ──────────────────────────────────────────────
-
-
-def get_task_session_maker():
-    """Create a fresh async session maker for Celery tasks."""
-    db_url = settings.DATABASE_URL
-
-    if db_url.startswith("postgresql://"):
-        db_url = db_url.replace("postgresql://", "postgresql+asyncpg://", 1)
-
-    if "sslmode=" in db_url:
-        db_url = re.sub(r"[\?&]sslmode=[^&]*", "", db_url)
-        db_url = db_url.replace("?&", "?").replace("&&", "&").rstrip("?&")
-
-    use_ssl = "neon.tech" in db_url or "railway" in db_url
-
-    engine = create_async_engine(
-        db_url,
-        echo=False,
-        poolclass=NullPool,
-        connect_args={"ssl": True} if use_ssl else {},
-    )
-
-    return sessionmaker(
-        engine,
-        class_=AsyncSession,
-        expire_on_commit=False,
-    )
 
 
 # ──────────────────────────────────────────────

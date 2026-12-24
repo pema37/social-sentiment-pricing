@@ -58,6 +58,21 @@ for _m in _MOCKED:
             stub.__path__ = _PACKAGES[_m]
         sys.modules[_m] = stub
 
+# What the lines below put into a module that was there before this file, the real SQLAlchemy
+# included, goes back at the end: test_api_health.py could not build the app after it (BUG-918).
+_SENTINEL = object()
+_saved_attrs = {}
+for _key, _attr in [
+    ("sqlalchemy", "delete"),
+    ("sqlalchemy", "func"),
+    ("sqlalchemy", "select"),
+    ("sqlalchemy.ext.asyncio", "AsyncSession"),
+    ("sqlalchemy.dialects.postgresql", "UUID"),
+    ("sqlmodel", "SQLModel"),
+    ("sqlmodel", "Field"),
+]:
+    _saved_attrs[(_key, _attr)] = getattr(sys.modules[_key], _attr, _SENTINEL)
+
 # Provide sqlalchemy.ext.asyncio.AsyncSession
 sys.modules["sqlalchemy.ext.asyncio"].AsyncSession = MagicMock()
 
@@ -88,8 +103,6 @@ _model_names = {
 }
 
 # Save original attributes before overwriting
-_SENTINEL = object()
-_saved_attrs = {}
 for mod_name, (cls_name, table_name) in _model_names.items():
     if mod_name in sys.modules:
         _saved_attrs[(mod_name, cls_name)] = getattr(sys.modules[mod_name], cls_name, _SENTINEL)

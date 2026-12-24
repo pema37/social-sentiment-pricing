@@ -5,8 +5,8 @@ SendGrid's v3 Mail Send API over httpx: the one way e-mail leaves the applicatio
 FIXED (2026-12-11, BUG-353): EmailService (alert e-mails) and AuditEmailService ("Share via
 Email") imported the `sendgrid` package, which neither requirements file lists: in any image
 built from them they answered "Failed to initialize SendGrid client" and sent nothing. Both now
-send through this module, which POSTs to the HTTP API with httpx (already a dependency), as
-core/alerting.py does. No new dependency.
+send through this module, which POSTs to the HTTP API with httpx (already a dependency), and
+since 2026-12-23 so does core/alerting.py. No new dependency.
 
 send_mail() never raises and never logs or returns the API key, an address, the subject or a
 body: the error text of a SendResult is one of the fixed texts below, and the log lines carry

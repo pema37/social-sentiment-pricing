@@ -4,6 +4,9 @@ Prospect Lead Capture Service
 Captures leads from the Free Pricing Audit and pushes them to HubSpot CRM.
 Falls back to logging if HubSpot is not configured.
 
+The visitor's e-mail address is written to the log only where the log is the one place that
+keeps the lead: without HubSpot, or when HubSpot did not take it (BUG-1093; it stood in every line).
+
 Environment variables:
   HUBSPOT_API_KEY — HubSpot private app access token
 """
@@ -41,24 +44,19 @@ async def capture_lead(
     """
     Capture a prospect lead.
 
-    1. Always logs the lead (structured logging → your log aggregator)
-    2. If HUBSPOT_API_KEY is set, creates/updates a HubSpot contact
+    1. If HUBSPOT_API_KEY is set, creates/updates a HubSpot contact
+    2. Logs the lead, with the address only when HubSpot does not have it
 
     Returns True if CRM push succeeded (or was skipped), False on error.
     """
-    # Always log
-    logger.info(
-        "Lead captured",
-        email=email,
-        company=_printable(company_name),
-        store_url=_printable(store_url),
-        source=source,
-    )
+    lead = {"company": _printable(company_name), "store_url": _printable(store_url), "source": source}
 
     # Push to HubSpot if configured
     if not settings.HUBSPOT_API_KEY:
+        logger.info("Lead captured", email=email, **lead)
         logger.debug("HUBSPOT_API_KEY not set — skipping CRM push")
         return True
+    logger.info("Lead captured", **lead)
 
     try:
         properties = {
@@ -82,7 +80,7 @@ async def capture_lead(
 
             if resp.status_code == 409:
                 # Contact already exists — update instead
-                logger.info(f"HubSpot contact already exists for {email}, updating")
+                logger.info("HubSpot contact already exists, updating")
                 # Extract existing contact ID from conflict response
                 conflict_data = resp.json()
                 existing_id = conflict_data.get("message", "").split("Existing ID: ")[-1].strip()
@@ -102,10 +100,11 @@ async def capture_lead(
 
             resp.raise_for_status()
             contact_id = resp.json().get("id")
-            logger.info(f"HubSpot contact created: {contact_id} for {email}")
+            logger.info(f"HubSpot contact created: {contact_id}")
             return True
 
     except Exception as e:
-        logger.error(f"HubSpot CRM push failed for {email}: {e}")
-        # Don't block the PDF generation — log and move on
+        logger.error(f"HubSpot CRM push failed: {e}")
+        # Don't block the PDF generation — log and move on. The log is all that has this lead now.
+        logger.info("Lead not in HubSpot", email=email, **lead)
         return False

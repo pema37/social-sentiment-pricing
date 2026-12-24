@@ -33,6 +33,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 from sqlalchemy.exc import SQLAlchemyError
 
 from core.config import settings
@@ -165,6 +166,12 @@ app.add_exception_handler(SQLAlchemyError, database_exception_handler)
 app.add_exception_handler(Exception, unhandled_exception_handler)
 
 # ───────────────────── Middleware ───────────────────── #
+# BUG-708: applies the limiter's default limit (core/rate_limit.py) to every HTTP route without a
+# limit of its own; @limiter.exempt leaves out the routes whose timing Shopify or the platform
+# decides, and the sync status the app polls. Added first, so it runs inside the two below: a
+# 429 is logged and keeps its CORS headers. Not SlowAPIASGIMiddleware: slowapi 0.1.9's sends
+# the start of the response again before every chunk, which breaks the event streams.
+app.add_middleware(SlowAPIMiddleware)
 app.add_middleware(RequestLoggingMiddleware)
 
 cors_origins = settings.cors_origins_list

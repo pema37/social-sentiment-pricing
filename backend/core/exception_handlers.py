@@ -1,9 +1,12 @@
 # backend/core/exception_handlers.py
 """
 Global exception handlers with alerting for critical errors.
-"""
 
-import traceback
+FIX (2026-12-23): the log lines and the alerts tell of an exception what core/sentry.py lets an
+event tell (BUG-711): its type, and its text only if it is one of Python's own or this
+application's. They had str(exc) of every exception and a traceback that ends with it, and a
+library's text holds what the library was given: a statement's parameters, a URL with its key.
+"""
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -11,7 +14,7 @@ from fastapi.responses import JSONResponse
 from core.alerting import alert_critical, alert_error
 from core.config import settings
 from core.logging import get_correlation_id, get_logger
-from core.sentry import capture_exception
+from core.sentry import capture_exception, describe_exception, describe_traceback
 
 logger = get_logger(__name__)
 
@@ -58,11 +61,11 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     # Log the full error
     logger.error(
         "Unhandled exception",
-        error=str(exc),
+        error=describe_exception(exc),
         error_type=type(exc).__name__,
         path=request.url.path,
         method=request.method,
-        traceback=traceback.format_exc(),
+        traceback=describe_traceback(exc),
     )
 
     # Capture in Sentry
@@ -72,7 +75,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     if settings.ENVIRONMENT == "production":
         await alert_error(
             title=f"Unhandled Exception: {type(exc).__name__}",
-            message=f"Error: {str(exc)[:200]}",
+            message=f"Error: {describe_exception(exc)[:200]}",
             fields={
                 "Path": request.url.path,
                 "Method": request.method,
@@ -95,7 +98,7 @@ async def database_exception_handler(request: Request, exc: Exception):
 
     logger.critical(
         "Database error",
-        error=str(exc),
+        error=describe_exception(exc),
         path=request.url.path,
     )
 
@@ -105,7 +108,7 @@ async def database_exception_handler(request: Request, exc: Exception):
     if settings.ENVIRONMENT == "production":
         await alert_critical(
             title="Database Error",
-            message=f"Database operation failed: {str(exc)[:200]}",
+            message=f"Database operation failed: {describe_exception(exc)[:200]}",
             fields={
                 "Path": request.url.path,
                 "Correlation ID": correlation_id,
