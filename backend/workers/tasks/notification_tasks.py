@@ -7,51 +7,24 @@ Handles sending alerts via email, Slack, webhook without blocking API requests.
 CHANGED (2026-12-10): the dispatch runs on the worker process's persistent event loop
 (workers/event_loop.run_async, shared by every task module) instead of a new loop for
 each task, which was closed without cancelling what was left on it.
+
+CHANGED (2026-12-16, BUG-390): the dispatch is services.notification.alert_generator's
+deliver_alert(), which the fallback without Celery uses too. An alert is sent once and keeps
+its status (PENDING until the merchant acknowledges it; before, a sent alert became SENT and
+left the merchant's unread list and bell); e-mail goes only to the account's own address,
+with the subject "[ActualPrice] ...".
 """
 
 import contextlib
 import logging
-import re
-from datetime import UTC
 from typing import Any
+from uuid import UUID
 
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import NullPool
-from sqlmodel import select
-
-from core.config import settings
 from workers.celery_app import celery_app
 from workers.event_loop import run_async
+from workers.task_database import get_task_session_maker as _get_task_session_maker
 
 logger = logging.getLogger(__name__)
-
-
-def _get_task_session_maker():
-    """Create a fresh async session maker with NullPool for Celery tasks."""
-    db_url = settings.DATABASE_URL
-
-    if db_url.startswith("postgresql://"):
-        db_url = db_url.replace("postgresql://", "postgresql+asyncpg://", 1)
-
-    if "sslmode=" in db_url:
-        db_url = re.sub(r"[\?&]sslmode=[^&]*", "", db_url)
-        db_url = db_url.replace("?&", "?").replace("&&", "&").rstrip("?&")
-
-    use_ssl = "neon.tech" in db_url or "railway" in db_url
-
-    engine = create_async_engine(
-        db_url,
-        echo=False,
-        poolclass=NullPool,
-        connect_args={"ssl": True} if use_ssl else {},
-    )
-
-    return sessionmaker(
-        engine,
-        class_=AsyncSession,
-        expire_on_commit=False,
-    )
 
 
 @contextlib.asynccontextmanager
@@ -78,10 +51,10 @@ def dispatch_alert_task(
     Dispatch an alert to all configured channels.
 
     This task:
-    1. Loads the alert from database
-    2. Gets channel settings from alert configuration (or user defaults)
-    3. Sends to each channel (email, slack, webhook, in_app)
-    4. Updates alert with delivery status
+    1. Loads the alert from database (skips it once sent: sent_at is set)
+    2. Gets the channels and their settings from the alert's configuration
+    3. Sends to each channel (in_app, email to the account's own address, slack, webhook)
+    4. Records channels_sent and channels_failed; the status stays as it is
 
     Args:
         alert_id: UUID of the alert to dispatch
@@ -92,197 +65,47 @@ def dispatch_alert_task(
     return run_async(_dispatch_alert_async(alert_id))
 
 
-async def _dispatch_alert_async(alert_id: str) -> dict[str, Any]:
-    """Async implementation of alert dispatch."""
-    from datetime import datetime
+async def _dispatch_alert_async(alert_id: str | UUID) -> dict[str, Any]:
+    """
+    Async implementation of alert dispatch: AlertGenerator's deliver_alert() on a session of
+    the task's own (BUG-390, 2026-12-16).
 
-    from models.alert import Alert, AlertChannel, AlertConfiguration, AlertStatus
+    An alert is sent once (one whose sent_at is set is skipped) and keeps its status. One the
+    merchant has acknowledged or resolved already is not sent.
+    """
+    from models.alert import Alert, AlertConfiguration, AlertStatus
     from models.user import User
-    from services.notification import NotificationDispatcher
+    from services.notification.alert_generator import deliver_alert
+
+    try:
+        alert_uuid = alert_id if isinstance(alert_id, UUID) else UUID(str(alert_id))
+    except ValueError:
+        logger.error("Alert not found: not an alert id")
+        return {"error": "Alert not found"}
 
     async with _get_task_session() as session:
-        # Load alert
-        result = await session.execute(select(Alert).where(Alert.id == alert_id))
-        alert = result.scalars().first()
-
-        if not alert:
-            logger.error(f"Alert not found: {alert_id}")
+        alert = await session.get(Alert, alert_uuid)
+        if alert is None:
+            logger.error(f"Alert not found: {alert_uuid}")
             return {"error": "Alert not found"}
 
-        if alert.status not in (AlertStatus.PENDING, AlertStatus.FAILED):
-            logger.info(f"Alert {alert_id} already processed (status: {alert.status})")
-            return {"skipped": True, "reason": f"Status is {alert.status.value}"}
+        if alert.sent_at is not None:
+            logger.info(f"Alert {alert_uuid} already sent")
+            return {"alert_id": str(alert_uuid), "skipped": True, "reason": "already sent"}
+        if alert.status in (AlertStatus.ACKNOWLEDGED, AlertStatus.RESOLVED):
+            logger.info(f"Alert {alert_uuid} not sent: the merchant has seen it")
+            return {"alert_id": str(alert_uuid), "skipped": True, "reason": f"Status is {alert.status.value}"}
 
-        # Load user for default settings
-        user_result = await session.execute(select(User).where(User.id == alert.user_id))
-        user = user_result.scalars().first()
-
-        if not user:
-            logger.error(f"User not found for alert: {alert_id}")
+        user = await session.get(User, alert.user_id)
+        if user is None:
+            logger.error(f"User not found for alert: {alert_uuid}")
             return {"error": "User not found"}
 
-        # Load configuration if exists
         config = None
         if alert.configuration_id:
-            config_result = await session.execute(
-                select(AlertConfiguration).where(AlertConfiguration.id == alert.configuration_id)
-            )
-            config = config_result.scalars().first()
+            config = await session.get(AlertConfiguration, alert.configuration_id)
 
-        # Determine channels and settings
-        channels = _get_channels(alert, config)
-        channel_settings = _get_channel_settings(alert, config, user)
-
-        # Initialize services
-        dispatcher = NotificationDispatcher()
-        webhook_service = dispatcher.webhook_service
-
-        channels_sent = []
-        channels_failed = []
-        errors = {}
-
-        # Dispatch to each channel
-        for channel in channels:
-            try:
-                if channel == AlertChannel.EMAIL:
-                    email = channel_settings.get("email") or user.email
-                    if email:
-                        from services.notification.email_service import EmailService
-
-                        email_service = EmailService()
-                        result = await email_service.send_alert_email(
-                            to_email=email,
-                            subject=f"[SSP Alert] {alert.title}",
-                            alert_title=alert.title,
-                            alert_message=alert.message,
-                            severity=alert.severity.value,
-                            alert_data=alert.data,
-                        )
-                        if result.success:
-                            channels_sent.append("email")
-                        else:
-                            channels_failed.append("email")
-                            errors["email"] = result.error or "Unknown error"
-                    else:
-                        channels_failed.append("email")
-                        errors["email"] = "No email address configured"
-
-                elif channel == AlertChannel.SLACK:
-                    slack_url = channel_settings.get("slack_webhook_url")
-                    if slack_url:
-                        from services.notification.slack_service import SlackService
-
-                        slack_service = SlackService()
-                        result = await slack_service.send_alert(
-                            webhook_url=slack_url,
-                            alert_title=alert.title,
-                            alert_message=alert.message,
-                            severity=alert.severity.value,
-                            alert_data=alert.data,
-                        )
-                        if result.success:
-                            channels_sent.append("slack")
-                        else:
-                            channels_failed.append("slack")
-                            errors["slack"] = result.error or "Unknown error"
-                    else:
-                        channels_failed.append("slack")
-                        errors["slack"] = "No Slack webhook URL configured"
-
-                elif channel == AlertChannel.WEBHOOK:
-                    webhook_url = channel_settings.get("webhook_url")
-                    webhook_secret = channel_settings.get("webhook_secret")
-                    if webhook_url:
-                        result = await webhook_service.send_alert(
-                            webhook_url=webhook_url,
-                            webhook_secret=webhook_secret,
-                            alert_id=str(alert.id),
-                            alert_title=alert.title,
-                            alert_message=alert.message,
-                            alert_type=alert.alert_type.value,
-                            severity=alert.severity.value,
-                            alert_data=alert.data,
-                        )
-                        if result.success:
-                            channels_sent.append("webhook")
-                        else:
-                            channels_failed.append("webhook")
-                            errors["webhook"] = result.error or "Unknown error"
-                    else:
-                        channels_failed.append("webhook")
-                        errors["webhook"] = "No webhook URL configured"
-
-                elif channel == AlertChannel.IN_APP:
-                    # In-app is just the database record - always succeeds
-                    channels_sent.append("in_app")
-
-            except Exception as e:
-                channel_name = channel.value if hasattr(channel, "value") else str(channel)
-                channels_failed.append(channel_name)
-                errors[channel_name] = str(e)
-                logger.exception(f"Error dispatching to {channel_name}: {e}")
-
-        # Update alert status
-        alert.channels_sent = channels_sent
-        alert.channels_failed = channels_failed
-        alert.sent_at = datetime.now(UTC)
-
-        if channels_sent:
-            alert.status = AlertStatus.SENT
-        else:
-            alert.status = AlertStatus.FAILED
-
-        session.add(alert)
-        await session.commit()
-
-        logger.info(
-            f"Alert {alert_id} dispatched",
-            extra={
-                "channels_sent": channels_sent,
-                "channels_failed": channels_failed,
-            },
-        )
-
-        return {
-            "alert_id": str(alert_id),
-            "channels_sent": channels_sent,
-            "channels_failed": channels_failed,
-            "errors": errors,
-        }
-
-
-def _get_channels(alert, config) -> list:
-    """Determine which channels to send to."""
-    from models.alert import AlertChannel
-
-    if config and config.channels:
-        # Convert string values back to enum if needed
-        channels = []
-        for ch in config.channels:
-            if isinstance(ch, AlertChannel):
-                channels.append(ch)
-            elif isinstance(ch, str):
-                with contextlib.suppress(ValueError):
-                    channels.append(AlertChannel(ch))
-        return channels if channels else [AlertChannel.IN_APP]
-
-    # Default to in-app only
-    return [AlertChannel.IN_APP]
-
-
-def _get_channel_settings(alert, config, user) -> dict[str, Any]:
-    """Get channel-specific settings."""
-    settings = {}
-
-    # From configuration
-    if config and config.channel_settings:
-        settings.update(config.channel_settings)
-
-    # User email as fallback
-    if user and user.email:
-        settings.setdefault("email", user.email)
-
-    return settings
+        return await deliver_alert(session, alert, config, user)
 
 
 @celery_app.task(

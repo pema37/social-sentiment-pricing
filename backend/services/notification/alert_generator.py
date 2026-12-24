@@ -4,15 +4,35 @@ Alert Generator Service.
 
 Creates alerts from system events (sentiment drops, price recommendations,
 competitor changes, trend detection) and triggers notifications.
+
+CHANGED (2026-12-16, BUG-390): alerts are opt-in and limited, and sent once.
+  * An alert is made only for an active alert configuration of the merchant that matches
+    it; without one, nothing is made (before, every event made an alert with no limit).
+  * create_digest() turns the new events of a configuration into one alert; the scheduled
+    evaluator (workers/tasks/alert_tasks.py) calls it. An event already reported by an alert
+    of the configuration in the last 24 h (its key in data["event_keys"]) is not reported again.
+  * Limits: the configuration's cooldown (counted from every alert made: last_triggered_at
+    is set in the commit that stores the alert) and daily maximum, at most
+    MAX_ALERTS_PER_CONFIG_PER_DAY a configuration and MAX_ALERTS_PER_USER_PER_DAY a merchant
+    whatever the configuration says.
+  * deliver_alert() sends an alert to its configuration's channels, once (it claims the alert
+    by setting sent_at first) and never changes its status: an alert stays PENDING until the
+    merchant acknowledges or resolves it. E-mail goes only to the account's own address
+    (never channel_settings["email"]), at most MAX_ALERT_EMAILS_PER_USER_PER_DAY a day; Slack
+    and webhooks only to the merchant's own URLs (never the application's Slack webhook).
+    Both the dispatch task (notifications.dispatch_alert) and the fallback without Celery use it.
+  * create_digest() reports at most MAX_EVENTS_PER_ALERT events; given more new ones, the alert
+    reports the oldest and says there are more (title "500+ ...", data["more"]).
 """
 
 import asyncio
-import contextlib
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
 
@@ -25,10 +45,8 @@ from models.alert import (
     AlertStatus,
     AlertType,
 )
-from services.notification.notification_dispatcher import (
-    DispatchResult,
-    NotificationDispatcher,
-)
+from services.notification import alert_rules
+from services.notification.notification_dispatcher import NotificationDispatcher
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +54,163 @@ logger = logging.getLogger(__name__)
 # milliseconds; this bound keeps a hung or unreachable Redis from holding up the caller
 # (core.websocket's helpers swallow Redis errors but set no timeout of their own).
 _BROADCAST_TIMEOUT_SECONDS = 1.0
+
+# Hard limits, whatever a configuration says (BUG-390, 2026-12-16). Days are UTC days.
+MAX_ALERTS_PER_CONFIG_PER_DAY = 50
+MAX_ALERTS_PER_USER_PER_DAY = 100
+MAX_ALERT_EMAILS_PER_USER_PER_DAY = 20
+# How far back create_digest() looks for the events a configuration has reported already.
+# The evaluator looks back at most 24 h, and a sentiment event has one key a day.
+REPORTED_EVENTS_WINDOW = timedelta(hours=24)
+# The most events one alert reports (the evaluator reads one more for a configuration, so that
+# the alert can say there are more).
+MAX_EVENTS_PER_ALERT = 500
+_DEFAULT_MAX_PER_DAY = 10
+
+
+def _value(member: object) -> str:
+    """The value of an enum member (or a string as it is)."""
+    return alert_rules.alert_type_value(member)
+
+
+def _utc_day_start(now: datetime) -> datetime:
+    return alert_rules.as_utc(now).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _channels_of(config: AlertConfiguration | None) -> list[str]:
+    """The channels of a configuration, as values, each once; in-app when it names none it knows."""
+    known = {_value(channel) for channel in AlertChannel}
+    channels: list[str] = []
+    for channel in (config.channels if config is not None else None) or []:
+        name = _value(channel)
+        if name in known and name not in channels:
+            channels.append(name)
+    return channels or [_value(AlertChannel.IN_APP)]
+
+
+def _setting(settings: dict[str, Any], name: str) -> str | None:
+    value = settings.get(name)
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+async def _alert_emails_sent_today(session: AsyncSession, user_id: UUID, alert_id: UUID, now: datetime) -> int:
+    """How many alerts of the user went out by e-mail since the start of the UTC day (this one aside)."""
+    result = await session.execute(
+        select(Alert.channels_sent).where(
+            Alert.user_id == user_id,
+            Alert.sent_at >= _utc_day_start(now),
+            Alert.id != alert_id,
+        )
+    )
+    email = _value(AlertChannel.EMAIL)
+    return sum(1 for channels in result.scalars().all() if channels and email in channels)
+
+
+async def deliver_alert(
+    session: AsyncSession,
+    alert: Alert,
+    config: AlertConfiguration | None,
+    user: Any,
+    *,
+    dispatcher: NotificationDispatcher | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """
+    Send `alert` to the channels of its configuration, once.
+
+    Claims the alert first (sets sent_at where it is still unset, and commits): an alert
+    another dispatch has claimed is skipped. Records channels_sent and channels_failed;
+    never changes the status. Never raises for a channel that fails: it is recorded, by its
+    reason or the type of the error, never the error's text.
+    """
+    now = now or datetime.now(UTC)
+    alert_id = alert.id
+    claimed = await session.execute(
+        update(Alert)
+        .where(Alert.id == alert_id, Alert.sent_at.is_(None))
+        .values(sent_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        await session.commit()
+        logger.info("Alert %s already sent; not sent again", alert_id)
+        return {"alert_id": str(alert_id), "skipped": True, "reason": "already sent"}
+    await session.commit()
+    alert.sent_at = now
+
+    dispatcher = dispatcher or NotificationDispatcher()
+    settings = config.channel_settings if config is not None and isinstance(config.channel_settings, dict) else {}
+    severity = _value(alert.severity)
+    sent: list[str] = []
+    failed: list[str] = []
+    errors: dict[str, str] = {}
+
+    for channel in _channels_of(config):
+        error: str | None = None
+        try:
+            if channel == _value(AlertChannel.IN_APP):
+                pass  # the alert itself, in the database
+            elif channel == _value(AlertChannel.EMAIL):
+                address = getattr(user, "email", None) if user is not None else None
+                if not address:
+                    error = "No e-mail address on the account"
+                elif await _alert_emails_sent_today(session, alert.user_id, alert_id, now) >= (
+                    MAX_ALERT_EMAILS_PER_USER_PER_DAY
+                ):
+                    error = "Daily alert e-mail limit reached"
+                else:
+                    result = await dispatcher.email_service.send_alert_email(
+                        to_email=address,
+                        subject=alert_rules.email_subject(alert.title),
+                        alert_title=alert.title,
+                        alert_message=alert.message,
+                        alert_data=alert_rules.channel_alert_data(alert.data),
+                        severity=severity,
+                    )
+                    error = None if result.success else "E-mail not sent"
+            elif channel == _value(AlertChannel.SLACK):
+                slack_url = _setting(settings, "slack_webhook_url")
+                if slack_url is None:  # never the application's own Slack webhook
+                    error = "No Slack webhook URL configured"
+                else:
+                    result = await dispatcher.slack_service.send_alert(
+                        alert_title=alert.title,
+                        alert_message=alert.message,
+                        severity=severity,
+                        webhook_url=slack_url,
+                        alert_data=alert_rules.channel_alert_data(alert.data),
+                    )
+                    error = None if result.success else "Slack message not sent"
+            elif channel == _value(AlertChannel.WEBHOOK):
+                webhook_url = _setting(settings, "webhook_url")
+                if webhook_url is None:
+                    error = "No webhook URL configured"
+                else:
+                    result = await dispatcher.webhook_service.send_alert(
+                        webhook_url=webhook_url,
+                        alert_title=alert.title,
+                        alert_message=alert.message,
+                        severity=severity,
+                        alert_type=_value(alert.alert_type),
+                        alert_id=str(alert_id),
+                        webhook_secret=_setting(settings, "webhook_secret"),
+                        alert_data=alert_rules.webhook_alert_data(alert.data),
+                    )
+                    error = None if result.success else "Webhook not delivered"
+        except Exception as exc:  # one channel never stops the others
+            error = type(exc).__name__
+        if error is None:
+            sent.append(channel)
+        else:
+            failed.append(channel)
+            errors[channel] = error
+
+    alert.channels_sent = sent
+    alert.channels_failed = failed
+    session.add(alert)
+    await session.commit()
+    logger.info("Alert %s sent: channels_sent=%s channels_failed=%s", alert_id, sent, failed)
+    return {"alert_id": str(alert_id), "channels_sent": sent, "channels_failed": failed, "errors": errors}
 
 
 async def _broadcast_new_alert(alert: Alert) -> None:
@@ -384,47 +559,126 @@ class AlertGenerator:
     ) -> Alert | None:
         """
         Create alert in database and dispatch to configured channels.
+
+        Opt-in (BUG-390): None, and nothing stored, unless an active configuration of the
+        user matches the alert and its limits allow one more.
         """
-        # Find matching alert configuration
         config = await self._find_matching_config(
             user_id=user_id,
             alert_type=alert_type,
             product_id=product_id,
         )
-
-        # Check if alert should be suppressed
-        if config and not await self._check_limits(config):
-            logger.debug(f"Alert suppressed due to limits: {title}")
+        if config is None:
+            logger.debug("No active alert configuration matches; no %s alert made", _value(alert_type))
             return None
 
-        # Create alert record
+        now = datetime.now(UTC)
+        if not await self._check_limits(config, now=now):
+            logger.debug("Alert of configuration %s suppressed by its limits", config.id)
+            return None
+
         alert = Alert(
             user_id=user_id,
-            configuration_id=config.id if config else None,
+            configuration_id=config.id,
             alert_type=alert_type,
             severity=severity,
-            title=title,
-            message=message,
+            title=alert_rules.clip_title(title),
+            message=alert_rules.clip_message(message),
             product_id=product_id,
             competitor_id=competitor_id,
             recommendation_id=recommendation_id,
             data=alert_data,
             status=AlertStatus.PENDING,
         )
+        return await self._store_and_dispatch(alert, config, now)
 
+    async def create_digest(
+        self,
+        config: AlertConfiguration,
+        events: Sequence[alert_rules.AlertEvent],
+        *,
+        now: datetime | None = None,
+    ) -> Alert | None:
+        """
+        One alert reporting the events of `config` that no alert of it has reported yet.
+
+        None when there is none, or when the configuration's cooldown or a daily limit holds
+        it back (its events are then reported by a later run, while they are still in the
+        evaluator's window). The events are reported oldest first, at most
+        MAX_EVENTS_PER_ALERT; with more new events than that, the alert says so ("500+ ...",
+        data["more"]) and the newer ones are left to a later run. product_id, competitor_id
+        and recommendation_id are set when the alert reports a single event.
+        """
+        now = now or datetime.now(UTC)
+        if not events or not await self._check_limits(config, now=now):
+            return None
+
+        reported = await self.reported_event_keys(config, now)
+        fresh: list[alert_rules.AlertEvent] = []
+        for event in sorted(events, key=lambda event: alert_rules.as_utc(event.occurred_at)):
+            if event.key not in reported:
+                reported.add(event.key)
+                fresh.append(event)
+        if not fresh:
+            return None
+        # More new events than an alert reports: it reports the oldest and says there are more.
+        more = len(fresh) > MAX_EVENTS_PER_ALERT
+        fresh = fresh[:MAX_EVENTS_PER_ALERT]
+
+        alert_type = _value(config.alert_type)
+        single = fresh[0] if len(fresh) == 1 else None
+        alert = Alert(
+            user_id=config.user_id,
+            configuration_id=config.id,
+            alert_type=config.alert_type,
+            severity=AlertSeverity(alert_rules.digest_severity(fresh)),
+            title=alert_rules.digest_title(alert_type, fresh, more=more),
+            message=alert_rules.digest_message(alert_type, fresh, more=more),
+            product_id=single.product_id if single else None,
+            competitor_id=single.competitor_id if single else None,
+            recommendation_id=single.recommendation_id if single else None,
+            data=alert_rules.digest_data(alert_type, fresh, more=more),
+            status=AlertStatus.PENDING,
+            created_at=now,
+        )
+        return await self._store_and_dispatch(alert, config, now)
+
+    async def _store_and_dispatch(self, alert: Alert, config: AlertConfiguration, now: datetime) -> Alert:
+        """Store the alert and stamp its configuration in one commit, then announce and dispatch it."""
+        config.last_triggered_at = now
         self.session.add(alert)
+        self.session.add(config)
         await self.session.commit()
         await self.session.refresh(alert)
 
-        logger.info(f"Alert created: {alert.id} - {title}")
+        logger.info("Alert created: %s (%s)", alert.id, _value(alert.alert_type))
 
         await _broadcast_new_alert(alert)
 
         # Dispatch to external channels if configured
-        if config and config.channels:
+        if config.channels:
             await self._dispatch_alert(alert, config)
 
         return alert
+
+    async def reported_event_keys(self, config: AlertConfiguration, now: datetime) -> set[str]:
+        """
+        The event keys the alerts of `config` reported in the last REPORTED_EVENTS_WINDOW (the
+        evaluator skips them when it reads events, and create_digest() drops them).
+        """
+        result = await self.session.execute(
+            select(Alert.data).where(
+                Alert.user_id == config.user_id,
+                Alert.configuration_id == config.id,
+                Alert.created_at >= now - REPORTED_EVENTS_WINDOW,
+            )
+        )
+        keys: set[str] = set()
+        for data in result.scalars().all():
+            event_keys = data.get("event_keys") if isinstance(data, dict) else None
+            if isinstance(event_keys, list):
+                keys.update(key for key in event_keys if isinstance(key, str))
+        return keys
 
     async def _find_matching_config(
         self,
@@ -432,46 +686,76 @@ class AlertGenerator:
         alert_type: AlertType,
         product_id: UUID | None,
     ) -> AlertConfiguration | None:
-        """Find active alert configuration matching this alert."""
-        stmt = select(AlertConfiguration).where(
-            AlertConfiguration.user_id == user_id,
-            AlertConfiguration.alert_type == alert_type,
-            AlertConfiguration.is_active,
+        """
+        The active alert configuration this alert belongs to: one that names the product
+        first, else one for every product. A configuration limited to some products never
+        matches another product or an alert about no product.
+        """
+        stmt = (
+            select(AlertConfiguration)
+            .where(
+                AlertConfiguration.user_id == user_id,
+                AlertConfiguration.alert_type == alert_type,
+                AlertConfiguration.is_active,
+            )
+            .order_by(AlertConfiguration.created_at)
         )
 
         result = await self.session.execute(stmt)
         configs = result.scalars().all()
 
+        wanted = str(product_id) if product_id else None
+        for_every_product = None
         for config in configs:
-            # Check product filter
-            if config.product_ids and product_id and str(product_id) not in [str(p) for p in config.product_ids]:
-                continue
-            return config
+            product_ids = [str(p) for p in config.product_ids or []]
+            if not product_ids:
+                for_every_product = for_every_product or config
+            elif wanted is not None and wanted in product_ids:
+                return config
+        return for_every_product
 
-        return None
-
-    async def _check_limits(self, config: AlertConfiguration) -> bool:
-        """Check cooldown and daily limits."""
-        now = datetime.now(UTC)
+    async def _check_limits(self, config: AlertConfiguration, now: datetime | None = None) -> bool:
+        """
+        Whether `config` may make one more alert at `now`: past its cooldown, under its daily
+        maximum (at most MAX_ALERTS_PER_CONFIG_PER_DAY) and its user under
+        MAX_ALERTS_PER_USER_PER_DAY alerts today (UTC).
+        """
+        now = now or datetime.now(UTC)
 
         # Check cooldown
         if config.last_triggered_at:
-            cooldown_end = config.last_triggered_at + timedelta(minutes=config.cooldown_minutes)
+            cooldown_end = alert_rules.as_utc(config.last_triggered_at) + timedelta(
+                minutes=config.cooldown_minutes or 0
+            )
             if now < cooldown_end:
-                logger.debug(f"Config {config.id} in cooldown until {cooldown_end}")
+                logger.debug("Config %s in cooldown until %s", config.id, cooldown_end)
                 return False
 
-        # Check daily limit
-        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        # Check daily limits
+        today_start = _utc_day_start(now)
+        per_day = config.max_per_day
+        if isinstance(per_day, bool) or not isinstance(per_day, int):
+            per_day = _DEFAULT_MAX_PER_DAY
+        limit = min(per_day, MAX_ALERTS_PER_CONFIG_PER_DAY)
+
         stmt = select(func.count(Alert.id)).where(
             Alert.configuration_id == config.id,
             Alert.created_at >= today_start,
         )
         result = await self.session.execute(stmt)
         today_count = result.scalar_one()
+        if today_count >= limit:
+            logger.debug("Config %s hit its daily limit: %s/%s", config.id, today_count, limit)
+            return False
 
-        if today_count >= config.max_per_day:
-            logger.debug(f"Config {config.id} hit daily limit: {today_count}/{config.max_per_day}")
+        stmt = select(func.count(Alert.id)).where(
+            Alert.user_id == config.user_id,
+            Alert.created_at >= today_start,
+        )
+        result = await self.session.execute(stmt)
+        user_count = result.scalar_one()
+        if user_count >= MAX_ALERTS_PER_USER_PER_DAY:
+            logger.debug("The user of config %s hit the daily alert limit", config.id)
             return False
 
         return True
@@ -489,15 +773,10 @@ class AlertGenerator:
                 from workers.tasks.notification_tasks import dispatch_alert_task
 
                 dispatch_alert_task.delay(str(alert.id))
-                logger.info(f"Alert {alert.id} queued for async dispatch")
-
-                # Update config last_triggered_at
-                config.last_triggered_at = datetime.now(UTC)
-                self.session.add(config)
-                await self.session.commit()
+                logger.info("Alert %s queued for dispatch", alert.id)
                 return
             except Exception as e:
-                logger.warning(f"Failed to queue Celery task, falling back to sync: {e}")
+                logger.warning("Alert %s: dispatch not queued (%s); sending it now", alert.id, type(e).__name__)
 
         # Fallback: synchronous dispatch
         await self._dispatch_alert_sync(alert, config)
@@ -507,55 +786,8 @@ class AlertGenerator:
         alert: Alert,
         config: AlertConfiguration,
     ) -> None:
-        """Synchronously dispatch alert (fallback if Celery unavailable)."""
-        # Get user email from database
+        """Send the alert now (fallback if Celery unavailable), by the rules of the dispatch task."""
         from models.user import User
 
         user = await self.session.get(User, alert.user_id)
-
-        channels = []
-        for c in config.channels:
-            if isinstance(c, AlertChannel):
-                channels.append(c)
-            elif isinstance(c, str):
-                with contextlib.suppress(ValueError):
-                    channels.append(AlertChannel(c))
-
-        # Get channel-specific settings
-        settings = config.channel_settings or {}
-        slack_webhook = settings.get("slack_webhook_url")
-        webhook_url = settings.get("webhook_url")
-        webhook_secret = settings.get("webhook_secret")
-
-        result: DispatchResult = await self.dispatcher.dispatch(
-            channels=channels,
-            alert_title=alert.title,
-            alert_message=alert.message,
-            severity=alert.severity.value,
-            alert_type=alert.alert_type.value,
-            alert_id=str(alert.id),
-            alert_data=alert.data,
-            recipient_email=user.email if user else None,
-            slack_webhook_url=slack_webhook,
-            webhook_url=webhook_url,
-            webhook_secret=webhook_secret,
-        )
-
-        # Update alert with dispatch results
-        alert.channels_sent = result.channels_sent
-        alert.channels_failed = result.channels_failed
-
-        if result.success:
-            alert.status = AlertStatus.SENT
-            alert.sent_at = datetime.now(UTC)
-        else:
-            alert.status = AlertStatus.FAILED
-
-        # Update config last_triggered_at
-        config.last_triggered_at = datetime.now(UTC)
-
-        self.session.add(alert)
-        self.session.add(config)
-        await self.session.commit()
-
-        logger.info(f"Alert {alert.id} dispatched: sent={result.channels_sent}, failed={result.channels_failed}")
+        await deliver_alert(self.session, alert, config, user, dispatcher=self.dispatcher)

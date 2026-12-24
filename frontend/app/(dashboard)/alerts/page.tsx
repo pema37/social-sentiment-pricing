@@ -1,6 +1,7 @@
 'use client';
 
 // Alerts inbox page
+import Link from 'next/link';
 import { useAlertStats, useAcknowledgeAllAlerts } from '@/lib/hooks/use-alerts';
 import { useAlertsPage } from '@/lib/hooks/use-alerts-page';
 import { AlertsList, CrisisDetectionCard } from '@/components/features/alerts';
@@ -16,7 +17,7 @@ export default function AlertsPage() {
   const acknowledgeAll = useAcknowledgeAllAlerts();
 
   const handleAcknowledgeAll = () => {
-    if (confirm('Acknowledge all pending alerts?')) {
+    if (confirm(`Acknowledge all pending ${severityFilter ? `${severityFilter} ` : ''}alerts?`)) {
       acknowledgeAll.mutate({
         severity: severityFilter || undefined,
       });
@@ -33,13 +34,18 @@ export default function AlertsPage() {
           </p>
         </div>
 
-        <button
-          onClick={handleAcknowledgeAll}
-          disabled={acknowledgeAll.isPending || !stats?.total_unread}
-          className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed"
-        >
-          {acknowledgeAll.isPending ? 'Acknowledging...' : 'Acknowledge All'}
-        </button>
+        <div className="flex items-center gap-3">
+          <Link href="/alerts/settings" className="px-4 py-2 text-sm font-medium text-blue-600 hover:text-blue-700">
+            Alert settings
+          </Link>
+          <button
+            onClick={handleAcknowledgeAll}
+            disabled={acknowledgeAll.isPending || !stats?.total_unread}
+            className="px-4 py-2 text-sm font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {acknowledgeAll.isPending ? 'Acknowledging...' : 'Acknowledge All'}
+          </button>
+        </div>
       </div>
 
       {/* AI Crisis Detection */}

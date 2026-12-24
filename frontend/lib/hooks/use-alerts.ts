@@ -94,9 +94,9 @@ export function useAcknowledgeAllAlerts() {
   return useMutation({
     mutationFn: (params?: { severity?: string; alert_type?: string }) =>
       alertsApi.acknowledgeAll(params),
-    onSuccess: () => {
+    onSuccess: ({ acknowledged_count: count }) => {
       queryClient.invalidateQueries({ queryKey: alertKeys.all });
-      toast.success('All alerts acknowledged');
+      toast.success(count === 1 ? '1 alert acknowledged' : `${count} alerts acknowledged`);
     },
     onError: (error: Error) => {
       toast.error({ title: 'Failed to acknowledge alerts', message: error.message });

@@ -14,6 +14,10 @@ import {
   DEFAULT_ALERT_CONFIG_FORM,
   ALERT_TYPES,
   ALERT_CHANNELS,
+  MAX_ALERTS_PER_DAY,
+  MAX_COOLDOWN_MINUTES,
+  SOCIAL_DATA_ALERT_TYPES,
+  alertTypeNeedsSocialData,
   type AlertConfigFormData,
 } from '../alerts';
 import type { AlertChannel } from '@/types/alert';
@@ -23,6 +27,12 @@ describe('validateAlertConfigForm', () => {
     const form = { ...DEFAULT_ALERT_CONFIG_FORM, name: '' };
     const errors = validateAlertConfigForm(form);
     expect(errors.name).toBeDefined();
+  });
+
+  it('takes a name of spaces for no name', () => {
+    const form = { ...DEFAULT_ALERT_CONFIG_FORM, name: '   ' };
+    const errors = validateAlertConfigForm(form);
+    expect(errors.name).toBe('Name is required');
   });
 
   it('requires at least one channel', () => {
@@ -216,15 +226,34 @@ describe('formDataToUpdateAlertConfig', () => {
     expect(request.product_ids).toBeNull();
   });
 
-  it('returns null for empty conditions', () => {
-    const form = {
+  // It sent null for both until 2026-12-24. The API stored the null and could not read it again:
+  // the edit, and from then on the merchant's list of configurations, answered 500.
+  it('sends empty conditions and channel settings, not null', () => {
+    const form: AlertConfigFormData = {
       ...DEFAULT_ALERT_CONFIG_FORM,
-      name: 'Test',
-      threshold_value: '',
-      threshold_percent: '',
+      name: 'Competitor moves',
+      channels: ['email', 'in_app'],
     };
+    // backend/tests/test_r3b_alerts2_null_settings.py sends this payload to the route.
+    expect(formDataToUpdateAlertConfig(form)).toEqual({
+      name: 'Competitor moves',
+      description: null,
+      is_active: true,
+      product_ids: null,
+      channels: ['email', 'in_app'],
+      conditions: {},
+      channel_settings: {},
+      cooldown_minutes: 60,
+      max_per_day: 10,
+    });
+  });
+
+  // They cannot be empty: a null was refused with "A database error occurred" (503).
+  it('defaults an emptied cooldown_minutes and max_per_day as a new configuration does', () => {
+    const form = { ...DEFAULT_ALERT_CONFIG_FORM, name: 'Test', cooldown_minutes: '', max_per_day: '' };
     const request = formDataToUpdateAlertConfig(form);
-    expect(request.conditions).toBeNull();
+    expect(request.cooldown_minutes).toBe(60);
+    expect(request.max_per_day).toBe(10);
   });
 });
 
@@ -398,3 +427,62 @@ describe('constants', () => {
 });
 
 
+
+// BUG-390 (2026-12-16): the backend's alert evaluator leaves the types that read social data
+// off while ingestion collects mock data only, and refuses a cooldown over a week or more
+// than 100 alerts a day.
+describe('alert types that need social data', () => {
+  it('are the sentiment, volume, viral, trend and anomaly types', () => {
+    expect([...SOCIAL_DATA_ALERT_TYPES].sort()).toEqual(
+      ['anomaly_detected', 'sentiment_drop', 'sentiment_spike', 'trend_detected', 'viral_mention', 'volume_surge'],
+    );
+    expect(alertTypeNeedsSocialData('sentiment_drop')).toBe(true);
+    expect(alertTypeNeedsSocialData('competitor_price_change')).toBe(false);
+  });
+
+  it('say so in the type picker', () => {
+    const label = (value: string) => ALERT_TYPES.find((type) => type.value === value)?.label;
+
+    expect(label('sentiment_drop')).toBe('Sentiment Drop (needs social data)');
+    expect(label('anomaly_detected')).toBe('Anomaly Detected (needs social data)');
+    expect(label('competitor_price_change')).toBe('Competitor Price Change');
+    expect(label('price_recommendation')).toBe('Price Recommendation');
+    expect(label('price_applied')).toBe('Price Applied');
+    expect(ALERT_TYPES).toHaveLength(9);
+  });
+
+  it('keep their plain name where an alert is shown', () => {
+    expect(getAlertTypeLabel('volume_surge')).toBe('Volume Surge');
+  });
+});
+
+describe('the limits the backend enforces', () => {
+  it('a cooldown of at most a week', () => {
+    const at = (cooldown_minutes: string) =>
+      validateAlertConfigForm({ ...DEFAULT_ALERT_CONFIG_FORM, name: 'Test', cooldown_minutes }).cooldown_minutes;
+
+    expect(MAX_COOLDOWN_MINUTES).toBe(10080);
+    expect(at('10080')).toBeUndefined();
+    expect(at('10081')).toBeDefined();
+  });
+
+  it('at most a hundred alerts a day', () => {
+    const at = (max_per_day: string) =>
+      validateAlertConfigForm({ ...DEFAULT_ALERT_CONFIG_FORM, name: 'Test', max_per_day }).max_per_day;
+
+    expect(MAX_ALERTS_PER_DAY).toBe(100);
+    expect(at('100')).toBeUndefined();
+    expect(at('101')).toBeDefined();
+  });
+
+  it('no e-mail address is ever sent in the channel settings', () => {
+    const request = formDataToCreateAlertConfig({
+      ...DEFAULT_ALERT_CONFIG_FORM,
+      name: 'Test',
+      alert_type: 'competitor_price_change',
+      channels: ['email', 'in_app'],
+    });
+
+    expect(request.channel_settings).toBeUndefined();
+  });
+});

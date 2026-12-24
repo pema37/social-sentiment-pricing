@@ -84,7 +84,7 @@ export default function AlertSettingsPage() {
               </div>
             ))}
           </div>
-        ) : error ? (
+        ) : error && !configurations ? (
           <div className="bg-white rounded-lg border border-gray-200 p-8 text-center">
             <p className="text-red-600 font-medium">Failed to load configurations</p>
             <p className="text-sm text-gray-500 mt-1">{(error as Error).message}</p>

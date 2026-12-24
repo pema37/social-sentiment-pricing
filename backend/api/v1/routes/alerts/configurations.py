@@ -10,6 +10,7 @@ from sqlmodel import select
 
 from core.deps import get_current_user
 from core.rate_limit import WRITE_RATE_LIMIT, limiter
+from core.routing import NoInputInErrorsRoute
 from db.session import get_session
 from models.alert import AlertConfiguration, AlertType
 from models.user import User
@@ -19,7 +20,14 @@ from schemas.alert import (
     AlertConfigurationUpdate,
 )
 
-router = APIRouter()
+# A refused request can hold a webhook's address or secret, or a number JSON cannot write (NaN: the
+# answer that repeated it ended as a 500).
+router = APIRouter(route_class=NoInputInErrorsRoute)
+
+
+def _as_text(product_ids: list[UUID] | None) -> list[str] | None:
+    """What alert_configurations.product_ids holds: an array of texts, for which asyncpg refuses a UUID."""
+    return None if product_ids is None else [str(product_id) for product_id in product_ids]
 
 
 @router.post("/configurations", response_model=AlertConfigurationRead)
@@ -37,7 +45,7 @@ async def create_alert_configuration(
         description=config.description,
         alert_type=config.alert_type,
         is_active=config.is_active,
-        product_ids=config.product_ids,
+        product_ids=_as_text(config.product_ids),
         conditions=config.conditions,
         channels=[c.value for c in config.channels],
         channel_settings=config.channel_settings,
@@ -118,6 +126,8 @@ async def update_alert_configuration(
 
     if update_data.get("channels"):
         update_data["channels"] = [c.value for c in update_data["channels"]]
+    if "product_ids" in update_data:
+        update_data["product_ids"] = _as_text(update_data["product_ids"])
 
     for field, value in update_data.items():
         setattr(config, field, value)

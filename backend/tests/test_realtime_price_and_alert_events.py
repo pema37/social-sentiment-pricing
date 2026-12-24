@@ -10,7 +10,7 @@ Realtime WebSocket events from the price-apply and alert call sites.
     core.websocket skips publishing for a while after a publish that stalled;
   * AlertGenerator._create_and_dispatch() sends one new_alert on the "alerts" channel,
     scoped to the alert's owner, once the alert is committed, and none when it is
-    suppressed;
+    suppressed or (since 2026-12-16, BUG-390) no active configuration matches it;
   * a publish that fails, a helper that raises, or a publish that hangs never fails or
     holds up the operation.
 
@@ -354,7 +354,12 @@ def real_alert_model():
 
 
 def make_generator(config=None):
-    """AlertGenerator on a mocked AsyncSession whose refresh() fills created_at like the database."""
+    """
+    AlertGenerator on a mocked AsyncSession whose refresh() fills created_at like the database.
+
+    `config` is the active configuration the alert matches; an in-app one by default (since
+    2026-12-16, BUG-390, no alert is made without one).
+    """
     session = AsyncMock()
     session.add = MagicMock()
 
@@ -363,6 +368,8 @@ def make_generator(config=None):
 
     session.refresh = AsyncMock(side_effect=refresh)
     generator = alert_generator.AlertGenerator(session=session, use_celery=False)
+    if config is None:
+        config = MagicMock(id=uuid4(), channels=[AlertChannel.IN_APP], last_triggered_at=None)
     generator._find_matching_config = AsyncMock(return_value=config)
     generator._check_limits = AsyncMock(return_value=True)
     generator._dispatch_alert = AsyncMock()
@@ -437,6 +444,19 @@ class TestAlertCreated:
             assert await create_alert(generator, uuid4(), uuid4()) is None
 
         assert sent == []
+
+    async def test_without_an_active_configuration_nothing_is_made_or_sent(self):
+        """BUG-390 (2026-12-16): alerts are opt-in."""
+        generator = make_generator()
+        generator._find_matching_config = AsyncMock(return_value=None)
+        sent = []
+
+        with capture_envelopes(sent):
+            assert await create_alert(generator, uuid4(), uuid4()) is None
+
+        assert sent == []
+        generator.session.commit.assert_not_awaited()
+        generator._dispatch_alert.assert_not_awaited()
 
     async def test_a_failing_redis_does_not_stop_the_alert_or_its_dispatch(self):
         config = MagicMock(id=uuid4(), **EMAIL_CONFIG)

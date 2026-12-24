@@ -884,11 +884,21 @@ class TestTrendAlert:
 # ──────────────────────────────────────────────
 # _create_and_dispatch
 # ──────────────────────────────────────────────
+def _active_config(channels=None):
+    config = MagicMock()
+    config.id = uuid4()
+    config.channels = [] if channels is None else channels
+    config.last_triggered_at = None
+    return config
+
+
 class TestCreateAndDispatch:
     @pytest.mark.asyncio
     async def test_creates_alert_in_db(self):
         gen = _make_generator()
-        gen._find_matching_config = AsyncMock(return_value=None)
+        config = _active_config()
+        gen._find_matching_config = AsyncMock(return_value=config)
+        gen._check_limits = AsyncMock(return_value=True)
 
         with patch(f"{SVC_MOD}.Alert") as MockAlert:
             mock_alert = MagicMock(id=uuid4())
@@ -903,14 +913,16 @@ class TestCreateAndDispatch:
                 alert_data={},
             )
 
-        gen.session.add.assert_called_once_with(mock_alert)
+        gen.session.add.assert_any_call(mock_alert)
         gen.session.commit.assert_awaited_once()
         gen.session.refresh.assert_awaited_once_with(mock_alert)
+        assert MockAlert.call_args.kwargs["configuration_id"] == config.id
 
     @pytest.mark.asyncio
     async def test_returns_alert(self):
         gen = _make_generator()
-        gen._find_matching_config = AsyncMock(return_value=None)
+        gen._find_matching_config = AsyncMock(return_value=_active_config())
+        gen._check_limits = AsyncMock(return_value=True)
 
         with patch(f"{SVC_MOD}.Alert") as MockAlert:
             mock_alert = MagicMock(id=uuid4())
@@ -926,6 +938,50 @@ class TestCreateAndDispatch:
             )
 
         assert result is mock_alert
+
+    @pytest.mark.asyncio
+    async def test_stamps_the_configuration_when_the_alert_is_created(self):
+        """BUG-390: the cooldown counts from every alert made, not from an external dispatch only."""
+        gen = _make_generator()
+        config = _active_config()
+        gen._find_matching_config = AsyncMock(return_value=config)
+        gen._check_limits = AsyncMock(return_value=True)
+
+        with patch(f"{SVC_MOD}.Alert") as MockAlert:
+            MockAlert.return_value = MagicMock(id=uuid4())
+
+            await gen._create_and_dispatch(
+                user_id=uuid4(),
+                alert_type=AlertType.VOLUME_SURGE,
+                severity=AlertSeverity.HIGH,
+                title="T",
+                message="M",
+                alert_data={},
+            )
+
+        assert isinstance(config.last_triggered_at, datetime)
+        gen.session.add.assert_any_call(config)
+        gen.session.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_title_is_cut_to_the_column(self):
+        gen = _make_generator()
+        gen._find_matching_config = AsyncMock(return_value=_active_config())
+        gen._check_limits = AsyncMock(return_value=True)
+
+        with patch(f"{SVC_MOD}.Alert") as MockAlert:
+            MockAlert.return_value = MagicMock(id=uuid4())
+
+            await gen._create_and_dispatch(
+                user_id=uuid4(),
+                alert_type=AlertType.VOLUME_SURGE,
+                severity=AlertSeverity.HIGH,
+                title="Volume Surge for " + "P" * 300,
+                message="M",
+                alert_data={},
+            )
+
+        assert len(MockAlert.call_args.kwargs["title"]) <= 255
 
     @pytest.mark.asyncio
     async def test_suppressed_by_limits_returns_none(self):
@@ -1000,7 +1056,8 @@ class TestCreateAndDispatch:
         gen._dispatch_alert.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_no_config_no_dispatch(self):
+    async def test_no_config_no_alert(self):
+        """BUG-390: opt-in. Without an active configuration that matches, no alert is made."""
         gen = _make_generator()
         gen._find_matching_config = AsyncMock(return_value=None)
         gen._dispatch_alert = AsyncMock()
@@ -1008,7 +1065,7 @@ class TestCreateAndDispatch:
         with patch(f"{SVC_MOD}.Alert") as MockAlert:
             MockAlert.return_value = MagicMock(id=uuid4())
 
-            await gen._create_and_dispatch(
+            result = await gen._create_and_dispatch(
                 user_id=uuid4(),
                 alert_type=AlertType.VOLUME_SURGE,
                 severity=AlertSeverity.HIGH,
@@ -1017,6 +1074,10 @@ class TestCreateAndDispatch:
                 alert_data={},
             )
 
+        assert result is None
+        MockAlert.assert_not_called()
+        gen.session.add.assert_not_called()
+        gen.session.commit.assert_not_awaited()
         gen._dispatch_alert.assert_not_called()
 
 
@@ -1095,6 +1156,36 @@ class TestCheckLimits:
         result = await gen._check_limits(config)
         assert result is True
 
+    @pytest.mark.asyncio
+    async def test_fifty_a_day_per_configuration_whatever_its_maximum(self):
+        """BUG-390: a hard ceiling over the configuration's own max_per_day."""
+        gen = _make_generator()
+        config = MagicMock()
+        config.last_triggered_at = None
+        config.cooldown_minutes = 0
+        config.max_per_day = 1000
+        config.id = uuid4()
+
+        _stub_today_count(gen, 50)
+
+        assert await gen._check_limits(config) is False
+
+    @pytest.mark.asyncio
+    async def test_a_hundred_a_day_per_merchant(self):
+        """BUG-390: the merchant's alerts of all their configurations count too."""
+        gen = _make_generator()
+        config = MagicMock()
+        config.last_triggered_at = None
+        config.cooldown_minutes = 0
+        config.max_per_day = 10
+        config.id = uuid4()
+        per_config, per_user = MagicMock(), MagicMock()
+        per_config.scalar_one.return_value = 0
+        per_user.scalar_one.return_value = 100
+        gen.session.execute.side_effect = [per_config, per_user]
+
+        assert await gen._check_limits(config) is False
+
 
 # ──────────────────────────────────────────────
 # _dispatch_alert — celery vs sync
@@ -1118,10 +1209,10 @@ class TestDispatchAlert:
 
                 mock_task.delay.assert_called_once_with(str(alert.id))
 
-        # Queued path stamps the cooldown, persists it and returns - no sync fallback
-        assert isinstance(config.last_triggered_at, datetime)
-        gen.session.add.assert_called_once_with(config)
-        gen.session.commit.assert_awaited_once()
+        # Queued path returns - no sync fallback. Since 2026-12-16 (BUG-390) the configuration
+        # is stamped when the alert is created, in the same commit, not here.
+        assert config.last_triggered_at is None
+        gen.session.commit.assert_not_awaited()
         gen.dispatcher.dispatch.assert_not_awaited()
 
     @pytest.mark.asyncio

@@ -8,6 +8,10 @@
  * showed its own toast, so every new_alert produced two toasts (more when a re-render reopened
  * a socket that was still connecting). The shell now holds the one connection
  * (AlertsRealtimeProvider) and the bells share it.
+ *
+ * 2026-12-15 (BUG-372): the socket is opened with a one-time ticket from POST /api/v1/ws/ticket
+ * (lib/ws/client.ts), no longer at once: these tests answer the ticket request and wait for
+ * the socket. One connection asks for one ticket.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -104,6 +108,7 @@ const alertsSocket = (socket: FakeWebSocket) => new URL(socket.url).pathname ===
 
 describe('DashboardShell real-time alerts', () => {
   let listRequests: URLSearchParams[];
+  let ticketRequests: number;
 
   beforeEach(() => {
     FakeWebSocket.instances = [];
@@ -111,10 +116,15 @@ describe('DashboardShell real-time alerts', () => {
     vi.stubEnv('NEXT_PUBLIC_API_URL', 'http://localhost:8000');
     useToastStore.getState().clearToasts();
     listRequests = [];
+    ticketRequests = 0;
     server.use(
       http.get('http://localhost:8000/api/v1/alerts/', ({ request }) => {
         listRequests.push(new URL(request.url).searchParams);
         return HttpResponse.json({ items: [], total: 0, page: 1, page_size: 5, total_pages: 0 });
+      }),
+      http.post('http://localhost:8000/api/v1/ws/ticket', () => {
+        ticketRequests += 1;
+        return HttpResponse.json({ ticket: `ticket-${ticketRequests}`, expires_in: 30 });
       })
     );
   });
@@ -131,17 +141,22 @@ describe('DashboardShell real-time alerts', () => {
     expect(screen.getAllByRole('button', { name: /^Notifications/ })).toHaveLength(2);
     // Let the bells' queries answer: every answer re-renders them.
     await waitFor(() => expect(listRequests.length).toBeGreaterThan(0));
+    // The socket is opened once its ticket has arrived.
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), { timeout: 4000 });
     const socket = FakeWebSocket.instances[0];
     act(() => socket.open());
     act(() => useToastStore.getState().addToast({ type: 'success', title: 'Saved' }));
 
     expect(FakeWebSocket.instances.filter(alertsSocket)).toHaveLength(1);
+    expect(socket.url).toBe('ws://localhost:8000/api/v1/ws/alerts?ticket=ticket-1');
+    expect(ticketRequests).toBe(1);
     expect(socket.sent.map((data) => JSON.parse(data))).toEqual([{ type: 'subscribe' }]);
   });
 
   it('shows one toast per new alert, and both bells count it', async () => {
     renderShell();
-    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0));
+    // The socket is opened once its ticket has arrived.
+    await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), { timeout: 4000 });
     const sockets = FakeWebSocket.instances.filter(alertsSocket);
     act(() => sockets.forEach((socket) => socket.open()));
     useToastStore.getState().clearToasts();

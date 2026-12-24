@@ -21,6 +21,7 @@ there. With the hosts limited to Slack's own, reading that much of it is safe.)
 """
 
 import asyncio
+import html
 import json
 import logging
 from dataclasses import dataclass
@@ -30,10 +31,14 @@ import httpx
 
 from core import safe_fetch
 from core.config import settings
+from services.notification.alert_rules import clip
 
 logger = logging.getLogger(__name__)
 
 SLACK_WEBHOOK_HOSTS = frozenset({"hooks.slack.com", "hooks.slack-gov.com"})
+MAX_SLACK_HEADER_CHARS = 150  # Block Kit, header block; Slack refuses a longer one (invalid_blocks)
+MAX_SLACK_SECTION_CHARS = 3000  # Block Kit, the text of a section
+MAX_SLACK_FIELD_CHARS = 1900  # a field takes 2000, with its name
 MAX_SLACK_URL_LENGTH = 2048  # Slack's webhook URLs are under 100 characters
 MAX_SLACK_ERROR_BYTES = 64  # longer than any code below
 # The errors Slack's incoming webhooks answer with, in the body of a 400/403/404/410/500.
@@ -198,7 +203,7 @@ class SlackService:
             logger.error("Slack send failed: answer refused (a Location httpx cannot read)")
             return SlackResult(success=False, error=RESPONSE_REFUSED)
         except (httpx.HTTPError, OSError) as e:
-            logger.error("Slack send failed: %r", e)
+            logger.error("Slack send failed (%s)", type(e).__name__)
             return SlackResult(success=False, error=NETWORK_ERROR)
         except Exception:
             logger.exception("Slack send error")
@@ -236,6 +241,15 @@ class SlackService:
                 return 200, None
             return response.status_code, await _slack_error_code(response)
 
+    @staticmethod
+    def _as_text(text: str, limit: int) -> str:
+        """
+        `text` for a field that Slack reads as mrkdwn, where <!channel> calls everybody and
+        <https://...|...> is a link: a product can have any name. At most `limit` characters.
+        """
+        escaped = html.escape(text, quote=False)  # &, < and >, as Slack asks for
+        return escaped if len(escaped) <= limit else html.escape(clip(text, limit // 5), quote=False)
+
     def _build_payload(
         self,
         alert_title: str,
@@ -253,9 +267,14 @@ class SlackService:
         }
         emoji = severity_emoji.get(severity.lower(), "⚠️")
 
+        headline = f"{emoji} {alert_title}"
+        header = clip(headline, MAX_SLACK_HEADER_CHARS)
+        # The full title comes with the message when the header had to be cut.
+        message = alert_message if header == headline else f"{alert_title}\n{alert_message}"
+
         blocks = [
-            {"type": "header", "text": {"type": "plain_text", "text": f"{emoji} {alert_title}", "emoji": True}},
-            {"type": "section", "text": {"type": "mrkdwn", "text": alert_message}},
+            {"type": "header", "text": {"type": "plain_text", "text": header, "emoji": True}},
+            {"type": "section", "text": {"type": "mrkdwn", "text": self._as_text(message, MAX_SLACK_SECTION_CHARS)}},
             {
                 "type": "context",
                 "elements": [
@@ -267,7 +286,7 @@ class SlackService:
         # Add data fields if provided
         if alert_data:
             fields = [
-                {"type": "mrkdwn", "text": f"*{k}:*\n{v}"}
+                {"type": "mrkdwn", "text": f"*{k}:*\n{self._as_text(str(v), MAX_SLACK_FIELD_CHARS)}"}
                 for k, v in list(alert_data.items())[:10]  # Slack limit
             ]
             blocks.insert(2, {"type": "section", "fields": fields})
@@ -277,5 +296,5 @@ class SlackService:
 
         return {
             "blocks": blocks,
-            "text": f"{emoji} {alert_title}: {alert_message}",  # Fallback text
+            "text": self._as_text(f"{headline}: {alert_message}", MAX_SLACK_SECTION_CHARS),  # Fallback text
         }

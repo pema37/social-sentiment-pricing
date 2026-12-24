@@ -19,17 +19,47 @@ import type {
 // CONSTANTS
 // ============================================
 
-export const ALERT_TYPES: { value: AlertType; label: string }[] = [
-  { value: 'sentiment_drop', label: 'Sentiment Drop' },
-  { value: 'sentiment_spike', label: 'Sentiment Spike' },
-  { value: 'volume_surge', label: 'Volume Surge' },
-  { value: 'viral_mention', label: 'Viral Mention' },
-  { value: 'competitor_price_change', label: 'Competitor Price Change' },
-  { value: 'price_recommendation', label: 'Price Recommendation' },
-  { value: 'price_applied', label: 'Price Applied' },
-  { value: 'trend_detected', label: 'Trend Detected' },
-  { value: 'anomaly_detected', label: 'Anomaly Detected' },
+const ALERT_TYPE_NAMES: Record<AlertType, string> = {
+  sentiment_drop: 'Sentiment Drop',
+  sentiment_spike: 'Sentiment Spike',
+  volume_surge: 'Volume Surge',
+  viral_mention: 'Viral Mention',
+  competitor_price_change: 'Competitor Price Change',
+  price_recommendation: 'Price Recommendation',
+  price_applied: 'Price Applied',
+  trend_detected: 'Trend Detected',
+  anomaly_detected: 'Anomaly Detected',
+};
+
+/**
+ * The alert types that read social data (mentions and their sentiment). The backend's
+ * alert evaluator has them switched off (SENTIMENT_ALERTS_ENABLED) or has no detector for them,
+ * so a configuration of one of these types makes no alert yet (BUG-390, BUG-917).
+ */
+export const SOCIAL_DATA_ALERT_TYPES: readonly AlertType[] = [
+  'sentiment_drop',
+  'sentiment_spike',
+  'volume_surge',
+  'viral_mention',
+  'trend_detected',
+  'anomaly_detected',
 ];
+
+export const SOCIAL_DATA_LABEL_SUFFIX = ' (needs social data)';
+
+export function alertTypeNeedsSocialData(type: AlertType): boolean {
+  return SOCIAL_DATA_ALERT_TYPES.includes(type);
+}
+
+/** The options of the alert-type picker: the types that need social data say so. */
+export const ALERT_TYPES: { value: AlertType; label: string }[] = (
+  Object.keys(ALERT_TYPE_NAMES) as AlertType[]
+).map((value) => ({
+  value,
+  label: alertTypeNeedsSocialData(value)
+    ? `${ALERT_TYPE_NAMES[value]}${SOCIAL_DATA_LABEL_SUFFIX}`
+    : ALERT_TYPE_NAMES[value],
+}));
 
 export const ALERT_SEVERITIES: { value: AlertSeverity; label: string; color: string }[] = [
   { value: 'low', label: 'Low', color: 'gray' },
@@ -44,6 +74,12 @@ export const ALERT_CHANNELS: { value: AlertChannel; label: string }[] = [
   { value: 'slack', label: 'Slack' },
   { value: 'webhook', label: 'Webhook' },
 ];
+
+/** An alert's channels after the email and the in-app switch: the others, Slack and webhook, stay. */
+export function switchedChannels(channels: AlertChannel[], on: { email: boolean; inApp: boolean }): AlertChannel[] {
+  const others = channels.filter((channel) => channel !== 'email' && channel !== 'in_app');
+  return [...(on.email ? (['email'] as const) : []), ...(on.inApp ? (['in_app'] as const) : []), ...others];
+}
 
 export const ALERT_STATUSES: { value: AlertStatus; label: string }[] = [
   { value: 'pending', label: 'Pending' },
@@ -71,11 +107,102 @@ const alertTypes = [
 
 const alertChannels = ['email', 'slack', 'webhook', 'in_app'] as const;
 
+// The backend's limits (backend/schemas/alert.py, BUG-390): a longer cooldown or more
+// alerts a day is refused with a 422.
+export const MAX_COOLDOWN_MINUTES = 10080;
+export const MAX_ALERTS_PER_DAY = 100;
+
+/** One of the two thresholds of an alert: how the form asks for it, and the values it takes. */
+export interface ThresholdField {
+  label: string;
+  help: string;
+  placeholder: string;
+  min: number;
+  max?: number;
+  step: number | 'any';
+}
+
+/**
+ * The thresholds of each type that has them, and what they mean there: the conditions
+ * `threshold_value` and `threshold_percent` as backend/services/notification/alert_rules.py reads
+ * them. The form offered a value from -1 to 1 for every type, also for prices (BUG-919).
+ */
+export const THRESHOLD_FIELDS: Partial<Record<AlertType, { value: ThresholdField; percent: ThresholdField }>> = {
+  competitor_price_change: {
+    value: {
+      label: 'Smallest Change (amount)',
+      help: "Only when the price changes by at least this amount, in the price's own currency",
+      placeholder: 'e.g., 5.00',
+      min: 0,
+      step: 0.01,
+    },
+    percent: {
+      label: 'Smallest Change (%)',
+      help: 'Only when the price changes by at least this percentage (5 if empty)',
+      placeholder: 'e.g., 15',
+      min: 0,
+      step: 'any',
+    },
+  },
+  volume_surge: {
+    value: {
+      label: 'Smallest Number of Mentions',
+      help: 'Only when the last 24 hours had at least this many',
+      placeholder: 'e.g., 50',
+      min: 0,
+      step: 1,
+    },
+    percent: {
+      label: 'Smallest Increase (%)',
+      help: 'Only when mentions grow by at least this percentage in a day (100 if empty)',
+      placeholder: 'e.g., 150',
+      min: 0,
+      step: 'any',
+    },
+  },
+  sentiment_drop: {
+    value: {
+      label: 'Sentiment Level',
+      help: 'Only when sentiment falls below this value (-1 to 1)',
+      placeholder: 'e.g., -0.5',
+      min: -1,
+      max: 1,
+      step: 0.01,
+    },
+    percent: {
+      label: 'Smallest Drop (points)',
+      help: 'Only when sentiment falls by at least this much in a day: 20 points are 0.2 (20 if empty)',
+      placeholder: 'e.g., 30',
+      min: 0,
+      max: 200,
+      step: 'any',
+    },
+  },
+  sentiment_spike: {
+    value: {
+      label: 'Sentiment Level',
+      help: 'Only when sentiment rises above this value (-1 to 1)',
+      placeholder: 'e.g., 0.5',
+      min: -1,
+      max: 1,
+      step: 0.01,
+    },
+    percent: {
+      label: 'Smallest Rise (points)',
+      help: 'Only when sentiment rises by at least this much in a day: 20 points are 0.2 (20 if empty)',
+      placeholder: 'e.g., 30',
+      min: 0,
+      max: 200,
+      step: 'any',
+    },
+  },
+};
+
 /**
  * Alert configuration form schema
  */
 export const alertConfigFormSchema = z.object({
-  name: z.string().min(1, 'Name is required'),
+  name: z.string().trim().min(1, 'Name is required'),
   description: z.string(),
   alert_type: z.enum(alertTypes),
   is_active: z.boolean(),
@@ -84,13 +211,13 @@ export const alertConfigFormSchema = z.object({
   cooldown_minutes: z.string().refine((val) => {
     if (val === '') return true;
     const num = parseInt(val, 10);
-    return !isNaN(num) && num >= 1;
-  }, { message: 'Must be at least 1 minute' }),
+    return !isNaN(num) && num >= 1 && num <= MAX_COOLDOWN_MINUTES;
+  }, { message: `Must be between 1 and ${MAX_COOLDOWN_MINUTES} minutes (a week)` }),
   max_per_day: z.string().refine((val) => {
     if (val === '') return true;
     const num = parseInt(val, 10);
-    return !isNaN(num) && num >= 1;
-  }, { message: 'Must be at least 1' }),
+    return !isNaN(num) && num >= 1 && num <= MAX_ALERTS_PER_DAY;
+  }, { message: `Must be between 1 and ${MAX_ALERTS_PER_DAY}` }),
   // Condition fields (varies by alert_type)
   threshold_value: z.string(),
   threshold_percent: z.string(),
@@ -198,7 +325,17 @@ export function formDataToCreateAlertConfig(form: AlertConfigFormData): AlertCon
   return payload;
 }
 
-export function formDataToUpdateAlertConfig(form: AlertConfigFormData): AlertConfigurationUpdate {
+/** The channel settings the form has a field for. */
+const FORM_CHANNEL_SETTINGS = ['slack_webhook_url', 'webhook_url'];
+
+/**
+ * `saved` holds the alert's channel settings as they are: an update replaces all of them, so those
+ * the form has no field for (a webhook's signing secret, which only the API sets) go back with it.
+ */
+export function formDataToUpdateAlertConfig(
+  form: AlertConfigFormData,
+  saved: Record<string, unknown> = {}
+): AlertConfigurationUpdate {
   const conditions: Record<string, unknown> = {};
   if (form.threshold_value.trim()) {
     const val = parseFloat(form.threshold_value);
@@ -209,7 +346,9 @@ export function formDataToUpdateAlertConfig(form: AlertConfigFormData): AlertCon
     if (!isNaN(val)) conditions.threshold_percent = val;
   }
 
-  const channelSettings: Record<string, unknown> = {};
+  const channelSettings: Record<string, unknown> = Object.fromEntries(
+    Object.entries(saved).filter(([setting]) => !FORM_CHANNEL_SETTINGS.includes(setting))
+  );
   if (form.channels.includes('slack') && form.slack_webhook_url.trim()) {
     channelSettings.slack_webhook_url = form.slack_webhook_url.trim();
   }
@@ -217,16 +356,17 @@ export function formDataToUpdateAlertConfig(form: AlertConfigFormData): AlertCon
     channelSettings.webhook_url = form.webhook_url.trim();
   }
 
+  // Null only where it means something to the API: no description, every product.
   return {
     name: form.name.trim() || null,
     description: form.description.trim() || null,
     is_active: form.is_active,
     product_ids: form.product_ids.length > 0 ? form.product_ids : null,
     channels: form.channels,
-    conditions: Object.keys(conditions).length > 0 ? conditions : null,
-    channel_settings: Object.keys(channelSettings).length > 0 ? channelSettings : null,
-    cooldown_minutes: parseInteger(form.cooldown_minutes) ?? null,
-    max_per_day: parseInteger(form.max_per_day) ?? null,
+    conditions,
+    channel_settings: channelSettings,
+    cooldown_minutes: parseInteger(form.cooldown_minutes) ?? 60,
+    max_per_day: parseInteger(form.max_per_day) ?? 10,
   };
 }
 
@@ -261,13 +401,13 @@ export function validateAndCreateAlertConfig(form: AlertConfigFormData):
 /**
  * Validate and transform for update
  */
-export function validateAndUpdateAlertConfig(form: AlertConfigFormData): 
+export function validateAndUpdateAlertConfig(form: AlertConfigFormData, saved?: Record<string, unknown>): 
   | { success: true; data: AlertConfigurationUpdate }
   | { success: false; errors: AlertConfigFormErrors } {
   
   const errors = validateAlertConfigForm(form);
   if (Object.keys(errors).length > 0) return { success: false, errors };
-  return { success: true, data: formDataToUpdateAlertConfig(form) };
+  return { success: true, data: formDataToUpdateAlertConfig(form, saved) };
 }
 
 // ============================================
@@ -278,8 +418,7 @@ export function validateAndUpdateAlertConfig(form: AlertConfigFormData):
  * Get human-readable alert type label
  */
 export function getAlertTypeLabel(type: AlertType): string {
-  const found = ALERT_TYPES.find(t => t.value === type);
-  return found?.label ?? type;
+  return Object.prototype.hasOwnProperty.call(ALERT_TYPE_NAMES, type) ? ALERT_TYPE_NAMES[type] : type;
 }
 
 /**

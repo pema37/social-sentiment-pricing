@@ -15,8 +15,10 @@ import {
   DEFAULT_ALERT_CONFIG_FORM,
   ALERT_TYPES,
   ALERT_CHANNELS,
+  THRESHOLD_FIELDS,
   type AlertConfigFormData,
   type AlertConfigFormErrors,
+  type ThresholdField,
 } from '@/lib/domain/alerts';
 import type { AlertChannel, AlertType } from '@/types/alert';
 
@@ -30,14 +32,37 @@ interface AlertConfigurationFormProps {
   isSubmitting?: boolean;
 }
 
-// Alert types that support threshold configuration
-const THRESHOLD_ALERT_TYPES: AlertType[] = [
-  'sentiment_drop',
-  'sentiment_spike',
-  'volume_surge',
-  'viral_mention',
-  'competitor_price_change',
-];
+function ThresholdInput({
+  id,
+  field,
+  value,
+  onChange,
+}: {
+  id: string;
+  field: ThresholdField;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <div>
+      <label htmlFor={id} className="block text-sm font-medium text-gray-700 mb-1">
+        {field.label}
+      </label>
+      <input
+        id={id}
+        type="number"
+        step={field.step}
+        min={field.min}
+        max={field.max}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={field.placeholder}
+        className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+      />
+      <p className="text-xs text-gray-500 mt-1">{field.help}</p>
+    </div>
+  );
+}
 
 export function AlertConfigurationForm({
   configuration,
@@ -49,18 +74,22 @@ export function AlertConfigurationForm({
     configuration ? alertConfigToFormData(configuration) : DEFAULT_ALERT_CONFIG_FORM
   );
   const [errors, setErrors] = useState<AlertConfigFormErrors>({});
+  // "Selected products only", apart from product_ids: that is empty until a first one is picked
+  const [selectedOnly, setSelectedOnly] = useState(formData.product_ids.length > 0);
 
   // Fetch products for the selector
-  const { data: productsData, isLoading: productsLoading } = useProducts({ page_size: 100 });
+  const {
+    data: productsData,
+    isLoading: productsLoading,
+    isError: productsError,
+    refetch: refetchProducts,
+  } = useProducts('all');
   const products = productsData?.items ?? [];
 
   const isEditing = !!configuration;
 
-  // Check if current alert type supports thresholds
-  const showThresholdFields = useMemo(() => 
-    THRESHOLD_ALERT_TYPES.includes(formData.alert_type),
-    [formData.alert_type]
-  );
+  // The thresholds of the type, when it has any
+  const thresholds = THRESHOLD_FIELDS[formData.alert_type];
 
   // Check if Slack or Webhook channels are selected
   const showSlackUrl = formData.channels.includes('slack');
@@ -70,6 +99,11 @@ export function AlertConfigurationForm({
     setFormData(prev => ({ ...prev, [field]: value }));
     if (errors[field]) setErrors(prev => ({ ...prev, [field]: undefined }));
   }, [errors]);
+
+  // A threshold means something else for another type, or has no field there
+  const handleTypeChange = useCallback((type: AlertType) => {
+    setFormData(prev => ({ ...prev, alert_type: type, threshold_value: '', threshold_percent: '' }));
+  }, []);
 
   const handleChannelToggle = useCallback((channel: AlertChannel) => {
     setFormData(prev => {
@@ -102,10 +136,12 @@ export function AlertConfigurationForm({
   }, [errors]);
 
   const handleApplyToAllToggle = useCallback((applyToAll: boolean) => {
+    setSelectedOnly(!applyToAll);
     setFormData(prev => ({
       ...prev,
       product_ids: applyToAll ? [] : prev.product_ids,
     }));
+    setErrors(prev => ({ ...prev, product_ids: undefined }));
   }, []);
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -119,9 +155,13 @@ export function AlertConfigurationForm({
     if (formData.channels.includes('webhook') && !formData.webhook_url.trim()) {
       additionalErrors.webhook_url = 'Webhook URL is required';
     }
+    // Saved with none picked, the alert would be for every product
+    if (selectedOnly && formData.product_ids.length === 0) {
+      additionalErrors.product_ids = 'Select at least one product';
+    }
 
-    const result = isEditing
-      ? validateAndUpdateAlertConfig(formData)
+    const result = configuration
+      ? validateAndUpdateAlertConfig(formData, configuration.channel_settings)
       : validateAndCreateAlertConfig(formData);
 
     // Handle validation failure
@@ -199,11 +239,14 @@ export function AlertConfigurationForm({
 
           {/* Alert Type */}
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Alert Type *</label>
+            <label htmlFor="alert_type" className="block text-sm font-medium text-gray-700 mb-1">Alert Type *</label>
+            {/* An update cannot change the type */}
             <select
+              id="alert_type"
               value={formData.alert_type}
-              onChange={(e) => handleChange('alert_type', e.target.value)}
-              className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+              onChange={(e) => handleTypeChange(e.target.value as AlertType)}
+              disabled={isEditing}
+              className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 disabled:bg-gray-100 disabled:text-gray-600"
             >
               {ALERT_TYPES.map((type) => (
                 <option key={type.value} value={type.value}>{type.label}</option>
@@ -213,12 +256,15 @@ export function AlertConfigurationForm({
               <Info className="w-3 h-3" />
               {alertTypeDescription}
             </p>
+            {isEditing && (
+              <p className="text-xs text-gray-500 mt-1">The type cannot be changed. For another type, make a new alert.</p>
+            )}
           </div>
 
           {/* ═══════════════════════════════════════════════════════════════════
               THRESHOLD FIELDS (conditional based on alert type)
               ═══════════════════════════════════════════════════════════════════ */}
-          {showThresholdFields && (
+          {thresholds && (
             <div className="p-4 bg-blue-50 rounded-lg border border-blue-200 space-y-4">
               <h3 className="text-sm font-medium text-blue-900 flex items-center gap-2">
                 <AlertTriangle className="w-4 h-4" />
@@ -226,55 +272,18 @@ export function AlertConfigurationForm({
               </h3>
               
               <div className="grid grid-cols-2 gap-4">
-                {/* Threshold Value */}
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">
-                    Threshold Value
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="-1"
-                    max="1"
-                    value={formData.threshold_value}
-                    onChange={(e) => handleChange('threshold_value', e.target.value)}
-                    placeholder="e.g., 0.3 or -0.5"
-                    className={`w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 ${
-                      errors.threshold_value ? 'border-red-500' : 'border-gray-300'
-                    }`}
-                  />
-                  <p className="text-xs text-gray-500 mt-1">
-                    {formData.alert_type === 'sentiment_drop' 
-                      ? 'Alert when sentiment drops below this value (-1 to 1)'
-                      : formData.alert_type === 'sentiment_spike'
-                      ? 'Alert when sentiment rises above this value (-1 to 1)'
-                      : 'Absolute threshold value'}
-                  </p>
-                  {errors.threshold_value && <p className="text-red-500 text-xs mt-1">{errors.threshold_value}</p>}
-                </div>
-
-                {/* Threshold Percent */}
-                <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">
-                    Change Threshold (%)
-                  </label>
-                  <input
-                    type="number"
-                    step="1"
-                    min="0"
-                    max="100"
-                    value={formData.threshold_percent}
-                    onChange={(e) => handleChange('threshold_percent', e.target.value)}
-                    placeholder="e.g., 15"
-                    className={`w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 ${
-                      errors.threshold_percent ? 'border-red-500' : 'border-gray-300'
-                    }`}
-                  />
-                  <p className="text-xs text-gray-500 mt-1">
-                    Alert when value changes by more than this percentage
-                  </p>
-                  {errors.threshold_percent && <p className="text-red-500 text-xs mt-1">{errors.threshold_percent}</p>}
-                </div>
+                <ThresholdInput
+                  id="threshold_value"
+                  field={thresholds.value}
+                  value={formData.threshold_value}
+                  onChange={(value) => handleChange('threshold_value', value)}
+                />
+                <ThresholdInput
+                  id="threshold_percent"
+                  field={thresholds.percent}
+                  value={formData.threshold_percent}
+                  onChange={(value) => handleChange('threshold_percent', value)}
+                />
               </div>
             </div>
           )}
@@ -290,7 +299,7 @@ export function AlertConfigurationForm({
               <input
                 type="radio"
                 name="product_scope"
-                checked={formData.product_ids.length === 0}
+                checked={!selectedOnly}
                 onChange={() => handleApplyToAllToggle(true)}
                 className="w-4 h-4 text-blue-600 focus:ring-blue-500"
               />
@@ -301,7 +310,7 @@ export function AlertConfigurationForm({
               <input
                 type="radio"
                 name="product_scope"
-                checked={formData.product_ids.length > 0}
+                checked={selectedOnly}
                 onChange={() => handleApplyToAllToggle(false)}
                 className="w-4 h-4 text-blue-600 focus:ring-blue-500"
               />
@@ -309,10 +318,21 @@ export function AlertConfigurationForm({
             </label>
 
             {/* Product List (shown when "Selected products" is chosen) */}
-            {formData.product_ids.length > 0 || products.length > 0 ? (
+            {selectedOnly || products.length > 0 ? (
               <div className="mt-3 max-h-48 overflow-y-auto border border-gray-200 rounded-lg bg-white">
                 {productsLoading ? (
                   <div className="p-4 text-center text-gray-500 text-sm">Loading products...</div>
+                ) : products.length === 0 && productsError ? (
+                  <div role="alert" className="p-4 text-center text-gray-500 text-sm">
+                    Your products could not be loaded.{' '}
+                    <button
+                      type="button"
+                      onClick={() => void refetchProducts()}
+                      className="font-medium text-blue-600 underline"
+                    >
+                      Try again
+                    </button>
+                  </div>
                 ) : products.length === 0 ? (
                   <div className="p-4 text-center text-gray-500 text-sm">No products found</div>
                 ) : (
@@ -326,7 +346,7 @@ export function AlertConfigurationForm({
                           type="checkbox"
                           checked={formData.product_ids.includes(product.id)}
                           onChange={() => handleProductToggle(product.id)}
-                          disabled={formData.product_ids.length === 0}
+                          disabled={!selectedOnly}
                           className="w-4 h-4 text-blue-600 rounded focus:ring-blue-500 disabled:opacity-50"
                         />
                         <div className="flex-1 min-w-0">
@@ -436,8 +456,9 @@ export function AlertConfigurationForm({
           <div className="grid grid-cols-2 gap-4">
             {/* Cooldown */}
             <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Cooldown (minutes)</label>
+              <label htmlFor="cooldown_minutes" className="block text-sm font-medium text-gray-700 mb-1">Cooldown (minutes)</label>
               <input
+                id="cooldown_minutes"
                 type="number"
                 value={formData.cooldown_minutes}
                 onChange={(e) => handleChange('cooldown_minutes', e.target.value)}
@@ -445,12 +466,14 @@ export function AlertConfigurationForm({
                 className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
               />
               <p className="text-xs text-gray-500 mt-1">Min time between alerts</p>
+              {errors.cooldown_minutes && <p className="text-red-500 text-xs mt-1">{errors.cooldown_minutes}</p>}
             </div>
 
             {/* Max per day */}
             <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Max Per Day</label>
+              <label htmlFor="max_per_day" className="block text-sm font-medium text-gray-700 mb-1">Max Per Day</label>
               <input
+                id="max_per_day"
                 type="number"
                 value={formData.max_per_day}
                 onChange={(e) => handleChange('max_per_day', e.target.value)}
@@ -459,6 +482,7 @@ export function AlertConfigurationForm({
                 className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
               />
               <p className="text-xs text-gray-500 mt-1">Daily alert limit</p>
+              {errors.max_per_day && <p className="text-red-500 text-xs mt-1">{errors.max_per_day}</p>}
             </div>
           </div>
 

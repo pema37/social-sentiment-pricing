@@ -1,5 +1,5 @@
 // Alerts API
-import { api } from './client';
+import { api, apiClient } from './client';
 import type {
   Alert,
   AlertStats,
@@ -36,9 +36,10 @@ export const alertsApi = {
   resolve: (id: string) =>
     api.post<Alert>(`/api/v1/alerts/${id}/resolve`),
 
-  // Acknowledge all matching alerts
+  // Acknowledge all matching alerts. The route reads its filters from the address: it ignores a
+  // body, and then acknowledged every alert (BUG-1091).
   acknowledgeAll: (params?: { severity?: string; alert_type?: string }) =>
-    api.post<{ acknowledged_count: number }>('/api/v1/alerts/acknowledge-all', params),
+    apiClient<{ acknowledged_count: number }>('/api/v1/alerts/acknowledge-all', { method: 'POST', params }),
 
   // ============== Configuration Endpoints ==============
 

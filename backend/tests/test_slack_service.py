@@ -560,13 +560,15 @@ class TestSlackWebhooks:
         assert net.addresses == [PUBLIC]
 
     @pytest.mark.asyncio
-    async def test_neither_an_exceptions_text_nor_the_answer_is_reported(self, net):
+    async def test_neither_an_exceptions_text_nor_the_answer_is_reported(self, net, caplog):
         net.handler = raising(httpx.RemoteProtocolError("illegal status line: b'SSH-2.0-OpenSSH secret'"))
 
         result = await send()
 
         assert result.error == slack_service.NETWORK_ERROR
         assert "secret" not in result.error
+        assert "Slack send failed (RemoteProtocolError)" in caplog.text
+        assert "secret" not in caplog.text
 
     def test_the_hosts_and_bounds_are_the_ones_chosen(self):
         assert frozenset({"hooks.slack.com", "hooks.slack-gov.com"}) == slack_service.SLACK_WEBHOOK_HOSTS

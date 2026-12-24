@@ -48,7 +48,7 @@ export default function AlertDetailPage() {
     );
   }
 
-  if (error || !alert) {
+  if (!alert) {
     return (
       <div className="p-6 max-w-3xl mx-auto">
         <Link

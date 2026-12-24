@@ -55,15 +55,16 @@ class TestAlertConfigurationCreate:
             alert_type=AlertType.COMPETITOR_PRICE_CHANGE,
             is_active=True,
             product_ids=[pid],
-            conditions={"threshold": -10, "direction": "below"},
+            conditions={"threshold_percent": 10, "threshold_value": 2.5},
             channels=[AlertChannel.EMAIL, AlertChannel.SLACK],
-            channel_settings={"email": "test@example.com"},
+            channel_settings={"slack_webhook_url": "https://hooks.slack.com/services/T0/B0/x"},
             cooldown_minutes=30,
             max_per_day=5,
         )
         assert c.product_ids == [pid]
         assert len(c.channels) == 2
         assert c.cooldown_minutes == 30
+        assert c.conditions == {"threshold_percent": 10, "threshold_value": 2.5}
 
     def test_missing_name_raises(self):
         with pytest.raises(ValidationError):
@@ -157,6 +158,69 @@ class TestAlertConfigurationUpdate:
             channels=[AlertChannel.WEBHOOK, AlertChannel.EMAIL],
         )
         assert len(u.channels) == 2
+
+
+# =====================================================================
+# What a configuration may hold (BUG-390, 2026-12-16): the scheduled evaluator reads it
+# =====================================================================
+
+BOTH_SCHEMAS = [
+    pytest.param(
+        lambda **f: AlertConfigurationCreate(name="Test", alert_type=AlertType.PRICE_APPLIED, **f), id="create"
+    ),
+    pytest.param(lambda **f: AlertConfigurationUpdate(**f), id="update"),
+]
+
+
+@pytest.mark.parametrize("make", BOTH_SCHEMAS)
+class TestConfigurationLimits:
+    def test_a_cooldown_of_at_most_a_week(self, make):
+        assert make(cooldown_minutes=10080).cooldown_minutes == 10080
+        with pytest.raises(ValidationError):
+            make(cooldown_minutes=10081)
+
+    def test_at_most_a_hundred_alerts_a_day(self, make):
+        assert make(max_per_day=100).max_per_day == 100
+        with pytest.raises(ValidationError):
+            make(max_per_day=101)
+
+    def test_conditions_are_the_two_numeric_thresholds(self, make):
+        conditions = {"threshold_value": -0.25, "threshold_percent": 15}
+
+        assert make(conditions=conditions).conditions == conditions
+        assert make(conditions={}).conditions == {}
+
+    @pytest.mark.parametrize(
+        "conditions",
+        [
+            {"threshold": -10},
+            {"direction": "below"},
+            {"threshold_percent": "15"},
+            {"threshold_value": None},
+            {"threshold_percent": True},
+            {"threshold_value": [1]},
+            {"threshold_percent": float("nan")},
+            {"threshold_value": float("inf")},
+            # an integer too large for a float: the evaluator could not read it (2026-12-16)
+            {"threshold_percent": 10**400},
+            {"threshold_value": -(10**400)},
+        ],
+    )
+    def test_any_other_condition_is_refused(self, make, conditions):
+        with pytest.raises(ValidationError):
+            make(conditions=conditions)
+
+    def test_an_e_mail_address_in_the_channel_settings_is_refused(self, make):
+        with pytest.raises(ValidationError):
+            make(channel_settings={"email": "someone-else@example.com"})
+
+    def test_the_slack_and_webhook_settings_are_kept(self, make):
+        settings = {
+            "slack_webhook_url": "https://hooks.slack.com/services/T0/B0/x",
+            "webhook_url": "https://x.example/a",
+        }
+
+        assert make(channel_settings=settings).channel_settings == settings
 
 
 # =====================================================================
