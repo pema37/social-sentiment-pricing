@@ -6,6 +6,7 @@ cd backend
 source venv/bin/activate
 uvicorn main:app --reload --port 8000 &
 BACKEND_PID=$!
+python init_db.py  # the tables of a new database, which the migrations cannot make
 alembic upgrade head
 cd ..
 

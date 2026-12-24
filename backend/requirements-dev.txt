@@ -1,6 +1,6 @@
 # Development and CI tooling for the backend (not installed in the production image).
 #
-#   pip install -r requirements.txt -r requirements-dev.txt
+#   pip install -r requirements.txt -r requirements-dev.txt -c requirements-lock.txt
 #
 # Versions are pinned on purpose. CI used to `pip install pytest ruff ...` with no
 # versions, so a new ruff or pytest release could turn the build red (or change

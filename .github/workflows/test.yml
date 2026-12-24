@@ -47,7 +47,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-dev.txt
+          pip install -r requirements.txt -r requirements-dev.txt -c requirements-lock.txt
 
       - name: Ruff lint check
         run: ruff check . --output-format=github
@@ -138,7 +138,7 @@ jobs:
           python -m pip install --upgrade pip
           # requirements-dev.txt pins the test tooling, including pytest-timeout
           # (needed for --timeout below and in pyproject.toml's addopts).
-          pip install -r requirements.txt -r requirements-dev.txt
+          pip install -r requirements.txt -r requirements-dev.txt -c requirements-lock.txt
 
       - name: Run full test suite
         run: |

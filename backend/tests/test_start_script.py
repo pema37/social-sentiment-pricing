@@ -144,7 +144,7 @@ def test_the_rules_catch_a_line_that_prints_a_secret(line):
         'echo "ENVIRONMENT: ${ENVIRONMENT:-NOT SET}"',
         "env PYTHONUNBUFFERED=1 celery -A workers.celery_app worker",
         "# env | grep DATABASE   (a comment)",
-        'echo "Celery worker PID: $CELERY_WORKER_PID"',
+        'echo "Celery supervisor PID: $CELERY_SUPERVISOR_PID"',
         ': "${DATABASE_URL:?DATABASE_URL must be set}"',
         ': "${REDIS_URL:?}" "${JWT_SECRET_KEY:?must be set}"',
     ],
@@ -166,7 +166,7 @@ def test_start_sh_still_reports_whether_the_connection_strings_are_set():
 
     assert "DATABASE_URL set:" in text
     assert "REDIS_URL set:" in text
-    assert "exec uvicorn main:app" in text
+    assert "uvicorn main:app" in text
 
 
 @pytest.mark.parametrize(
@@ -250,3 +250,87 @@ def test_start_sh_is_valid_sh():
     checked = subprocess.run([SH, "-n", str(START_SH)], capture_output=True, text=True, timeout=30)
 
     assert checked.returncode == 0, checked.stderr
+
+
+# The script run for real (2026-12-23), as the container runs it, in a folder that takes the place of
+# /app. Every command it starts is a stand-in that notes how it was called.
+
+
+@pytest.fixture
+def run(tmp_path):
+    """run(**environment): the script's output, and the commands it started."""
+    commands, calls = tmp_path / "bin", tmp_path / "calls"
+    commands.mkdir()
+    for name in ("python", "celery", "uvicorn", "sleep"):
+        (commands / name).write_text(f'#!/bin/sh\necho "{name} $*" >> "{calls}"\n')
+        (commands / name).chmod(0o755)
+    script = tmp_path / "start.sh"
+    script.write_text(START_SH.read_text(encoding="utf-8").replace("/app", str(tmp_path)), encoding="utf-8")
+
+    def run(**environment):
+        # The output ends when the last command that holds it has ended, those in the background included
+        done = subprocess.run(
+            [SH, "start.sh"],
+            cwd=tmp_path,
+            env={"PATH": f"{commands}:/usr/bin:/bin", **environment},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=50,
+        )
+        assert done.returncode == 0, done.stdout
+        return done.stdout, calls.read_text().splitlines()
+
+    return run
+
+
+@pytest.mark.skipif(SH is None, reason="needs sh")
+def test_the_container_runs_the_supervisor_next_to_the_api(run):
+    # The supervisor starts the worker and beat (workers/supervisor.py). Started here as well, there
+    # would be two of each, and beat would send every job twice.
+    output, calls = run(REDIS_URL="redis://:s3cret@cache.internal:6379/0", PORT="8123")
+
+    assert calls[:2] == ["python init_db.py", "python -m alembic upgrade head"]
+    assert sorted(calls[2:]) == [
+        "python -m workers.supervisor",
+        "sleep 2",
+        "uvicorn main:app --host 0.0.0.0 --port 8123 --workers 1 --timeout-graceful-shutdown 30 --log-level info",
+    ]
+    assert re.search(r"^Celery supervisor PID: \d+$", output, re.MULTILINE)
+    assert "s3cret" not in output
+
+
+@pytest.mark.skipif(SH is None, reason="needs sh")
+def test_without_redis_the_api_runs_alone(run):
+    output, calls = run(PORT="8123")
+
+    assert [call.split()[0] for call in calls] == ["python", "python", "uvicorn"]
+    assert calls[:2] == ["python init_db.py", "python -m alembic upgrade head"]
+    assert "WARNING: REDIS_URL not set" in output
+
+
+@pytest.mark.skipif(SH is None, reason="needs sh")
+def test_the_api_starts_although_the_database_does_not_answer(run, tmp_path):
+    (tmp_path / "bin" / "python").write_text(f'#!/bin/sh\necho "python $*" >> "{tmp_path / "calls"}"\nexit 1\n')
+
+    output, calls = run(PORT="8123")
+
+    assert [call.split()[0] for call in calls] == ["python", "python", "uvicorn"]
+    assert output.count("WARNING: ") == 3  # the check, the migrations, no Redis
+
+
+def test_docker_compose_sets_up_a_new_volume_and_starts_the_api_alone():
+    """The worker and beat are services of their own there, so not the image's start.sh (BUG-994). The
+    tables of an empty volume come from init_db.py: the migrations cannot make them (BUG-995)."""
+    compose = START_SH.parents[1] / "docker-compose.yml"
+    if not compose.exists():
+        pytest.skip("only backend/ is here")
+    backend = compose.read_text(encoding="utf-8").split("\n  backend:\n", 1)[1].split("\n  celery_worker:\n", 1)[0]
+
+    [command] = re.findall(r'^    command: sh -c "(.+)"$', backend, re.MULTILINE)
+
+    assert command.split(" && ") == [
+        "python init_db.py",
+        "python -m alembic upgrade head",
+        "exec uvicorn main:app --host 0.0.0.0 --port 8000",
+    ]

@@ -54,6 +54,7 @@ jobs:
           cache-dependency-path: |
             backend/requirements.txt
             backend/requirements-dev.txt
+            backend/requirements-lock.txt
 
       - name: Install dependencies
         run: |
@@ -61,7 +62,8 @@ jobs:
           # Test + lint tooling is pinned in requirements-dev.txt. It includes
           # pytest-timeout, which pyproject.toml's `--timeout=60` addopt needs —
           # without it pytest exits with a usage error before collecting a test.
-          pip install -r requirements.txt -r requirements-dev.txt
+          # requirements-lock.txt: the versions the image installs (backend/Dockerfile).
+          pip install -r requirements.txt -r requirements-dev.txt -c requirements-lock.txt
 
       - name: Ruff lint
         run: |

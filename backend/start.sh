@@ -8,6 +8,59 @@ echo "SCRIPT STARTED AT $(date)"
 
 set -e
 
+# This script stays the container's first process, the only one a stop signal reaches (BUG-993). It
+# passes the signal on to what it has started, and ends once all of that has ended. How long that may
+# take: workers/supervisor.py.
+STOPPING=""
+STEP="" SUPERVISOR="" API=""  # process ids
+
+pass_on() {
+    for pid in $STEP $SUPERVISOR $API; do
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+}
+
+# Twice, because dash drops a signal that reaches a child it has only just forked.
+stop() {
+    STOPPING="yes" SIGNALLED="yes"
+    pass_on
+    sleep 1 || true
+    pass_on
+}
+trap stop TERM INT
+
+# Waits until process $1 has ended, and sets CODE to its exit code. A signal cuts "wait" short.
+wait_for() {
+    while :; do
+        SIGNALLED="" CODE=0
+        wait "$1" || CODE=$?
+        [ -n "$SIGNALLED" ] && [ "$CODE" -gt 128 ] || return 0
+    done
+}
+
+# Ends the script after the supervisor, with exit code $1. When it was told to stop, 143 (ended by
+# SIGTERM) becomes 0: Railway takes every other code for a crash.
+finish() {
+    EXIT=$1
+    [ -z "$STOPPING" ] || [ "$EXIT" != 143 ] || EXIT=0
+    pass_on
+    [ -z "$SUPERVISOR" ] || wait_for "$SUPERVISOR"
+    exit "$EXIT"
+}
+
+# Runs a command that ends before the next line of the script starts. In the background, because the
+# shell looks at a signal only when a command in the foreground has ended.
+step() {
+    [ -z "$STOPPING" ] || finish 143
+    "$@" &
+    STEP=$!
+    [ -z "$STOPPING" ] || stop  # it came before STEP was set
+    wait_for "$STEP"
+    STEP=""
+    [ -z "$STOPPING" ] || finish 143
+    return "$CODE"
+}
+
 echo "=== SSP Backend Starting ==="
 echo "Timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 echo "PORT: ${PORT:-NOT SET}"
@@ -16,9 +69,13 @@ echo "DATABASE_URL set: $([ -n "$DATABASE_URL" ] && echo 'yes' || echo 'NO')"
 echo "REDIS_URL set: $([ -n "$REDIS_URL" ] && echo 'yes' || echo 'NO')"
 echo "==============================="
 
+# Set up the tables of a new database, which the migrations cannot do (init_db.py says why).
+# Every other database is left as it is.
+cd /app && step python init_db.py || echo "WARNING: Database check failed, continuing with the migrations..."
+
 # Run database migrations
 echo "Running Alembic migrations..."
-cd /app && python -m alembic upgrade head || echo "WARNING: Migration failed, continuing startup..."
+cd /app && step python -m alembic upgrade head || echo "WARNING: Migration failed, continuing startup..."
 echo "Migrations complete."
 # Clear stale Celery beat schedule
 echo "Clearing stale celerybeat-schedule files..."
@@ -26,25 +83,18 @@ rm -f celerybeat-schedule /app/celerybeat-schedule 2>/dev/null || true
 
 # Only start Celery if Redis is available
 if [ -n "$REDIS_URL" ]; then
-    # -Q order matters: Celery drains 'sync' before 'sentiment' and 'celery'.
-    echo "Starting Celery worker (concurrency=4, queues=sync,sentiment,celery)..."
-    celery -A workers.celery_app worker \
-        --loglevel=info \
-        --concurrency=4 \
-        -Q sync,sentiment,celery \
-        &
-    CELERY_WORKER_PID=$!
-    echo "Celery worker PID: $CELERY_WORKER_PID"
+    # It starts the worker and beat (the commands are in workers/supervisor.py), and starts them
+    # again when they end or get stuck. Never start either of them here too: with two beats,
+    # every scheduled job is sent twice.
+    echo "Starting the Celery supervisor (worker and beat)..."
+    [ -z "$STOPPING" ] || finish 143
+    python -m workers.supervisor &
+    SUPERVISOR=$!
+    [ -z "$STOPPING" ] || stop
+    echo "Celery supervisor PID: $SUPERVISOR"
 
-    echo "Starting Celery beat scheduler..."
-    celery -A workers.celery_app beat \
-        --loglevel=info \
-        &
-    CELERY_BEAT_PID=$!
-    echo "Celery beat PID: $CELERY_BEAT_PID"
-    
     # Give Celery a moment to initialize
-    sleep 2
+    step sleep 2
 else
     echo "WARNING: REDIS_URL not set, skipping Celery workers..."
 fi
@@ -57,12 +107,16 @@ if [ -z "$PORT" ]; then
 fi
 
 # Start Uvicorn API server
+[ -z "$STOPPING" ] || finish 143
 echo "Starting Uvicorn API server on port ${PORT}..."
-exec uvicorn main:app \
+uvicorn main:app \
     --host 0.0.0.0 \
     --port "${PORT}" \
     --workers 1 \
-    --log-level info
-
-
-    
+    --timeout-graceful-shutdown 30 \
+    --log-level info &
+API=$!
+[ -z "$STOPPING" ] || stop
+wait_for "$API"
+echo "The API has ended (exit code $CODE)"
+finish "$CODE"

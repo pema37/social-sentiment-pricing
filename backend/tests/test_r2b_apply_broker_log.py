@@ -14,20 +14,53 @@ database path or query: workers.celery_app.broker_location().
 from __future__ import annotations
 
 import importlib
+import weakref
 from unittest.mock import MagicMock
 
+import celery.signals
 import pytest
+import structlog
 from celery.signals import beat_init, celeryd_after_setup
+from celery.utils.dispatch import Signal
 
 SECRET = "s3cret-Passw0rd"
 
 
+def of_another_copy(receiver, module) -> bool:
+    """A receiver (or a weak reference to one) defined in a copy of the module other than this one."""
+    function = receiver() if isinstance(receiver, weakref.ReferenceType) else receiver
+    of_this_copy = getattr(function, "__globals__", None) is vars(module)
+    return getattr(function, "__module__", None) == module.__name__ and not of_this_copy
+
+
 @pytest.fixture
-def celery_module(mock_core_config):
+def celery_module(mock_core_config, monkeypatch):
     # When this is the first import of workers.celery_app in the run, conftest's stand-in
     # settings are the ones it reads: give them a URL Celery can parse. Nothing connects to it.
     mock_core_config.settings.REDIS_URL = "redis://localhost:6379/15"
-    return importlib.import_module("workers.celery_app")
+    module = importlib.import_module("workers.celery_app")
+    # The receivers below say that this process is a worker or beat, and leave its mark in the
+    # Redis of REDIS_URL (BUG-939). Afterwards it must be neither again.
+    monkeypatch.setattr(module.heartbeat, "_leaves", {})
+    # beat_init also configures the app's logging and Sentry (review B2, 2026-12-21; tested in
+    # tests/test_r3b_workerobs_celery_signals.py): not in this test process, which they would
+    # change for the tests after this file.
+    monkeypatch.setattr(module, "configure_app_logging", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "configure_app_sentry", lambda: None)
+    # Nor through another copy of the module: a test file that imported it afresh and took it
+    # out of sys.modules again leaves its receivers connected to Celery's signals, which are
+    # global, until the garbage collector frees it (as in tests/test_r3b_workerobs_celery_signals.py).
+    for signal in vars(celery.signals).values():
+        if isinstance(signal, Signal):
+            kept = [entry for entry in signal.receivers if not of_another_copy(entry[1], module)]
+            if len(kept) < len(signal.receivers):
+                # True, now and after the test: the list that comes back may have receivers that died meanwhile
+                signal._dead_receivers = True
+                monkeypatch.setattr(signal, "_dead_receivers", True)
+                monkeypatch.setattr(signal, "receivers", kept)
+                signal.sender_receivers_cache.clear()
+    yield module
+    structlog.contextvars.unbind_contextvars("component")  # this process is no worker and no beat
 
 
 @pytest.mark.parametrize(

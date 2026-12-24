@@ -27,31 +27,76 @@ Patch history:
                          port once they start (workers-r2-3: REDIS_URL now also comes from
                          backend/.env, so a local worker can join another environment's
                          broker). Never the password, the user name or the URL.
+  PATCHED (2026-12-16): [ADDED] workers.tasks.alert_tasks and the evaluate-alerts beat
+                         entry, every 5 minutes (BUG-390: nothing created alerts).
+  PATCHED (2026-12-21): [ADDED] the app's logging and Sentry in the worker and beat (review
+                         B2: only main.py configured them). Receivers for setup_logging,
+                         worker_process_init and beat_init, and one ERROR line per failed task
+                         (task_failure) with its name, id and exception type.
+                        [FIXED] with a SENTRY_DSN, pool children took seconds to start Sentry and
+                         the event-loop pool killed them (worker_proc_alive_timeout): the main
+                         process imports Sentry's integrations before it forks
+                         (worker_before_create_process), without starting Sentry, and a child
+                         has 30 s to come up instead of 4.
+                        [ADDED] while a task runs, its id is its lines' correlation_id
+                         (task_prerun / task_postrun).
+  PATCHED (2026-12-23): [FIXED] the worker took no job again once its Redis had restarted or moved
+                         (staging, 2026-09-05): kombu 5.7.0 (requirements.txt), a time limit on
+                         every connection to Redis, no limit on the tries to reach it again, one
+                         read of the queues at a time (BrokerChannel), and --without-gossip
+                         --without-mingle in start.sh too.
+                        [ADDED] every beat entry has options.expires, a little less than the time
+                         to its next run: the jobs of an outage do not all run after it.
+                        [ADDED] the worker leaves a mark in Redis when it takes a job, and beat when
+                         it sends one (workers/heartbeat.py), and workers/supervisor.py starts the
+                         one that ends, or whose mark stands still, again (BUG-939).
 
-DEPLOY COMMANDS (Railway):
+DEPLOY COMMANDS (what workers/supervisor.py, which start.sh starts, runs in the container next to the API):
 
   # Worker (all queues)
-  celery -A workers.celery_app worker --pool=prefork --concurrency=4 \\
-    --max-tasks-per-child=1000 \\
-    --without-gossip --without-mingle \\
-    --prefetch-multiplier=1 \\
+  celery -A workers.celery_app worker \\
     --loglevel=info \\
-    -Q celery,sync,sentiment
+    --concurrency=4 \\
+    --without-gossip --without-mingle \\
+    -Q sync,sentiment,celery
 
-  # Beat (replicas: 1 — never run more than one)
-  celery -A workers.celery_app beat --loglevel=info --pidfile=/tmp/celerybeat.pid
+  # Beat (never run more than one)
+  celery -A workers.celery_app beat --loglevel=info
+
+  Since 2026-12-21 the worker and beat log with the app's configuration (core/logging.py):
+  LOG_LEVEL sets the level and the lines go to stdout. --loglevel and --logfile no longer
+  apply to them, although Celery's start-up banner still shows them.
 """
 
 import asyncio
+import contextlib
 import logging
+import os
+import re
+from contextvars import Token
 from urllib.parse import urlsplit
 
 from celery import Celery
 from celery.schedules import crontab
-from celery.signals import beat_init, celeryd_after_setup, worker_process_init
+from celery.signals import (
+    after_task_publish,
+    beat_init,
+    celeryd_after_setup,
+    setup_logging,
+    task_failure,
+    task_postrun,
+    task_prerun,
+    worker_before_create_process,
+    worker_process_init,
+)
+from celery.utils.log import get_multiprocessing_logger
+from celery.utils.serialization import UnpickleableExceptionWrapper
 from kombu import Exchange, Queue
+from kombu.transport import redis as redis_transport
+from structlog.contextvars import bind_contextvars
 
 from core.config import settings
+from workers import heartbeat
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +132,15 @@ def broker_location(url: str | None) -> str:
     return f"{transport} at {host}:{port}" if port is not None else f"{transport} at {host} (default port)"
 
 
+def name_this_process(component: str) -> None:
+    """
+    The API, the worker and beat write to one log: from here on, `component` is on every line of
+    this process, Celery's own lines included (core/logging.py adds structlog's context), and on
+    those of the pool children it forks. A thread started without a copy of this context has none.
+    """
+    bind_contextvars(component=component)
+
+
 def _log_broker_location(role: str) -> None:
     logger.info("Celery %s broker: %s", role, broker_location(celery_app.conf.broker_url))
 
@@ -94,13 +148,268 @@ def _log_broker_location(role: str) -> None:
 @celeryd_after_setup.connect
 def log_worker_broker(**kwargs):
     """A worker, once Celery has set up its logging (celeryd_init comes before that)."""
+    name_this_process("worker")
     _log_broker_location("worker")
 
 
 @beat_init.connect
 def log_beat_broker(**kwargs):
     """Beat, once its service starts."""
+    name_this_process("beat")
     _log_broker_location("beat")
+
+
+# ---------------------------------------------------------------------------
+# The app's logging and Sentry in the worker and beat (review B2, 2026-12-21)
+# ---------------------------------------------------------------------------
+# main.py configures logging and Sentry in the API's process only. Until 2026-12-21 the worker
+# and beat logged in Celery's own text format, on stderr, reported no error to Sentry, and a
+# failed task left no line of the app's own. Now:
+#   * setup_logging: with a receiver, Celery sets up no logging of its own (its handler and
+#     format on the root logger) in the worker's main process and in beat; the receiver
+#     applies the app's. Celery's own lines (a task received, succeeded, failed) keep coming,
+#     in the app's format, on stdout (in JSON an exception's traceback is not printed, as in
+#     the API: core/logging.py has no exc_info renderer). LOG_LEVEL sets the level, not
+#     --loglevel; the lines go to stdout whatever --logfile says; and print() output is no
+#     longer turned into log lines.
+#   * worker_process_init (each pool child, where the tasks run) and beat_init: the app's
+#     logging and core.sentry.configure_sentry(), which starts Sentry only with a SENTRY_DSN,
+#     as in the API. A pool child builds its tasks' tracers before worker_process_init, so
+#     Sentry's CeleryIntegration does not wrap them (no task transaction, and no event with
+#     the task's arguments): an exception a task raises reaches Sentry as log_task_failure's
+#     line. The main process starts no Sentry: its errors (a hard time limit, a pool child
+#     that died) are in the log only.
+#   * worker_before_create_process: the main process imports what configure_sentry() would
+#     make a pool child import, once, before it forks (import_sentry_integrations).
+#   * task_failure: one ERROR line per failed task (log_task_failure).
+# A process is configured once: a second call in it changes nothing (a pool child, forked from
+# the main process, is a process of its own). No receiver raises: a failure is logged by its
+# type, and the worker or beat runs on without what failed.
+_logging_configured_in: int | None = None  # the id of the process whose logging is the app's
+_sentry_configured_in: int | None = None  # the id of the process that has run configure_sentry()
+_sentry_imported_in: int | None = None  # the id of the process that has imported Sentry's integrations
+
+_PLAIN_FORMAT = "[%(asctime)s: %(levelname)s/%(processName)s] %(message)s"  # Celery's default
+
+
+def configure_app_logging(fallback_level: int | str | None = None, fallback_format: str | None = None) -> None:
+    """
+    core.logging.configure_logging(), once in this process, and the pool's error lines passed
+    on to its handler. When it fails and leaves the root logger without a handler, a plain
+    one in Celery's format (fallback_*: what Celery passes to setup_logging), so that the
+    process still logs.
+    """
+    global _logging_configured_in
+    if _logging_configured_in == os.getpid():
+        return
+    try:
+        from core.logging import configure_logging
+
+        configure_logging()
+        _pass_pool_errors_on()
+    except Exception as error:
+        if not logging.getLogger().handlers:
+            try:
+                logging.basicConfig(level=fallback_level or logging.INFO, format=fallback_format or _PLAIN_FORMAT)
+            except Exception:  # a level or format this logging does not take
+                logging.basicConfig(level=logging.INFO, format=_PLAIN_FORMAT)
+        logger.warning("The app's logging could not be configured in this process (%s)", type(error).__name__)
+        return
+    _logging_configured_in = os.getpid()
+
+
+def _pass_pool_errors_on() -> None:
+    """
+    billiard's pool reports a pool child that died ("Process 'ForkPoolWorker-1' pid:...
+    exited with 'signal 9 (SIGKILL)'") on its "multiprocessing" logger, which does not
+    propagate. Celery's own set-up gave that logger a handler at ERROR; without one such a
+    line reaches only logging's last resort, bare. Its errors go to the app's handler instead.
+    """
+    pool_logger = get_multiprocessing_logger()
+    if pool_logger is not None:
+        pool_logger.setLevel(logging.ERROR)
+        pool_logger.propagate = True
+
+
+def configure_app_sentry() -> None:
+    """core.sentry.configure_sentry(), once in this process: Sentry only with a SENTRY_DSN."""
+    global _sentry_configured_in
+    if _sentry_configured_in == os.getpid():
+        return
+    try:
+        from core.sentry import configure_sentry
+
+        configure_sentry()
+    except Exception as error:
+        logger.warning("Sentry could not be configured in this process (%s)", type(error).__name__)
+        return
+    _sentry_configured_in = os.getpid()
+
+
+# A pool child runs worker_process_init, and so configure_sentry(), before it tells the pool it
+# is up, and the event-loop pool (a Redis broker) kills a child that has not done so within
+# worker_proc_alive_timeout (Celery's default: 4 s) and forks another. sentry_sdk.init()
+# imports its integrations and the libraries they hook (openai, google-genai with Pillow and
+# websockets, asyncpg ...): 2 to 50 s in each child on a loaded machine (2026-12-21), so that
+# replacement children (after worker_max_tasks_per_child tasks, after each hard time limit)
+# were killed and forked again. The worker's main process imports them once, just before it
+# forks its first child; each child inherits them and starts Sentry in a fraction of a second
+# (what is left still took a few seconds under heavy load: worker_proc_alive_timeout is 30 s,
+# below). Sentry is not started in the main process: its Celery integration would then wrap
+# the tracers the children build, and put each task's arguments on every event (core/sentry.py
+# does not take them off). For the same reason never call a task's .apply() inside a worker, and
+# never register a task after the pool has started: a tracer built in a child after Sentry's start
+# is wrapped.
+def import_sentry_integrations() -> None:
+    """
+    With a SENTRY_DSN, the modules sentry_sdk.init() imports (its integrations, and with them
+    the libraries they hook), imported in this process, without starting Sentry. Once per
+    process, whatever the outcome: after a failure, logged by its type, each pool child
+    imports them itself, as it did before. Never raises.
+    """
+    global _sentry_imported_in
+    if _sentry_imported_in == os.getpid():
+        return
+    _sentry_imported_in = os.getpid()
+    try:
+        if not settings.SENTRY_DSN:
+            return
+        from sentry_sdk import integrations
+
+        # core.sentry leaves default_integrations and auto_enabling_integrations on: init()
+        # imports each module this goes through (those of libraries not installed fail, as there)
+        list(integrations.iter_default_integrations(True))
+    except Exception as error:
+        logger.warning("Sentry's integrations could not be imported before the pool forks (%s)", type(error).__name__)
+
+
+@setup_logging.connect
+def use_the_apps_logging(**kwargs):
+    """The worker's main process and beat: the app's logging instead of Celery's own set-up."""
+    configure_app_logging(fallback_level=kwargs.get("loglevel"), fallback_format=kwargs.get("format"))
+
+
+@worker_process_init.connect
+def configure_worker_process(**kwargs):
+    """Each pool child, where the tasks run: the app's logging and Sentry."""
+    name_this_process("worker")
+    configure_app_logging()
+    configure_app_sentry()
+
+
+@beat_init.connect
+def configure_beat(**kwargs):
+    """Beat, once its service starts: the app's logging and Sentry."""
+    configure_app_logging()
+    configure_app_sentry()
+
+
+@worker_before_create_process.connect
+def import_sentry_before_forking(**kwargs):
+    """The worker's main process, just before it forks a pool child (the event-loop pool sends it)."""
+    import_sentry_integrations()
+
+
+# A type's name as code writes it: dotted identifiers ("<locals>" in the name of a class
+# defined in a function). Anything else is not printed.
+_TYPE_NAME = re.compile(r"[A-Za-z_][\w.<>]{0,199}")
+
+
+def exception_type_name(exception: BaseException | None) -> str:
+    """'ValueError', 'sqlalchemy.exc.OperationalError': the exception's type, never its text."""
+    if isinstance(exception, UnpickleableExceptionWrapper):  # Celery's stand-in for one it could not pickle
+        module, name = exception.exc_module, exception.exc_cls_name
+    else:
+        module, name = type(exception).__module__, type(exception).__qualname__
+    if isinstance(module, str) and module and module != "builtins":
+        name = f"{module}.{name}"
+    if isinstance(name, str) and _TYPE_NAME.fullmatch(name):
+        return name
+    return "an exception of an unreadable type"
+
+
+@task_failure.connect
+def log_task_failure(sender=None, task_id=None, exception=None, **kwargs):
+    """
+    One ERROR line per failed task: its name, its id and the exception's type. Never the
+    task's arguments or the exception's text (either can carry a merchant's data), so no
+    traceback either. Celery sends task_failure from the pool child that ran the task, and
+    from the worker's main process for a task stopped at its hard time limit.
+
+    The task's name and the type are in the line's template and the id is its argument:
+    Sentry's logging integration, which reports ERROR lines, groups lines by their template,
+    so that each task and type of exception makes one issue.
+    """
+    try:
+        task = str(getattr(sender, "name", None) or "an unnamed task")[:200].replace("%", "%%")
+        logger.error(f"Celery task {task}[%s] failed: {exception_type_name(exception)}", task_id)
+    except Exception:
+        logger.error("A Celery task failed (the failure could not be described)")
+
+
+# ---------------------------------------------------------------------------
+# A task's id as its lines' correlation_id (2026-12-21)
+# ---------------------------------------------------------------------------
+# core/logging.py puts a correlation_id on every line: in the API, the request's id. Elsewhere
+# it is generated at a process's first line and kept, and a pool child inherits its parent's
+# through fork, so every worker line carried one id that correlated nothing. While a task runs
+# (task_prerun to task_postrun, in the process that runs it), its id is the correlation_id of
+# its lines, Celery's "succeeded" or "raised" line and log_task_failure's included; afterwards
+# the one before it is back. The worker's main process ("received", a hard time limit) keeps
+# its own: those lines name the task's id.
+_correlation_tokens: dict[str, Token] = {}  # task id -> what restores the correlation_id it found
+
+
+@task_prerun.connect
+def correlate_lines_with_the_task(task_id=None, **kwargs):
+    """Before a task runs: its id becomes the correlation_id. Never raises (its lines then keep the process's)."""
+    if not task_id:
+        return
+    with contextlib.suppress(Exception):
+        from core.logging import correlation_id_ctx
+
+        _correlation_tokens[task_id] = correlation_id_ctx.set(str(task_id))
+
+
+@task_postrun.connect
+def end_the_tasks_correlation(task_id=None, **kwargs):
+    """After the task: the correlation_id it found is back. Never raises."""
+    token = _correlation_tokens.pop(task_id, None) if task_id else None
+    if token is None:
+        return
+    with contextlib.suppress(Exception):
+        from core.logging import correlation_id_ctx
+
+        correlation_id_ctx.reset(token)
+
+
+# ---------------------------------------------------------------------------
+# The worker takes jobs, beat sends them: their marks in Redis (BUG-939, 2026-12-23)
+# ---------------------------------------------------------------------------
+# workers/heartbeat.py writes them, at most every 15 s, and never raises. workers/supervisor.py
+# starts the one whose mark stands still again, and GET /health/detailed shows how old both are.
+@worker_process_init.connect
+def leave_marks_in_a_worker_process(**kwargs):
+    """Each pool child, where the tasks run."""
+    heartbeat.this_process_leaves(heartbeat.WORKER_MARK)
+
+
+@beat_init.connect
+def leave_marks_in_beat(**kwargs):
+    heartbeat.this_process_leaves(heartbeat.BEAT_MARK)
+
+
+@task_prerun.connect
+@task_postrun.connect
+def mark_a_job(**kwargs):
+    """A job starts, or has ended."""
+    heartbeat.leave(heartbeat.WORKER_MARK)
+
+
+@after_task_publish.connect
+def mark_a_sent_job(**kwargs):
+    """This process has sent a job. (The API and the tasks do that too, and leave no mark.)"""
+    heartbeat.leave(heartbeat.BEAT_MARK)
 
 
 # ---------------------------------------------------------------------------
@@ -146,6 +455,29 @@ TASK_ROUTES = {
     "ingestion.process_pending_mentions": {"queue": "sentiment"},
 }
 
+
+# ---------------------------------------------------------------------------
+# One read of the queues at a time (2026-12-23)
+# ---------------------------------------------------------------------------
+# While all its processes are busy, a worker reads no queue. Before it reads again, redis-py tests
+# the connection (health_check_interval, below) and, when nobody answers on it any more, opens
+# another and reads on that one. kombu 5.7.0 does not know the new connection, and sends a second
+# read (BRPOP) as soon as it does: each read takes a job off its list, the answers then come one
+# behind, and one job was lost whenever Redis had vanished under a busy worker.
+class BrokerChannel(redis_transport.Channel):
+    """kombu's Redis channel, which reads on a new connection only once the worker's loop watches it."""
+
+    def _brpop_start(self, timeout=None):
+        connection = self.client.connection
+        tested = connection._sock
+        connection.check_health()
+        if connection._sock is tested:
+            super()._brpop_start(timeout)
+        # else the loop's next round finds a connection it does not know, watches it, and reads then
+
+
+redis_transport.Transport.Channel = BrokerChannel
+
 # ---------------------------------------------------------------------------
 # App
 # ---------------------------------------------------------------------------
@@ -158,11 +490,14 @@ celery_app = Celery(
         "workers.tasks.pricing_tasks",
         "workers.tasks.sync_verification_tasks",
         "workers.tasks.sync_tasks",
+        "workers.tasks.webhook_tasks",
         "workers.tasks.outcome_measurement_tasks",
         "workers.tasks.benchmark_refresh_tasks",
         "workers.tasks.intelligence_tasks",
         "workers.tasks.audit_tasks",
         "workers.tasks.notification_tasks",
+        "workers.tasks.alert_tasks",
+        "workers.tasks.payment_tasks",
     ],
 )
 
@@ -179,10 +514,19 @@ celery_app.conf.update(
     task_soft_time_limit=settings.CELERY_TASK_SOFT_TIME_LIMIT,
     # --- Worker reliability ---
     worker_max_tasks_per_child=1000,  # Recycle children to prevent memory leaks
+    # A pool child that has not said it is up within this many seconds is killed and forked
+    # again (Celery's default: 4). Each child starts the app's logging and Sentry first
+    # (configure_worker_process): a few seconds on a busy machine even with Sentry's
+    # integrations imported by the main process (2026-12-21).
+    worker_proc_alive_timeout=30.0,
     worker_concurrency=4,
     worker_prefetch_multiplier=1,  # Fair scheduling with acks_late
     task_acks_late=True,  # Ack only after completion — safe requeue on crash
     task_reject_on_worker_lost=True,  # Requeue if worker is OOM-killed
+    # On SIGQUIT (a deploy: workers/supervisor.py, with the times) a running job gets this long to end;
+    # then it goes back to the queue, and so does one that waits for its countdown (BUG-993). Without a
+    # running job the worker ends at once.
+    worker_soft_shutdown_timeout=30.0,
     # --- Monitoring (Flower) without gossip overhead ---
     worker_send_task_events=True,
     task_send_sent_event=True,
@@ -191,15 +535,32 @@ celery_app.conf.update(
     # Default 3600s: any task running > 1h with acks_late=True gets silently
     # redelivered → DUPLICATE EXECUTION. Set to 12h (43200s).
     # Rule: visibility_timeout > time_limit > soft_time_limit
+    #
+    # Every wait on a connection to Redis has an end (2026-12-23). Railway restarted staging's Redis
+    # on 2026-09-05, and the worker took no job in the 42 days after. A host that moves or crashes
+    # does not even close its connections: nobody answers on them any more. In seconds:
+    #   socket_connect_timeout  to open a connection;
+    #   socket_timeout          for an answer. Without it (kombu's default) a command on a dead
+    #                           connection waits for ever, and the checks below never run;
+    #   health_check_interval   a connection idle for longer is tested before it is used, and kombu
+    #                           drops its read of the queues when the answer is this much overdue.
+    # retry_on_timeout tries a command that failed once more, on a new connection. Without it an idle
+    # worker lost the first job it took after Redis had vanished (the note that it has the job went to
+    # a dead connection), and a job that had just ended ran again.
     broker_transport_options={
         "visibility_timeout": settings.CELERY_VISIBILITY_TIMEOUT,
         "socket_keepalive": True,
-        "health_check_interval": 60,
+        "socket_connect_timeout": 5,
+        "socket_timeout": 15,
+        "health_check_interval": 25,
         "retry_on_timeout": True,
     },
     # Railway has strict Redis connection limits. None = NullPool on broker
     # (open+close per op). Trades tiny latency for predictable connection count.
     broker_pool_limit=None,
+    # The worker, and beat before its first job, try to reach Redis for as long as it takes, every 30 s.
+    # Celery's default is 100 tries: after 47 minutes without Redis the worker stopped for good.
+    broker_connection_max_retries=None,
     # --- Result backend ---
     # CRITICAL FOR CHORDS: chunk results must exist when the callback reads them.
     # With retries + 4 workers, a chord can take > 1h. result_expires=3600 means
@@ -207,6 +568,15 @@ celery_app.conf.update(
     # stuck at "syncing" forever. 86400 = 24h, safe for this workload.
     # NEVER set result_expires=0 or None with chords.
     result_expires=86400,
+    # The same limits for the results' connections. With Celery's 120 s for an answer, a task whose
+    # first write (its "started" status) went to a dead connection failed before its body ran.
+    # result_backend_always_retry stays off: its retries have no end by default, and the API reads
+    # results in its event loop (GET /sentiment/tasks/{task_id}).
+    redis_socket_keepalive=True,
+    redis_socket_connect_timeout=5.0,
+    redis_socket_timeout=15.0,
+    redis_backend_health_check_interval=25,
+    redis_retry_on_timeout=True,
     # --- Queues ---
     task_queues=TASK_QUEUES,
     task_routes=TASK_ROUTES,
@@ -216,91 +586,118 @@ celery_app.conf.update(
 # ---------------------------------------------------------------------------
 # Beat schedule
 # ---------------------------------------------------------------------------
+# options.expires, in seconds, is a little less than the time to the entry's next run (2026-12-23).
+# Beat goes on sending jobs while no worker takes any: staging's 42 days left 32,195 of them, which
+# the next worker would have run one after the other. A worker drops a job it receives after its
+# expiry; the next run does the same work, since each of these tasks starts from what is due when it
+# runs, not from the time it was sent. tests/test_r3b_worker_a_beat_expiry.py checks every entry.
 celery_app.conf.beat_schedule = {
     # === Ingestion (sentiment lane) ===
     "fetch-social-mentions": {
         "task": "ingestion.fetch_all_mentions",
         "schedule": crontab(minute="*/30"),
-        "options": {"queue": "sentiment"},
+        "options": {"queue": "sentiment", "expires": 1740},
     },
     "process-mentions": {
         "task": "ingestion.process_pending_mentions",
         "schedule": crontab(minute="*/5"),
-        "options": {"queue": "sentiment"},
+        "options": {"queue": "sentiment", "expires": 240},
     },
     # === Pricing ===
     "generate-recommendations": {
         "task": "workers.tasks.pricing_tasks.generate_all_recommendations",
         "schedule": crontab(minute=0),
-        "options": {"queue": "celery"},
+        "options": {"queue": "celery", "expires": 3300},
     },
     "check-competitor-prices": {
         "task": "workers.tasks.pricing_tasks.check_competitor_prices",
         "schedule": crontab(minute="15,45"),
-        "options": {"queue": "celery"},
+        "options": {"queue": "celery", "expires": 1740},
     },
     "expire-recommendations": {
         "task": "workers.tasks.pricing_tasks.expire_recommendations",
         "schedule": crontab(minute=0, hour="*/6"),
-        "options": {"queue": "celery"},
+        "options": {"queue": "celery", "expires": 21000},
     },
     # Gives back the claims of applies that never finished, then applies the AUTO_APPROVED
     # recommendations left behind, with the checks of every automatic apply (2026-12-11).
     "apply-stuck-recommendations": {
         "task": "workers.tasks.pricing_tasks.apply_stuck_recommendations",
         "schedule": crontab(minute="*/15"),
-        "options": {"queue": "celery"},
+        "options": {"queue": "celery", "expires": 840},
     },
     # === Sync Verification ===
     "verify-price-syncs": {
         "task": "workers.tasks.sync_verification_tasks.verify_price_syncs",
         "schedule": crontab(minute=30, hour="*/6"),
-        "options": {"queue": "celery"},
+        "options": {"queue": "celery", "expires": 21000},
     },
     "recover-stuck-syncs": {
         "task": "workers.tasks.sync_verification_tasks.recover_stuck_syncs",
         "schedule": crontab(minute="*/5"),
-        "options": {"queue": "celery"},
+        "options": {"queue": "celery", "expires": 240},
     },
     "check-integration-health": {
         "task": "workers.tasks.sync_verification_tasks.check_all_integration_health",
         "schedule": crontab(minute="*/30"),
-        "options": {"queue": "celery"},
+        "options": {"queue": "celery", "expires": 1740},
     },
     # Moves stored non-expiring Shopify tokens to expiring ones (required for public apps
     # from 2027-01-01); a no-op once every integration is migrated (2026-12-14).
     "migrate-shopify-tokens-to-expiring": {
         "task": "workers.tasks.sync_verification_tasks.migrate_shopify_tokens_to_expiring",
         "schedule": crontab(minute=20),
-        "options": {"queue": "celery"},
+        "options": {"queue": "celery", "expires": 3300},
+    },
+    # Registers every active store's webhooks again: a store gives up those whose deliveries
+    # failed for hours, and nothing else brings them back (BUG-645, 2026-12-23).
+    "renew-store-webhooks": {
+        "task": "webhooks.renew_all",
+        "schedule": crontab(hour=5, minute=40),
+        "options": {"queue": "celery", "expires": 82800},
     },
     # === Outcome Measurement ===
     "measure-outcomes-7d": {
         "task": "workers.tasks.outcome_measurement_tasks.measure_outcomes_7d",
         "schedule": crontab(hour=2, minute=0),
-        "options": {"queue": "celery"},
+        "options": {"queue": "celery", "expires": 82800},
     },
     "measure-outcomes-14d": {
         "task": "workers.tasks.outcome_measurement_tasks.measure_outcomes_14d",
         "schedule": crontab(hour=3, minute=0),
-        "options": {"queue": "celery"},
+        "options": {"queue": "celery", "expires": 82800},
     },
     "measure-outcomes-30d": {
         "task": "workers.tasks.outcome_measurement_tasks.measure_outcomes_30d",
         "schedule": crontab(hour=4, minute=0),
-        "options": {"queue": "celery"},
+        "options": {"queue": "celery", "expires": 82800},
     },
     # === Benchmark Refresh ===
     "refresh-benchmark-views": {
         "task": "workers.tasks.benchmark_refresh_tasks.refresh_benchmark_views",
         "schedule": crontab(hour=4, minute=30),
-        "options": {"queue": "celery"},
+        "options": {"queue": "celery", "expires": 82800},
     },
     # === Retrospective Audit ===
     "generate-weekly-audits": {
         "task": "workers.tasks.audit_tasks.generate_weekly_audits",
         "schedule": crontab(hour=5, minute=0, day_of_week="sunday"),
-        "options": {"queue": "celery"},
+        "options": {"queue": "celery", "expires": 518400},
+    },
+    # === Alerts ===
+    # Turns the merchants' active alert configurations into alerts (BUG-390, 2026-12-16).
+    # The task stops itself at 240 s; a run still queued when the next one is due expires.
+    "evaluate-alerts": {
+        "task": "alerts.evaluate_configurations",
+        "schedule": crontab(minute="*/5"),
+        "options": {"queue": "celery", "expires": 240},
+    },
+    # === Payments ===
+    # Confirms again the MNEE payments that wait for their transaction (BUG-549, 2026-12-23).
+    "confirm-waiting-payments": {
+        "task": "payments.confirm_waiting",
+        "schedule": crontab(minute="*/10"),
+        "options": {"queue": "celery", "expires": 540},
     },
 }
 

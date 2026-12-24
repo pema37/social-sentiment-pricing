@@ -1,6 +1,14 @@
 # backend/api/v1/routes/health.py
 """
 Health check endpoints for monitoring and orchestration.
+
+FIX (2026-12-21, round 3b small-b): /health/ready and /health/detailed need no sign-in, and a
+failed check put the error's own text in the answer ("error": str(e)). The text of a connection
+error can name the database's or Redis's host, port, user and database. The answer keeps its keys
+("status", and "latency_ms" or "error") with a fixed text, and the log names the error's type only.
+
+ADDED (2026-12-23, BUG-939): /health/detailed shows whether the Celery worker takes jobs and beat
+sends them. For 42 days staging's worker took none, and every check here stayed green.
 """
 
 from datetime import UTC, datetime
@@ -14,13 +22,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.config import settings
 from core.deps import require_admin
 from core.logging import get_logger
+from core.rate_limit import limiter
 from db.session import get_session
+from workers import heartbeat
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/health", tags=["Health"])
 
 START_TIME = datetime.now(UTC)
+
+# The "error" of a failed check: fixed texts (see the module docstring).
+DATABASE_CHECK_FAILED = "Database check failed"
+REDIS_CHECK_FAILED = "Redis check failed"
+REDIS_NOT_RUNNING = "Redis not running"
+
+# Seconds. Beat sends jobs every 5 minutes, so that an older mark (workers/heartbeat.py) means that
+# the worker takes no jobs, or that beat sends none.
+STALE_AFTER = 15 * 60
 
 
 async def check_database(session: AsyncSession) -> dict[str, Any]:
@@ -34,10 +53,10 @@ async def check_database(session: AsyncSession) -> dict[str, Any]:
             "latency_ms": round(latency_ms, 2),
         }
     except Exception as e:
-        logger.error("Database health check failed", error=str(e))
+        logger.error("Database health check failed", error_type=type(e).__name__)
         return {
             "status": "unhealthy",
-            "error": str(e),
+            "error": DATABASE_CHECK_FAILED,
         }
 
 
@@ -56,14 +75,57 @@ async def check_redis() -> dict[str, Any]:
             "latency_ms": round(latency_ms, 2),
         }
     except Exception as e:
-        error_msg = str(e)
-        if "Connection refused" in error_msg:
-            return {"status": "unavailable", "error": "Redis not running"}
-        return {"status": "unhealthy", "error": error_msg}
+        logger.warning("Redis health check failed", error_type=type(e).__name__)
+        # The error's text is read only to tell a refused connection from other failures.
+        if "Connection refused" in str(e):
+            return {"status": "unavailable", "error": REDIS_NOT_RUNNING}
+        return {"status": "unhealthy", "error": REDIS_CHECK_FAILED}
+
+
+async def read_celery_marks() -> list[str | None] | None:
+    """The marks that the worker and beat leave in Redis, or None when it did not answer."""
+    try:
+        import redis.asyncio as aioredis
+
+        r = aioredis.from_url(settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1, decode_responses=True)
+        try:
+            return await r.mget(heartbeat.WORKER_MARK, heartbeat.BEAT_MARK)
+        finally:
+            await r.aclose()
+    except Exception as e:
+        logger.warning("The Celery marks could not be read", error_type=type(e).__name__)
+        return None
+
+
+def mark_status(age: int | None) -> str:
+    """
+    No mark is "unknown" at first: the worker and beat start together with the API. Not for ever:
+    the mark of a worker that takes no jobs expires after 7 days, and Redis can lose its data.
+    """
+    if age is None:
+        up = (datetime.now(UTC) - START_TIME).total_seconds()
+        return "stale" if up > STALE_AFTER else "unknown"
+    return "stale" if age > STALE_AFTER else "healthy"
+
+
+async def check_celery(redis_healthy: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+    """How long ago the Celery worker took a job, and how long ago beat sent one."""
+    marks = await read_celery_marks() if redis_healthy else None  # nobody waits twice for a Redis that is away
+    if marks is None:
+        return (
+            {"status": "unknown", "last_job_seconds_ago": None},
+            {"status": "unknown", "last_sent_seconds_ago": None},
+        )
+    job, sent = (heartbeat.seconds_since(mark) for mark in marks)
+    return (
+        {"status": mark_status(job), "last_job_seconds_ago": job},
+        {"status": mark_status(sent), "last_sent_seconds_ago": sent},
+    )
 
 
 @router.get("")
 @router.get("/")
+@limiter.exempt  # Railway and uptime checks call it
 async def health_check(session: AsyncSession = Depends(get_session)):
     """Basic health check."""
     try:
@@ -85,12 +147,14 @@ async def health_check(session: AsyncSession = Depends(get_session)):
 
 
 @router.get("/live")
+@limiter.exempt  # Railway and uptime checks call it
 async def liveness_probe():
     """Kubernetes liveness probe."""
     return {"status": "alive"}
 
 
 @router.get("/ready")
+@limiter.exempt  # Railway and uptime checks call it
 async def readiness_probe(session: AsyncSession = Depends(get_session)):
     """Kubernetes readiness probe."""
     db_check = await check_database(session)
@@ -121,8 +185,10 @@ async def detailed_health_check(session: AsyncSession = Depends(get_session)):
 
     db_healthy = db_check.get("status") == "healthy"
     redis_healthy = redis_check.get("status") == "healthy"
+    worker_check, beat_check = await check_celery(redis_healthy)
+    celery_stale = "stale" in (worker_check["status"], beat_check["status"])
 
-    if db_healthy and redis_healthy:
+    if db_healthy and redis_healthy and not celery_stale:
         overall = "healthy"
     elif db_healthy:
         overall = "degraded"
@@ -140,6 +206,8 @@ async def detailed_health_check(session: AsyncSession = Depends(get_session)):
         "checks": {
             "database": db_check,
             "redis": redis_check,
+            "worker": worker_check,
+            "beat": beat_check,
         },
         "config": {
             "debug": settings.DEBUG,
