@@ -17,6 +17,7 @@ import {
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import {
+  useLinkItemAgain,
   useProductSyncStatus,
   useSyncProduct,
   useSyncProductToStores,
@@ -27,6 +28,7 @@ import {
 } from '@/lib/hooks/use-product-sync';
 import { toast } from 'sonner';
 import Link from 'next/link';
+import { formatLocaleDate } from '@/lib/domain/dates';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types (API types and calls live in lib/hooks/use-product-sync.ts)
@@ -90,7 +92,7 @@ function storeHost(storeUrl: string): string {
  * What a link links, as its row shows it: a product has one link per variant to a store, so
  * several rows can name one store, and each row's Unlink deletes only its own link.
  */
-function linkName(link: SyncLink): string {
+function linkName(link: Pick<SyncLink, 'external_product_id' | 'external_variant_id'>): string {
   return link.external_variant_id
     ? `variant ${link.external_variant_id}`
     : `product ${link.external_product_id}`;
@@ -109,10 +111,11 @@ function notFoundText(link: SyncLink, storeStillLinked: boolean): string {
     : 'Not found in store; the store still has the product through another link';
 }
 
+// An empty value is a link that never synced. One that does not parse prints "Date unknown",
+// never "Invalid Date" (BUG-505); a readable one prints as before.
 function formatDate(dateString?: string | null): string {
   if (!dateString) return 'Never';
-  const date = new Date(dateString);
-  return date.toLocaleDateString('en-US', {
+  return formatLocaleDate(dateString, 'Date unknown', 'en-US', {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
@@ -158,6 +161,7 @@ export function ProductStoreSync({ productId }: ProductStoreSyncProps) {
   const syncMutation = useSyncProduct();
   const syncAllMutation = useSyncProductToStores();
   const unlinkMutation = useUnlinkProduct();
+  const linkAgainMutation = useLinkItemAgain();
   const isSyncing = syncMutation.isPending || syncAllMutation.isPending;
 
   const syncTo = (integrationId: string) =>
@@ -216,13 +220,27 @@ export function ProductStoreSync({ productId }: ProductStoreSyncProps) {
   const missingWhat = missingLinks.every((link) => link.external_variant_id) ? 'variants' : 'links';
   const pushRows = pushRowIds(links, availableStores);
   // A store the product has a link to gets its push on that link's row, not in a second row.
-  const unlinkedStores = availableStores.filter(
+  const storesWithoutLink = availableStores.filter(
     (store) => !links.some((link) => link.integration_id === store.integration_id)
   );
+  // The store items the merchant unlinked (BUG-575). A push to their store does not link them
+  // again: it creates the product there a second time.
+  const unlinkedItems = status?.unlinked_items ?? [];
+  const unlinkedFrom = new Set(unlinkedItems.map((item) => item.integration_id));
+  const storesToSync = storesWithoutLink.filter((store) => !unlinkedFrom.has(store.integration_id));
   // The stores offered whose links all were not found: their push relinks the product or
   // creates it again, so it is left to their row, where it is described. "Sync to All Stores"
-  // pushes to the stores without any link (unlinkedStores) only, and says so.
-  const notFoundStoresLeftOut = availableStores.length - unlinkedStores.length;
+  // leaves these out, and the stores the merchant unlinked the product from, and says so.
+  const notFoundStoresLeftOut = availableStores.length - storesWithoutLink.length;
+  const unlinkedStoresLeftOut = storesWithoutLink.length - storesToSync.length;
+  const leftOutNotes = [
+    ...(notFoundStoresLeftOut > 0
+      ? [`Leaves out the ${notFoundStoresLeftOut} store(s) where the product was not found: use Sync on their row.`]
+      : []),
+    ...(unlinkedStoresLeftOut > 0
+      ? [`Leaves out the ${unlinkedStoresLeftOut} store(s) you unlinked the product from.`]
+      : []),
+  ];
   const totalIntegrations = links.length + availableStores.length;
   const statusIdOf = (link: SyncLink) => `${idPrefix}-link-${link.link_id}-status`;
   const syncAllNoteId = `${idPrefix}-sync-all-note`;
@@ -355,11 +373,54 @@ export function ProductStoreSync({ productId }: ProductStoreSyncProps) {
             </div>
           )}
           
+          {/* Store items the merchant unlinked */}
+          {unlinkedItems.length > 0 && (
+            <div className="space-y-3">
+              <h4 className="text-sm font-medium text-gray-700">Unlinked by You</h4>
+              {unlinkedItems.map((item) => (
+                <div
+                  key={`${item.integration_id}/${item.external_product_id}/${item.external_variant_id ?? ''}`}
+                  className="flex items-center justify-between p-3 bg-gray-50 rounded-lg border border-gray-200"
+                >
+                  <div className="flex items-center gap-3">
+                    <Unlink className="h-4 w-4 text-gray-400" />
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <PlatformBadge platform={item.platform} />
+                        <span className="text-sm font-medium text-gray-900">
+                          {storeHost(item.store_url)}
+                        </span>
+                      </div>
+                      <div className="text-xs text-gray-500 mt-1">
+                        {`ID: ${item.external_product_id}`}
+                        {item.external_variant_id && ` • Variant: ${item.external_variant_id}`}
+                        {' • Store syncs leave it unlinked'}
+                      </div>
+                    </div>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      linkAgainMutation.mutate({ productId, item });
+                    }}
+                    isLoading={linkAgainMutation.isPending}
+                    aria-label={`Link again: ${linkName(item)} in ${storeHost(item.store_url)}`}
+                  >
+                    <Link2 className="h-4 w-4 mr-1" />
+                    Link again
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* Available Integrations without any link to the product (a not-found link carries its own push) */}
-          {unlinkedStores.length > 0 && (
+          {storesWithoutLink.length > 0 && (
             <div className="space-y-3">
               <h4 className="text-sm font-medium text-gray-700">Available Stores</h4>
-              {unlinkedStores.map((integration) => (
+              {storesWithoutLink.map((integration) => (
                 <div 
                   key={integration.integration_id}
                   className="flex items-center justify-between p-3 bg-blue-50 rounded-lg border border-blue-100"
@@ -374,7 +435,9 @@ export function ProductStoreSync({ productId }: ProductStoreSyncProps) {
                         </span>
                       </div>
                       <p className="text-xs text-blue-600 mt-1">
-                        Click &quot;Sync&quot; to create this product in the store
+                        {unlinkedFrom.has(integration.integration_id)
+                          ? '"Sync" creates a second product in the store. For the one you unlinked, use "Link again".'
+                          : 'Click "Sync" to create this product in the store'}
                       </p>
                     </div>
                   </div>
@@ -414,23 +477,24 @@ export function ProductStoreSync({ productId }: ProductStoreSyncProps) {
             Sync All Button (when the product is linked to a store, and there are stores without
             any link to push it to): one push per store without a link. A store where the product
             was not found is left out (BUG-473 follow-up): a push there relinks the product or
-            creates it again, and that is said on the store's own row, next to its own Sync.
+            creates it again, and that is said on the store's own row, next to its own Sync. So is
+            a store the merchant unlinked the product from (BUG-575).
           */}
-          {linkedStoreCount > 0 && unlinkedStores.length > 0 && (
+          {linkedStoreCount > 0 && storesToSync.length > 0 && (
             <div className="pt-3 border-t border-gray-100">
               <Button
                 variant="secondary"
                 className="w-full"
-                onClick={() => syncToEach(unlinkedStores)}
+                onClick={() => syncToEach(storesToSync)}
                 isLoading={isSyncing}
-                aria-describedby={notFoundStoresLeftOut > 0 ? syncAllNoteId : undefined}
+                aria-describedby={leftOutNotes.length > 0 ? syncAllNoteId : undefined}
               >
                 <RefreshCw className="h-4 w-4 mr-2" />
                 Sync to All Stores
               </Button>
-              {notFoundStoresLeftOut > 0 && (
+              {leftOutNotes.length > 0 && (
                 <p id={syncAllNoteId} className="text-xs text-gray-500 mt-2">
-                  {`Leaves out the ${notFoundStoresLeftOut} store(s) where the product was not found: use Sync on their row.`}
+                  {leftOutNotes.join(' ')}
                 </p>
               )}
             </div>

@@ -337,6 +337,10 @@ class _RecordingBillingService:
         self.calls.append(("cancel_subscription", kwargs))
         return ShopifyCancelResponse(success=True, message="ok")
 
+    async def _leaves_the_store_open(self, **kwargs):
+        self.calls.append(("_leaves_the_store_open", kwargs))
+        return False
+
     async def _get_shopify_integration(self, **kwargs):
         self.calls.append(("_get_shopify_integration", kwargs))
         return None
@@ -414,5 +418,8 @@ class TestRoutesActForTheSignedInUser:
             request=None, data=data, db=billing.db, current_user=billing.user
         )
 
-        assert billing.calls == [("_get_shopify_integration", {"user_id": billing.user.id})]  # and no verification
+        assert billing.calls == [  # and no verification
+            ("_leaves_the_store_open", {"user_id": billing.user.id, "shop_domain": None}),
+            ("_get_shopify_integration", {"user_id": billing.user.id}),
+        ]
         assert (response.success, response.status) == (False, "error")

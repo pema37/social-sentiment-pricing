@@ -19,6 +19,8 @@ import {
   cancelShopifySubscription,
   redirectToShopifyBilling,
 } from '@/lib/api/shopify-billing';
+import { parseApiError } from '@/lib/api/errors';
+import { toast } from '@/lib/hooks/use-toast';
 import type {
   ShopifyPlansListResponse,
   ShopifyBillingStatusResponse,
@@ -56,8 +58,48 @@ export function useShopifyPlans() {
 }
 
 /**
+ * Whether to ask for the billing status again after a failure: never after a 4xx answer (the
+ * backend's 400 asks to reconnect the store, BUG-507, and asking again gives the same answer),
+ * up to 2 times after anything else (a 5xx, no answer), as the app's default rule does.
+ */
+export function retryBillingStatus(failureCount: number, error: unknown): boolean {
+  const { status } = parseApiError(error);
+  if (typeof status === 'number' && status >= 400 && status < 500) return false;
+  return failureCount < 2;
+}
+
+/** Why the billing status could not be read: the API's text, and whether to offer a reconnect. */
+export interface ShopifyBillingStatusProblem {
+  message: string;
+  /** The API answered 400: the store's connection cannot be used, so the way out is a reconnect. */
+  needsReconnect: boolean;
+}
+
+/**
+ * The problem a billing status query's error says, or null without an error (R9-F, BUG-507
+ * follow-up). GET /shopify/billing/status answers 400 with a fixed text asking to reconnect the
+ * store when its stored token cannot be used or its integration is in ERROR; the page ignored it
+ * and showed the plans as for a store without a subscription.
+ */
+export function billingStatusProblem(error: unknown): ShopifyBillingStatusProblem | null {
+  if (!error) return null;
+  const { message, status } = parseApiError(error);
+  return { message, needsReconnect: status === 400 };
+}
+
+/**
+ * Whether the store's subscription is unknown: the status query failed and nothing was read
+ * before (R9-F review follow-up). The page then must not offer the plans as to a store without a
+ * subscription (a free trial, "Start Free Trial", a new subscription): it may already pay for one.
+ */
+export function billingStatusUnknown(error: unknown, status: ShopifyBillingStatusResponse | undefined): boolean {
+  return Boolean(error) && status === undefined;
+}
+
+/**
  * Fetch current Shopify billing status.
  * Queries Shopify's activeSubscriptions for authoritative status.
+ * A 4xx answer is not asked again (retryBillingStatus); billingStatusProblem says what it means.
  */
 export function useShopifyBillingStatus(shopDomain?: string) {
   return useQuery<ShopifyBillingStatusResponse>({
@@ -66,12 +108,26 @@ export function useShopifyBillingStatus(shopDomain?: string) {
     staleTime: 1000 * 30, // 30 seconds
     refetchOnMount: 'always',
     refetchOnWindowFocus: true,
+    retry: retryBillingStatus,
   });
 }
 
 // =============================================================================
 // Mutation Hooks
 // =============================================================================
+
+/**
+ * Sends the merchant to Shopify's page that approves the charge. Says so when the address is not
+ * one of a store's Shopify admin (redirectToShopifyBilling opens nothing then): the page showed
+ * nothing at all, and the plan stayed as it was (fixed 2026-12-23).
+ */
+function openChargeApproval(confirmationUrl: string): void {
+  if (redirectToShopifyBilling(confirmationUrl)) return;
+  toast.error({
+    title: 'Could not open Shopify billing',
+    message: 'Your plan has not changed. Please try again, or contact support if this keeps happening.',
+  });
+}
 
 /**
  * Create a Shopify subscription.
@@ -85,10 +141,12 @@ export function useShopifySubscribe() {
     onSuccess: (result) => {
       if (result.success && result.confirmation_url) {
         // Redirect merchant to Shopify to approve the charge
-        redirectToShopifyBilling(result.confirmation_url);
+        openChargeApproval(result.confirmation_url);
       }
       queryClient.invalidateQueries({ queryKey: shopifyBillingKeys.all });
     },
+    // settings/billing shows nothing when it fails: the app-wide toast says why (R8-F1).
+    meta: { toastErrors: true },
   });
 }
 
@@ -103,10 +161,12 @@ export function useShopifyChangePlan() {
     mutationFn: (data) => changeShopifyPlan(data),
     onSuccess: (result) => {
       if (result.success && result.confirmation_url) {
-        redirectToShopifyBilling(result.confirmation_url);
+        openChargeApproval(result.confirmation_url);
       }
       queryClient.invalidateQueries({ queryKey: shopifyBillingKeys.all });
     },
+    // settings/billing shows nothing when it fails: the app-wide toast says why (R8-F1).
+    meta: { toastErrors: true },
   });
 }
 
@@ -121,6 +181,8 @@ export function useShopifyCancelSubscription() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: shopifyBillingKeys.all });
     },
+    // settings/billing shows nothing when it fails: the app-wide toast says why (R8-F1).
+    meta: { toastErrors: true },
   });
 }
 

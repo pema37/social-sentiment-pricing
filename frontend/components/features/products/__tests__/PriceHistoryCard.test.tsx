@@ -86,12 +86,25 @@ describe('PriceHistoryCard', () => {
   });
 
   it('formats a valid price as before, and a decrease with its sign', async () => {
-    serveHistory([{ id: 'ph-2', price: '19.5', created_at: '2026-12-10T09:30:00Z' }, { id: 'ph-1', price: '20' }]);
+    serveHistory([
+      apiEntry({ id: 'ph-2', old_price: '20', new_price: '19.5' }),
+      apiEntry({ id: 'ph-1', old_price: '16', new_price: '20' }),
+    ]);
     const view = renderCard();
 
     expect(await screen.findByText('$19.50')).toBeTruthy();
     expect(screen.getByText('$20.00')).toBeTruthy();
     expect(screen.getByText('-2.5%')).toBeTruthy();
     expect(view.container.textContent).not.toMatch(/NaN/);
+  });
+
+  it('shows a date it cannot read as missing, never "Invalid Date" (BUG-505)', async () => {
+    serveHistory([apiEntry({ id: 'ph-2', created_at: 'not a date' }), apiEntry({ id: 'ph-1', created_at: '2026-12-10T12:00:00Z' })]);
+    const view = renderCard();
+
+    expect(await screen.findAllByText('$29.99')).toHaveLength(2);
+    expect(screen.getAllByText(/Dec 10/)).toHaveLength(1);
+    expect(screen.getAllByText('—')).toHaveLength(1);
+    expect(view.container.textContent).not.toMatch(/Invalid Date/);
   });
 });

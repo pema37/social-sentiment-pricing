@@ -3,6 +3,7 @@ Tests for services.integration.woocommerce_service
 """
 
 import logging
+import math
 import sys
 import types
 from datetime import datetime
@@ -427,6 +428,17 @@ class TestFetchProductsPaging:
 
         assert (result.has_more, result.next_cursor) == (True, "2")
 
+    @pytest.mark.parametrize(
+        ("headers", "total"), [({"X-WP-Total": "5"}, 5), ({}, None), ({"X-WP-Total": "many"}, None)]
+    )
+    async def test_the_number_of_products_the_store_has_comes_with_a_page(self, store, headers, total):
+        """None when the store does not say it: no reason not to use the page."""
+        store(2, {"X-WP-TotalPages": "3", **headers})
+
+        result = await _fetch_page(1)
+
+        assert (result.success, result.total) == (True, total)
+
     async def test_without_the_header_a_full_page_means_paging_on(self, store, caplog):
         store(2, {})
 
@@ -462,3 +474,125 @@ class TestFetchProductsPaging:
 
         assert not result.success
         assert result.error == "The store returned an unexpected answer"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# fetch_products_by_id: the products a full sync's pages did not have (BUG-666, 2026-12-24)
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+@pytest.fixture
+def catalogue(monkeypatch):
+    """
+    catalogue(numbers, page_size): a store with these products, `page_size` to a page at most, that
+    answers `include` as WooCommerce does. catalogue.requests holds the (url, params) sent;
+    catalogue.failures the errors that requests end in, by their number.
+    """
+    module = sys.modules[WooCommerceService.__module__]
+    requests, failures = [], {}
+
+    def has(numbers, page_size=100):
+        class _Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc_info):
+                return False
+
+            async def get(self, url, auth=None, params=None):
+                requests.append((url, dict(params)))
+                if len(requests) in failures:
+                    raise failures[len(requests)]
+                wanted = params["include"].split(",") if "include" in params else map(str, numbers)
+                listed = [number for number in numbers if str(number) in set(wanted)]
+                start = (params["page"] - 1) * page_size
+                pages = {"X-WP-TotalPages": str(math.ceil(len(listed) / page_size))}
+                return _StoreAnswer([_woo_product(n) for n in listed[start : start + page_size]], pages)
+
+        monkeypatch.setattr(module, "RetryableClient", _Client)
+
+    has.requests, has.failures = requests, failures
+    return has
+
+
+async def _ask_about(*product_ids):
+    return await WooCommerceService().fetch_products_by_id(
+        "https://shop.example.com/", "ck_test:cs_test", list(product_ids)
+    )
+
+
+def _ids(result):
+    return sorted((product.id for product in result.products), key=int)
+
+
+class TestFetchProductsById:
+    async def test_it_asks_the_product_list_for_these_ids(self, catalogue):
+        catalogue([8, 9, 10])
+
+        result = await _ask_about("7", "8", "9")
+
+        assert (result.success, _ids(result)) == (True, ["8", "9"])
+        url = "https://shop.example.com/wp-json/wc/v3/products"
+        assert catalogue.requests == [(url, {"include": "7,8,9", "per_page": 100, "page": 1})]
+
+    async def test_it_leaves_out_what_the_list_leaves_out(self, catalogue):
+        """The same request as for a page of the list, but for the ids: a filter of its own would differ."""
+        catalogue([7])
+
+        await _fetch_page(1, per_page=100)
+        await _ask_about("7")
+
+        [(list_url, of_the_list), (url, asked)] = catalogue.requests
+        assert (url, asked) == (list_url, {**of_the_list, "include": "7"})
+
+    async def test_a_request_asks_for_a_hundred_at_most(self, catalogue):
+        catalogue(range(1, 251))
+
+        result = await _ask_about(*map(str, range(1, 251)))
+
+        assert _ids(result) == [str(number) for number in range(1, 251)]
+        asked = [params["include"].split(",") for _, params in catalogue.requests]
+        assert [len(ids) for ids in asked] == [100, 100, 50]
+        assert len({product_id for ids in asked for product_id in ids}) == 250
+
+    async def test_a_store_that_gives_fewer_to_a_page_is_asked_for_the_rest(self, catalogue):
+        """By their ids: on page 2 a product could be missed again."""
+        catalogue([1, 2, 3, 4], page_size=2)
+
+        result = await _ask_about("1", "2", "3", "4", "5")
+
+        assert _ids(result) == ["1", "2", "3", "4"]
+        assert [(params["include"], params["page"]) for _, params in catalogue.requests] == [
+            ("1,2,3,4,5", 1),
+            ("3,4,5", 1),
+        ]
+
+    async def test_a_store_that_has_more_but_gives_none_of_them_has_not_answered(self, store):
+        """As one that does not know `include`: its first page says nothing about these products."""
+        store(2, {"X-WP-TotalPages": "9"})
+
+        result = await _ask_about("77", "78")
+
+        assert (result.success, result.error) == (False, "The store returned an unexpected answer")
+        assert len(store.requests) == 1
+
+    async def test_a_request_that_fails_is_the_answer(self, catalogue):
+        catalogue(range(1, 251))
+        catalogue.failures[2] = httpx.ConnectError("no")
+
+        result = await _ask_about(*map(str, range(1, 251)))
+
+        assert (result.success, result.error) == (False, "Could not reach the store")
+        assert len(catalogue.requests) == 2
+
+    async def test_an_id_that_is_no_number_is_not_sent(self, catalogue):
+        """A store that refuses the whole request for it would fail every sync."""
+        catalogue([7])
+
+        assert _ids(await _ask_about("None", "7")) == ["7"]
+        assert _ids(await _ask_about("None")) == []
+
+        assert [params["include"] for _, params in catalogue.requests] == ["7"]

@@ -1,0 +1,635 @@
+"""
+The currency a store sells in, and which competitor prices are compared with its products
+(BUG-625, 2026-12-23).
+
+A sync notes the currency in the store's settings: Shopify says it with the products, WooCommerce is
+asked for it. The services and the database (SQLite) are real; the stores are stand-ins.
+"""
+
+import importlib
+import importlib.util
+import sys
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+import httpx
+import pytest
+import pytest_asyncio
+from sqlalchemy import event
+from sqlmodel import SQLModel, select
+
+pytestmark = pytest.mark.timeout(300)
+
+ROUTES = Path(__file__).resolve().parents[2] / "api" / "v1" / "routes"
+SHOP = "my-store.myshopify.com"
+GRAPHQL_URL = f"https://{SHOP}/admin/api/2025-10/graphql.json"
+WOO = "https://woo.example.com"
+WOO_CURRENCY_URL = f"{WOO}/wp-json/wc/v3/data/currencies/current"
+UNLINKED = [["1", "2", "3"]]  # another entry of the settings, which has to stay
+
+
+@pytest_asyncio.fixture
+async def sqlite(sqlite):
+    """conftest's database, with SAVEPOINTs that can be rolled back (see test_product_webhooks.py)."""
+    names = (
+        "price_history.PriceHistory",
+        "competitor.Competitor",
+        "competitor_product.CompetitorProduct",
+        "pricing_rule.PricingRule",
+    )
+    more = [getattr(importlib.import_module(f"models.{name.split('.')[0]}"), name.split(".")[1]) for name in names]
+
+    def prepare(connection):
+        SQLModel.metadata.create_all(connection, tables=[model.__table__ for model in more])
+        connection.commit()
+        connection.connection.dbapi_connection.isolation_level = None
+
+    async with sqlite.engine.connect() as connection:
+        await connection.run_sync(prepare)
+
+    @event.listens_for(sqlite.engine.sync_engine, "begin")
+    def _begin(connection):
+        connection.exec_driver_sql("BEGIN")
+
+    return sqlite
+
+
+@pytest.fixture(scope="module")
+def modules(real_application_modules):
+    return SimpleNamespace(
+        currency=importlib.import_module("services.integration.store_currency"),
+        handler=importlib.import_module("services.integration.handlers.product_sync_handler"),
+        schemas=importlib.import_module("services.integration.schemas"),
+        products=importlib.import_module("services.integration.repositories.product_repo").ProductRepository,
+        links=importlib.import_module("services.integration.repositories.link_repo").LinkRepository,
+        shopify=importlib.import_module("services.integration.shopify_service").ShopifyService,
+        woocommerce=importlib.import_module("services.integration.woocommerce_service").WooCommerceService,
+        encrypt=importlib.import_module("core.encryption").encrypt_token,
+    )
+
+
+class Merchant:
+    """A merchant's stores and products."""
+
+    def __init__(self, *, sessions, tables, modules, user_id):
+        self.sessions, self.tables, self.modules, self.id = sessions, tables, modules, user_id
+
+    async def _add(self, row):
+        async with self.sessions() as session:
+            session.add(row)
+            await session.commit()
+        return row.id
+
+    async def store(self, currency=None, *, platform="shopify", status="ACTIVE", url=f"https://{SHOP}", owner=None):
+        settings = {"unlinked_items": UNLINKED}
+        if currency:
+            settings["store_currency"] = currency
+        return await self._add(
+            self.tables.Integration(
+                user_id=owner or self.id,
+                platform=self.tables.EcommercePlatform(platform),
+                store_url=url,
+                status=self.tables.IntegrationStatus[status],
+                access_token_encrypted=self.modules.encrypt("ck_key:cs_secret"),
+                settings=settings,
+            )
+        )
+
+    async def product(self, *stores, owner=None):
+        """A product, linked to each of these stores."""
+        product = self.tables.Product(user_id=owner or self.id, name="Mug", base_price=10, current_price=10)
+        product_id = await self._add(product)
+        for store in stores:
+            await self._add(
+                self.tables.ProductIntegrationLink(
+                    product_id=product_id, integration_id=store, external_product_id=str(product_id)
+                )
+            )
+        return product_id
+
+    async def settings_of(self, store) -> dict:
+        async with self.sessions() as session:
+            row = await session.execute(
+                select(self.tables.Integration.settings).where(self.tables.Integration.id == store)
+            )
+            return row.scalar_one()
+
+    async def currencies(self, *product_ids) -> list:
+        """What is known of each product's currency."""
+        async with self.sessions() as session:
+            known = await self.modules.currency.product_currencies(session, product_ids)
+        return [known.get(product_id) for product_id in product_ids]
+
+    async def sync(self, store, *pages, chunk=False):
+        """A page of a large store's sync (`chunk`), or a whole sync of the store's stand-in."""
+        async with self.sessions() as session:
+            handler = self.modules.handler.ProductSyncHandler(
+                session, self.modules.products(session), self.modules.links(session)
+            )
+            integration = await session.get(self.tables.Integration, store)
+            if chunk:
+                await handler.upsert_products(integration, pages[0])
+            else:
+                await handler.sync_all_products(integration, "full")
+            await session.commit()
+
+    def item(self, currency=None, item_id="7"):
+        return self.modules.schemas.ExternalProduct(id=item_id, title="Mug", price=10.0, sku=item_id, currency=currency)
+
+
+@pytest.fixture
+def merchant(sqlite, session_factory, tables, modules, user_id):
+    return Merchant(sessions=session_factory, tables=tables, modules=modules, user_id=user_id)
+
+
+@pytest.mark.parametrize(
+    ("value", "code"),
+    [
+        ("USD", "USD"),
+        (" eur ", "EUR"),
+        ("", None),
+        (None, None),
+        ("US", None),
+        ("Dollar", None),
+        ("€", None),
+        (12, None),
+    ],
+)
+def test_a_currency_code(modules, value, code):
+    assert modules.currency.currency_code(value) == code
+
+
+# ---------------------------------------------------------------------------
+# Noting it
+# ---------------------------------------------------------------------------
+
+
+async def test_a_page_of_a_sync_notes_the_currency_once(merchant, sqlite):
+    store = await merchant.store()
+
+    await merchant.sync(store, [merchant.item("CAD")], chunk=True)
+
+    noted = {"unlinked_items": UNLINKED, "store_currency": "CAD"}
+    assert await merchant.settings_of(store) == noted
+
+    sqlite.statements.clear()
+    await merchant.sync(store, [merchant.item("CAD")], chunk=True)
+    assert not [statement for statement in sqlite.statements if statement.startswith("UPDATE integrations")]
+
+    await merchant.sync(store, [merchant.item("EUR")], chunk=True)
+    assert await merchant.settings_of(store) == {**noted, "store_currency": "EUR"}
+
+
+@pytest.mark.parametrize(
+    ("synced_before", "noted", "code", "expected"),
+    [
+        # A store synced while nobody asked for currencies: "USD" was stored for every price
+        (True, None, "CAD", ["", "", "EUR"]),
+        # Its own dollars can stay; so can what was read since the currency is noted, or by a new store
+        (True, None, "USD", ["USD", "", "EUR"]),
+        (True, "EUR", "CAD", ["USD", "", "EUR"]),
+        (False, None, "CAD", ["USD", "", "EUR"]),
+    ],
+)
+async def test_the_dollars_that_were_only_assumed_are_not_known_again(
+    merchant, competitor_price, sqlite, synced_before, noted, code, expected
+):
+    store = await merchant.store(noted)
+    if synced_before:
+        async with merchant.sessions() as session:
+            (await session.get(merchant.tables.Integration, store)).last_sync_at = datetime.now(UTC)
+            await session.commit()
+    own, foreign = await merchant.product(), await merchant.product(owner=uuid4())
+    for product, price, currency in ((own, 1, "USD"), (own, 2, ""), (own, 3, "EUR"), (foreign, 4, "USD")):
+        await competitor_price(product, price, currency)
+
+    await merchant.sync(store, [merchant.item(code)], chunk=True)
+
+    row = importlib.import_module("models.competitor_product").CompetitorProduct
+    async with merchant.sessions() as session:
+        rows = (await session.execute(select(row.currency).order_by(row.current_price))).scalars().all()
+    assert rows == [*expected, "USD"]
+
+
+async def test_a_page_that_does_not_say_it_keeps_what_was_noted(merchant):
+    store = await merchant.store("CAD")
+
+    for currency in (None, "$"):
+        await merchant.sync(store, [merchant.item(currency)], chunk=True)
+
+    assert (await merchant.settings_of(store))["store_currency"] == "CAD"
+
+
+async def test_a_woocommerce_sync_asks_for_the_currency(merchant, network, monkeypatch, modules):
+    store = await merchant.store(platform="woocommerce", url=WOO)
+    client = modules.woocommerce()
+    page = modules.schemas.ProductSyncResult(success=True, products=[merchant.item()])
+    monkeypatch.setattr(client, "fetch_products", lambda **_: _answer(page))
+    monkeypatch.setitem(modules.handler.ProductSyncHandler._services, "woocommerce", client)
+    network.resolve("woo.example.com")
+    network.answer("GET", WOO_CURRENCY_URL, httpx.Response(200, json={"code": "GBP", "symbol": "&pound;"}))
+
+    await merchant.sync(store)
+
+    assert (await merchant.settings_of(store))["store_currency"] == "GBP"
+    [request] = network.requests
+    assert request.headers["authorization"].startswith("Basic ")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        httpx.Response(403, json={"code": "woocommerce_rest_cannot_view"}),
+        httpx.ConnectError("no"),
+        httpx.Response(200, json=[]),
+    ],
+    ids=["refused", "unreachable", "unreadable"],
+)
+async def test_a_woocommerce_store_that_does_not_say_it_is_synced_all_the_same(
+    merchant, network, monkeypatch, modules, answer
+):
+    store = await merchant.store("GBP", platform="woocommerce", url=WOO)
+    client = modules.woocommerce()
+    page = modules.schemas.ProductSyncResult(success=True, products=[merchant.item()])
+    monkeypatch.setattr(client, "fetch_products", lambda **_: _answer(page))
+    monkeypatch.setitem(modules.handler.ProductSyncHandler._services, "woocommerce", client)
+    network.resolve("woo.example.com")
+    network.answer("GET", WOO_CURRENCY_URL, answer)
+
+    await merchant.sync(store)
+
+    assert (await merchant.settings_of(store))["store_currency"] == "GBP"
+    async with merchant.sessions() as session:
+        links = (await session.execute(select(merchant.tables.ProductIntegrationLink))).scalars().all()
+    assert [link.external_product_id for link in links] == ["7"]
+
+
+async def _answer(value):
+    return value
+
+
+async def test_shopify_says_it_with_the_products(network, modules):
+    node = {
+        "id": "gid://shopify/Product/7",
+        "title": "Mug",
+        "variants": {
+            "edges": [{"node": {"id": "gid://shopify/ProductVariant/70", "title": "Default", "price": "10.00"}}]
+        },
+    }
+    products = {"edges": [{"node": node, "cursor": "c"}], "pageInfo": {"hasNextPage": False}}
+    said = []
+    for shop in ({"shop": {"currencyCode": "CAD"}}, {"shop": None}, {}):
+        network.answer("POST", GRAPHQL_URL, httpx.Response(200, json={"data": {**shop, "products": products}}))
+        result = await modules.shopify().fetch_products(SHOP, "shpat_token")
+        said += [product.currency for product in result.products]
+
+    assert said == ["CAD", None, None]
+    assert b"shop { currencyCode }" in network.requests[0].content
+
+
+# ---------------------------------------------------------------------------
+# Reading it
+# ---------------------------------------------------------------------------
+
+
+async def test_a_product_has_the_currency_of_its_stores(merchant):
+    cad, eur = await merchant.store("CAD"), await merchant.store("EUR", platform="woocommerce", url=WOO)
+    unknown = await merchant.store(url="https://new.myshopify.com")
+
+    in_cad, in_eur = await merchant.product(cad), await merchant.product(eur, unknown)
+    in_both, nowhere = await merchant.product(cad, eur), await merchant.product()
+
+    assert await merchant.currencies(in_cad, in_eur, in_both, nowhere) == ["CAD", "EUR", None, None]
+
+
+async def test_a_product_without_a_link_has_the_currency_of_all_the_stores(merchant):
+    cad, gone = await merchant.store("CAD"), await merchant.store("EUR", status="DISCONNECTED", url=WOO)
+    await merchant.store("CAD", status="PAUSED", url="https://second.myshopify.com")
+    other = uuid4()
+    await merchant.store("JPY", owner=other, url="https://foreign.myshopify.com")
+
+    products = [await merchant.product(), await merchant.product(cad)]
+    products += [await merchant.product(owner=other), await merchant.product(owner=uuid4())]
+
+    assert await merchant.currencies(*products) == ["CAD", "CAD", "JPY", None]
+    # The price of a product of the disconnected store is still in that store's currency (2026-12-24)
+    assert await merchant.currencies(await merchant.product(gone), await merchant.product(gone, cad)) == ["EUR", "CAD"]
+
+
+async def test_a_product_of_a_store_that_has_not_said_it_has_no_other_stores_currency(merchant):
+    await merchant.store("CAD")
+    silent = await merchant.store(url="https://new.myshopify.com")
+
+    assert await merchant.currencies(await merchant.product(silent), await merchant.product()) == [None, "CAD"]
+
+
+async def test_without_a_noted_currency_nothing_is_known(merchant):
+    product = await merchant.product(await merchant.store())
+
+    assert await merchant.currencies(product) == [None]
+    assert await merchant.currencies() == []
+
+
+async def test_only_prices_in_another_currency_are_left_out(merchant, modules):
+    in_cad = await merchant.product(await merchant.store("CAD"))
+    prices = [
+        SimpleNamespace(product_id=in_cad, currency=currency) for currency in ("CAD", "USD", "", "cad", "EUR", None)
+    ]
+
+    async with merchant.sessions() as session:
+        kept = await modules.currency.comparable_prices(session, prices)
+        none = await modules.currency.comparable_prices(session, [])
+
+    assert [price.currency for price in kept] == ["CAD", "", "cad", None]
+    assert none == []
+
+
+# ---------------------------------------------------------------------------
+# The comparisons
+# ---------------------------------------------------------------------------
+
+
+def _routes(name):
+    spec = importlib.util.spec_from_file_location(
+        f"store_currency_{name.replace('/', '_')}_routes", ROUTES / f"{name}.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # pydantic looks up the module of PaginatedResponse[...]
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        del sys.modules[spec.name]
+    return module
+
+
+@pytest.fixture(scope="module")
+def analysis(real_application_modules):
+    return _routes("competitors/analysis")
+
+
+@pytest.fixture(scope="module")
+def competitor_products(real_application_modules):
+    return _routes("competitors/products")
+
+
+@pytest.fixture(scope="module")
+def generation(real_application_modules):
+    return _routes("pricing/_generation_endpoints")
+
+
+@pytest.fixture
+def competitor_price(merchant):
+    async def add(product_id, price, currency):
+        competitor = importlib.import_module("models.competitor").Competitor
+        link = importlib.import_module("models.competitor_product").CompetitorProduct
+        shop = await merchant._add(
+            competitor(user_id=merchant.id, name=f"Shop {price}", website="https://shop.example")
+        )
+        await merchant._add(
+            link(
+                product_id=product_id,
+                competitor_id=shop,
+                competitor_product_name="Mug",
+                competitor_product_url=f"https://shop.example/{price}",
+                current_price=Decimal(price),
+                currency=currency,
+            )
+        )
+
+    return add
+
+
+async def compared(make_app, analysis, merchant, product) -> tuple:
+    client = make_app(analysis, session=merchant.sessions, user=SimpleNamespace(id=merchant.id))
+    response = await client.get(f"/api/v1/integrations/compare/{product}")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    prices = [Decimal(price["price"]) for price in body["competitor_prices"]]
+    return sorted(prices), body["your_position"], body["recommendation"]
+
+
+async def test_the_comparison_leaves_out_prices_in_another_currency(make_app, analysis, merchant, competitor_price):
+    product = await merchant.product(await merchant.store("CAD"))  # its price is 10
+    for price, currency in (("9.00", "EUR"), ("12.00", "CAD"), ("8.00", "USD")):
+        await competitor_price(product, price, currency)
+
+    prices, position, text = await compared(make_app, analysis, merchant, product)
+
+    assert (prices, position) == ([12], "lowest")
+    assert text.endswith(" 2 of 3 competitor prices left out: they are in another currency than your store (EUR, USD).")
+
+
+async def test_the_comparison_says_why_there_is_nothing_to_compare(make_app, analysis, merchant, competitor_price):
+    product = await merchant.product(await merchant.store("CAD"))
+    nothing = await compared(make_app, analysis, merchant, product)
+    await competitor_price(product, "9.00", "EUR")
+
+    assert nothing == ([], "no_data", "Add competitor product links to enable price comparison.")
+    assert await compared(make_app, analysis, merchant, product) == (
+        [],
+        "no_data",
+        "1 of 1 competitor prices left out: they are in another currency than your store (EUR).",
+    )
+
+
+async def test_without_a_known_currency_all_prices_are_compared(make_app, analysis, merchant, competitor_price):
+    product = await merchant.product(await merchant.store())
+    for price, currency in (("9.00", "EUR"), ("12.00", "USD")):
+        await competitor_price(product, price, currency)
+
+    assert await compared(make_app, analysis, merchant, product) == (
+        [9, 12],
+        "middle",
+        "Competitively positioned. Monitor for competitor changes.",
+    )
+
+
+async def test_the_audit_counts_no_price_in_another_currency(merchant, competitor_price):
+    product = await merchant.product(await merchant.store("CAD"))
+    await competitor_price(product, "9.00", "EUR")
+    now = datetime.now(UTC)
+
+    async with merchant.sessions() as session:
+        service = importlib.import_module("services.retrospective_audit_service").RetrospectiveAuditService
+        audit = service(session, merchant.id)
+        row = await session.get(merchant.tables.Product, product)
+        assert await audit._audit_single_product(row, now - timedelta(days=30), now, 1) is None
+
+
+async def test_the_competitor_products_say_the_stores_currency(
+    make_app, competitor_products, merchant, competitor_price
+):
+    in_cad, unknown = await merchant.product(await merchant.store("CAD")), await merchant.product(owner=uuid4())
+    for price, currency in (("8.00", "CAD"), ("9.00", "EUR")):
+        await competitor_price(in_cad, price, currency)
+    await competitor_price(unknown, "7.00", "EUR")  # another merchant's
+    client = make_app(competitor_products, session=merchant.sessions, user=SimpleNamespace(id=merchant.id))
+
+    listed = (await client.get("/api/v1/integrations/products/")).json()["items"]
+    details = [(await client.get(f"/api/v1/integrations/products/{item['id']}")).json() for item in listed]
+
+    assert sorted((item["currency"], item["store_currency"]) for item in listed) == [("CAD", "CAD"), ("EUR", "CAD")]
+    differences = {item["currency"]: (item["store_currency"], item["price_difference"]) for item in details}
+    assert differences == {"CAD": ("CAD", "2.00"), "EUR": ("CAD", None)}
+
+
+async def test_a_recommendation_reads_no_price_in_another_currency(merchant, competitor_price):
+    product = await merchant.product(await merchant.store("CAD"))
+    for price, currency in (("8.00", "CAD"), ("9.00", "EUR")):
+        await competitor_price(product, price, currency)
+
+    async with merchant.sessions() as session:
+        signals = importlib.import_module("services.pricing.signal_processor").SignalProcessor(session)
+        prices = await signals._get_competitor_prices(product)
+
+    assert list(prices.values()) == [Decimal("8.00")]
+
+
+async def test_a_products_price_suggestion_reads_no_price_in_another_currency(merchant, competitor_price):
+    product = await merchant.product(await merchant.store("CAD"))
+    for price, currency in (("8.00", "CAD"), ("9.00", "EUR")):
+        await competitor_price(product, price, currency)
+
+    async with merchant.sessions() as session:
+        service = importlib.import_module("services.products.product_service").ProductService(session)
+        prices = await service._fetch_competitor_prices(product)
+
+    assert [found.competitor_price for found in prices] == [Decimal("8.00")]
+
+
+async def test_the_trend_analysis_gives_the_model_no_price_in_another_currency(merchant, competitor_price):
+    product = await merchant.product(await merchant.store("CAD"))
+    for price, currency in (("7.00", ""), ("8.00", "CAD"), ("9.00", "EUR")):
+        await competitor_price(product, price, currency)
+
+    async with merchant.sessions() as session:
+        collector = importlib.import_module("services.ai_trend_analysis.data_collector").DataCollector(session)
+        prices = await collector.get_competitor_data(str(merchant.id), [str(product)])
+
+    assert sorted((price["competitor_price"], price["currency"]) for price in prices) == [(7.0, ""), (8.0, "CAD")]
+
+
+# ---------------------------------------------------------------------------
+# A currency that nobody has read (review of 2026-12-24)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def matching(real_application_modules):
+    return _routes("competitors/matching")
+
+
+def search_result(snippet):
+    """What Google's search API makes of a page's snippet."""
+    google = importlib.import_module("services.competitor_matching.providers.google_custom")
+    item = {"title": "Mug", "link": "https://shop.example/mug", "snippet": snippet}
+    [found] = google.GoogleCustomSearchProvider(api_key="k", search_engine_id="cx")._parse_results({"items": [item]})
+    found.merchant, found.merchant_domain, found.confidence_score = "Shop", "shop.example", 0.95
+    return found
+
+
+@pytest.fixture
+def tracked(merchant, matching, monkeypatch):
+    """The tracked price of a product after a search that found these snippets, one search each."""
+    monkeypatch.setattr(importlib.import_module("db.session"), "async_session", merchant.sessions)
+    row = importlib.import_module("models.competitor_product").CompetitorProduct
+
+    async def after(product, *snippets):
+        for snippet in snippets:
+            await matching._auto_link_competitors(merchant.id, product, [search_result(snippet)], 0.5)
+        async with merchant.sessions() as session:
+            [price] = (await session.execute(select(row).where(row.product_id == product))).scalars().all()
+        return price
+
+    return after
+
+
+@pytest.mark.parametrize(
+    ("own", "snippet"),
+    [
+        ("CAD", "Our mug, $49.99 with free shipping"),
+        ("JPY", "Mug ¥2,980 tax in"),
+        ("SEK", "Mugg 299 kr"),
+        ("USD", "Mug, 6 Ft $8.99"),
+    ],
+)
+async def test_a_found_price_that_does_not_say_its_currency_is_compared(merchant, modules, tracked, own, snippet):
+    product = await merchant.product(await merchant.store(own))
+
+    price = await tracked(product, snippet)
+
+    assert price.currency == ""
+    async with merchant.sessions() as session:
+        assert len(await modules.currency.comparable_prices(session, [price])) == 1
+
+
+async def test_a_search_for_a_product_answers_with_its_currency(merchant, matching, monkeypatch):
+    product, other = await merchant.product(await merchant.store("CAD")), uuid4()
+    foreign = await merchant.product(
+        await merchant.store("JPY", owner=other, url="https://foreign.myshopify.com"), owner=other
+    )
+    service = importlib.import_module("services.competitor_matching.schemas")
+    found = service.MatchSearchResponse(status=service.MatchStatus.SUCCESS, products=[search_result("€30.00")])
+    monkeypatch.setattr(matching.competitor_matching_service, "find_competitors", AsyncMock(return_value=found))
+
+    async def answer(product_id):
+        request = matching.CompetitorSearchRequest(product_name="Mug", product_id=product_id)
+        async with merchant.sessions() as session:
+            return await matching.search_competitors(request, SimpleNamespace(id=merchant.id), session)
+
+    said = await answer(product)
+    assert (said.our_currency, said.products[0].currency) == ("CAD", "EUR")
+    # Another merchant's product says nothing, not even that it exists; nor does a search without one
+    assert [(await answer(asked)).our_currency for asked in (foreign, uuid4(), None)] == [None, None, None]
+
+
+async def test_a_search_changes_the_currency_only_when_it_names_one(merchant, tracked):
+    product = await merchant.product(await merchant.store("CAD"))
+
+    said = [
+        (price.current_price, price.currency)
+        for snippets in (["C$49.99"], ["now $45.00"], ["only €30.00"])
+        if (price := await tracked(product, *snippets))
+    ]
+
+    assert said == [(Decimal("49.99"), "CAD"), (Decimal("45.00"), "CAD"), (Decimal("30.00"), "EUR")]
+
+
+@pytest.mark.parametrize(("own", "said"), [("CAD", 1), (None, 0)])
+async def test_the_diagnosis_names_a_price_in_another_currency(
+    make_app, generation, merchant, competitor_price, own, said
+):
+    product = await merchant.product(await merchant.store(own))
+    for price, currency in (("8.00", "CAD"), ("9.00", "EUR")):
+        await competitor_price(product, price, currency)
+    client = make_app(generation, session=merchant.sessions, user=SimpleNamespace(id=merchant.id))
+
+    diagnosis = (await client.get(f"/api/v1/integrations/recommendations/diagnose/{product}")).json()
+
+    foreign = [issue for issue in diagnosis["issues"] if issue.startswith("COMPETITOR_PRICE_IN_ANOTHER_CURRENCY")]
+    assert (
+        foreign
+        == [
+            "COMPETITOR_PRICE_IN_ANOTHER_CURRENCY: Competitor 'Shop 9.00' sells in EUR and your store in CAD, "
+            "so this price is not used"
+        ][:said]
+    )
+
+
+async def test_the_hourly_check_sees_no_difference_between_two_currencies(merchant, competitor_price, monkeypatch):
+    tasks = importlib.import_module("workers.tasks.pricing_tasks")
+    queued = MagicMock()
+    monkeypatch.setattr(tasks, "get_task_session_maker", lambda: merchant.sessions)
+    monkeypatch.setattr(tasks.generate_recommendation_for_product, "delay", queued)
+    store = await merchant.store("CAD")
+    in_euros, in_dollars = await merchant.product(store), await merchant.product(store)
+    await competitor_price(in_euros, "7.00", "EUR")
+    await competitor_price(in_dollars, "8.00", "CAD")
+
+    await tasks._check_competitor_prices()
+
+    assert [call.args[0] for call in queued.call_args_list] == [str(in_dollars)]

@@ -189,6 +189,8 @@ class TestExternalProduct:
         assert p.variants is None
         assert p.created_at is None
         assert p.updated_at is None
+        assert p.currency is None
+        assert p.variants_complete is False  # not known: no link is turned off by it (BUG-656)
 
     def test_full_construction(self):
         now = datetime.now(UTC)
@@ -208,14 +210,16 @@ class TestExternalProduct:
             variants=[variant],
             created_at=now,
             updated_at=now,
+            currency="CAD",
         )
         assert p.price == 19.99
+        assert p.currency == "CAD"
         assert p.tags == ["sale", "new"]
         assert len(p.variants) == 1
         assert p.variants[0].id == "v-1"
 
     def test_field_count(self):
-        assert len(fields(ExternalProduct)) == 14
+        assert len(fields(ExternalProduct)) == 16
 
     def test_empty_lists(self):
         p = ExternalProduct(id="p-1", title="Widget", tags=[], images=[], variants=[])
@@ -239,6 +243,7 @@ class TestProductSyncResult:
         assert r.next_cursor is None
         assert r.error is None
         assert r.retries_used == 0
+        assert r.total is None
 
     def test_with_products(self):
         prods = [ExternalProduct(id="p-1", title="A")]
@@ -262,7 +267,7 @@ class TestProductSyncResult:
         assert r.retries_used == 3
 
     def test_field_count(self):
-        assert len(fields(ProductSyncResult)) == 6
+        assert len(fields(ProductSyncResult)) == 7
 
 
 # ──────────────────────────────────────────────

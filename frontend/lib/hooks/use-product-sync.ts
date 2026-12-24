@@ -6,8 +6,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api/client';
 import { getErrorMessage, isAuthError } from '@/lib/api/errors';
+import { createProductLink } from '@/lib/api/integrations';
 import { toast } from 'sonner';
-import { productKeys } from '@/lib/api/query-keys';
+import { integrationKeys, productKeys } from '@/lib/api/query-keys';
 
 // backend/api/v1/routes/product_sync.py: router prefix "/products", mounted under "/api/v1".
 // The client puts the endpoint right after the API host, so the prefix belongs here.
@@ -50,6 +51,15 @@ export interface AvailableIntegration {
   store_url: string;
 }
 
+/** A store item the merchant unlinked from the product, and nothing is linked to since (BUG-575). */
+export interface UnlinkedItem {
+  integration_id: string;
+  platform: string;
+  store_url: string;
+  external_product_id: string;
+  external_variant_id?: string | null;
+}
+
 export interface SyncStatus {
   product_id: string;
   product_name: string;
@@ -59,6 +69,8 @@ export interface SyncStatus {
   has_active_links?: boolean;
   links: SyncLink[];
   available_integrations: AvailableIntegration[];
+  /** Of active stores. A sync leaves these items alone. Absent from backends older than BUG-575. */
+  unlinked_items?: UnlinkedItem[];
 }
 
 /** What a successful push did: linked already, relinked, created, or created again in place of a gone product. */
@@ -234,8 +246,8 @@ export function useSyncProduct() {
       });
       
       // Also invalidate product details
-      queryClient.invalidateQueries({ 
-        queryKey: productKeys.detail(variables.productId) 
+      queryClient.invalidateQueries({
+        queryKey: productKeys.detail(variables.productId)
       });
     },
   });
@@ -410,6 +422,43 @@ export function useUnlinkProduct() {
       toast.error('Failed to unlink product', {
         description: error.response?.data?.detail || error.message || 'Unknown error'
       });
+    },
+  });
+}
+
+export interface LinkItemAgainParams {
+  productId: string;
+  item: UnlinkedItem;
+}
+
+/**
+ * Hook to link a store item the merchant unlinked to the product again (BUG-575).
+ *
+ * POST /integrations/{id}/links only makes a new link. useLinkProduct's route may turn a link the
+ * product has to that store into this one.
+ */
+export function useLinkItemAgain() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: ({ productId, item }: LinkItemAgainParams) =>
+      createProductLink(item.integration_id, {
+        product_id: productId,
+        external_product_id: item.external_product_id,
+        external_variant_id: item.external_variant_id,
+      }),
+    onSuccess: () => {
+      toast.success('Product linked again');
+    },
+    onError: (error: ApiError) => {
+      toast.error('Failed to link product', {
+        description: error.response?.data?.detail || error.message || 'Unknown error'
+      });
+    },
+    // After a refusal too: the item may have been linked meanwhile.
+    onSettled: (_data, _error, { productId, item }) => {
+      queryClient.invalidateQueries({ queryKey: productKeys.syncStatusDetail(productId) });
+      queryClient.invalidateQueries({ queryKey: integrationKeys.linkedProducts(item.integration_id) });
     },
   });
 }

@@ -439,55 +439,31 @@ class TestFinalizeFailure:
 
 
 class TestUpsertProduct:
-    @pytest.mark.asyncio
-    async def test_updates_existing(self):
-        svc, db = _make_service()
-        integ = _FakeIntegration()
-        link = _FakeLink(product_id=uuid4())
-        product = _FakeProduct(id=link.product_id)
-
-        # Find existing link
-        scalars1 = MagicMock()
-        scalars1.first.return_value = link
-        result1 = MagicMock()
-        result1.scalars.return_value = scalars1
-
-        # Find product
-        scalars2 = MagicMock()
-        scalars2.first.return_value = product
-        result2 = MagicMock()
-        result2.scalars.return_value = scalars2
-
-        db.execute = AsyncMock(side_effect=[result1, result2])
-
-        ext = _FakeExternalProduct(title="Updated", price=25.0)
-        c, u = await svc._upsert_product(integ, ext)
-        assert c == 0
-        assert u == 1
+    """
+    A product is stored by the full sync's handler. This service had code of its own for it until
+    2026-12-23, an older copy (BUG-912). The handler's rules: tests/test_product_sync_handler.py.
+    """
 
     @pytest.mark.asyncio
-    async def test_creates_new(self):
+    async def test_the_handler_stores_it(self, monkeypatch):
         svc, db = _make_service()
         integ = _FakeIntegration()
+        ext = _FakeExternalProduct()
+        handler = MagicMock(upsert_products=AsyncMock(return_value=(1, 2, 0)))
+        handler_class = MagicMock(return_value=handler)
+        for module, name, stand_in in (
+            ("handlers.product_sync_handler", "ProductSyncHandler", handler_class),
+            ("repositories.link_repo", "LinkRepository", MagicMock(return_value="links")),
+            ("repositories.product_repo", "ProductRepository", MagicMock(return_value="products")),
+        ):
+            fake = types.ModuleType(module)
+            setattr(fake, name, stand_in)
+            monkeypatch.setitem(sys.modules, f"services.integration.{module}", fake)
 
-        # No existing link
-        scalars1 = MagicMock()
-        scalars1.first.return_value = None
-        result1 = MagicMock()
-        result1.scalars.return_value = scalars1
+        assert await svc._upsert_product(integ, ext) == (1, 2)
 
-        # No existing product by SKU
-        scalars2 = MagicMock()
-        scalars2.first.return_value = None
-        result2 = MagicMock()
-        result2.scalars.return_value = scalars2
-
-        db.execute = AsyncMock(side_effect=[result1, result2])
-
-        ext = _FakeExternalProduct(sku="NEW-SKU", price=15.0)
-        c, u = await svc._upsert_product(integ, ext)
-        assert c == 1
-        assert u == 0
+        handler_class.assert_called_once_with(db, "products", "links")
+        handler.upsert_products.assert_awaited_once_with(integ, [ext])
 
 
 class TestHandleDeletions:

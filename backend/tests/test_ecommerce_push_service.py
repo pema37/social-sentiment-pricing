@@ -44,7 +44,11 @@ PATCHED (2026-12-11):
   - pricing-r3-10: a token that cannot be decrypted gives INVALID_CREDENTIALS, no longer
     TOKEN_DECRYPT_FAILED (test_token_decrypt_failure, ..._does_not_return_its_text).
   - push_price() orders the links oldest first (created_at, then id):
-    test_queries_only_enabled_links_of_active_integrations checks the ORDER BY too.
+    test_queries_only_enabled_links_of_active_and_failed_integrations checks the ORDER BY too.
+
+PATCHED (2026-12-24, BUG-930): the tests of the links' push data (METADATA_FLUSH_FAILED included)
+  ran on a mocked session, and passed on code that could not work. They run on a real one now:
+  tests/test_price_kept_once_the_stores_have_it.py.
 """
 
 import sys
@@ -127,6 +131,8 @@ def make_mock_db():
     db.commit = AsyncMock()
     db.flush = AsyncMock()
     db.rollback = AsyncMock()
+    db.begin_nested = MagicMock(return_value=AsyncMock())  # not a coroutine
+    db.begin_nested.return_value.__aexit__.return_value = False
     return db
 
 
@@ -218,12 +224,13 @@ class TestEcommercePushServiceInit:
 
 class TestPushPrice:
     @pytest.mark.asyncio
-    async def test_queries_only_enabled_links_of_active_integrations(self):
+    async def test_queries_only_enabled_links_of_active_and_failed_integrations(self):
         """
         The statement itself, built by the real select(). The other tests in this
         class replace `select`, so none of them would notice a missing condition:
         a price may only go to this product's links that have sync enabled, on
-        integrations that are active.
+        integrations that are active. Those in error are loaded too: one of them stops
+        the push (BUG-824, tests/integration_security/test_push_to_a_store_in_error.py).
 
         The comparison is on the rendered SQL. The order of the conditions does not
         matter, but writing one differently (`sync_enabled.is_(True)`, the JOIN
@@ -248,7 +255,7 @@ class TestPushPrice:
         assert set(conditions.split(" AND ")) == {
             f"{links}.product_id = '{product.id}'",
             f"{links}.sync_enabled",
-            f"{integrations}.status = 'ACTIVE'",
+            f"{integrations}.status IN ('ACTIVE', 'ERROR')",
         }
         # Oldest link first (2026-12-11): the pushes and the platform names keep one order.
         assert order == f"{links}.created_at ASC, {links}.id ASC"
@@ -297,7 +304,7 @@ class TestPushPrice:
         assert result["success"] is True
         assert result["platforms_pushed"] == 1
         # Link metadata is flushed; the commit belongs to the caller's transaction
-        db.flush.assert_awaited_once()
+        db.begin_nested.assert_called_once()  # the links' push data, in a savepoint
         db.commit.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -490,30 +497,6 @@ class TestPushPrice:
         assert result["error_code"] == "ALL_PLATFORMS_FAILED"
 
     @pytest.mark.asyncio
-    @patch.object(push_module, "select")
-    async def test_metadata_flush_failure_does_not_return_the_database_error(self, mock_select):
-        """pricing-r2-5: the database's error text (SQL, parameters) is logged, not returned:
-        the result's error reaches the merchant through the API and the failure note."""
-        mock_chain = MagicMock()
-        mock_chain.join.return_value = mock_chain
-        mock_chain.where.return_value = mock_chain
-        mock_select.return_value = mock_chain
-
-        db = make_mock_db()
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [make_link()]
-        db.execute.return_value = mock_result
-        db.flush.side_effect = Exception("UPDATE product_integration_links SET ... [parameters: ('secret',)]")
-
-        svc = EcommercePushService(db)
-        svc._push_to_platform = AsyncMock(return_value={"platform": "shopify", "success": True})
-
-        result = await svc.push_price(make_product())
-        assert result["error_code"] == "METADATA_FLUSH_FAILED"
-        assert "secret" not in result["error"] and "UPDATE" not in result["error"]
-        assert result["error"] == "The store took the new price, but ActualPrice could not record the push. Try again."
-
-    @pytest.mark.asyncio
     async def test_an_unexpected_error_does_not_return_its_text(self):
         db = make_mock_db()
         db.execute.side_effect = Exception("could not connect to postgresql://app:secret@db:5432/prod")
@@ -523,30 +506,6 @@ class TestPushPrice:
         assert result["error_code"] == "EXCEPTION"
         assert "secret" not in result["error"]
         assert result["error"] == "Unexpected error while pushing the price to the store"
-
-    @pytest.mark.asyncio
-    @patch.object(push_module, "select")
-    async def test_metadata_flush_failure_rolls_back(self, mock_select):
-        """BUG-017: the push went out but the link update cannot be stored."""
-        mock_chain = MagicMock()
-        mock_chain.join.return_value = mock_chain
-        mock_chain.where.return_value = mock_chain
-        mock_select.return_value = mock_chain
-
-        db = make_mock_db()
-        mock_result = MagicMock()
-        mock_result.scalars.return_value.all.return_value = [make_link()]
-        db.execute.return_value = mock_result
-        db.flush.side_effect = Exception("connection reset")
-
-        svc = EcommercePushService(db)
-        svc._push_to_platform = AsyncMock(return_value={"platform": "shopify", "success": True})
-
-        result = await svc.push_price(make_product())
-        assert result["success"] is False
-        assert result["error_code"] == "METADATA_FLUSH_FAILED"
-        db.rollback.assert_awaited_once()
-        db.commit.assert_not_awaited()
 
     @pytest.mark.asyncio
     @patch.object(push_module, "select")
@@ -853,27 +812,6 @@ class TestPushToPlatform:
         assert result["error_code"] == "EXCEPTION"
         assert "secret" not in result["error"]
         assert result["error"] == "Unexpected error while pushing the price to the store"
-
-    @pytest.mark.asyncio
-    @patch.object(push_module, "decrypt_token", return_value="decrypted_token")
-    async def test_success_updates_link_metadata(self, mock_decrypt):
-        db = make_mock_db()
-        db.get.return_value = make_integration(platform="shopify")
-
-        mock_service = make_mock_service(success=True)
-
-        link = make_link()
-        product = make_product(current_price=Decimal("99.99"))
-
-        with patch.object(EcommercePushService, "_get_service", return_value=mock_service):
-            svc = EcommercePushService(db)
-            await svc._push_to_platform(product, link)
-
-        # Service converts to float before assigning to link.external_price
-        assert link.external_price == float(Decimal("99.99"))
-        assert link.last_price_push_at is not None
-        assert link.updated_at is not None
-        db.add.assert_called_with(link)
 
     @pytest.mark.asyncio
     @patch.object(push_module, "decrypt_token", return_value="token")

@@ -1,10 +1,11 @@
 "use client";
 
 import { useState } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, CheckCircle, AlertTriangle, RefreshCw, ChevronDown, ChevronUp } from "lucide-react";
 import { api } from "@/lib/api/client";
 import { getErrorMessage } from "@/lib/api/errors";
+import { integrationKeys } from "@/lib/api/query-keys";
 
 // Types for diagnostic response
 interface IntegrationSummary {
@@ -73,14 +74,29 @@ function storeHost(storeUrl: string): string {
 }
 
 // POST /api/v1/product-sync/sync/bulk (backend/api/v1/routes/product_sync.py): a full sync of
-// one store, queued in the sync worker, that relinks its products: it links each item of the
-// store to the merchant's product with the same SKU, products the merchant unlinked included.
+// one store, queued in the sync worker, that relinks its products: it links the items of the
+// store to the merchant's products with the same SKU, products the merchant unlinked included, and
+// a Shopify item without a SKU to the product an earlier sync made for it (BUG-573). All variants
+// of an item go to one product.
 const STORE_SYNC_ENDPOINT = "/api/v1/product-sync/sync/bulk";
 
-/** What that sync links and what it leaves unlinked, said before it is started. */
+/** What that sync links and what it can leave unlinked, said before it is started. */
 const WHAT_THE_SYNC_LINKS =
-  "The sync links each item of the store to your product with the same SKU, including products you unlinked. " +
-  "Products whose SKU no item of the store has stay unlinked.";
+  "The sync links the items of the store to your products with the same SKU, including products you unlinked, " +
+  "and a Shopify item without a SKU to the product an earlier sync made for it. " +
+  "A product can stay unlinked when no item of the store has its SKU, or when its SKU is on another variant " +
+  "of an item that is already linked.";
+
+/** Said when the relink is offered on one product's issue: it is the whole store's. */
+const WHOLE_STORE = "Fix Now relinks every item of the store, not only this product.";
+
+/**
+ * Said once the sync is queued (R8-G): it runs in the background, so a diagnostic run now would
+ * show the same count. The store's card (IntegrationCard) follows a sync while it is "syncing".
+ */
+const SYNC_RUNNING =
+  "The sync is running: its progress shows on the store's card under Connected Stores. " +
+  "Run the diagnostic again when it has finished to see the new count.";
 
 /** What POST /product-sync/sync/bulk answers when the store's sync is queued. */
 interface StoreSyncQueued {
@@ -113,25 +129,45 @@ function syncTargetsOf(issue: Issue, integrations: IntegrationSummary[]): SyncTa
   if (active.length === 1) {
     return [{ integrationId: active[0].id, label: "Fix Now" }];
   }
+  // "Fix Now for <store>": the name the diagnostic's advice gives the relink (BUG-502).
   return active.map((integration) => ({
     integrationId: integration.id,
-    label: `Sync ${storeHost(integration.store_url)}`,
+    label: `Fix Now for ${storeHost(integration.store_url)}`,
   }));
+}
+
+/**
+ * The one issue the relink is offered on (BUG-502): BULK_PRODUCTS_UNLINKED, which the backend
+ * raises from 10 products without a store link; else the first PRODUCT_NOT_LINKED, while the
+ * merchant has a store. Once only: those issues count the same products, and one relink of a
+ * store links all of them it can. -1: none.
+ */
+function relinkIssueIndex(issues: Issue[], integrations: IntegrationSummary[]): number {
+  const bulk = issues.findIndex((issue) => issue.type === "BULK_PRODUCTS_UNLINKED");
+  if (bulk !== -1) {
+    return bulk;
+  }
+  if (integrations.length === 0) {
+    return -1;
+  }
+  return issues.findIndex((issue) => issue.type === "PRODUCT_NOT_LINKED");
 }
 
 /**
  * Queues the sync of one store and says how it went: the backend's own text when it refuses
  * (a sync of the store already running, several stores and none chosen, no active store, the
- * queue unavailable).
+ * queue unavailable). Once queued, it says the sync is still running, and refreshes the stores'
+ * list so that the store's card shows the sync ("syncing") and follows it.
  */
-function StoreSyncButton({ target, onQueued }: { target: SyncTarget; onQueued: () => void }) {
+function StoreSyncButton({ target }: { target: SyncTarget }) {
+  const queryClient = useQueryClient();
   const syncMutation = useMutation({
     mutationFn: () =>
       api.post<StoreSyncQueued>(
         STORE_SYNC_ENDPOINT,
         target.integrationId ? { integration_id: target.integrationId } : undefined
       ),
-    onSuccess: onQueued,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: integrationKeys.lists() }),
   });
 
   return (
@@ -146,6 +182,11 @@ function StoreSyncButton({ target, onQueued }: { target: SyncTarget; onQueued: (
       {syncMutation.isSuccess && (
         <span className="ml-2 text-xs text-green-600">Sync queued ✓</span>
       )}
+      {syncMutation.isSuccess && (
+        <p role="status" className="mt-1 w-full text-xs">
+          {SYNC_RUNNING}
+        </p>
+      )}
       {syncMutation.isError && (
         <span role="alert" className="ml-2 text-xs text-red-600">
           {getErrorMessage(syncMutation.error)}
@@ -155,15 +196,16 @@ function StoreSyncButton({ target, onQueued }: { target: SyncTarget; onQueued: (
   );
 }
 
-function StoreSyncFix({ targets, onQueued }: { targets: SyncTarget[]; onQueued: () => void }) {
+function StoreSyncFix({ targets, forOneProduct }: { targets: SyncTarget[]; forOneProduct: boolean }) {
   return (
     <div className="mt-2 space-y-2">
       <p className="text-xs">{WHAT_THE_SYNC_LINKS}</p>
+      {forOneProduct && <p className="text-xs">{WHOLE_STORE}</p>}
       {targets.length > 1 && (
         <p className="text-xs">Several stores are connected: sync the store whose products are unlinked.</p>
       )}
       {targets.map((target) => (
-        <StoreSyncButton key={target.integrationId ?? "backend-choice"} target={target} onQueued={onQueued} />
+        <StoreSyncButton key={target.integrationId ?? "backend-choice"} target={target} />
       ))}
     </div>
   );
@@ -379,10 +421,10 @@ export function DiagnosticPanel() {
                         <p className="text-xs mt-1 opacity-75">
                           💡 {issue.suggestion}
                         </p>
-                        {issue.type === "BULK_PRODUCTS_UNLINKED" && (
+                        {index === relinkIssueIndex(data.issues, data.integrations) && (
                           <StoreSyncFix
                             targets={syncTargetsOf(issue, data.integrations)}
-                            onQueued={runDiagnostic}
+                            forOneProduct={issue.type === "PRODUCT_NOT_LINKED"}
                           />
                         )}
                       </div>

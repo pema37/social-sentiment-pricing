@@ -7,12 +7,13 @@ import { Button } from '@/components/ui/Button';
 import { ProductRow } from './ProductRow';
 import { ProductCard } from './ProductCard';
 import type { Product } from '@/lib/hooks/use-products';
+import type { ProductSortField } from '@/types';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-export type SortField = 'name' | 'category' | 'base_price' | 'current_price' | 'status';
+export type SortField = ProductSortField;
 export type SortOrder = 'asc' | 'desc';
 
 export interface SortConfig {

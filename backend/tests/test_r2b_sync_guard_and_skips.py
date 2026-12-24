@@ -205,7 +205,9 @@ class TestASkippedProductKeepsItsLinks:
         sync.store(
             EcommercePlatform.SHOPIFY,
             [
-                sync.ExternalProduct(id="gid-tee", title="Refused", price=20.0, variants=[variant]),
+                sync.ExternalProduct(
+                    id="gid-tee", title="Refused", price=20.0, variants=[variant], variants_complete=True
+                ),
                 shopify_item(sync, "gid-b", "B-1"),
             ],
         )

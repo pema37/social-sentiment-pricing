@@ -32,7 +32,7 @@ import logging
 import pickle
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
@@ -502,11 +502,15 @@ class TestNoDataIsNotASuccess:
         status = _module("schemas.shopify_billing").ShopifyBillingStatusResponse(
             has_active_subscription=True, tier="starter", shopify_subscription_id="gid://shopify/AppSubscription/1"
         )
-        service = module.ShopifyBillingService(session=AsyncMock())
+        # A database without rows: no plan is recorded, so no other store pays for it (BUG-825).
+        session = AsyncMock()
+        session.execute.return_value = MagicMock(**{"scalar_one_or_none.return_value": None})
+        service = module.ShopifyBillingService(session=session)
         integration = SimpleNamespace(id="integration-1", user_id="user-1", store_url=SHOP, settings={})
         monkeypatch.setattr(service, "_get_shopify_integration", AsyncMock(return_value=integration))
         monkeypatch.setattr(service, "_get_access_token", AsyncMock(return_value=TOKEN))
-        monkeypatch.setattr(service, "get_subscription_status", AsyncMock(return_value=status))
+        # cancel_subscription reads the subscription through _read_subscription_status (BUG-507).
+        monkeypatch.setattr(service, "_read_subscription_status", AsyncMock(return_value=(status, None)))
         monkeypatch.setattr(service, "_downgrade_local_subscription", AsyncMock())
         return service
 
@@ -516,9 +520,11 @@ class TestNoDataIsNotASuccess:
 
         response = await billing.cancel_subscription(user_id="user-1", shop_domain=SHOP)
 
+        # A fixed text since BUG-507: it was "Failed to cancel: " and the ValueError's message.
         assert (response.success, response.message) == (
             False,
-            f"Failed to cancel: {shopify.service.GRAPHQL_NO_DATA}",
+            "Could not cancel your subscription with Shopify right now, so your plan was not changed. "
+            "Please try again.",
         )
         billing._downgrade_local_subscription.assert_not_awaited()
         assert len(network.requests) == 1
@@ -753,12 +759,13 @@ class TestTheCallersOfAThrottledRequest:
 
         assert await svc.verify_credentials(SHOP, TOKEN) is False
 
-    async def test_fetch_products_fails_with_the_message_it_had(self, svc, shopify, network, clock):
+    async def test_fetch_products_fails_with_a_fixed_text(self, svc, shopify, network, clock):
+        """It answered Shopify's message ("GraphQL error: Throttled"); a fixed text since R8-G (2026-12-16)."""
         network.answer("POST", graphql_url(shopify), httpx.Response(200, json=throttled()))
 
         result = await svc.fetch_products(SHOP, TOKEN)
 
-        assert (result.success, result.error) == (False, THROTTLED_MESSAGE)
+        assert (result.success, result.error) == (False, shopify.products.ERROR_THROTTLED)
 
     async def test_fetch_product_cursors_reports_a_graphql_error(self, svc, shopify, network, clock):
         network.answer("POST", graphql_url(shopify), httpx.Response(200, json=throttled()))
@@ -767,7 +774,7 @@ class TestTheCallersOfAThrottledRequest:
             await svc.fetch_product_cursors(SHOP, TOKEN)
 
         assert raised.value.reason == shopify.products.ProductCursorEnumerationError.GRAPHQL_ERROR
-        assert str(raised.value).endswith(THROTTLED_MESSAGE)
+        assert str(raised.value).endswith(f"{shopify.products.ERROR_THROTTLED} (THROTTLED)")
 
     async def test_register_webhooks_waits_before_each_mutation_after_a_throttled_one(
         self, svc, shopify, network, clock, sleeps

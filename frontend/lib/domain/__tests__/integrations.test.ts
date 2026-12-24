@@ -16,6 +16,7 @@ import {
   getStatusLabel,
   getStatusColor,
   getSyncStatusLabel,
+  syncEndNotice,
   DEFAULT_WOOCOMMERCE_FORM,
   DEFAULT_SHOPIFY_FORM,
   DEFAULT_PRODUCT_LINK_FORM,
@@ -115,6 +116,19 @@ describe('validateWooCommerceForm', () => {
     const errors = validateWooCommerceForm(form);
     expect(Object.keys(errors)).toHaveLength(0);
   });
+
+  it.each(['httpshop.com', 'HTTPS://Shop.example.com', 'http://shop.example.com'])(
+    'accepts %s: only a whole http:// or https:// is a scheme',
+    (store_url) => {
+      const form = {
+        ...DEFAULT_WOOCOMMERCE_FORM,
+        store_url,
+        consumer_key: 'ck_xxxxxxxxxxxxx',
+        consumer_secret: 'cs_xxxxxxxxxxxxx',
+      };
+      expect(validateWooCommerceForm(form)).toEqual({});
+    }
+  );
 
   it('allows optional store_name', () => {
     const form = {
@@ -466,4 +480,40 @@ describe('default forms', () => {
   });
 });
 
+describe('syncEndNotice', () => {
+  const store = (overrides = {}) => ({
+    platform: 'shopify',
+    store_name: 'Widgets',
+    sync_status: 'idle',
+    status: 'active',
+    ...overrides,
+  });
+  const COMPLETE = { type: 'success', message: 'Sync complete! Your products are up to date.' };
 
+  it('says so when every sync ended well', () => {
+    expect(syncEndNotice([store(), store({ store_name: 'Gadgets' })])).toEqual(COMPLETE);
+  });
+
+  it.each([
+    ['whose sync failed', { sync_status: 'error' }],
+    ['that refused the credentials', { status: 'error' }],
+  ])('names a store %s, and only that one', (_label, state) => {
+    expect(syncEndNotice([store(), store({ store_name: 'Gadgets', ...state })])).toEqual({
+      type: 'error',
+      message: "Sync failed for Gadgets. The reason is on the store's card below.",
+    });
+  });
+
+  it('names every store that failed, one without a name by its platform', () => {
+    const failed = [store({ sync_status: 'error' }), store({ store_name: null, sync_status: 'error' })];
+
+    expect(syncEndNotice(failed)?.message).toBe(
+      "Sync failed for Widgets, shopify. The reason is on the store's card below."
+    );
+  });
+
+  it.each(['paused', 'disconnected'])('says nothing about a store the merchant %s meanwhile', (status) => {
+    expect(syncEndNotice([store({ status })])).toBeNull();
+    expect(syncEndNotice([store({ status }), store()])).toEqual(COMPLETE);
+  });
+});

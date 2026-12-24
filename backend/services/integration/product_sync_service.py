@@ -80,8 +80,10 @@ from models.integration import (
     ProductIntegrationLink,
 )
 from models.product import Product
+from services.integration.exceptions import CredentialsInvalidError
 from services.integration.schemas import ExternalProduct
 from services.integration.shopify_auth import InvalidShopDomainError
+from services.integration.stored_credentials import credential_reader, record_reconnect_required
 from services.integration.token_manager import get_access_token
 
 if TYPE_CHECKING:
@@ -90,6 +92,10 @@ if TYPE_CHECKING:
     from services.integration.shopify_service import ShopifyService
 
 logger = logging.getLogger(__name__)
+
+# The error of a push to a store whose saved credentials cannot be read (BUG-012): the pages
+# show it as it is. Its error_code is CredentialsInvalidError.DEFAULT_MESSAGE.
+CREDENTIALS_UNREADABLE = "The store's saved credentials could not be read. Reconnect the store."
 
 # What a store says about a product a disabled link points to (_store_product_state).
 STORE_HAS_PRODUCT = "present"
@@ -393,16 +399,40 @@ class ProductSyncService:
             longer has). One failure carries a link_id too: error_code
             PRODUCT_INCOMPLETE, a Shopify product created without its price and SKU that
             could not be deleted again, linked so that nothing creates it twice.
+            A store whose saved credentials cannot be read is set to ERROR, as one to
+            reconnect (record_reconnect_required), and nothing is sent. One that was
+            reconnected since `integration` was read is asked again, with the new token.
         """
         try:
             await self._wait_for_other_pushes(product.id, integration.id)
-            result = await self._push_holding_lock(product, integration)
+            result = await self._push_or_ask_for_a_reconnect(product, integration)
         except Exception as e:
             logger.error(f"Failed to push product {product.id} to store: {e}")
             # A fixed text: the exception can carry SQL or a remote answer.
             result = {"success": False, "error": "Could not push the product to the store", "error_code": "PUSH_FAILED"}
         await self._end_push_transaction(product.id, integration.id)
         return result
+
+    async def _push_or_ask_for_a_reconnect(
+        self, product: Product, integration: Integration, *, first_try: bool = True
+    ) -> dict[str, Any]:
+        """
+        _push_holding_lock; when the store's saved credentials cannot be used, the store is set
+        to ERROR (push_product_to_store commits). That reads the store again: when it is ACTIVE
+        with another token by now, the push is tried once more, as nothing was created yet.
+        """
+        try:
+            return await self._push_holding_lock(product, integration)
+        except CredentialsInvalidError:
+            logger.error("Push to integration %s: its saved credentials cannot be used", integration.id)
+            recorded = await record_reconnect_required(self.db, integration)
+        if first_try and not recorded and integration.status == IntegrationStatus.ACTIVE:
+            return await self._push_or_ask_for_a_reconnect(product, integration, first_try=False)
+        return {
+            "success": False,
+            "error": CREDENTIALS_UNREADABLE,
+            "error_code": CredentialsInvalidError.DEFAULT_MESSAGE,
+        }
 
     async def _push_holding_lock(self, product: Product, integration: Integration) -> dict[str, Any]:
         """push_product_to_store's work, done while no other push of this product to this store runs."""
@@ -519,8 +549,10 @@ class ProductSyncService:
             parse_credentials,
         )
 
+        # CredentialsInvalidError is push_product_to_store's to handle.
+        api_keys = credential_reader(integration, decrypt_token)(integration.access_token_encrypted)
         try:
-            consumer_key, consumer_secret = parse_credentials(decrypt_token(integration.access_token_encrypted))
+            consumer_key, consumer_secret = parse_credentials(api_keys)
 
             # The base URL every other WooCommerce call uses (scheme added when the
             # merchant typed none), then the checks every other WooCommerce call gets:
@@ -677,9 +709,13 @@ class ProductSyncService:
             }
 
         try:
-            access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
+            access_token = await get_access_token(
+                self.db, integration, decrypt=credential_reader(integration, decrypt_token)
+            )
+        except CredentialsInvalidError:
+            raise  # push_product_to_store's to handle
         except Exception as e:
-            logger.error("Shopify push for integration %s: the access token cannot be read: %s", integration.id, e)
+            logger.error("Shopify push for integration %s: no access token now (%s)", integration.id, type(e).__name__)
             return self._shopify_push_failed()
 
         # No vendor: a product has none, and ProductCreateInput.vendor is optional (a String,
@@ -1395,9 +1431,20 @@ class ProductSyncService:
         for a product the store does not have and for every failure (timeout, refused
         token, 5xx, throttling, a GraphQL error), so None alone never makes a product
         "gone": the store has to say so outright (_store_says_product_is_gone).
+
+        CredentialsInvalidError when the store's saved credentials cannot be read or renewed:
+        no later try would get an answer (push_product_to_store handles it).
         """
         try:
-            access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
+            access_token = await get_access_token(
+                self.db, integration, decrypt=credential_reader(integration, decrypt_token)
+            )
+        except CredentialsInvalidError:
+            raise
+        except Exception as e:
+            logger.warning("No access token now for the store of integration %s (%s)", integration.id, type(e).__name__)
+            return STORE_ANSWER_UNCLEAR, None
+        try:
             store_product = await self._platform_service(integration.platform).fetch_single_product(
                 store_url=integration.store_url,
                 access_token=access_token,

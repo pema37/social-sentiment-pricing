@@ -14,6 +14,9 @@
 // pushes to each store the product has no link to, one request per store naming it: it sent
 // integration_id null, which also relinked or re-created the product in every store where it
 // was not found, without the warning on that store's row.
+//
+// BUG-575: a sync leaves the store items the merchant unlinked alone, so the card lists them with a
+// way back. "Sync" was the only one offered, and it creates the product in the store a second time.
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
@@ -43,7 +46,7 @@ vi.mock('sonner', () => ({ toast: mockToast }));
 
 import { ApiError } from '@/lib/api/client';
 import { ProductStoreSync } from '@/components/features/products/ProductStoreSync';
-import type { AvailableIntegration, SyncLink } from '@/lib/hooks/use-product-sync';
+import type { AvailableIntegration, SyncLink, UnlinkedItem } from '@/lib/hooks/use-product-sync';
 
 // A link as GET /sync-status serializes it when the store was never read: nulls, not missing keys.
 const SHOPIFY_LINK: SyncLink = {
@@ -703,6 +706,34 @@ describe('ProductStoreSync: Sync to All Stores', () => {
     expect(postedStores()).toEqual(['int-2']);
   });
 
+  it('leaves out a store the merchant unlinked the product from, and says so', async () => {
+    mockApi.get.mockResolvedValue(
+      syncStatus({
+        available_integrations: [WOO_STORE, NEW_WOO_STORE],
+        unlinked_items: [{ ...WOO_STORE, external_product_id: '501', external_variant_id: null }],
+      })
+    );
+    mockApi.post.mockResolvedValue(pushedTo(NEW_WOO_STORE));
+    renderCard();
+
+    const leftOut = 'Leaves out the 1 store(s) you unlinked the product from.';
+    fireEvent.click(await screen.findByRole('button', { name: 'Sync to All Stores', description: leftOut }));
+
+    await waitFor(() => expect(mockToast.success).toHaveBeenCalledWith('Product synced to 1 store(s)'));
+    expect(postedStores()).toEqual(['int-3']);
+  });
+
+  it('is not offered when the merchant unlinked the product from every other store', async () => {
+    mockApi.get.mockResolvedValue(
+      syncStatus({ unlinked_items: [{ ...WOO_STORE, external_product_id: '501', external_variant_id: null }] })
+    );
+
+    renderCard();
+
+    expect(await screen.findByRole('button', { name: 'Sync to shop.example.com' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Sync to All Stores' })).toBeNull();
+  });
+
   it('is not offered while the product is linked to no store', async () => {
     mockApi.get.mockResolvedValue(
       syncStatus({ has_links: false, links: [], available_integrations: [WOO_STORE, NEW_WOO_STORE] })
@@ -713,5 +744,106 @@ describe('ProductStoreSync: Sync to All Stores', () => {
     expect(await screen.findByRole('button', { name: 'Sync to shop.example.com' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Sync to outlet.example.com' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Sync to All Stores' })).toBeNull();
+  });
+});
+
+// ─────────────────────────────────────────────────
+// BUG-575: what the merchant unlinked
+// ─────────────────────────────────────────────────
+
+const UNLINKED_VARIANT: UnlinkedItem = {
+  integration_id: 'int-1',
+  platform: 'shopify',
+  store_url: 'https://demo.myshopify.com',
+  external_product_id: '42',
+  external_variant_id: '8',
+};
+
+const LINK_AGAIN = 'Link again: variant 8 in demo.myshopify.com';
+
+describe('ProductStoreSync: items the merchant unlinked', () => {
+  it('lists each with its ids, next to the links that are left', async () => {
+    mockApi.get.mockResolvedValue(
+      syncStatus({
+        links: [{ ...SHOPIFY_LINK, external_product_id: '42', external_variant_id: '7' }],
+        available_integrations: [],
+        unlinked_items: [UNLINKED_VARIANT],
+      })
+    );
+
+    renderCard();
+
+    expect(await screen.findByText('Unlinked by You')).toBeTruthy();
+    expect(screen.getByText(/ID: 42 • Variant: 8 • Store syncs leave it unlinked/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: LINK_AGAIN }).textContent).toBe('Link again');
+    expect(screen.getByText('Linked to 1 store(s)')).toBeTruthy();
+  });
+
+  it('shows no such list when there is none, or the backend is older', async () => {
+    mockApi.get.mockResolvedValueOnce(syncStatus()).mockResolvedValueOnce(syncStatus({ unlinked_items: [] }));
+
+    const { unmount } = renderCard();
+    expect(await screen.findByText('demo.myshopify.com')).toBeTruthy();
+    expect(screen.queryByText('Unlinked by You')).toBeNull();
+    unmount();
+    renderCard();
+
+    expect(await screen.findByText('demo.myshopify.com')).toBeTruthy();
+    expect(screen.queryByText('Unlinked by You')).toBeNull();
+  });
+
+  it('links the item of its row to the product again', async () => {
+    mockApi.get.mockResolvedValueOnce(syncStatus({ unlinked_items: [UNLINKED_VARIANT] })).mockResolvedValue(syncStatus());
+    mockApi.post.mockResolvedValue({ id: 'l-9' });
+    renderCard();
+
+    fireEvent.click(await screen.findByRole('button', { name: LINK_AGAIN }));
+
+    await waitFor(() => expect(mockToast.success).toHaveBeenCalledWith('Product linked again'));
+    expect(mockApi.post).toHaveBeenCalledTimes(1);
+    expect(mockApi.post).toHaveBeenCalledWith('/api/v1/integrations/int-1/links', {
+      product_id: 'p-1',
+      external_product_id: '42',
+      external_variant_id: '8',
+    });
+    // The status is read again: the item is a link now, no longer an unlinked one.
+    await waitFor(() => expect(screen.queryByText('Unlinked by You')).toBeNull());
+  });
+
+  it('shows why the backend refused it, and reads the status again', async () => {
+    mockApi.get.mockResolvedValue(syncStatus({ unlinked_items: [UNLINKED_VARIANT] }));
+    mockApi.post.mockRejectedValue(new ApiError(400, 'This external product variant is already linked'));
+    renderCard();
+
+    fireEvent.click(await screen.findByRole('button', { name: LINK_AGAIN }));
+
+    await waitFor(() =>
+      expect(mockToast.error).toHaveBeenCalledWith('Failed to link product', {
+        description: 'This external product variant is already linked',
+      })
+    );
+    await waitFor(() => expect(mockApi.get).toHaveBeenCalledTimes(2));
+    expect(mockToast.success).not.toHaveBeenCalled();
+  });
+
+  it('says what "Sync" does in a store all of the product was unlinked from', async () => {
+    mockApi.get.mockResolvedValue(
+      syncStatus({
+        has_links: false,
+        links: [],
+        available_integrations: [SHOPIFY_STORE, WOO_STORE],
+        unlinked_items: [UNLINKED_VARIANT],
+      })
+    );
+
+    renderCard();
+
+    expect(
+      await screen.findByText(
+        '"Sync" creates a second product in the store. For the one you unlinked, use "Link again".'
+      )
+    ).toBeTruthy();
+    // The other store never had it.
+    expect(screen.getAllByText('Click "Sync" to create this product in the store')).toHaveLength(1);
   });
 });

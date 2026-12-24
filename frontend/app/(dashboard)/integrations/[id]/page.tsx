@@ -25,6 +25,7 @@ import {
   useProductLinks,
 } from '@/lib/hooks/use-integrations';
 import { getPlatformConfig, UNKNOWN_PLATFORM_NAME } from '@/lib/domain/integrations';
+import { integrationErrorText } from '@/lib/domain/integration-errors';
 import { formatRelativeTime } from '@/lib/utils';
 
 // ==================== Main Component ====================
@@ -35,7 +36,7 @@ export default function IntegrationDetailPage() {
   const integrationId = params.id as string;
 
   // Fetch integration data
-  const { data: integration, isLoading, error } = useIntegration(integrationId);
+  const { data: integration, isLoading } = useIntegration(integrationId);
   
   // Fetch related data
   const { data: syncStatus } = useSyncStatus(
@@ -58,7 +59,7 @@ export default function IntegrationDetailPage() {
   }
 
   // Error state
-  if (error || !integration) {
+  if (!integration) {
     return (
       <div className="rounded-lg border border-red-200 bg-red-50 p-6 text-center">
         <p className="text-red-700">Failed to load integration details.</p>
@@ -74,6 +75,7 @@ export default function IntegrationDetailPage() {
 
   // null for an unknown platform: the header then shows a generic name and icon (BUG-099).
   const config = getPlatformConfig(integration.platform);
+  const errorText = integrationErrorText(integration.error_message);
   const currentSyncStatus = syncStatus?.sync_status || integration.sync_status;
   const isSyncing = currentSyncStatus === 'syncing';
 
@@ -129,10 +131,10 @@ export default function IntegrationDetailPage() {
           <StatusBadge status={integration.status} />
         </div>
 
-        {/* Error message */}
-        {integration.error_message && (
+        {/* Error message: stored codes and exception text become sentences (BUG-617) */}
+        {errorText && (
           <div className="mt-4 rounded-md bg-red-50 p-3">
-            <p className="text-sm text-red-700">{integration.error_message}</p>
+            <p className="text-sm text-red-700">{errorText}</p>
           </div>
         )}
 

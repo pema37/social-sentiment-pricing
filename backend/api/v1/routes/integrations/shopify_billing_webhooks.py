@@ -12,13 +12,15 @@ indefinitely.
 Topics handled:
   - app/subscriptions_update  → sync the status of the subscription it names to local DB
   - app/uninstalled           → revoke the shop's tokens, downgrade the shop's own payer
+                                (services/integration/shopify_uninstall.py since 2026-12-23)
 
 Registration:
   APP_SUBSCRIPTIONS_UPDATE and APP_UNINSTALLED are in ShopifyService.WEBHOOK_TOPICS_GQL and
   are registered at these routes for each connected shop
   (services/integration/shopify_webhooks.py:APP_TOPIC_PATHS). Until 2026-12-01 they were
-  registered at /api/v1/webhooks/shopify/{integration_id}, which handles products only, and
-  these handlers never ran. shopify.app.toml declares no app-level subscription.
+  registered at /api/v1/webhooks/shopify/{integration_id}, which handled products only, and
+  these handlers never ran. An app/uninstalled that still arrives there is recorded as here
+  since 2026-12-23 (BUG-815). shopify.app.toml declares no app-level subscription.
 
 Verification:
   Uses the same _verify_webhook() pattern as shopify_gdpr.py —
@@ -38,8 +40,17 @@ SECURITY (2026-12-01): an account can hold a token of a shop that does not pay f
 uninstall downgraded the account. Now app_subscriptions/update acts only on the account whose
 subscription it is (Subscription.shopify_charge_id = the payload's AppSubscription id), and
 app/uninstalled downgrades an account only when its plan can only be billed through that shop
-(see handle_app_uninstalled): the account has no integration of another shop that holds or
-once held a token. app/uninstalled takes the shop from the signed body.
+(see shopify_uninstall.record_uninstall): the account has no integration of another shop that
+holds or once held a token. app/uninstalled takes the shop from the signed body.
+
+R9-G (2026-12-16): app_subscriptions/update ACTIVE for a charge no local subscription holds
+used to answer "Subscription not found": only POST /verify and the billing return, which need
+the merchant's browser to come back, recorded an approved charge, and Shopify billed a plan
+ActualPrice never gave. Now the shop's integration that started the charge records it once
+Shopify confirms it (ShopifyBillingService.activate_approved_charge; one request with that
+integration's own token, within WEBHOOK_CONFIRMATION_SECONDS). The payload only names the
+charge; plan and price come from Shopify's answer and the app's plans. When it cannot be
+confirmed, the webhook still answers 200, nothing changes, and GET /status records it later.
 """
 
 import json
@@ -48,20 +59,23 @@ import re
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
-from sqlalchemy import and_, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from core.config import settings
+from core.rate_limit import limiter
 from db.session import get_session
-from models.integration import EcommercePlatform, Integration, IntegrationStatus
 from models.subscription import Subscription, SubscriptionStatus
-from services.integration.shopify_auth import (
-    InvalidShopDomainError,
-    holds_token,
-    normalize_shop_domain,
-)
+from services.integration.shop_integrations import shopify_integrations_of_shop
+from services.integration.shopify_auth import holds_token
+from services.integration.shopify_billing import ShopifyBillingService
 from services.integration.shopify_service import ShopifyService
+from services.integration.shopify_uninstall import (
+    downgrade_to_free,
+    parse_triggered_at,
+    record_uninstall,
+    shop_host_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -120,85 +134,6 @@ async def _verify_webhook(request: Request, hmac_sha256: str | None) -> bytes:
 # =============================================================================
 
 
-def _is_shop(store_url: str, shop_host: str) -> bool:
-    try:
-        return normalize_shop_domain(store_url) == shop_host
-    except InvalidShopDomainError:
-        return False
-
-
-def _shop_host(shop_domain: object) -> str | None:
-    try:
-        return normalize_shop_domain(shop_domain)
-    except InvalidShopDomainError:
-        return None
-
-
-async def _integrations_holding_a_token(
-    db: AsyncSession, shop_domain: str | None, *, or_taken_out_of_use: bool = False
-) -> list[Integration]:
-    """
-    The shop's Shopify integrations that hold an access token, whatever their status.
-    Integrations of the shop that never received a token (anyone signed in can create one
-    by typing the shop's name into POST /oauth/init) are left out, and so are those whose
-    token the uninstall webhook already revoked. With or_taken_out_of_use, also those whose
-    token the token migration took out of use (_taken_out_of_use).
-
-    store_url holds the shop as it was entered: the host for App Store installs, what the
-    merchant typed for connections started in the app ("my-store",
-    "https://my-store.myshopify.com", ...). They are compared as shop hosts.
-    """
-    shop_host = _shop_host(shop_domain)
-    if shop_host is None:
-        return []
-    # Every accepted spelling, lower-cased and without surrounding spaces, starts with the
-    # store name, after http:// or https:// or nothing. The name is only [a-z0-9-], so
-    # these are safe LIKE patterns. They narrow the rows read; _is_shop decides. Anchored at
-    # the start: "%<name>%" read every Shopify integration for a name that is part of
-    # "https://" or ".myshopify.com" ("shop", "my", "http"), all normalised here while
-    # Shopify waits for the answer. The bare pattern leaves out addresses that start with a
-    # scheme, which the two others cover: for a name that begins "http://" or "https://"
-    # (h, ht, htt, http, https) it matched every address stored with a scheme.
-    store_name = shop_host.removesuffix(".myshopify.com")
-    stored = func.lower(func.trim(Integration.store_url))
-    bare = and_(stored.like(f"{store_name}%"), ~stored.like("http://%"), ~stored.like("https://%"))
-    stmt = select(Integration).where(
-        Integration.platform == EcommercePlatform.SHOPIFY,
-        or_(bare, stored.like(f"http://{store_name}%"), stored.like(f"https://{store_name}%")),
-    )
-    rows = (await db.execute(stmt)).scalars().all()
-    return [
-        row
-        for row in rows
-        if _is_shop(row.store_url, shop_host) and (holds_token(row) or (or_taken_out_of_use and _taken_out_of_use(row)))
-    ]
-
-
-def _stored_token(integration: Integration) -> object:
-    token = integration.access_token_encrypted
-    if isinstance(token, str):
-        return token.encode()
-    if isinstance(token, bytearray | memoryview):
-        return bytes(token)
-    return token
-
-
-def _taken_out_of_use(integration: Integration) -> bool:
-    """
-    True for an account's integration whose token the hourly token migration took out of
-    use because another account holds a newer pair of the shop (FIXED 2026-12-21, BUG-811:
-    token_manager.migrate_integration_token, "superseded"): b"revoked" on an integration
-    that is not DISCONNECTED (the uninstall writes b"revoked" with DISCONNECTED). That
-    account may still pay through the shop, so an uninstall decides its plan as it does for
-    an integration that holds a token.
-    """
-    return (
-        integration.user_id is not None
-        and integration.status != IntegrationStatus.DISCONNECTED
-        and _stored_token(integration) == b"revoked"
-    )
-
-
 # The payload's app_subscription.admin_graphql_api_id: gid://shopify/AppSubscription/<number>.
 _APP_SUBSCRIPTION_ID = re.compile(r"(?:gid://shopify/AppSubscription/)?([0-9]+)")
 
@@ -222,66 +157,48 @@ async def _subscriptions_billed_as(db: AsyncSession, app_subscription_id: object
     return list(result.scalars().all())
 
 
-def _held_a_token(integration: Integration) -> bool:
+async def _activate_an_approved_charge(db: AsyncSession, app_subscription_id: object, shop_domain: object) -> dict:
     """
-    True for an integration that holds an access token or held one, False for one that never
-    completed OAuth.
+    ACTIVE for a charge no local subscription holds (R9-G): the shop's integration that
+    started it records it once Shopify confirms it (ShopifyBillingService.activate_approved_charge,
+    which never acts on the payload alone). The shop is X-Shopify-Shop-Domain, which the
+    signature does not cover: it only narrows where to look. A charge is recorded only for an
+    integration of that shop that started it, and only as Shopify, asked with that
+    integration's own token, lists it on that shop; another shop's name finds no charge that
+    shop did not start.
 
-    A completed code exchange records the scopes Shopify granted (the callback, and a claim,
-    which copies them), and neither a reconnect (/oauth/init keeps a token until the new one
-    arrives, and puts the b"pending" placeholder in place of b"revoked") nor an uninstall
-    (b"revoked", written only over a token) removes them. A row that never completed OAuth
-    has neither: anyone signed in creates one for any shop name by typing it into POST
-    /oauth/init.
+    Always 200 (Shopify retries anything else): when the charge cannot be confirmed now,
+    nothing changes, the integration keeps it as pending_shopify_subscription_id, and the next
+    GET /status for that store records it. Fixed texts only.
     """
-    return holds_token(integration) or _stored_token(integration) == b"revoked" or bool(integration.scopes)
-
-
-async def _plan_billed_through_this_shop_alone(db: AsyncSession, user_id, shop_host: str) -> Subscription | None:
-    """
-    The account's subscription if an uninstall of this shop ends it, None otherwise.
-
-    The subscription row records which AppSubscription pays for the plan, not which shop it
-    is on. A shop's uninstall therefore ends the plan only of an account whose plan Shopify
-    bills (shopify_charge_id set) and that has no Shopify integration of any other shop that
-    holds or once held a token: then the charge can only be on this shop. Any other account
-    is left to the exact app_subscriptions/update (CANCELLED) for its own AppSubscription.
-
-    Only such integrations count because only they can have paid: /verify checks a charge
-    with the token of one of the account's ACTIVE Shopify integrations
-    (services/integration/shopify_billing.py). An integration of another shop that never
-    completed OAuth does not count (until 2026-12-01 every one did): a shop name typed into
-    /oauth/init, even mistyped, kept a plan that the uninstalled shop alone paid for.
-    """
-    result = await db.execute(select(Subscription).where(Subscription.user_id == user_id))
-    subscription = result.scalar_one_or_none()
-    if subscription is None or not subscription.shopify_charge_id:
-        logger.info(f"app/uninstalled: the plan of user {user_id} is not billed by Shopify; not changed")
-        return None
-    result = await db.execute(
-        select(Integration).where(
-            Integration.user_id == user_id,
-            Integration.platform == EcommercePlatform.SHOPIFY,
+    try:
+        shop = shop_host_of(shop_domain)
+        stored = await shopify_integrations_of_shop(db, shop) if shop else []
+        integrations = [row for row in stored if holds_token(row)]
+        outcome = await ShopifyBillingService(db).activate_approved_charge(app_subscription_id, integrations)
+    except Exception as exc:
+        logger.error(
+            "subscriptions_update: the approved subscription %s could not be checked (%s); left for GET /status",
+            app_subscription_id,
+            type(exc).__name__,
         )
+        try:
+            await db.rollback()
+        except Exception as rollback_exc:
+            logger.error("subscriptions_update: the rollback failed too (%s)", type(rollback_exc).__name__)
+        return {"status": "acknowledged", "message": "Subscription not activated"}
+
+    logger.info(
+        "subscriptions_update: approved subscription %s (shop=%s), no local subscription held it: %s",
+        app_subscription_id,
+        shop_domain,
+        outcome,
     )
-    if any(not _is_shop(row.store_url, shop_host) and _held_a_token(row) for row in result.scalars().all()):
-        logger.info(
-            f"app/uninstalled: user {user_id} is connected to another Shopify shop as well; "
-            "their plan is left to app_subscriptions/update"
-        )
-        return None
-    return subscription
-
-
-def _downgrade(subscription: Subscription, now: datetime) -> None:
-    """The local subscription back to free, its Shopify charge forgotten."""
-    subscription.tier = "free"
-    subscription.status = "active"
-    subscription.monthly_price = "0.00"
-    subscription.shopify_charge_id = None
-    subscription.shopify_plan_name = None
-    subscription.cancelled_at = now
-    subscription.updated_at = now
+    if outcome == "activated":
+        return {"status": "acknowledged"}
+    if outcome == "not_started_here":
+        return {"status": "acknowledged", "message": "Subscription not found"}
+    return {"status": "acknowledged", "message": "Subscription not activated"}
 
 
 # =============================================================================
@@ -290,6 +207,7 @@ def _downgrade(subscription: Subscription, now: datetime) -> None:
 
 
 @router.post("/webhook/subscriptions-update", status_code=200)
+@limiter.exempt  # Shopify decides when and how often it calls
 async def handle_subscription_update(
     request: Request,
     db: AsyncSession = Depends(get_session),
@@ -308,7 +226,8 @@ async def handle_subscription_update(
       - PENDING     → charge created, awaiting approval
 
     Shopify requires a 200 response within 5 seconds — all DB work
-    must be fast. No external API calls here.
+    must be fast. One external call only, for an ACTIVE charge no local subscription holds
+    (below), bounded by WEBHOOK_CONFIRMATION_SECONDS.
 
     Payload shape (relevant fields):
       {
@@ -331,6 +250,12 @@ async def handle_subscription_update(
     Until 2026-12-01 the update went to the owner of the shop's most recently changed
     integration holding a token, so an account that held another shop's token was
     downgraded by that shop's cancellation.
+
+    Except ACTIVE (R9-G): a charge no subscription holds yet is one the merchant approved
+    without their browser bringing it back to POST /verify. The shop's integration that started
+    it records it once Shopify, asked with that integration's own token, lists it as active
+    (_activate_an_approved_charge); otherwise nothing changes, as before, and GET /status
+    records it later. Its answer is 200 in every case.
     """
     body = await _verify_webhook(request, x_shopify_hmac_sha256)
 
@@ -354,6 +279,9 @@ async def handle_subscription_update(
     )
 
     subscriptions = await _subscriptions_billed_as(db, app_subscription_id)
+    if not subscriptions and new_status == "ACTIVE":
+        # An approval no browser brought back to /verify (R9-G): recorded only as Shopify confirms it.
+        return await _activate_an_approved_charge(db, app_subscription_id, x_shopify_shop_domain)
     if not subscriptions:
         logger.warning(
             f"subscriptions_update: no account's plan is billed as {app_subscription_id} "
@@ -376,7 +304,7 @@ async def handle_subscription_update(
 
         # ── Statuses that mean billing ended ─────────────────────────────
         elif new_status in ("CANCELLED", "DECLINED", "EXPIRED"):
-            _downgrade(subscription, now)
+            downgrade_to_free(subscription, now)
             logger.info(
                 f"Billing webhook: downgraded user {user_id} to free "
                 f"(Shopify status={new_status}, shop={x_shopify_shop_domain})"
@@ -408,48 +336,25 @@ async def handle_subscription_update(
 
 
 @router.post("/webhook/app-uninstalled", status_code=200)
+@limiter.exempt  # Shopify decides when and how often it calls
 async def handle_app_uninstalled(
     request: Request,
     db: AsyncSession = Depends(get_session),
     x_shopify_hmac_sha256: str | None = Header(None, alias="X-Shopify-Hmac-Sha256"),
     x_shopify_shop_domain: str | None = Header(None, alias="X-Shopify-Shop-Domain"),
+    x_shopify_triggered_at: str | None = Header(None, alias="X-Shopify-Triggered-At"),
 ):
     """
     Handle APP_UNINSTALLED webhook from Shopify.
 
-    Fired immediately when a merchant uninstalls the app.
-
-    Actions, for every integration of the shop that holds a token, and every one whose token
-    the token migration took out of use (_taken_out_of_use: its owner may pay through the shop):
-      1. Mark integration as DISCONNECTED
-      2. Clear the stored access token (token is now invalid)
-      3. Downgrade its owner's local subscription to free, once, when that plan can only
-         be billed through this shop (below)
-
-    Uninstalling revokes the app's access to the shop, so every token of the shop is dead,
-    however many integrations hold one: two accounts that each connected the shop, a
-    connection waiting for a claim next to one of an account, connections completed
-    without the session and never claimed. Integrations of the shop that hold no token
-    are left as they are.
-
-    Who is downgraded (2026-12-01). Shopify cancels the app's subscription on the shop when
-    the app is uninstalled (AppSubscriptionStatus CANCELLED: "the app being uninstalled" is
-    one of its causes), so the plan that subscription paid for ends here. That the matching
-    app_subscriptions/update reaches us as well is not something to rely on: the shop's
-    subscriptions to it are the per-shop ones registered at connection, which go away with
-    the app, and Shopify documents no order between the two deliveries. But the subscription
-    row records which AppSubscription pays (shopify_charge_id), not which shop it is on. So the uninstall
-    downgrades an owner only when the plan can only be on this shop: Shopify bills it and the
-    account has no Shopify integration of any other shop that holds or once held a token
-    (_plan_billed_through_this_shop_alone; one that never completed OAuth, such as a shop name
-    typed into /oauth/init, could not have paid and does not count). Every other owner (an
-    account that also holds another shop, for instance one attached by a claim) is left to the
-    update of its own AppSubscription, which handle_subscription_update matches exactly. Until
-    2026-12-01 every owner was downgraded, and an owner without a subscription was given a
-    free one.
+    Fired immediately when a merchant uninstalls the app. What it ends (the shop's tokens, and
+    the plans only this shop can have paid for) is in record_uninstall
+    (services/integration/shopify_uninstall.py).
 
     The shop is the one the signed body names (myshopify_domain); X-Shopify-Shop-Domain,
     which the signature does not cover, only when the body names none.
+    X-Shopify-Triggered-At, not covered either, is when the merchant uninstalled the app: a
+    connection made after that is left alone (2026-12-23, BUG-817).
 
     Note: Full data deletion (GDPR shop/redact) fires 48 hours later
     and is handled in shopify_gdpr.py.
@@ -475,7 +380,7 @@ async def handle_app_uninstalled(
     signed_shop = payload.get("myshopify_domain")
     if isinstance(signed_shop, str) and signed_shop.strip():
         shop_domain = signed_shop
-        if x_shopify_shop_domain is not None and _shop_host(x_shopify_shop_domain) != _shop_host(signed_shop):
+        if x_shopify_shop_domain is not None and shop_host_of(x_shopify_shop_domain) != shop_host_of(signed_shop):
             logger.warning("app/uninstalled: X-Shopify-Shop-Domain differs from the signed body; the body is used")
     else:
         shop_domain = x_shopify_shop_domain
@@ -486,33 +391,6 @@ async def handle_app_uninstalled(
         logger.warning("app/uninstalled webhook — could not determine shop domain")
         return {"status": "acknowledged", "message": "No shop domain"}
 
-    integrations = await _integrations_holding_a_token(db, shop_domain, or_taken_out_of_use=True)
-    if not integrations:
-        logger.info(f"app/uninstalled: no integration of {shop_domain} holds a token — nothing to revoke")
-        return {"status": "acknowledged"}
-
-    shop_host = _shop_host(shop_domain)
-    now = datetime.now(UTC)
-    owners = []
-
-    for integration in integrations:
-        # Mark integration disconnected and invalidate the token
-        integration.status = IntegrationStatus.DISCONNECTED
-        integration.error_message = "App was uninstalled by the merchant."
-        integration.access_token_encrypted = b"revoked"
-        integration.updated_at = now
-        db.add(integration)
-        if integration.user_id and integration.user_id not in owners:
-            owners.append(integration.user_id)
-
-    # Downgrade the plans this shop alone pays for
-    for user_id in owners:
-        subscription = await _plan_billed_through_this_shop_alone(db, user_id, shop_host)
-        if subscription is not None:
-            _downgrade(subscription, now)
-            logger.info(f"app/uninstalled: downgraded user {user_id} to free (shop={shop_domain})")
-    logger.info(f"app/uninstalled: marked {len(integrations)} integration(s) of {shop_domain} DISCONNECTED")
-
-    await db.commit()
+    await record_uninstall(db, shop_domain, triggered_at=parse_triggered_at(x_shopify_triggered_at))
 
     return {"status": "acknowledged"}

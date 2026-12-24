@@ -1,6 +1,7 @@
 // frontend/lib/api/shopify-billing.ts
 
 import { api } from './client';
+import { checkedShopifyAdminUrl } from '@/lib/domain/embedded';
 import type {
   ShopifyPlansListResponse,
   ShopifySubscribeRequest,
@@ -91,20 +92,24 @@ export function getShopifyContext(): {
   return { isShopify: false, shop: null, host: null };
 }
 
-export function redirectToShopifyBilling(confirmationUrl: string): void {
-  if (typeof window === 'undefined') return;
+/**
+ * Opens Shopify's charge confirmation page (appSubscriptionCreate's confirmationUrl) at the
+ * top: `open(url, '_top')`. Inside the Shopify admin App Bridge handles that call and the
+ * browser leaves the admin for the page; at top level it is an ordinary navigation. Never
+ * inside the app's frame.
+ *
+ * Only an address of a shop's Shopify admin is opened (checkedShopifyAdminUrl in
+ * lib/domain/embedded.ts), in the form the browser reads it. Returns false, and opens
+ * nothing, for anything else or without a window; true once it was opened.
+ */
+export function redirectToShopifyBilling(confirmationUrl: string): boolean {
+  if (typeof window === 'undefined') return false;
 
-  const shopify = window.shopify as unknown as { redirectExternal?: (url: string) => void } | undefined;
-  if (typeof shopify?.redirectExternal === 'function') {
-    shopify.redirectExternal(confirmationUrl);
-    return;
-  }
+  const target = checkedShopifyAdminUrl(confirmationUrl);
+  if (target === null) return false;
 
-  if (window.top !== window.self) {
-    window.top?.location.assign(confirmationUrl);
-  } else {
-    window.location.assign(confirmationUrl);
-  }
+  window.open(target, '_top');
+  return true;
 }
 
 

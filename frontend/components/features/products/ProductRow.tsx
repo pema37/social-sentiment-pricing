@@ -17,6 +17,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/Badge';
+import { linkedStores, type LinkedStore } from '@/lib/domain/product-store-link';
 import { useToggleAutoPricing, type Product } from '@/lib/hooks/use-products';
 import Image from 'next/image';
 
@@ -127,7 +128,29 @@ function ProductImage({ src, alt }: { src: string; alt: string }) {
   );
 }
 
+/** One of the product's stores: grey when the merchant disconnected it (its links stay). */
+function StoreBadge({ store }: { store: LinkedStore }) {
+  const { bg, text, label } = getPlatformStyle(store.platform);
+  const address = store.store_url ? ` (${store.store_url})` : '';
+  const colors = store.connected ? `${bg} ${text}` : 'bg-gray-100 text-gray-500';
+
+  return (
+    <span
+      className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium leading-none ${colors}`}
+      title={
+        store.connected
+          ? `Connected to ${label}${address}${store.sync_enabled ? '' : ' — sync disabled'}`
+          : `Disconnected from ${label}${address}`
+      }
+    >
+      {store.connected ? label : `${label} (disconnected)`}
+    </span>
+  );
+}
+
 function ProductInfoCell({ product }: ProductInfoCellProps) {
+  const stores = linkedStores(product.platforms_linked);
+
   return (
     <div className="flex items-center gap-4">
       {product.image_url ? (
@@ -142,20 +165,11 @@ function ProductInfoCell({ product }: ProductInfoCellProps) {
         <div className="flex items-center gap-2">
           <p className="text-sm text-gray-500">{product.sku || 'No SKU'}</p>
           {/* FIX BUG-005: Platform badges */}
-          {product.platforms_linked && product.platforms_linked.length > 0 && (
+          {stores.length > 0 && (
             <div className="flex gap-1">
-              {product.platforms_linked.map((pl) => {
-                const style = getPlatformStyle(pl.platform);
-                return (
-                  <span
-                    key={pl.platform}
-                    className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium leading-none ${style.bg} ${style.text}`}
-                    title={`Connected to ${style.label}${pl.store_url ? ` (${pl.store_url})` : ''}${pl.sync_enabled ? '' : ' — sync disabled'}`}
-                  >
-                    {style.label}
-                  </span>
-                );
-              })}
+              {stores.map((store) => (
+                <StoreBadge key={`${store.platform} ${store.store_url}`} store={store} />
+              ))}
             </div>
           )}
         </div>

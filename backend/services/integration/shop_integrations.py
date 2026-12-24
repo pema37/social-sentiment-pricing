@@ -48,9 +48,12 @@ async def shopify_integrations_of_shop(
     The query only narrows the rows read; is_store_url_of_shop decides. Every accepted
     spelling, lower-cased and without surrounding spaces, starts with the store name,
     after http:// or https:// or nothing. A shop's name is only [a-z0-9-], so these are
-    safe LIKE patterns. They are anchored at the start, and the bare pattern leaves out
-    addresses with a scheme. This is the narrowing of the uninstall webhook
-    (shopify_billing_webhooks._integrations_holding_a_token), which explains both choices.
+    safe LIKE patterns. They are anchored at the start: "%<name>%" read every Shopify
+    integration for a name that is part of "https://" or ".myshopify.com" ("shop", "my",
+    "http"), and each address was normalised while Shopify waited for the answer to a
+    webhook. The bare pattern leaves out addresses with a scheme, which the two others cover:
+    for a name that begins "http://" or "https://" (h, ht, htt, http, https) it matched every
+    address stored with one.
 
     The rows come in the database's order: callers choose among them
     (shopify_auth.choose_shop_integration).
@@ -84,9 +87,9 @@ async def delete_superseded_unowned_integrations(session: AsyncSession, shop: st
     integration) would install that older token.
 
     Integrations a user owns are never touched, nor those without a token: an install
-    that has not been completed yet. The OAuth callback deletes the same ones after a code
-    exchange (oauth.py _delete_superseded_unowned_integrations), the token migration after
-    an exchange (token_manager.migrate_integration_token, BUG-811).
+    that has not been completed yet. Called after a code exchange (oauth.py: oauth_callback
+    and _keep_token_for_a_claim) and after the token migration's exchange
+    (token_manager.migrate_integration_token, BUG-811).
     """
     deleted = 0
     for row in await shopify_integrations_of_shop(session, shop):

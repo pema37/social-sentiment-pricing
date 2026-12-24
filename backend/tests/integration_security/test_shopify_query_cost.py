@@ -10,7 +10,12 @@ and 20,152 for the orders query fetch_product_sales_data sent: both would be ref
 time. Shopify's own figures rule that reading out. The page's calculator lists 9, 90 and
 376 points for three example queries, where it gives 52, 5,752 and 76,752; Shopify's cost
 calculator (the same page, version 2026-01, asked on 2026-12-11) answered 200 for
-fetch_products' page of 100, 244 for its page of 250, and 149 for that orders query.
+fetch_products' page of 100, 244 for its page of 250, and 149 for that orders query. The
+products queries have asked for 250 variants a product instead of 100 since 2026-12-23
+(BUG-656), and the page list for the products' ids (BUG-655): 218 and 266, and 13 for a page
+of 250 ids, asked the same way that day. With the shop's currency (BUG-625): 219 and 267.
+Since 2026-12-24 the variants come with their pageInfo (0 points at Shopify, as every
+pageInfo), and a query for one product asks for all its variants, up to 2,048: 28 points.
 graphql_cost.py prices a request by the rule those figures follow, erring high where the
 rules leave room (PageInfo and money objects cost 1 there, 0 at Shopify).
 
@@ -68,9 +73,9 @@ OLD_ORDERS_QUERY = (
 )
 
 
-def product_node(product_id: int = 42) -> dict:
+def product_node(*, more_variants: bool = False) -> dict:
     return {
-        "id": f"gid://shopify/Product/{product_id}",
+        "id": "gid://shopify/Product/42",
         "title": "Widget",
         "descriptionHtml": "",
         "vendor": "TestCo",
@@ -81,7 +86,8 @@ def product_node(product_id: int = 42) -> dict:
         "updatedAt": "2026-01-16T10:30:00Z",
         "media": {"edges": []},
         "variants": {
-            "edges": [{"node": {"id": "gid://shopify/ProductVariant/1", "title": "Default", "price": "1.00"}}]
+            "edges": [{"node": {"id": "gid://shopify/ProductVariant/1", "title": "Default", "price": "1.00"}}],
+            "pageInfo": {"hasNextPage": more_variants},
         },
     }
 
@@ -108,10 +114,12 @@ def a_shop(request: httpx.Request) -> httpx.Response:
     if "productsCount" in query:
         data = {"productsCount": {"count": 0, "precision": "EXACT"}}
     elif "products(" in query and "...ProductFields" in query:
-        data = {"products": {"edges": [{"node": product_node(), "cursor": "p1"}], "pageInfo": {"hasNextPage": False}}}
+        node = product_node(more_variants=variables.get("after") == "p1")  # more than come with a list
+        data = {"products": {"edges": [{"node": node, "cursor": "p1"}], "pageInfo": {"hasNextPage": False}}}
     elif "products(" in query:
         last = variables.get("after") == "p1"
-        data = {"products": {"edges": [{"cursor": "p2" if last else "p1"}], "pageInfo": {"hasNextPage": not last}}}
+        edge = {"cursor": "p2" if last else "p1", "node": {"id": "gid://shopify/Product/42"}}
+        data = {"products": {"edges": [edge], "pageInfo": {"hasNextPage": not last}}}
     elif "product(id:" in query:
         data = {"product": product_node()}
     elif "orders(" in query:
@@ -207,7 +215,7 @@ class TestEveryRequestIsWithinTheLimit:
     async def test_every_request_is_valid_and_costs_at_most_1000(self, svc, network):
         sent = await every_request(svc, network)
 
-        assert len(sent) == 16  # each named in test_what_each_request_costs
+        assert len(sent) == 17  # each named in test_what_each_request_costs
         costs = {}
         for name, (query, variables) in sent.items():
             check_request(query, variables)  # parses; variables declared, given, used
@@ -216,28 +224,31 @@ class TestEveryRequestIsWithinTheLimit:
 
     async def test_what_each_request_costs(self, svc, network):
         """
-        By the rules read to err high. Shopify's figures (2026-01, 2026-12-11) in the comments:
-        the products queries are priced here as Shopify prices them, plus 1 for pageInfo.
+        By the rules read to err high. Shopify's figures (2026-01, 2026-12-24; the last two
+        2026-12-11) in the comments:
+        the products queries are priced here as Shopify prices them, plus 1 for each pageInfo,
+        the one of a product's variants (2026-12-24) included.
         """
         sent = await every_request(svc, network)
 
         costs = {name: requested_cost(query, variables) for name, (query, variables) in sent.items()}
 
         assert costs == {
-            "fetch_products(limit=1) #1": 25,  # Shopify: 24
-            "fetch_products(limit=8) #1": 91,  # Shopify: 90
-            "fetch_products(limit=50) #1": 157,  # Shopify: 156
-            "fetch_products(limit=100) #1": 201,  # Shopify: 200
-            "fetch_products(limit=250) #1": 245,  # Shopify: 244
-            "fetch_products(limit=1000) #1": 245,  # at most 250 a page
-            "fetch_products(limit=250, after a cursor) #1": 245,
-            "fetch_product_cursors(page_size=100) #1": 3,  # Shopify: 2
-            "fetch_product_cursors(page_size=100) #2": 3,
-            "fetch_product_cursors(page_size=250) #1": 3,  # Shopify: 2
-            "fetch_product_cursors(page_size=250) #2": 3,
-            "fetch_product_cursors(page_size=1000) #1": 3,
-            "fetch_product_cursors(page_size=1000) #2": 3,
-            "fetch_single_product #1": 22,  # Shopify: 22
+            "fetch_products(limit=1) #1": 29,  # Shopify: 27
+            "fetch_products(limit=8) #1": 104,  # Shopify: 99
+            "fetch_products(limit=50) #1": 179,  # Shopify: 171
+            "fetch_products(limit=100) #1": 229,  # Shopify: 219
+            "fetch_products(limit=250) #1": 279,  # Shopify: 267
+            "fetch_products(limit=1000) #1": 279,  # at most 250 a page
+            "fetch_products(limit=250, after a cursor) #1": 279,
+            "fetch_products(limit=250, after a cursor) #2": 29,  # a product with more than 250 variants
+            "fetch_product_cursors(page_size=100) #1": 12,  # Shopify: 11
+            "fetch_product_cursors(page_size=100) #2": 12,
+            "fetch_product_cursors(page_size=250) #1": 14,  # Shopify: 13
+            "fetch_product_cursors(page_size=250) #2": 14,
+            "fetch_product_cursors(page_size=1000) #1": 14,
+            "fetch_product_cursors(page_size=1000) #2": 14,
+            "fetch_single_product #1": 29,  # Shopify: 28
             "fetch_product_sales_data #1": 443,  # Shopify: 233 (the orders, with their first 100 line items)
             "fetch_product_sales_data #2": 48,  # Shopify: 25 (an order's further line items)
         }
@@ -245,20 +256,23 @@ class TestEveryRequestIsWithinTheLimit:
     async def test_shopify_s_own_figures_for_these_requests(self, svc, network):
         """
         What Shopify's cost calculator answered for these requests, sent as they are here
-        (2026-01, 2026-12-11). Priced with PageInfo at 0, as Shopify prices it, this helper gives
+        (2026-01; the products queries on 2026-12-24, the orders queries on 2026-12-11). Priced
+        with PageInfo at 0, as Shopify prices it, this helper gives
         exactly those figures for the products queries, and more for the orders queries (their
         money objects: 0 at Shopify, 1 here).
         """
         measured = {
-            "fetch_products(limit=1) #1": 24,
-            "fetch_products(limit=8) #1": 90,
-            "fetch_products(limit=50) #1": 156,
-            "fetch_products(limit=100) #1": 200,
-            "fetch_products(limit=250) #1": 244,
-            "fetch_products(limit=250, after a cursor) #1": 244,
-            "fetch_product_cursors(page_size=250) #1": 2,
-            "fetch_product_cursors(page_size=250) #2": 2,
-            "fetch_single_product #1": 22,
+            "fetch_products(limit=1) #1": 27,
+            "fetch_products(limit=8) #1": 99,
+            "fetch_products(limit=50) #1": 171,
+            "fetch_products(limit=100) #1": 219,
+            "fetch_products(limit=250) #1": 267,
+            "fetch_products(limit=250, after a cursor) #1": 267,
+            "fetch_product_cursors(page_size=100) #1": 11,
+            "fetch_product_cursors(page_size=250) #1": 13,
+            "fetch_product_cursors(page_size=250) #2": 13,
+            "fetch_products(limit=250, after a cursor) #2": 28,
+            "fetch_single_product #1": 28,
             "fetch_product_sales_data #1": 233,
             "fetch_product_sales_data #2": 25,
         }
@@ -295,7 +309,7 @@ class TestEveryRequestIsWithinTheLimit:
 
         check_request(count_query, count_variables)
         assert requested_cost(count_query) == 10  # Shopify: 10
-        assert requested_cost(products_query, products_variables) == 245  # Shopify: 244
+        assert requested_cost(products_query, products_variables) == 279  # Shopify: 267
 
     async def test_the_largest_pages_are_used(self, svc, network):
         """The pages are as large as Shopify allows (250): fewer requests, each far below the limit."""

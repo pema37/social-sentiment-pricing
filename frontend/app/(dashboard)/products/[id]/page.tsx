@@ -153,7 +153,7 @@ export default function ProductDetailPage() {
     return <PageSkeleton />;
   }
 
-  if (error || !product) {
+  if (!product) {
     return (
       <ErrorState
         message={error?.message || 'Product not found'}
@@ -183,6 +183,7 @@ export default function ProductDetailPage() {
         <PriceSuggestionCard
           productId={productId}
           currentPrice={product.current_price}
+          platformsLinked={product.platforms_linked}
         />
       </div>
 

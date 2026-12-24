@@ -382,35 +382,20 @@ class TestBuildHeaders:
 # WebhookService — _mask_url
 # ──────────────────────────────────────────────
 class TestMaskUrl:
-    def test_short_url_unchanged(self):
-        svc = WebhookService()
-        assert svc._mask_url("https://short.com") == "https://short.com"
+    """What a log line, and with it Sentry, may tell of a webhook URL (BUG-1015)."""
 
-    def test_long_url_masked(self):
-        svc = WebhookService()
-        url = "https://myserver.com/very/long/webhook/path/secret123"
-        masked = svc._mask_url(url)
-        assert "..." in masked
-        assert len(masked) < len(url)
-
-    def test_exactly_30_chars_not_masked(self):
-        svc = WebhookService()
-        url = "a" * 30
-        assert svc._mask_url(url) == url
-
-    def test_31_chars_masked(self):
-        svc = WebhookService()
-        url = "a" * 31
-        masked = svc._mask_url(url)
-        assert "..." in masked
-
-    def test_mask_preserves_start_and_end(self):
-        svc = WebhookService()
-        url = "https://example.com/webhooks/secret-token-12345"
-        masked = svc._mask_url(url)
-        # url[:20] + "..." + url[-10:]
-        assert masked.startswith(url[:20])
-        assert masked.endswith(url[-10:])
+    @pytest.mark.parametrize(
+        ("url", "masked"),
+        [
+            ("https://short.com", "https://short.com"),
+            ("https://ntfy.example/my-topic", "https://ntfy.example"),  # was logged whole
+            ("https://example.com:8443/webhooks/secret-token-12345", "https://example.com:8443"),
+            ("https://user:pass@example.com/webhooks/12345", "https://example.com"),
+            ("no address, with a secret", "[REDACTED]"),
+        ],
+    )
+    def test_only_the_origin_is_told(self, url, masked):
+        assert WebhookService()._mask_url(url) == masked
 
 
 # ──────────────────────────────────────────────

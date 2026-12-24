@@ -17,7 +17,8 @@ differently this time, it did not find their own connection: it started a second
 to it, under another advisory lock.
 
 Now all three find a shop's integrations by shop host (services/integration/
-shop_integrations.py), and choose among them (shopify_auth.choose_shop_integration). An
+shop_integrations.py), and choose among them (shopify_auth.choose_shop_integration; since
+2026-12-23 the install route leaves the choice to its callback: BUG-813). An
 integration that a user started and that never held a token still gets the token only in
 that user's signed-in browser.
 
@@ -149,6 +150,23 @@ def encrypt(plaintext: str) -> bytes:
 def location(response) -> SimpleNamespace:
     parts = urlsplit(response.headers["location"])
     return SimpleNamespace(path=parts.path, query=dict(parse_qsl(parts.query)))
+
+
+# Where the app opened from the Shopify admin ends since R10-A (an install route's state, or
+# none): back in the app inside the merchant's admin (conftest.CLIENT_ID), not on the frontend.
+# test_shopify_embedded_entry.py has the rule.
+APP_IN_THE_ADMIN = "https://admin.shopify.com/store/victim-store/apps/test-client-id"
+
+
+async def claim_offered(db) -> UUID | None:
+    """
+    The integration whose claim the app in the admin is offered: the exchange names it
+    (ShopifySessionService.link_for_shop, claim_integration_id). Since R10-A the browser is
+    no longer sent to the claim page with its id.
+    """
+    db.expire_all()
+    service = importlib.import_module("services.integration.shopify_session_service").ShopifySessionService(db)
+    return (await service.link_for_shop(SHOP)).claim_integration_id
 
 
 def exchange_answer(_request) -> httpx.Response:
@@ -371,7 +389,7 @@ class TestTheMerchantsConnectionWhateverItsSpelling:
         response = await app.complete(state=state, host=HOST)
 
         assert response.status_code == 302, response.text
-        assert location(response).query["integration_id"] == str(merchants)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         [row] = await integrations(db, tables)  # no integration nobody owns next to it
         assert (row.id, row.user_id, row.status, row.store_url, row.oauth_state) == (
             merchants,
@@ -389,7 +407,7 @@ class TestTheMerchantsConnectionWhateverItsSpelling:
 
         response = await app.complete(host=HOST)
 
-        assert location(response).query["integration_id"] == str(merchants)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         [row] = await integrations(db, tables)
         assert row.id == merchants
         assert decrypt(row.refresh_token_encrypted) == NEW_REFRESH
@@ -399,8 +417,8 @@ class TestTheMerchantsConnectionWhateverItsSpelling:
         self, app, db, tables, people, typed
     ):
         """
-        An install stopped at Shopify's consent screen left an integration nobody owns,
-        without a token, and newer. A row holding a token comes first, as it always did for
+        An install stopped at Shopify's consent screen left (until 2026-12-23) an integration
+        nobody owns, without a token, and newer. A row holding a token comes first, as it always did for
         a row stored as the shop host. Before the fix the abandoned one was the only row
         found, and it got the pair.
         """
@@ -409,7 +427,7 @@ class TestTheMerchantsConnectionWhateverItsSpelling:
 
         response = await app.complete(state=await app.install(), host=HOST)
 
-        assert location(response).query["integration_id"] == str(merchants)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         assert decrypt((await integration(db, tables, merchants)).refresh_token_encrypted) == NEW_REFRESH
         assert (await integration(db, tables, abandoned)).access_token_encrypted == b"pending"
 
@@ -441,9 +459,8 @@ class TestWhatTheWiderLookupDoesNotGive:
             response = await app.complete(host=HOST)
 
         assert response.status_code == 302, response.text
-        target = location(response)
-        assert target.path == "/integrations/claim"
-        unclaimed = await integration(db, tables, UUID(target.query["integration_id"]))
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
+        unclaimed = await integration(db, tables, await claim_offered(db))  # the claim the app is offered
         assert (unclaimed.user_id, unclaimed.store_url) == (None, SHOP)
         assert decrypt(unclaimed.access_token_encrypted) == NEW_TOKEN
         others = await integration(db, tables, started.id)
@@ -469,12 +486,15 @@ class TestWhatTheWiderLookupDoesNotGive:
             )
         )
 
-        state = await app.install()
+        before = {row.id: (row.status, row.access_token_encrypted) for row in await integrations(db, tables)}
 
-        rows = await integrations(db, tables)
-        [new] = [row for row in rows if row.id not in others]
-        assert (new.user_id, new.store_url, new.oauth_state) == (None, SHOP, state)
-        assert [row.oauth_state for row in rows if row.id in others] == [None] * len(others)
+        await app.open_app("install-route", headers=signed_in(people.merchant))
+
+        after = {row.id: (row.status, row.access_token_encrypted) for row in await integrations(db, tables)}
+        [new] = set(after) - set(others)
+        assert {row_id: values for row_id, values in after.items() if row_id != new} == before
+        opened = await state_of(db, tables, new)
+        assert (opened.user_id, opened.store_url, opened.token) == (None, SHOP, NEW_TOKEN)
 
 
 # ---------------------------------------------------------------------------
@@ -486,9 +506,9 @@ class TestAnotherAccountsConnectionOfTheShop:
     """
     Another account connected the shop in the app once: an agency, a former employee, the
     merchant's second account. Its connection keeps the pair it got (Disconnect leaves the
-    token in place). Every spelling is found now, so it is among the rows the install route
-    and the callback choose from. The pair tells which connection is current: Shopify keeps
-    one per shop, and each connection retires the one before.
+    token in place). Every spelling is found now, so it is among the rows the callback
+    chooses from. The pair tells which connection is current: Shopify keeps one per shop, and
+    each connection retires the one before.
     """
 
     @pytest.mark.parametrize("typed", ["victim-store", f"https://{SHOP}"])
@@ -508,7 +528,7 @@ class TestAnotherAccountsConnectionOfTheShop:
 
         response = await app.open_app(way_in)
 
-        assert location(response).query["integration_id"] == str(merchants)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         after = await state_of(db, tables, merchants)
         assert (after.status, after.token, after.refresh_token) == (
             tables.IntegrationStatus.ACTIVE,
@@ -534,9 +554,8 @@ class TestAnotherAccountsConnectionOfTheShop:
 
         response = await app.open_app(way_in)
 
-        target = location(response)
-        assert target.path == "/integrations/claim"
-        kept = await state_of(db, tables, UUID(target.query["integration_id"]))
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
+        kept = await state_of(db, tables, await claim_offered(db))  # the claim the app is offered
         assert (kept.user_id, kept.store_url, kept.token, kept.refresh_token) == (None, SHOP, NEW_TOKEN, NEW_REFRESH)
         assert await state_of(db, tables, others) == before
 
@@ -555,7 +574,7 @@ class TestAnotherAccountsConnectionOfTheShop:
 
         response = await app.open_app(way_in)
 
-        assert location(response).query["integration_id"] == str(merchants)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         after = await state_of(db, tables, merchants)
         assert (after.status, after.token, after.refresh_token) == (
             tables.IntegrationStatus.ACTIVE,
@@ -583,7 +602,7 @@ class TestAnotherAccountsConnectionOfTheShop:
 
         response = await app.open_app("install-route")
 
-        assert location(response).query["integration_id"] == str(others)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         assert (await state_of(db, tables, others)).token == NEW_TOKEN
         assert await state_of(db, tables, merchants) == before
 
@@ -605,11 +624,10 @@ class TestAnotherAccountsConnectionOfTheShop:
 
         response = await app.open_app(way_in)
 
-        target = location(response)
-        assert target.path == "/integrations/claim"
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         assert {key: await state_of(db, tables, key) for key in before} == before
 
-        claimed = await app.claim(target.query["integration_id"], people.merchant)
+        claimed = await app.claim(await claim_offered(db), people.merchant)  # the claim the app is offered
 
         assert claimed.json()["integration_id"] == str(merchants)
         after = await state_of(db, tables, merchants)
@@ -634,7 +652,9 @@ class TestAnotherAccountsConnectionOfTheShop:
 
         response = await app.open_app("install-route")
 
-        assert location(response).path == "/integrations/claim"
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
+        [kept] = [row for row in await integrations(db, tables) if row.user_id is None]  # kept for a claim
+        assert decrypt(kept.access_token_encrypted) == NEW_TOKEN
         assert {key: await state_of(db, tables, key) for key in before} == before
 
     async def test_the_merchants_own_second_connection_does_not_stop_the_first(self, app, db, tables, people):
@@ -658,7 +678,7 @@ class TestAnotherAccountsConnectionOfTheShop:
 
         response = await app.open_app("install-route")
 
-        assert location(response).query["integration_id"] == str(first)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         assert (await state_of(db, tables, first)).token == NEW_TOKEN
         assert (await state_of(db, tables, second)).token == CURRENT_TOKEN
 
@@ -677,7 +697,8 @@ class TestAnotherAccountsConnectionOfTheShop:
 
         response = await app.open_app("install-route")
 
-        assert location(response).query["integration_id"] == str(merchants)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
+        assert (await state_of(db, tables, merchants)).token == NEW_TOKEN  # the redirect named it until R10-A
         assert {row.id for row in await integrations(db, tables)} == {merchants}
 
     @pytest.mark.parametrize("way_in", ["install-route", "callback-without-state"])
@@ -704,7 +725,7 @@ class TestAnotherAccountsConnectionOfTheShop:
 
         response = await app.open_app(way_in)
 
-        assert location(response).query["integration_id"] == str(merchants)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         after = await state_of(db, tables, merchants)
         assert (after.status, after.token, after.refresh_token) == (
             tables.IntegrationStatus.ACTIVE,
@@ -728,13 +749,16 @@ class TestAnotherAccountsConnectionOfTheShop:
         others = await add_others_connection(db, tables, people.other, "victim-store", tables.IntegrationStatus.ERROR)
         before = await state_of(db, tables, others)
 
-        first = location(await app.open_app("install-route"))
-        second = location(await app.open_app("install-route"))
+        # Into the admin each time (R10-A), where the app is offered the claim of the token kept.
+        first = await app.open_app("install-route")
+        first_kept = await claim_offered(db)
+        second = await app.open_app("install-route")
+        kept = await claim_offered(db)
 
-        assert (first.path, second.path) == ("/integrations/claim", "/integrations/claim")
-        kept = UUID(second.query["integration_id"])
+        assert (first.headers["location"], second.headers["location"]) == (APP_IN_THE_ADMIN, APP_IN_THE_ADMIN)
+        assert None not in (first_kept, kept) and kept != first_kept
         assert {row.id for row in await integrations(db, tables)} == {merchants, others, kept}
-        assert (await app.claim(first.query["integration_id"], people.merchant)).status_code == 404
+        assert (await app.claim(first_kept, people.merchant)).status_code == 404
 
         claimed = await app.claim(kept, people.merchant)
 
@@ -763,11 +787,10 @@ class TestTheMerchantsDisconnectedOrPausedConnection:
 
         response = await app.open_app("install-route")
 
-        target = location(response)
-        assert target.path == "/integrations/claim"
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         assert await state_of(db, tables, merchants) == before
 
-        claimed = await app.claim(target.query["integration_id"], people.merchant)
+        claimed = await app.claim(await claim_offered(db), people.merchant)  # the claim the app is offered
 
         assert claimed.json()["integration_id"] == str(merchants)
         after = await state_of(db, tables, merchants)
@@ -788,21 +811,18 @@ class TestTheMerchantsDisconnectedOrPausedConnection:
             db, tables, people.merchant, "victim-store", status=tables.IntegrationStatus.DISCONNECTED
         )
 
-        first = location(await app.open_app(way_in))
-        second = location(await app.open_app(way_in))
+        # Into the admin each time (R10-A), where the app is offered the claim of the token kept.
+        first = await app.open_app(way_in)
+        first_kept = await claim_offered(db)
+        second = await app.open_app(way_in)
+        kept = await claim_offered(db)
 
-        assert second.path == "/integrations/claim"
-        assert second.query == {
-            "integration_id": second.query["integration_id"],
-            "platform": "shopify",
-            "shop": SHOP,
-            "host": HOST,
-        }
-        kept = UUID(second.query["integration_id"])
-        assert kept != UUID(first.query["integration_id"])
+        assert (first.headers["location"], second.headers["location"]) == (APP_IN_THE_ADMIN, APP_IN_THE_ADMIN)
+        assert None not in (first_kept, kept)
+        assert kept != first_kept
         assert {row.id for row in await integrations(db, tables)} == {merchants, kept}
         assert (await state_of(db, tables, kept)).token == "shpat_pair_2"
-        assert (await app.claim(first.query["integration_id"], people.merchant)).status_code == 404
+        assert (await app.claim(first_kept, people.merchant)).status_code == 404
 
         claimed = await app.claim(kept, people.merchant)
 
@@ -821,7 +841,7 @@ class TestTheMerchantsDisconnectedOrPausedConnection:
 
         response = await app.open_app("install-route", headers=signed_in(people.merchant))
 
-        assert location(response).query["integration_id"] == str(merchants)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         after = await state_of(db, tables, merchants)
         assert (after.status, after.token, after.refresh_token) == (
             tables.IntegrationStatus.ACTIVE,
@@ -839,7 +859,7 @@ class TestTheMerchantsDisconnectedOrPausedConnection:
 
         response = await app.open_app("install-route")
 
-        assert location(response).query["integration_id"] == str(merchants)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         after = await state_of(db, tables, merchants)
         assert (after.status, after.token, after.refresh_token) == (
             tables.IntegrationStatus.PAUSED,
@@ -946,23 +966,26 @@ class TestAClaimKeepsTheNewerPair:
 
 class TestTheAppOpenedAgainBeforeTheClaim:
     @pytest.mark.parametrize("embedded", [True, False], ids=["embedded", "direct"])
-    async def test_a_first_install_opened_again_ends_on_the_claim_page(self, app, db, tables, embedded):
+    async def test_a_first_install_opened_again_ends_on_the_claim_page(self, app, db, tables, people, embedded):
         """
         A first install nobody has claimed yet: opening the app again replaced its token and
         then said the store was connected (embedded), while nothing was connected. It ends
-        on the claim page now, with the id of the integration holding the new token. A
-        first install itself ends as before.
+        on the claim now, with the id of the integration holding the new token. Since R10-A
+        both end back in the admin, where the exchange offers that claim (it named the
+        claim page until then); the first install's id answers 404.
         """
         app.number_the_pairs()
         host = {"host": HOST} if embedded else {}
-        first = location(await app.complete(state=await app.install(), **host))
-        second = location(await app.complete(state=await app.install(), **host))
+        first = await app.complete(state=await app.install(), **host)
+        first_kept = await claim_offered(db)
+        second = await app.complete(state=await app.install(), **host)
 
-        assert first.path == ("/integrations" if embedded else "/login")
-        assert second.path == "/integrations/claim"
+        assert (first.headers["location"], second.headers["location"]) == (APP_IN_THE_ADMIN, APP_IN_THE_ADMIN)
+        offered = await claim_offered(db)
         [row] = await integrations(db, tables)
-        assert second.query["integration_id"] == str(row.id)
-        assert (second.query.get("shop"), second.query.get("host")) == ((SHOP, HOST) if embedded else (None, None))
+        assert offered == row.id
+        assert first_kept is not None and first_kept != row.id
+        assert (await app.claim(first_kept, people.merchant)).status_code == 404
         state = await state_of(db, tables, row.id)
         assert (state.user_id, state.status, state.token) == (
             None,
@@ -973,26 +996,26 @@ class TestTheAppOpenedAgainBeforeTheClaim:
     async def test_an_install_in_progress_is_left_to_complete(self, app, db, tables, people):
         """
         The cleanup takes only integrations holding a token: an integration nobody owns that
-        waits for its own callback (the install route stored its state) is not touched by
-        another exchange of the shop, and completes afterwards.
+        waits for its own callback (the install route stored its state there until 2026-12-23) is
+        not touched by another exchange of the shop, and completes afterwards.
         """
         app.number_the_pairs()
-        state = await app.install()
-        [stub] = [row.id for row in await integrations(db, tables)]
+        state = "s.stored-by-the-install-route-before-2026-12-23"
+        stub = await add_integration(db, tables, oauth_state=state)
         merchants = await add_connection(db, tables, people.merchant, "victim-store")
 
         await app.open_app("callback-without-state")  # renews the merchant's connection
         response = await app.complete(state=state, host=HOST)
 
-        assert location(response).query["integration_id"] == str(stub)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         assert {row.id for row in await integrations(db, tables)} == {stub, merchants}
         assert (await state_of(db, tables, stub)).token == "shpat_pair_2"
 
-    async def test_the_install_route_takes_the_lock_of_the_shop(self, app, lock_keys):
-        """It waits for a callback of the shop that is running, which may replace the integration it would write to."""
+    async def test_the_install_route_waits_for_no_callback(self, app, lock_keys):
+        """It took the shop's lock while it wrote to an integration that a running callback may replace (BUG-813)."""
         await app.install()
 
-        assert lock_keys == [crc32(f"shopify:{SHOP}".encode()) & 0x7FFFFFFF]
+        assert lock_keys == []
 
 
 class TestAReconnectLeftUnfinished:
@@ -1014,7 +1037,7 @@ class TestAReconnectLeftUnfinished:
         response = await app.open_app(way_in)
 
         assert reconnect.status_code == 200, reconnect.text
-        assert location(response).query["integration_id"] == str(merchants)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         after = await state_of(db, tables, merchants)
         assert (after.status, after.token, after.refresh_token) == (
             tables.IntegrationStatus.ACTIVE,
@@ -1034,7 +1057,8 @@ class TestAReconnectLeftUnfinished:
         assert (await app.init(people.merchant, f"https://{SHOP}")).status_code == 200
         response = await app.open_app("install-route")
 
-        assert location(response).path == "/integrations/claim"
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
+        assert (await state_of(db, tables, await claim_offered(db))).token == NEW_TOKEN  # kept for a claim
         assert await state_of(db, tables, others) == before
         assert (await state_of(db, tables, merchants)).token == CURRENT_TOKEN
 
@@ -1070,9 +1094,10 @@ class TestTheClaimChoosesTheMerchantsConnection:
         unfinished = await add_integration(db, tables, user_id=people.merchant.id, store_url=SHOP)
         await touch(db, tables, unfinished)
 
-        target = location(await app.open_app("install-route"))
-        claimed = await app.claim(target.query["integration_id"], people.merchant)
+        opened = await app.open_app("install-route")
+        claimed = await app.claim(await claim_offered(db), people.merchant)  # the claim the app is offered
 
+        assert opened.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         assert claimed.json()["integration_id"] == str(linked)
         after = await state_of(db, tables, linked)
         assert (after.status, after.token) == (tables.IntegrationStatus.ACTIVE, NEW_TOKEN)

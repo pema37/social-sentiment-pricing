@@ -143,7 +143,9 @@ class TestNotAShopSendsNothing:
     async def test_fetch_product_cursors(self, svc, store_url):
         """
         The error every other failure to list the pages raises (BUG-467 follow-up), not [None]:
-        one chunk, which the sync dispatched only to fail in fetch_products.
+        that read as one page of a store that has products, and callers then failed later in
+        fetch_products (the sync orchestrator stops earlier, at validate_token_or_raise, for a
+        URL that is not a shop).
         """
         error_class = importlib.import_module("services.integration.shopify_products").ProductCursorEnumerationError
 
@@ -406,7 +408,10 @@ class TestBillingWithAStoreThatIsNotAShop:
         module = importlib.import_module("services.integration.shopify_billing")
         self.decrypt = MagicMock(return_value=TOKEN)
         monkeypatch.setattr(module, "decrypt_token", self.decrypt)
-        service = module.ShopifyBillingService(session=AsyncMock())
+        # A database without rows: the account has no other store (BUG-825).
+        session = AsyncMock()
+        session.execute.return_value = MagicMock(**{"scalars.return_value.all.return_value": []})
+        service = module.ShopifyBillingService(session=session)
         integration = SimpleNamespace(
             id=uuid4(), user_id=uuid4(), store_url=store_url, access_token_encrypted=b"ciphertext", settings={}
         )
@@ -441,7 +446,8 @@ class TestBillingWithAStoreThatIsNotAShop:
         active = schemas.ShopifyBillingStatusResponse(
             has_active_subscription=True, shopify_subscription_id="gid://shopify/AppSubscription/1"
         )
-        monkeypatch.setattr(billing, "get_subscription_status", AsyncMock(return_value=active))
+        # cancel reads the status through _read_subscription_status since BUG-507.
+        monkeypatch.setattr(billing, "_read_subscription_status", AsyncMock(return_value=(active, None)))
 
         response = await billing.cancel_subscription(user_id=uuid4())
 

@@ -120,6 +120,8 @@ def _make_handler(**kwargs):
     # Nothing found unless a test says otherwise (an autospec would hand back a MagicMock)
     product_repo.find_by_sku.return_value = None
     link_repo.find_active_by_integration.return_value = []
+    link_repo.find_active_of_products.return_value = []
+    link_repo.keys_touched_since.return_value = set()
     handler = ProductSyncHandler(db, product_repo, link_repo, **kwargs)  # adopt_by_sku (2026-12-11, round 2b)
     return handler, db, product_repo, link_repo
 
@@ -278,7 +280,7 @@ class TestUpsertProduct:
     async def test_creates_one_link_per_variant(self):
         """Two variants of a new product: one Product, and a link for each variant."""
         handler, db, prod_repo, link_repo = _make_handler()
-        link_repo.find_by_external_id.return_value = None
+        link_repo.find_by_external_product.return_value = {}
         new_product = MagicMock(id=uuid4())
         prod_repo.create.return_value = new_product
         # Nothing is linked when the first variant is handled; by the second, the first one is
@@ -295,10 +297,9 @@ class TestUpsertProduct:
         c, u = await handler.upsert_product(integration, ext)
 
         assert (c, u) == (1, 1)
-        assert [call.kwargs["external_variant_id"] for call in link_repo.find_by_external_id.await_args_list] == [
-            "var-1",
-            "var-2",
-        ]
+        # The links of all variants in one query (BUG-656)
+        link_repo.find_by_external_product.assert_awaited_once_with(integration.id, "ext-1")
+        link_repo.find_by_external_id.assert_not_awaited()
         prod_repo.create.assert_awaited_once()
         assert prod_repo.create.await_args.kwargs["sku"] == "RED"
         assert prod_repo.create.await_args.kwargs["base_price"] == 10.0
@@ -328,8 +329,7 @@ class TestUpsertProduct:
     async def test_updates_known_variant_and_links_new_one(self):
         handler, db, prod_repo, link_repo = _make_handler()
         known_link = MagicMock(product_id=uuid4())
-        link_repo.find_by_external_id.side_effect = [known_link, None]
-        link_repo.find_any_by_external_product.return_value = known_link
+        link_repo.find_by_external_product.return_value = {"var-1": known_link}
         prod_repo.find_by_id.return_value = _make_product(name="Widget", base_price=10.0)
 
         ext = _make_external_product(variants=[_make_variant("var-1", price=10.0), _make_variant("var-2", price=12.0)])
@@ -602,16 +602,20 @@ class TestCreateOrLink:
         prod_repo.update.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_generated_sku_is_never_adopted(self):
-        """Round 2b (2026-12-11, missed-1): "SHOPIFY-var-1" was made from the store's id, not set by the merchant."""
+    async def test_a_generated_woocommerce_sku_is_never_adopted(self):
+        """Round 2b (2026-12-11, missed-1): "WOOCOMMERCE-var-1" was made from the store's id, not set by the
+        merchant, and post ids repeat between sites.
+
+        2026-12-21 (BUG-573, decided): this test used a Shopify store; a SKU made from a Shopify id
+        may now adopt on the merchant's relink (tests/test_r3b_sync_a_handler.py)."""
         handler, _db, prod_repo, link_repo = _make_handler(adopt_by_sku=True)
         link_repo.find_any_by_external_product.return_value = None
-        prod_repo.find_by_sku.return_value = _make_product(sku="SHOPIFY-var-1")
+        prod_repo.find_by_sku.return_value = _make_product(sku="WOOCOMMERCE-var-1")
         link_repo.find_active_for_product.return_value = None
 
         with pytest.raises(ProductSkippedError) as skipped:
             await handler._create_or_link(
-                _make_integration(),
+                _make_integration(platform=EcommercePlatform.WOOCOMMERCE),
                 _make_external_product(sku=None),
                 variant_id="var-1",
                 variant_sku=None,
@@ -619,6 +623,8 @@ class TestCreateOrLink:
             )
 
         assert skipped.value.reason == SKIP_GENERATED_SKU_TAKEN
+        prod_repo.find_by_sku.assert_awaited_once()
+        assert prod_repo.find_by_sku.await_args.args[1] == "WOOCOMMERCE-var-1"
         link_repo.create.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -717,6 +723,7 @@ class TestSyncAllProducts:
 
     @pytest.mark.asyncio
     async def test_raises_on_fetch_failure(self):
+        """2026-12-21: with a fixed text (FETCH_FAILED_MESSAGE); it was "Failed to fetch products: <client's error>"."""
         handler, _db, _prod_repo, link_repo = _make_handler()
         sync_result = _make_sync_result(success=False, error="Network error")
 
@@ -725,8 +732,11 @@ class TestSyncAllProducts:
         with patch.object(ProductSyncHandler, "get_service", return_value=mock_service):
             with patch.object(handler_module, "decrypt_token", return_value="token"):
                 integration = _make_integration()
-                with pytest.raises(SyncError, match="Failed to fetch"):
+                with pytest.raises(SyncError) as raised:
                     await handler.sync_all_products(integration, "full")
+
+        assert str(raised.value) == handler_module.FETCH_FAILED_MESSAGE
+        assert "Network error" not in str(raised.value)
 
         # A failed fetch must not be read as "the store is empty"
         link_repo.disable_missing.assert_not_awaited()
@@ -949,12 +959,14 @@ class TestSyncAllProducts:
         link_repo.disable_missing.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_a_large_unlink_can_be_allowed(self):
-        """For a caller that has the merchant's word that the products are gone."""
-        handler, _db, _prod_repo, link_repo = _make_handler()
+    async def test_a_large_unlink_goes_ahead_on_the_merchants_word(self):
+        """BUG-574; tests/test_sync_unlinks_what_is_gone.py runs whole syncs."""
+        handler, db, _prod_repo, link_repo = _make_handler()
+        # The notes in the store's settings (replaced_products): a store without any
+        db.execute.return_value = MagicMock(scalar=MagicMock(return_value=None))
         active = [f"ext-{n}" for n in range(490)]
 
-        result = await self._full_sync(handler, seen=active[:40], active=active, allow_mass_unlink=True)
+        result = await self._full_sync(handler, seen=active[:40], active=active, confirm_missing=450)
 
         assert result[2] == 450
         link_repo.disable_missing.assert_awaited_once()

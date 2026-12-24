@@ -5,6 +5,7 @@ import { History, TrendingUp, TrendingDown, Minus } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
 import { usePriceHistory } from '@/lib/hooks/use-products';
 import { priceHistoryRows, type PriceHistoryRow } from '@/lib/domain/price-history';
+import { formatLocaleDate } from '@/lib/domain/dates';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -25,8 +26,9 @@ function formatCurrency(value: number): string {
   }).format(value);
 }
 
-function formatDate(dateString: string): string {
-  return new Date(dateString).toLocaleDateString('en-US', {
+// BUG-505: through the shared reader of API timestamps; a date it cannot read shows as missing.
+function formatDate(dateString: string | null): string {
+  return formatLocaleDate(dateString, MISSING_VALUE, 'en-US', {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
@@ -114,7 +116,7 @@ function PriceHistoryItem({ row }: PriceHistoryItemProps) {
           <p className="font-medium text-gray-900">
             {row.price !== null ? formatCurrency(row.price) : MISSING_VALUE}
           </p>
-          <p className="text-xs text-gray-500">{row.date ? formatDate(row.date) : MISSING_VALUE}</p>
+          <p className="text-xs text-gray-500">{formatDate(row.date)}</p>
         </div>
       </div>
       <div className="text-right">

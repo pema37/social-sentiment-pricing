@@ -13,6 +13,7 @@ from datetime import datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 # ---------------------------------------------------------------------------
@@ -186,6 +187,16 @@ sys.modules["services.integration.http_client"].RetryableClient = _FakeRetryable
 # real module, when an earlier test file imported it, keeps its own.
 if not hasattr(sys.modules["services.integration.http_client"], "retry_after_seconds"):
     sys.modules["services.integration.http_client"].retry_after_seconds = lambda header: None
+# The webhook mixin imports the errors RetryableClient raises with a fixed MESSAGE (BUG-490).
+# Only the stand-in module lacks them, so the file could not be imported on its own: give it
+# classes with the real bases and messages. A real module keeps its own.
+for _name, _base, _message in [
+    ("StoreUrlNotAllowedError", ValueError, "Store URL is not allowed"),
+    ("ShopLookupFailedError", httpx.ConnectError, "The shop's host name could not be resolved"),
+    ("StoreAnswerRefusedError", httpx.RemoteProtocolError, "The store's answer was refused"),
+]:
+    if not hasattr(sys.modules["services.integration.http_client"], _name):
+        setattr(sys.modules["services.integration.http_client"], _name, type(_name, (_base,), {"MESSAGE": _message}))
 sys.modules["services.integration.circuit_breaker"].CircuitOpenError = type("CircuitOpenError", (Exception,), {})
 
 # Force-clean any MagicMock pollution from earlier tests
@@ -739,7 +750,10 @@ class TestFetchProducts:
             result = await svc.fetch_products("myshop.myshopify.com", "token")
 
         assert result.success is False
-        assert "Throttled" in result.error
+        # A fixed text, not Shopify's message (R8-G, 2026-12-16): the sync stores this error
+        # where the merchant reads it. A message without extensions.code THROTTLED is not a
+        # throttled request (tests/integration_security/test_sync_error_texts.py).
+        assert result.error == "Shopify answered the products query with an error"
 
 
 class TestFetchSingleProduct:

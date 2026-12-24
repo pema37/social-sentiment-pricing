@@ -49,6 +49,8 @@ from models.integration import (
     ProductIntegrationLink,
 )
 from models.product import Product
+from services.integration.exceptions import CredentialsInvalidError
+from services.integration.stored_credentials import credential_reader, record_reconnect_required
 from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 
 from .schemas import PriceUpdateRequest, PriceUpdateResult
@@ -191,7 +193,9 @@ class PricePushService:
         service = SyncService.get_service(integration.platform)
 
         try:
-            access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
+            access_token = await get_access_token(
+                self.db, integration, decrypt=credential_reader(integration, decrypt_token)
+            )
         except TokenRefreshUnavailableError:
             # FIXED (2026-12-15): the Shopify token expired and could not be refreshed just
             # now. Transient: try again later, no reconnect.
@@ -203,15 +207,27 @@ class PricePushService:
                 "error_code": "TOKEN_REFRESH_UNAVAILABLE",
                 "suggestion": "Please try again in a few minutes.",
             }
-        except Exception as e:
-            # The exception's type only: never a token, nor text that could hold one.
-            logger.error(f"Failed to decrypt credentials for integration {integration_id}: {type(e).__name__}")
+        except CredentialsInvalidError:
+            # Only a reconnect helps, and only a store in ERROR can be reconnected (BUG-012).
+            await record_reconnect_required(self.db, integration)
+            await self.db.commit()
+            logger.warning(f"The store credentials of integration {integration_id} cannot be used: reconnect required")
             return {
                 "success": False,
                 "product_id": str(product_id),
                 "error": "Failed to decrypt store credentials",
-                "error_code": "CREDENTIAL_ERROR",
+                "error_code": CredentialsInvalidError.DEFAULT_MESSAGE,
                 "suggestion": "Reconnect your store to refresh credentials.",
+            }
+        except Exception as e:
+            # The exception's type only: never a token, nor text that could hold one.
+            logger.error(f"No store token for integration {integration_id}: {type(e).__name__}")
+            return {
+                "success": False,
+                "product_id": str(product_id),
+                "error": "Could not use the store's credentials just now",
+                "error_code": "CREDENTIAL_ERROR",
+                "suggestion": "Please try again in a few minutes.",
             }
 
         request = PriceUpdateRequest(
@@ -240,11 +256,12 @@ class PricePushService:
             }
 
         if response.result == PriceUpdateResult.SUCCESS:
+            # Deferred import: importing this module stays free of services.pricing.
+            from services.pricing.ecommerce_push_service import record_links_after_commit, write_push_to_links
+
             now = utc_now()
-            link.last_price_push_at = now
-            link.external_price = new_price
-            link.updated_at = now
-            self.db.add(link)
+            link_id, variant_id = link.id, link.external_variant_id
+            store_product_id, platform = link.external_product_id, integration.platform.value
 
             # Also update the product's current_price (pricing engine owns this)
             stmt = select(Product).where(Product.id == product_id)
@@ -271,12 +288,22 @@ class PricePushService:
                     reason=ChangeReason.MANUAL,
                 )
 
+            # BUG-930: the store has the price. When the link's push data cannot be written, the
+            # product's price and its history row are committed without it.
+            push = {
+                "unrecorded_links": {
+                    "product_id": product_id,
+                    "link_ids": [link_id],
+                    "values": {"last_price_push_at": now, "external_price": new_price, "updated_at": now},
+                }
+            }
+            await self.db.flush()  # the price first: only the link's write may fail without a word
+            recorded = await write_push_to_links(self.db, **push["unrecorded_links"])
             await self.db.commit()
+            if not recorded:
+                await record_links_after_commit(self.db, push)
 
-            logger.info(
-                f"Price pushed to {integration.platform.value}: "
-                f"product={product_id}, variant={link.external_variant_id}, price={new_price}"
-            )
+            logger.info(f"Price pushed to {platform}: product={product_id}, variant={variant_id}, price={new_price}")
 
             if price_change is not None:
                 # Deferred import: importing this module stays free of services.pricing.
@@ -288,8 +315,8 @@ class PricePushService:
             return {
                 "success": True,
                 "product_id": str(product_id),
-                "external_product_id": link.external_product_id,
-                "external_variant_id": link.external_variant_id,
+                "external_product_id": store_product_id,
+                "external_variant_id": variant_id,
                 "old_price": float(response.old_price) if response.old_price else None,
                 "new_price": new_price,
             }
@@ -356,6 +383,7 @@ class PricePushService:
         failed = 0
         skipped = 0
         errors: list[dict] = []
+        reconnect: dict | None = None  # the answer for every product, once the credentials cannot be used
 
         for link, product in links_with_products:
             local_price = float(product.current_price) if product.current_price else 0
@@ -386,13 +414,15 @@ class PricePushService:
 
             try:
                 # FIX: Pass external_variant_id so each variant link is targeted correctly
-                push_result = await self.push_price_to_platform(
+                push_result = reconnect or await self.push_price_to_platform(
                     integration_id=integration_id,
                     product_id=product.id,
                     new_price=local_price,
                     user_id=user_id,
                     external_variant_id=link.external_variant_id,
                 )
+                if push_result.get("error_code") == CredentialsInvalidError.DEFAULT_MESSAGE:
+                    reconnect = push_result
 
                 if push_result["success"]:
                     pushed += 1

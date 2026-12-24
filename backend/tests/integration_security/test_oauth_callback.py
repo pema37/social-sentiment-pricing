@@ -16,7 +16,7 @@ import importlib
 import logging
 import time
 from types import SimpleNamespace
-from urllib.parse import parse_qs, parse_qsl, urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 import pytest
@@ -31,6 +31,9 @@ GRAPHQL_URL = f"https://{SHOP}/admin/api/2025-10/graphql.json"
 CODE = "0907a61c0c8d55e99db179b68161bc00"
 HOST = "YWRtaW4uc2hvcGlmeS5jb20vc3RvcmUvbXktc3RvcmU"
 ACCESS_TOKEN = "shpat_token_issued_by_the_shop"
+# Where a flow Shopify started (no state, or an install route's) ends since R10-A: the app inside
+# the merchant's admin (conftest.CLIENT_ID). test_shopify_embedded_entry.py has the rule.
+APP_IN_THE_ADMIN = "https://admin.shopify.com/store/my-store/apps/test-client-id"
 # Something only the remote host could have said. It must never come back to the caller.
 REMOTE_TEXT = "REMOTE-zq7x-<script>alert(1)</script>-internal-10.0.0.5"
 # Pieces of it to look for. None of them can turn up by chance in what the application
@@ -289,36 +292,27 @@ class TestSignedCallback:
 
     # -- the three install paths of the route's docstring ------------------
 
-    async def test_path_1_embedded_install_ends_on_the_integrations_page(self, client, signed, db, tables, settings):
-        """host present: /integrations?shop=..&host=..&connected=true&integration_id=..&platform=shopify"""
+    async def test_path_1_embedded_install_ends_in_the_app_inside_the_admin(self, client, signed, db, tables, settings):
+        """Shopify started it (no state): https://admin.shopify.com/store/my-store/apps/<client id> (R10-A)."""
         self.network.answer("POST", TOKEN_URL, token_response())
 
         response = await client.get(CALLBACK, params=signed(callback_params(host=HOST)))
 
         [row] = await integrations(db, tables)
         assert response.status_code == 302, response.text
-        target = location(response)
-        assert (target.origin, target.path) == (settings.FRONTEND_URL, "/integrations")
-        assert target.query == {
-            "shop": SHOP,
-            "host": HOST,
-            "connected": "true",
-            "integration_id": str(row.id),
-            "platform": "shopify",
-        }
+        assert response.headers["location"] == APP_IN_THE_ADMIN
         # a brand-new App Store install: a stub nobody owns yet, kept DISCONNECTED until it is claimed
         assert (row.user_id, row.status) == (None, tables.IntegrationStatus.DISCONNECTED)
 
-    async def test_path_1_hands_shopifys_host_value_to_the_frontend_unchanged(self, client, signed):
-        """`host` is base64 and can hold + / and =. Pasted into the URL as it was, a "+" arrived as a space."""
+    async def test_path_1_host_is_not_passed_on(self, client, signed):
+        """`host` selects nothing since R10-A and is not in the redirect (it used to be passed to the frontend)."""
         host = "YWRt+aW4/c2hvcA=="
         self.network.answer("POST", TOKEN_URL, token_response())
 
         response = await client.get(CALLBACK, params=signed(callback_params(host=host)))
 
         assert response.status_code == 302, response.text
-        query = location(response).query
-        assert (query["host"], query["shop"]) == (host, SHOP)
+        assert response.headers["location"] == APP_IN_THE_ADMIN
 
     async def test_path_2_direct_install_while_logged_in_is_linked_and_active(
         self, client, signed, db, tables, settings
@@ -358,22 +352,21 @@ class TestSignedCallback:
         assert {request.headers["X-Shopify-Access-Token"] for request in self.network.requests[1:]} == {ACCESS_TOKEN}
         assert len(row.webhook_ids) == 5
 
-    async def test_path_3_direct_install_while_logged_out_goes_to_login_then_claim(
+    async def test_path_3_direct_install_while_logged_out_goes_back_into_the_admin(
         self, client, signed, db, tables, settings
     ):
-        """no user, no host: /login?redirect=/integrations/claim?integration_id=..&platform=shopify"""
+        """
+        no user, no host, no state: Shopify started it, so into the admin (R10-A), where the
+        app is offered the claim. /login?redirect=/integrations/claim?.. is left for a missing
+        client ID (test_shopify_embedded_entry.py, TestWithoutTheAppsClientId).
+        """
         self.network.answer("POST", TOKEN_URL, token_response())
 
         response = await client.get(CALLBACK, params=signed(callback_params()))
 
         [row] = await integrations(db, tables)
         assert response.status_code == 302, response.text
-        target = location(response)
-        assert (target.origin, target.path) == (settings.FRONTEND_URL, "/login")
-        assert list(target.query) == ["redirect"]
-        claim = urlsplit(target.query["redirect"])
-        assert claim.path == "/integrations/claim"
-        assert parse_qs(claim.query) == {"integration_id": [str(row.id)], "platform": ["shopify"]}
+        assert response.headers["location"] == APP_IN_THE_ADMIN
         assert (row.user_id, row.status) == (None, tables.IntegrationStatus.DISCONNECTED)
 
     async def test_reinstall_without_state_reuses_the_row_of_that_shop(self, client, signed, db, tables, user_id):
@@ -390,7 +383,7 @@ class TestSignedCallback:
         assert response.status_code == 302, response.text
         [row] = await integrations(db, tables)
         assert (row.id, row.status) == (existing.id, tables.IntegrationStatus.ACTIVE)
-        assert location(response).query["integration_id"] == str(existing.id)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # no state: Shopify started it (R10-A)
 
     # -- the existing state rule -------------------------------------------
 
@@ -482,10 +475,10 @@ class TestSignedCallback:
         self, client, signed, db, tables, stored
     ):
         """POST /oauth/init stores the shop as the merchant typed it: that is the same shop."""
-        await add_integration(db, tables, store_url=stored, oauth_state="state-from-the-install-route")
+        await add_integration(db, tables, store_url=stored, oauth_state="state-from-oauth-init")
         self.network.answer("POST", TOKEN_URL, token_response())
 
-        response = await client.get(CALLBACK, params=signed(callback_params(state="state-from-the-install-route")))
+        response = await client.get(CALLBACK, params=signed(callback_params(state="state-from-oauth-init")))
 
         assert response.status_code == 302, response.text
         assert self.network.sent == [("POST", TOKEN_URL)]
@@ -533,8 +526,8 @@ FAILED_EXCHANGES = [
 class TestFailedExchangeReflectsNothing:
     """
     When the code exchange fails, the redirect, the stored error message and the log
-    carry fixed texts: nothing the remote host answered, no exception text, no part of
-    the authorization code.
+    carry fixed texts: nothing the remote host answered but for the HTTP status and
+    Shopify's error code in the log, no exception text, no part of the authorization code.
     """
 
     @pytest.fixture
@@ -572,17 +565,13 @@ class TestFailedExchangeReflectsNothing:
 
         assert response.status_code == 302, response.text
         assert self.network.sent == [("POST", TOKEN_URL)] * attempts
-        target = location(response)
-        assert (target.origin, target.path) == (settings.FRONTEND_URL, "/integrations")
-        assert set(target.query) == {"error", "message", "reason", "platform"}
-        assert (target.query["error"], target.query["reason"], target.query["platform"]) == (
-            "oauth_failed",
-            reason,
-            "shopify",
-        )
+        # No state: Shopify started it, so back into the admin, failed or not (R10-A). The
+        # error page with these texts is for flows started in the app
+        # (test_shopify_embedded_entry.py, TestFlowsStartedInTheApp).
+        assert response.headers["location"] == APP_IN_THE_ADMIN
         [row] = await integrations(db, tables)
         assert row.status == tables.IntegrationStatus.ERROR
-        assert row.error_message == target.query["message"]
+        assert f"code exchange failed for integration {row.id} ({reason})" in self.log
         assert row.access_token_encrypted == b"pending"
         self.assert_no_remote_text(response, row)
         assert "OAuth exchange" in self.log  # the application's log is being captured
@@ -632,13 +621,9 @@ class TestFailedExchangeReflectsNothing:
         response = await client.get(CALLBACK, params=signed(callback_params()))
 
         assert response.status_code == 302, response.text
-        target = location(response)
-        assert (target.query["error"], target.query["reason"], target.query["message"]) == (
-            "oauth_failed",
-            reason,
-            message,
-        )
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # no state: Shopify started it (R10-A)
         [row] = await integrations(db, tables)
+        assert f"code exchange failed for integration {row.id} ({reason})" in self.log
         assert (row.status, row.error_message) == (tables.IntegrationStatus.ERROR, message)
         self.assert_no_remote_text(response, row)
 
@@ -720,15 +705,18 @@ def install_params(**changes) -> dict[str, str]:
     return {name: value for name, value in params.items() if value is not None}
 
 
+def holds_for(state: str, shop: str) -> bool:
+    """Whether the callback of `shop` accepts `state` as one of the install routes."""
+    return importlib.import_module("services.integration.install_state").is_install_state_for(state, shop)
+
+
 class TestInstallRoute:
     @pytest.fixture
     def client(self, make_app, routes, network, session_factory):
         self.network = network
         return make_app(routes.shopify_install, routes.oauth, session=session_factory)
 
-    async def test_signed_install_request_redirects_to_shopifys_consent_screen(
-        self, client, signed, db, tables, settings
-    ):
+    async def test_signed_install_request_redirects_to_shopifys_consent_screen(self, client, signed, sqlite, settings):
         response = await client.get(INSTALL, params=signed(install_params()))
 
         assert response.status_code == 307, response.text
@@ -741,8 +729,8 @@ class TestInstallRoute:
         query = dict(parse_qsl(parts.query))
         assert query["client_id"] == settings.SHOPIFY_CLIENT_ID
         assert query["redirect_uri"] == f"{settings.BACKEND_URL}{CALLBACK}"
-        [row] = await integrations(db, tables)
-        assert (row.store_url, row.oauth_state, row.access_token_encrypted) == (SHOP, query["state"], b"pending")
+        assert holds_for(query["state"], SHOP)
+        assert sqlite.statements == []  # nothing is stored (BUG-813)
         assert self.network.requests == []
 
     async def test_install_then_callback_completes_the_installation(self, client, signed, db, tables, settings):
@@ -756,19 +744,16 @@ class TestInstallRoute:
         assert response.status_code == 302, response.text
         [row] = await integrations(db, tables)
         assert decrypt(row.access_token_encrypted) == ACCESS_TOKEN
-        target = location(response)
-        assert (target.path, target.query["connected"], target.query["integration_id"]) == (
-            "/integrations",
-            "true",
-            str(row.id),
-        )
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # the install route's state (R10-A)
         assert self.network.sent == [("POST", TOKEN_URL)]
 
-    async def test_bare_store_name_is_completed(self, client, signed, db, tables):
+    async def test_bare_store_name_is_completed(self, client, signed):
         response = await client.get(INSTALL, params=signed(install_params(shop="my-store")))
 
         assert response.status_code == 307, response.text
-        assert [row.store_url for row in await integrations(db, tables)] == [SHOP]
+        parts = urlsplit(response.headers["location"])
+        assert parts.path == "/store/my-store/oauth/authorize"
+        assert holds_for(dict(parse_qsl(parts.query))["state"], SHOP)
 
     @pytest.mark.parametrize(
         "hmac_value", [None, "", "0" * 64, "\u00e9" * 64], ids=["missing", "empty", "zeros", "non-ascii"]

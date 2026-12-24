@@ -56,6 +56,11 @@ from schemas.integration import (
     IntegrationUpdate,
 )
 from services.integration import WebhookRegistrationService, WooCommerceService
+from services.integration.account_closing import account_is_open
+from services.integration.replaced_products import REPLACING_PRODUCTS_SETTING
+from services.integration.shopify_billing import _PENDING_SETTINGS
+from services.integration.store_currency import STORE_CURRENCY_SETTING
+from services.integration.unlinked_items import UNLINKED_ITEMS_SETTING
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -65,6 +70,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# What the app itself notes in an integration's settings.
+_APP_SETTINGS = {UNLINKED_ITEMS_SETTING, REPLACING_PRODUCTS_SETTING, STORE_CURRENCY_SETTING, *_PENDING_SETTINGS}
 
 
 @router.get("/", response_model=IntegrationListResponse)
@@ -128,7 +136,25 @@ async def update_integration(
     1. Verify the new credentials against the store
     2. Update the encrypted credentials
     3. Clear any error messages
-    4. Set status to ACTIVE
+    4. Set status to ACTIVE, unless the integration is PAUSED: only the merchant ends a
+       pause, through `status` (in this request or a later one). New keys end an error or
+       a disconnection, never a pause (BUG-821's rule, the WooCommerce half).
+
+    CHANGED 2026-12-23 (BUG-816): `status` alone does not take an integration out of
+    DISCONNECTED (409). It would count as linked to its shop again, and be given the
+    shop's next token, although nobody connected the store.
+
+    CHANGED 2026-12-23 (BUG-822): the request is applied to the integration as it is once
+    the store has answered, not as it was before. A pause set meanwhile stays, and a
+    disconnection too: new keys connect a store that was disconnected when they were sent,
+    not one disconnected since (409). Nothing of a refused request is stored.
+
+    CHANGED 2026-12-24 (BUG-661): `settings` replaces what a client stored there. What the app
+    notes in them (_APP_SETTINGS) stays as it is.
+
+    An integration that became ACTIVE, or got new keys and is ACTIVE, has its webhooks
+    registered (BUG-640), best effort: the store may have none, for a paused store that is
+    connected again gets none, or have disabled them while it was refused.
     """
     stmt = select(Integration).where(
         Integration.id == integration_id,
@@ -140,13 +166,8 @@ async def update_integration(
     if not integration:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Integration not found")
 
-    # Handle basic field updates
-    if data.store_name is not None:
-        integration.store_name = data.store_name
-    if data.status is not None:
-        integration.status = IntegrationStatus(data.status.value)
-    if data.settings is not None:
-        integration.settings = data.settings
+    was_disconnected = integration.status == IntegrationStatus.DISCONNECTED
+    credentials = None
 
     # ═══════════════════════════════════════════════════════════════════════════
     # FIX (2026-01-27): Handle WooCommerce credential updates
@@ -174,10 +195,51 @@ async def update_integration(
                 detail="Invalid API credentials. Please verify your consumer key and secret.",
             )
 
+        # The account can have been closed while the store checked the keys: its stores stay disconnected
+        if not await account_is_open(db, current_user.id):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Inactive user")
+
+    # Read again: the store may have taken its time (BUG-822). Every column is loaded anew, so
+    # that SQLAlchemy compares what is set below with what is stored now, and nothing else can
+    # change the row before the commit. The lock is the one an UPDATE takes: FOR UPDATE would
+    # also wait for the links a running sync inserts for this store.
+    result = await db.execute(stmt.with_for_update(key_share=True).execution_options(populate_existing=True))
+    integration = result.scalars().first()
+
+    if not integration:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Integration not found")
+
+    asked_status = IntegrationStatus(data.status.value) if data.status is not None else integration.status
+    if integration.status == IntegrationStatus.DISCONNECTED:
+        connected_by_keys = credentials is not None and was_disconnected
+        if not connected_by_keys and (credentials is not None or asked_status != integration.status):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="This store is disconnected. Connect it again to use it.",
+            )
+
+    register_webhooks = credentials is not None or integration.status != IntegrationStatus.ACTIVE
+
+    # Handle basic field updates
+    if data.store_name is not None:
+        integration.store_name = data.store_name
+    integration.status = asked_status
+    if data.settings is not None:
+        # The app's own notes are kept there too: a client neither drops nor writes them.
+        integration.settings = {
+            **{key: value for key, value in data.settings.items() if key not in _APP_SETTINGS},
+            **{key: value for key, value in (integration.settings or {}).items() if key in _APP_SETTINGS},
+        }
+
+    if credentials is not None:
         # Credentials are valid - update them
         integration.access_token_encrypted = encrypt_token(credentials)
         integration.error_message = None  # Clear old errors
-        integration.status = IntegrationStatus.ACTIVE
+        # Not a PAUSED one: that is the merchant's, set through `status` above (this request
+        # may have asked for it together with the keys). The paused store's syncs and price
+        # pushes must not start again because its keys changed.
+        if integration.status != IntegrationStatus.PAUSED:
+            integration.status = IntegrationStatus.ACTIVE
 
         logger.info(f"WooCommerce credentials updated for integration {integration_id}")
 
@@ -185,6 +247,9 @@ async def update_integration(
     db.add(integration)
     await db.commit()
     await db.refresh(integration)
+
+    if register_webhooks:
+        await WebhookRegistrationService(db).register_if_active(integration)
 
     return IntegrationResponse.model_validate(integration)
 
@@ -266,7 +331,8 @@ async def disconnect_integration(
             await webhook_service.unregister_webhooks(integration.id)
             logger.info(f"Webhooks unregistered for integration {integration_id}")
         except Exception as e:
-            logger.warning(f"Failed to unregister webhooks: {e}")
+            # The type only: the text can carry the store's answer or SQL.
+            logger.warning("Failed to unregister webhooks of integration %s: %s", integration_id, type(e).__name__)
 
     integration.status = IntegrationStatus.DISCONNECTED
     integration.updated_at = datetime.now(UTC)

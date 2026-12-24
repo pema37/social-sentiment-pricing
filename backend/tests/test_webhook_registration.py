@@ -72,6 +72,7 @@ class _FakeIntegrationStatus:
     ACTIVE = "active"
     INACTIVE = "inactive"
     ERROR = "error"
+    DISCONNECTED = "disconnected"
 
 
 class _FakeIntegration:
@@ -99,6 +100,7 @@ sys.modules["core.config"] = _config_stub
 # --- Stub core.encryption ---
 _encryption_stub = ModuleType("core.encryption")
 _encryption_stub.decrypt_token = MagicMock(return_value="decrypted-token-123")
+_encryption_stub.encrypt_token = MagicMock(return_value=b"encrypted-secret")
 sys.modules["core.encryption"] = _encryption_stub
 
 # --- Stub schemas ---
@@ -184,11 +186,12 @@ def _make_integration(**overrides):
 
 
 def _mock_db_returns_integration(session, integration):
-    """Configure session.execute to return the integration via scalars().first()."""
+    """session.execute finds the integration (scalars().first()) and its status (scalar_one_or_none())."""
     scalars_mock = MagicMock()
     scalars_mock.first.return_value = integration
     result_mock = MagicMock()
     result_mock.scalars.return_value = scalars_mock
+    result_mock.scalar_one_or_none.return_value = integration.status
     session.execute = AsyncMock(return_value=result_mock)
 
 
@@ -308,7 +311,8 @@ class TestRegisterWebhooks:
                     results = await svc.register_webhooks(integration.id)
 
         assert len(results) == 3
-        assert integration.webhook_ids == ["wh_new_1", "wh_new_2"]
+        # The topic that failed may still have its webhook from before (BUG-645): those ids stay.
+        assert integration.webhook_ids == ["wh_new_1", "wh_new_2", "wh_1", "wh_2"]
         session.add.assert_called_with(integration)
         session.commit.assert_awaited_once()
 

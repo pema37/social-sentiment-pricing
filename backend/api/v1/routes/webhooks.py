@@ -15,11 +15,51 @@ became a product "update" for the shop's id, and the billing handlers never ran.
 are now registered at the billing routes (services/integration/shopify_webhooks.py); a
 delivery of any topic other than products/create, products/update or products/delete that
 still arrives here (a subscription registered before the change) is verified, answered 200
-and logged, and changes nothing.
+and logged, and changes nothing. But for app/uninstalled, since 2026-12-23 (BUG-815, below).
 
 FIXED (2026-12-11, auth-rv-2): a webhook that failed to process answered 500 with the
-exception's text (SQL from the database, the store API's message). It is logged with its
-traceback, and the answer is a fixed text.
+exception's text (SQL from the database, the store API's message). The answer is a fixed
+text, and the log line names the exception's type (2026-12-23: it was logged with its
+traceback, which ends with that text).
+
+FIXED (2026-12-16): POST /webhooks/woocommerce/{integration_id} with an id that is not a UUID
+answered 503 through the database error handler (a critical log line, Sentry, and in
+production an alert). It is answered as an unknown integration: 404, before the signature
+and the payload are looked at.
+
+FIXED (2026-12-23): BUG-640.
+- POST /webhooks/{integration_id}/register goes through WebhookRegistrationService, as a new
+  connection does: it gives a WooCommerce store's webhooks the secret their deliveries are
+  verified with. Before, no delivery of any WooCommerce webhook could be verified.
+- A verified delivery for an integration that is paused is answered 200 and changes nothing. It
+  got 400, and repeated failures end the store's side: WooCommerce disables the webhook, Shopify
+  deletes the subscription, and once the integration was active again no product change arrived
+  any more. A disconnected integration is still answered 400: its webhooks are to end.
+- One for an integration in error, which got 400 too, is processed as for an active one. The
+  health poll sets that status for one throttled or lost answer and ends it half an hour later,
+  without a sync: what was refused or dropped meanwhile stayed unknown here.
+- WooCommerce deliveries, which this route had never accepted before: the product is taken from
+  the delivery (the store is not asked for it again); one that is in the store's trash loses its
+  link, as in a full sync; a change of a variation, sent under the variation's own id, updates
+  its product; a topic that is not about products changes nothing; and one that needed the store
+  while it did not answer is answered 200, as WooCommerce never sends a delivery again and counts
+  every failure.
+- A payload that is JSON but not an object is a 400. It was a 500.
+
+FIXED (2026-12-23): BUG-012. POST /webhooks/{integration_id}/register answered 500 for a store
+whose saved token cannot be read or was refused (now 400, reconnect the store), and for an
+expired Shopify token that could not be renewed just then (now 503).
+2026-12-24: such a store is set to ERROR, here and by DELETE /webhooks/{integration_id}/unregister,
+so that its merchant can reconnect it. And POST /webhooks/shopify/{integration_id} verifies with the
+app's client secret alone, which Shopify signs an app's webhooks with. It used to prefer a secret
+stored with the integration, and answered 500 when that could not be read. Nothing stores one for a
+Shopify store (webhook_registration.py), and with one no delivery could be verified.
+
+FIXED (2026-12-23): BUG-815. An app/uninstalled that arrives here, from a shop whose webhooks
+were registered before 2026-12-01, is recorded as at the billing route
+(services/integration/shopify_uninstall.py). It was acknowledged and changed nothing: the shop's
+tokens and plan stayed, and when the app was installed again, the new token went into the old
+connection, whoever installed it.
 """
 
 import logging
@@ -41,13 +81,53 @@ from services.integration import (
     ShopifyService,
     SyncService,
     SyncTemporarilyUnavailable,
+    WebhookRegistrationService,
     WooCommerceService,
 )
-from services.integration.token_manager import get_access_token
+from services.integration.exceptions import CredentialsInvalidError
+from services.integration.shopify_uninstall import parse_triggered_at, record_uninstall, shop_host_of
+from services.integration.stored_credentials import credential_reader, record_reconnect_required
+from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
+from services.integration.webhook_registration import IntegrationNotActiveError
+from services.integration.woocommerce_service import is_in_trash
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
+
+
+def _refuse_a_disconnected(integration: Integration) -> None:
+    """400: the store is to stop sending, and both platforms end a webhook that keeps failing."""
+    if integration.status == IntegrationStatus.DISCONNECTED:
+        logger.warning(f"{integration.platform.name} webhook for a disconnected integration: {integration.id}")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Integration is not active")
+
+
+def _acknowledge_if_paused(integration: Integration) -> dict | None:
+    """
+    The answer to a verified delivery for an integration its merchant paused: 200, nothing done.
+    Refusals would end the store's webhook. None for any other integration, one in error
+    included: that is often one lost answer to the health poll, and nothing fetches later what
+    changed meanwhile.
+    """
+    if integration.status != IntegrationStatus.PAUSED:
+        return None
+    logger.info("Webhook for integration %s, which is paused: acknowledged, nothing done", integration.id)
+    return {"status": "ignored", "reason": "Integration is not active"}
+
+
+async def _read_payload(request: Request, platform: str) -> dict:
+    """The delivery's JSON object. 400 for anything else."""
+    try:
+        payload = await request.json()
+    except Exception as e:
+        # The type only (2026-12-21): the parser's message is not for the log.
+        logger.error("Failed to parse %s webhook payload: %s", platform, type(e).__name__)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload") from e
+    if not isinstance(payload, dict):
+        logger.error("%s webhook payload is not an object: %s", platform, type(payload).__name__)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload")
+    return payload
 
 
 # ==================== Shopify Webhooks ====================
@@ -69,15 +149,19 @@ async def shopify_webhook(
     x_shopify_topic: str | None = Header(None),
     x_shopify_hmac_sha256: str | None = Header(None),
     x_shopify_shop_domain: str | None = Header(None),
+    x_shopify_triggered_at: str | None = Header(None),
 ):
     """
-    Handle incoming Shopify product webhooks.
+    Handle incoming Shopify product webhooks, and an app/uninstalled registered here before
+    2026-12-01.
 
     Headers:
-    - X-Shopify-Topic: "products/create", "products/update" or "products/delete"; any other
-      topic is answered 200 and changes nothing (after the signature is checked)
+    - X-Shopify-Topic: "products/create", "products/update", "products/delete" or
+      "app/uninstalled"; any other topic is answered 200 and changes nothing (after the
+      signature is checked)
     - X-Shopify-Hmac-Sha256: HMAC signature for verification
     - X-Shopify-Shop-Domain: The shop domain
+    - X-Shopify-Triggered-At: When the event happened (read for app/uninstalled)
     """
     body = await request.body()
 
@@ -95,16 +179,17 @@ async def shopify_webhook(
         integration = result.scalars().first()
 
     if not integration:
-        logger.warning(f"Shopify webhook for unknown integration: {integration_id}")
+        # The path text is the caller's (no sign-in): log the parsed id, never the text.
+        logger.warning("Shopify webhook for unknown integration: %s", integration_uuid or "(not a UUID)")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Integration not found")
 
     if not x_shopify_hmac_sha256:
         logger.warning(f"Missing HMAC header on Shopify webhook for integration: {integration_id}")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing webhook signature")
 
-    webhook_secret = _get_shopify_webhook_secret(integration)
+    webhook_secret = settings.SHOPIFY_CLIENT_SECRET
     if not webhook_secret:
-        logger.error(f"No webhook secret configured for integration: {integration_id}")
+        logger.error("SHOPIFY_CLIENT_SECRET is not set: no Shopify webhook can be verified")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Webhook secret not configured")
 
     service = ShopifyService()
@@ -112,9 +197,12 @@ async def shopify_webhook(
         logger.warning(f"Invalid Shopify webhook signature for integration: {integration_id}")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature")
 
-    # Verified; now the topic, before the integration's status: a topic that is not about a
-    # product (app/uninstalled, app_subscriptions/update from a registration made before
-    # these topics went to the billing routes) is acknowledged, or Shopify sends it again.
+    # Verified; now the topic, before the integration's status. A registration made before the
+    # app topics went to the billing routes still sends them here: app/uninstalled is recorded,
+    # and app_subscriptions/update is acknowledged, as any topic that is not about a product, or
+    # Shopify sends it again.
+    if x_shopify_topic == "app/uninstalled":
+        return await _record_shopify_uninstall(request, db, x_shopify_triggered_at)
     action = _SHOPIFY_PRODUCT_TOPICS.get(x_shopify_topic or "")
     if action is None:
         logger.info(
@@ -124,17 +212,12 @@ async def shopify_webhook(
         )
         return {"status": "ignored", "reason": "Not a product topic"}
 
-    if integration.status != IntegrationStatus.ACTIVE:
-        logger.warning(f"Shopify webhook for inactive integration: {integration_id}")
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Integration is not active")
+    _refuse_a_disconnected(integration)
+    if (acknowledged := _acknowledge_if_paused(integration)) is not None:
+        return acknowledged
 
-    try:
-        payload = await request.json()
-    except Exception as e:
-        logger.error(f"Failed to parse Shopify webhook payload: {e}")
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload") from e
-
-    product_id = str(payload.get("id", ""))
+    payload = await _read_payload(request, "Shopify")
+    product_id = str(payload.get("id") or "")
     if not product_id:
         return {"status": "ignored", "reason": "No product ID"}
 
@@ -156,25 +239,54 @@ async def shopify_webhook(
         }
 
     except (CircuitOpenError, SyncTemporarilyUnavailable) as exc:
-        logger.warning(f"Shopify webhook deferred (circuit open): {product_id}")
+        # Shopify sends it again, for up to four hours.
+        logger.warning(f"Shopify webhook deferred (the store could not be asked): {product_id}")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service temporarily unavailable, please retry"
         ) from exc
     except Exception as e:
-        logger.exception("Failed to process Shopify webhook %s for product %s", x_shopify_topic, product_id)
+        # The type only: a traceback ends with the exception's text (SQL with its values, a store's answer).
+        logger.error(
+            "Failed to process Shopify webhook %s for product %s: %s", x_shopify_topic, product_id, type(e).__name__
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to process the webhook."
         ) from e
 
 
-def _get_shopify_webhook_secret(integration: Integration) -> str | None:
-    """Get webhook secret for Shopify signature verification."""
-    if integration.webhook_secret_encrypted:
-        return decrypt_token(integration.webhook_secret_encrypted)
-    return getattr(settings, "SHOPIFY_CLIENT_SECRET", None)
+async def _record_shopify_uninstall(request: Request, db: AsyncSession, triggered_at: str | None) -> dict:
+    """
+    A verified app/uninstalled (BUG-815). The signature is the app's, whichever integration the
+    address names, and it covers the body only. So the shop is the one the body names, and
+    nothing changes for a body that names none: a product's, sent again under this topic, does not.
+    """
+    payload = await _read_payload(request, "Shopify")
+    shop = shop_host_of(payload.get("myshopify_domain"))
+    if shop is None:
+        logger.warning("Shopify app/uninstalled webhook: the body names no shop; acknowledged, nothing done")
+        return {"status": "acknowledged"}
+    try:
+        await record_uninstall(db, shop, triggered_at=parse_triggered_at(triggered_at))
+    except Exception as e:
+        # Shopify sends it again, for up to four hours. The type only, as above.
+        logger.error("Failed to record the Shopify app/uninstalled webhook of %s: %s", shop, type(e).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to process the webhook."
+        ) from e
+    return {"status": "acknowledged"}
 
 
 # ==================== WooCommerce Webhooks ====================
+
+# The topics this route handles, and what each one does to the product. The registration asks for
+# the first four; the last is for a webhook made by hand.
+_WOOCOMMERCE_PRODUCT_TOPICS = {
+    "product.created": "create",
+    "product.updated": "update",
+    "product.deleted": "delete",
+    "product.restored": "update",
+    "product.published": "update",
+}
 
 
 @router.post("/woocommerce/{integration_id}")
@@ -191,26 +303,36 @@ async def woocommerce_webhook(
     Handle incoming WooCommerce webhooks.
 
     Headers:
-    - X-WC-Webhook-Topic: e.g., "product.created", "product.updated"
+    - X-WC-Webhook-Topic: "product.created", "product.updated", "product.deleted", ...; one that
+      is not about products is answered 200 and changes nothing (after the signature is checked)
     - X-WC-Webhook-Signature: HMAC signature for verification
     - X-WC-Webhook-Source: The store URL
     """
     body = await request.body()
 
-    stmt = select(Integration).where(
-        Integration.id == integration_id,
-        Integration.platform == EcommercePlatform.WOOCOMMERCE,
-    )
-    result = await db.execute(stmt)
-    integration = result.scalars().first()
+    # An id that is not a UUID is an unknown integration, answered as one (the Shopify route
+    # reads its id the same way). It was bound to the UUID column as text: the database
+    # driver refused it, and the database error handler answered 503, logged it at critical
+    # level and, in production, sent an alert, for any request to this public route.
+    try:
+        integration_uuid = UUID(integration_id)
+    except ValueError:
+        integration_uuid = None
+    integration = None
+    if integration_uuid is not None:
+        stmt = select(Integration).where(
+            Integration.id == integration_uuid,
+            Integration.platform == EcommercePlatform.WOOCOMMERCE,
+        )
+        result = await db.execute(stmt)
+        integration = result.scalars().first()
 
     if not integration:
-        logger.warning(f"WooCommerce webhook for unknown integration: {integration_id}")
+        # The path text is the caller's (no sign-in): log the parsed id, never the text.
+        logger.warning("WooCommerce webhook for unknown integration: %s", integration_uuid or "(not a UUID)")
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Integration not found")
 
-    if integration.status != IntegrationStatus.ACTIVE:
-        logger.warning(f"WooCommerce webhook for inactive integration: {integration_id}")
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Integration is not active")
+    _refuse_a_disconnected(integration)
 
     if not x_wc_webhook_signature:
         logger.warning(f"Missing HMAC header on WooCommerce webhook for integration: {integration_id}")
@@ -226,22 +348,32 @@ async def woocommerce_webhook(
         logger.warning(f"Invalid WooCommerce webhook signature for integration: {integration_id}")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature")
 
-    try:
-        payload = await request.json()
-    except Exception as e:
-        logger.error(f"Failed to parse WooCommerce webhook payload: {e}")
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON payload") from e
+    action = _WOOCOMMERCE_PRODUCT_TOPICS.get(x_wc_webhook_topic or "")
+    if action is None:
+        logger.info(
+            "WooCommerce webhook for integration %s: topic %r is not a product topic; acknowledged, nothing done",
+            integration_id,
+            (x_wc_webhook_topic or "")[:64],
+        )
+        return {"status": "ignored", "reason": "Not a product topic"}
 
-    product_id = str(payload.get("id", ""))
+    if (acknowledged := _acknowledge_if_paused(integration)) is not None:
+        return acknowledged
+
+    payload = await _read_payload(request, "WooCommerce")
+    product_id = str(payload.get("id") or "")
+    product = None
+    if payload.get("type") == "variation":
+        # Sent under the variation's own id. The app keeps a product with variations as one
+        # product, as the full sync does, so it is that one's price that may be another now.
+        product_id = str(payload.get("parent_id") or "")
+        action = "update"
+    elif is_in_trash(payload):
+        action = "delete"
+    elif action != "delete":
+        product = service.product_in_webhook(payload)
     if not product_id:
         return {"status": "ignored", "reason": "No product ID"}
-
-    action = "update"
-    if x_wc_webhook_topic:
-        if "created" in x_wc_webhook_topic:
-            action = "create"
-        elif "deleted" in x_wc_webhook_topic:
-            action = "delete"
 
     try:
         sync_service = SyncService(db)
@@ -249,6 +381,7 @@ async def woocommerce_webhook(
             integration_id=integration.id,
             external_product_id=product_id,
             action=action,
+            product=product,
         )
 
         logger.info(f"WooCommerce webhook processed: {x_wc_webhook_topic} for product {product_id}")
@@ -260,22 +393,42 @@ async def woocommerce_webhook(
             "link_id": str(link.id) if link else None,
         }
 
-    except (CircuitOpenError, SyncTemporarilyUnavailable) as exc:
-        logger.warning(f"WooCommerce webhook deferred (circuit open): {product_id}")
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Service temporarily unavailable, please retry"
-        ) from exc
+    except (CircuitOpenError, SyncTemporarilyUnavailable):
+        # Not an error: WooCommerce does not send it again, and a few errors in a row end the webhook.
+        logger.warning(
+            "WooCommerce webhook %s of integration %s: the store could not be asked for product %s, nothing done",
+            x_wc_webhook_topic,
+            integration_id,
+            product_id,
+        )
+        return {"status": "ignored", "reason": "The store could not be asked for the product"}
     except Exception as e:
-        logger.exception("Failed to process WooCommerce webhook %s for product %s", x_wc_webhook_topic, product_id)
+        # The type only: a traceback ends with the exception's text (SQL with its values, a store's answer).
+        logger.error(
+            "Failed to process WooCommerce webhook %s for product %s: %s",
+            x_wc_webhook_topic,
+            product_id,
+            type(e).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to process the webhook."
         ) from e
 
 
 def _get_woocommerce_webhook_secret(integration: Integration) -> str | None:
-    """Get webhook secret for WooCommerce signature verification."""
+    """
+    The secret the store signs with: the one the registration gave its webhooks
+    (WebhookRegistrationService). None when it cannot be read (saved under another
+    ENCRYPTION_KEY): registering the webhooks again replaces it.
+
+    Without a stored one, the store's consumer secret: what the merchant can have set as the
+    secret of a webhook made by hand.
+    """
     if integration.webhook_secret_encrypted:
-        return decrypt_token(integration.webhook_secret_encrypted)
+        try:
+            return decrypt_token(integration.webhook_secret_encrypted)
+        except ValueError:
+            return None
     try:
         access_token = decrypt_token(integration.access_token_encrypted)
         if ":" in access_token:
@@ -286,6 +439,17 @@ def _get_woocommerce_webhook_secret(integration: Integration) -> str | None:
 
 
 # ==================== Webhook Registration ====================
+
+
+def _owned_integration_id(integration_id: str) -> UUID:
+    """The path's integration id. One that is not a UUID names no integration: 404, as for an
+    unknown id. Compared as text with the UUID column, it made the database driver refuse the
+    parameter, and the database error handler answered 503, logged it at critical level and,
+    in production, sent an alert (2026-12-16, follow-up of the WooCommerce webhook fix)."""
+    try:
+        return UUID(integration_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Integration not found") from None
 
 
 @router.post("/{integration_id}/register")
@@ -301,7 +465,7 @@ async def register_webhooks(
     Called after OAuth is complete to set up automatic product sync.
     """
     stmt = select(Integration).where(
-        Integration.id == integration_id,
+        Integration.id == _owned_integration_id(integration_id),
         Integration.user_id == current_user.id,
     )
     result = await db.execute(stmt)
@@ -313,44 +477,29 @@ async def register_webhooks(
     if integration.status != IntegrationStatus.ACTIVE:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Integration is not active")
 
-    if integration.platform == EcommercePlatform.SHOPIFY:
-        service = ShopifyService()
-        callback_url = f"{settings.BACKEND_URL}/api/v1/webhooks/shopify/{integration_id}"
-    elif integration.platform == EcommercePlatform.WOOCOMMERCE:
-        service = WooCommerceService()
-        callback_url = f"{settings.BACKEND_URL}/api/v1/webhooks/woocommerce/{integration_id}"
-    else:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported platform")
-
-    access_token = await get_access_token(db, integration, decrypt=decrypt_token)
-
     try:
-        results = await service.register_webhooks(
-            store_url=integration.store_url,
-            access_token=access_token,
-            callback_url=callback_url,
-        )
-    except CircuitOpenError as exc:
+        results = await WebhookRegistrationService(db).register_webhooks(integration.id)
+    except IntegrationNotActiveError as exc:  # disconnected while the store was being asked
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Integration is not active") from exc
+    except CredentialsInvalidError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Stored credentials are invalid. Please reconnect your integration.",
+        ) from exc
+    except (CircuitOpenError, TokenRefreshUnavailableError) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Platform temporarily unavailable"
         ) from exc
 
-    webhook_ids = [r.webhook_id for r in results if r.success and r.webhook_id]
-    if webhook_ids and hasattr(integration, "webhook_ids"):
-        integration.webhook_ids = webhook_ids
-        db.add(integration)
-        await db.commit()
-
-    successes = [r for r in results if r.success]
-    failures = [r for r in results if not r.success]
-
-    logger.info(f"Registered {len(successes)}/{len(results)} webhooks for integration {integration_id}")
+    registered = sum(1 for r in results if r.success)
 
     return {
         "status": "completed",
-        "registered": len(successes),
-        "failed": len(failures),
-        "callback_url": callback_url,
+        "registered": registered,
+        "failed": len(results) - registered,
+        "callback_url": (
+            f"{settings.BACKEND_URL.rstrip('/')}/api/v1/webhooks/{integration.platform.value}/{integration.id}"
+        ),
         "details": [
             {"topic": r.topic, "success": r.success, "webhook_id": r.webhook_id, "error": r.error} for r in results
         ],
@@ -370,7 +519,7 @@ async def unregister_webhooks(
     Called when disconnecting an integration.
     """
     stmt = select(Integration).where(
-        Integration.id == integration_id,
+        Integration.id == _owned_integration_id(integration_id),
         Integration.user_id == current_user.id,
     )
     result = await db.execute(stmt)
@@ -391,15 +540,18 @@ async def unregister_webhooks(
         return {"status": "error", "message": "Unsupported platform"}
 
     try:
-        access_token = await get_access_token(db, integration, decrypt=decrypt_token)
+        access_token = await get_access_token(db, integration, decrypt=credential_reader(integration, decrypt_token))
         success = await service.unregister_webhooks(
             store_url=integration.store_url,
             access_token=access_token,
             webhook_ids=webhook_ids,
         )
     except Exception as e:
-        logger.warning(f"Failed to unregister webhooks: {e}")
+        # The type only (2026-12-21): a store client's error can quote the store's addresses and answers.
+        logger.warning("Failed to unregister webhooks: %s", type(e).__name__)
         success = False
+        if isinstance(e, CredentialsInvalidError):
+            await record_reconnect_required(db, integration)  # saved below, with the ids
 
     if hasattr(integration, "webhook_ids"):
         integration.webhook_ids = []

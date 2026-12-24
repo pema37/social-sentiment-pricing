@@ -13,6 +13,7 @@ import { useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Image from 'next/image';
 import Link from 'next/link';
+import { toast } from 'sonner';
 import { useConnectWooCommerce } from '@/lib/hooks/use-integrations';
 
 // ==================== Types ====================
@@ -114,12 +115,19 @@ export default function WooCommerceConnectPage() {
     }
 
     try {
-      await connectWooCommerce.mutateAsync({
+      const integration = await connectWooCommerce.mutateAsync({
         store_url: normalizeStoreUrl(formData.store_url),
         store_name: formData.store_name.trim() || undefined,
         consumer_key: formData.consumer_key.trim(),
         consumer_secret: formData.consumer_secret.trim(),
       });
+
+      // New keys never end a pause (as in WooCommerceConnectModal): the store is not "connected".
+      if (integration.status === 'paused') {
+        toast.success('The new keys are saved. This store is still paused.');
+        router.push('/integrations');
+        return;
+      }
 
       // Redirect on success
       router.push('/integrations?connected=true&platform=woocommerce');

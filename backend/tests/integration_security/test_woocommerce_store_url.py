@@ -28,11 +28,13 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from celery.exceptions import SoftTimeLimitExceeded
 from sqlmodel import select
 
 STORE = "https://shop.example"
 PRODUCTS_URL = f"{STORE}/wp-json/wc/v3/products"
 WEBHOOKS_URL = f"{STORE}/wp-json/wc/v3/webhooks"
+WEBHOOK_ADDRESS = "https://api.actualprice.test/api/v1/webhooks/woocommerce/1"
 KEYS = "ck_0123456789:cs_0123456789"
 NOT_ALLOWED = "Store URL is not allowed. Check the store address."
 REMOTE_TEXT = "REMOTE-7f3a-<script>-internal-10.0.0.5"
@@ -310,6 +312,19 @@ class TestRetryableClientStoreRequests:
 
         assert response.status_code == 200
 
+    async def test_deleted_products_do_not_open_the_stores_circuit_breaker(self, woo):
+        """BUG-831: the store's other products could not be read, or pushed, for 30 s."""
+        woo.network.answer("GET", f"{PRODUCTS_URL}/7", lambda _: httpx.Response(404, json={}))
+        woo.network.answer("GET", PRODUCTS_URL, httpx.Response(200, json=[]))
+
+        async with woo.http_client.RetryableClient(STORE, "woocommerce") as client:
+            for _ in range(6):
+                with pytest.raises(httpx.HTTPStatusError):
+                    await client.get(f"{PRODUCTS_URL}/7")
+            response = await client.get(PRODUCTS_URL)
+
+        assert response.status_code == 200
+
 
 class TestRetryAfter:
     """
@@ -387,11 +402,9 @@ class TestServiceWithAStoreUrlThatIsNotAllowed:
         assert (response.result, response.error) == (woo.schemas.PriceUpdateResult.FAILED, NOT_ALLOWED)
 
     async def test_register_webhooks(self, svc, store_url):
-        results = await svc.register_webhooks(
-            store_url, KEYS, "https://api.actualprice.test/api/v1/webhooks/woocommerce/1"
-        )
+        results = await svc.register_webhooks(store_url, KEYS, WEBHOOK_ADDRESS, "the-secret")
 
-        assert [(r.success, r.error) for r in results] == [(False, NOT_ALLOWED)] * 3
+        assert [(r.success, r.error) for r in results] == [(False, NOT_ALLOWED)] * 4
 
     async def test_unregister_webhooks(self, svc, store_url):
         assert await svc.unregister_webhooks(store_url, KEYS, ["1", "2"]) is False
@@ -506,6 +519,27 @@ class TestServiceWithAPublicStore:
             "Price verification failed: Verification error",
         )
 
+    async def test_update_price_lets_the_soft_time_limit_through_the_read_back(self, svc, woo, monkeypatch):
+        """
+        BUG-633 (2026-12-21): Celery's soft time limit (SoftTimeLimitExceeded, an Exception) ends
+        the task. The read-back's broad except turned it into "Verification error", a failed
+        push, and the task ran on until the hard limit killed the worker.
+        """
+        woo.network.answer("PUT", f"{PRODUCTS_URL}/42", httpx.Response(200, json={"id": 42}))
+        answers = iter([None, SoftTimeLimitExceeded()])  # the price before the update, then the read-back
+
+        async def fetch_single_product(*_args, **_kwargs):
+            answer = next(answers)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        monkeypatch.setattr(svc, "fetch_single_product", fetch_single_product)
+        request = woo.schemas.PriceUpdateRequest(external_product_id="42", new_price=25.0)
+
+        with pytest.raises(SoftTimeLimitExceeded):
+            await svc.update_price(STORE, KEYS, request)
+
     async def test_update_price_when_the_product_read_back_is_not_a_product(self, svc, woo):
         woo.network.answer("GET", f"{PRODUCTS_URL}/42", httpx.Response(200, json=product(price=REMOTE_TEXT)))
         woo.network.answer("PUT", f"{PRODUCTS_URL}/42", httpx.Response(200, json={}))
@@ -528,11 +562,12 @@ class TestServiceWithAPublicStore:
     )
     async def test_register_webhooks_reports_a_fixed_text(self, svc, woo, answer, error):
         """str(HTTPStatusError) names the URL, the status and the reason phrase; it used to be the error."""
+        woo.network.answer_webhook_registration(STORE)
         woo.network.answer("POST", WEBHOOKS_URL, answer)
 
-        results = await svc.register_webhooks(STORE, KEYS, "https://api.actualprice.test/api/v1/webhooks/woocommerce/1")
+        results = await svc.register_webhooks(STORE, KEYS, WEBHOOK_ADDRESS, "the-secret")
 
-        assert [(r.success, r.error) for r in results] == [(False, error)] * 3
+        assert [(r.success, r.error) for r in results] == [(False, error)] * 4
 
 
 # ---------------------------------------------------------------------------
@@ -669,6 +704,9 @@ INIT = "/api/v1/integrations/oauth/init"
 REFUSED = {
     "detail": "This store URL cannot be used. Enter the public address of your store, for example https://shop.example.com"
 }
+WOOCOMMERCE_USES_API_KEYS = {
+    "detail": "WooCommerce stores are connected with API keys. Enter your store's consumer key and secret instead."
+}
 # As a merchant would type them: the routes add https:// when there is no scheme (http:// for localhost).
 TYPED_NOT_ALLOWED = [
     "http://127.0.0.1:8888",
@@ -713,7 +751,9 @@ class TestSavingAStoreUrl:
 
         response = await client.post(INIT, json={"platform": "woocommerce", "store_url": store_url})
 
-        assert (response.status_code, response.json()) == (400, REFUSED)
+        # Since BUG-621 /oauth/init refuses WooCommerce before it looks at the URL (see
+        # test_woocommerce_store_address.py); it answered REFUSED for these before.
+        assert (response.status_code, response.json()) == (400, WOOCOMMERCE_USES_API_KEYS)
         assert untouched_db.used == []
         assert woo.network.requests == []
 
@@ -731,9 +771,7 @@ class TestSavingAStoreUrl:
     ):
         client = make_app(routes.oauth, session=session_factory, user=SimpleNamespace(id=user_id))
         woo.network.answer("GET", f"{base}/wp-json/wc/v3/products?per_page=1", httpx.Response(200, json=[]))
-        woo.network.answer(
-            "POST", f"{base}/wp-json/wc/v3/webhooks", lambda _request: httpx.Response(201, json={"id": 7})
-        )
+        woo.network.answer_webhook_registration(base)
 
         response = await client.post(CONNECT, json=connect_body(typed))
 
@@ -742,17 +780,17 @@ class TestSavingAStoreUrl:
         assert (row.store_url, row.status, row.user_id) == (typed, tables.IntegrationStatus.ACTIVE, user_id)
         assert {request.url.host for request in woo.network.requests} == {"shop.example"}
 
-    async def test_oauth_init_for_woocommerce_accepts_a_public_store(
+    async def test_oauth_init_for_woocommerce_refuses_a_public_store_too(
         self, make_app, routes, woo, session_factory, db, tables, user_id
     ):
+        """It answered the store's WP admin page and stored a DISCONNECTED row before BUG-621."""
         client = make_app(routes.oauth, session=session_factory, user=SimpleNamespace(id=user_id))
 
         response = await client.post(INIT, json={"platform": "woocommerce", "store_url": STORE})
 
-        assert response.status_code == 200, response.text
-        assert response.json()["authorization_url"].startswith(f"{STORE}/wp-admin/")
-        assert [row.store_url for row in (await db.execute(select(tables.Integration))).scalars().all()] == [STORE]
-        assert woo.network.requests == []
+        assert (response.status_code, response.json()) == (400, WOOCOMMERCE_USES_API_KEYS)
+        assert (await db.execute(select(tables.Integration))).scalars().all() == []
+        assert (woo.network.requests, woo.network.lookups) == ([], [])
 
 
 class TestRowsSavedBeforeTheCheck:

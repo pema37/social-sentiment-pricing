@@ -27,16 +27,18 @@ Wire into Celery Beat schedule (celery_app.py or equivalent):
     },
 """
 
-import re
+import asyncio
+import contextlib
+import random
+from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from time import monotonic
 from uuid import UUID
 
 from celery.exceptions import SoftTimeLimitExceeded
-from sqlalchemy import and_
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import NullPool
+from sqlalchemy import and_, update
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from core.config import settings
@@ -50,12 +52,17 @@ from models.integration import (
     ProductIntegrationLink,
 )
 from models.product import Product
-from services.integration.schemas import ConnectionStatus
+from services.integration.connection_health import record_connection_status, record_unreadable_credentials
+from services.integration.exceptions import CredentialsInvalidError
+from services.integration.schemas import ConnectionStatus, ExternalProduct
 from services.integration.shopify_service import ShopifyService
+from services.integration.stored_credentials import credential_reader, record_reconnect_required
 from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 from services.integration.woocommerce_service import WooCommerceService
+from services.pricing.ecommerce_push_service import VARIANT_PRICES_DIFFER, variant_prices_differ
 from workers.celery_app import celery_app
 from workers.event_loop import run_async
+from workers.task_database import get_task_session_maker
 
 logger = get_logger(__name__)
 
@@ -67,8 +74,22 @@ logger = get_logger(__name__)
 # Price difference threshold to consider as mismatch (in dollars)
 PRICE_MISMATCH_THRESHOLD = Decimal("0.05")
 
-# Maximum links to check per run (None = check all eligible links)
+# Maximum store products to ask for per run (None = all of them)
 MAX_PRODUCTS_PER_RUN: int | None = None
+
+# The time one price verification has. It asks the stores for one product after the other, so it gets
+# to some hundred of them; then it asks for no other, waits LAST_ANSWER_SECONDS at most for the last
+# answer, and has ended by itself, with its result, 10 s before Celery's soft time limit would end it.
+VERIFICATION_RUN_SECONDS = settings.CELERY_TASK_SOFT_TIME_LIMIT - 30
+LAST_ANSWER_SECONDS = 20
+
+# A store is given up for the rest of the run once two or more of its products in a row could not be had
+# and that took this long together. With all retries one product takes 7 s (Shopify) or 10 s
+# (WooCommerce) if the store answers with an error at once, 30 s if it limits requests (HTTP 429), and
+# 47 s or 70 s if it does not answer. One such product alone can be the product's own fault.
+MAX_SECONDS_WITHOUT_ANSWER = 20
+# A failure that took less is an answer: the product is gone (404), or the store refused the request.
+QUICK_FAILURE_SECONDS = 5
 
 # How old a sync can be before we force a re-check (hours)
 STALE_SYNC_HOURS = 24
@@ -91,42 +112,6 @@ _HEALTH_POLL_STATUSES = {IntegrationStatus.ACTIVE, IntegrationStatus.ERROR}
 
 
 # ==============================================================================
-# HELPERS
-# ==============================================================================
-
-
-def get_task_session_maker():
-    """
-    Create a fresh async session maker for Celery tasks.
-
-    Uses NullPool to prevent connection reuse across forked processes.
-    """
-    db_url = settings.DATABASE_URL
-
-    if db_url.startswith("postgresql://"):
-        db_url = db_url.replace("postgresql://", "postgresql+asyncpg://", 1)
-
-    if "sslmode=" in db_url:
-        db_url = re.sub(r"[\?&]sslmode=[^&]*", "", db_url)
-        db_url = db_url.replace("?&", "?").replace("&&", "&").rstrip("?&")
-
-    use_ssl = "neon.tech" in db_url or "railway" in db_url
-
-    engine = create_async_engine(
-        db_url,
-        echo=False,
-        poolclass=NullPool,
-        connect_args={"ssl": True} if use_ssl else {},
-    )
-
-    return sessionmaker(
-        engine,
-        class_=AsyncSession,
-        expire_on_commit=False,
-    )
-
-
-# ==============================================================================
 # ASYNC IMPLEMENTATIONS
 # ==============================================================================
 
@@ -135,11 +120,25 @@ async def _verify_all_price_syncs() -> dict:
     """
     Verify prices are in sync between ActualPrice and e-commerce platforms.
 
-    Checks all products with active integrations and reports mismatches.
+    Checks the synced product links of all active stores and reports mismatches.
+
+    FIXED (2026-12-24, BUG-828): the links came in the order of their ids, and what a run found was
+    stored once, at its end. With more links than a run has time for, or a store that kept refusing,
+    Celery's time limit ended it before that: nothing was stored, and links late in the order were
+    never looked at. Now a store product is asked for once for all its variants, and what it costs is
+    stored at once, the products come in another order in every run, a store that does not answer is
+    given up (MAX_SECONDS_WITHOUT_ANSWER), and a run ends by itself (VERIFICATION_RUN_SECONDS).
+
+    Each mismatch says whether the product's stores share one price ("variants_differ", BUG-556):
+    if they do not, the product's one price is not what every link should have. Decided from the
+    prices just read; a link whose price could not be read, also one the run did not get to or one
+    to a store in ERROR, which is not asked, counts as another price, as it does for a push
+    (variant_prices_differ).
 
     Returns:
         Dict with verification results and any mismatches found
     """
+    started = monotonic()
     session_maker = get_task_session_maker()
 
     results = {
@@ -150,156 +149,150 @@ async def _verify_all_price_syncs() -> dict:
         "mismatches": [],
         "error_details": [],
     }
+    # What each product's stores answered: {product id: {link id: price, None if unknown}}.
+    store_prices: dict[UUID, dict[UUID, Decimal | None]] = defaultdict(dict)
 
     async with session_maker() as db:
-        integrations_stmt = select(Integration).where(Integration.status == IntegrationStatus.ACTIVE)
-        integrations_result = await db.execute(integrations_stmt)
-        integrations = {i.id: i for i in integrations_result.scalars().all()}
-
-        if not integrations:
-            logger.info("No active integrations found")
-            return results
-
-        links_stmt = (
-            select(ProductIntegrationLink)
+        synced_links = (
+            select(ProductIntegrationLink, Product, Integration)
+            .join(Product, Product.id == ProductIntegrationLink.product_id)
+            .join(Integration, Integration.id == ProductIntegrationLink.integration_id)
             .where(ProductIntegrationLink.sync_enabled)
-            .where(ProductIntegrationLink.integration_id.in_(integrations.keys()))
-            .order_by(ProductIntegrationLink.id)
         )
-        if MAX_PRODUCTS_PER_RUN is not None:
-            links_stmt = links_stmt.limit(MAX_PRODUCTS_PER_RUN)
-        links_result = await db.execute(links_stmt)
-        links = list(links_result.scalars().all())
+        ids = synced_links.with_only_columns(
+            ProductIntegrationLink.product_id,
+            ProductIntegrationLink.id,
+            ProductIntegrationLink.integration_id,
+            ProductIntegrationLink.external_product_id,
+            Integration.status,
+        ).where(Integration.status.in_((IntegrationStatus.ACTIVE, IntegrationStatus.ERROR)))
+        # The store products to ask for: {product id: {(integration id, external product id): its links}}.
+        to_ask: dict[UUID, Counter] = defaultdict(Counter)
+        for product_id, link_id, integration_id, external_product_id, status in await db.execute(ids):
+            store_prices[product_id][link_id] = None
+            if status == IntegrationStatus.ACTIVE:
+                to_ask[product_id][integration_id, external_product_id] += 1
+        product_ids = list(to_ask)
+        random.shuffle(product_ids)
+        questions = [
+            (product_id, *store_product, links)
+            for product_id in product_ids
+            for store_product, links in to_ask[product_id].items()
+        ][:MAX_PRODUCTS_PER_RUN]
+        links_to_check = links_left = sum(links for *_, links in questions)
 
-        logger.info(f"Checking {len(links)} product-integration links")
+        logger.info(f"Checking {links_to_check} product-integration links")
 
-        product_ids = [link.product_id for link in links]
-        products_stmt = select(Product).where(Product.id.in_(product_ids))
-        products_result = await db.execute(products_stmt)
-        products = {p.id: p for p in products_result.scalars().all()}
+        services = {"woocommerce": WooCommerceService(), "shopify": ShopifyService()}
+        unavailable: dict[UUID, str] = {}  # the stores that are not asked (again) in this run, and why
+        failed_for: dict[UUID, list[float]] = defaultdict(list)  # see _ask_for_product
 
-        woo_service = WooCommerceService()
-        shopify_service = ShopifyService()
-        # Integrations whose token could not be had this run: asked once, not once per
-        # product link (an expired Shopify token would otherwise be sent to Shopify for a
-        # refresh, under the shop's lock, for every one of its links).
-        token_failures: dict = {}
+        for product_id, integration_id, external_product_id, links in questions:
+            time_left = VERIFICATION_RUN_SECONDS - (monotonic() - started)
+            if time_left < 0:
+                logger.warning(
+                    f"Sync verification ran out of time: {links_left} of {links_to_check} "
+                    f"product-integration links not checked in this run"
+                )
+                break
+            links_left -= links
 
-        for link in links:
-            product = products.get(link.product_id)
-            integration = integrations.get(link.integration_id)
-
-            if not product or not integration:
+            # Read now: since the run began the product may have been unlinked or its price changed, and
+            # its store paused, disconnected or found in ERROR.
+            stmt = synced_links.where(
+                ProductIntegrationLink.product_id == product_id,
+                ProductIntegrationLink.integration_id == integration_id,
+                ProductIntegrationLink.external_product_id == external_product_id,
+                Integration.status == IntegrationStatus.ACTIVE,
+            )
+            rows = (await db.execute(stmt.execution_options(populate_existing=True))).all()
+            if not rows:
                 continue
+            _, product, integration = rows[0]
+            named = {"product_id": str(product.id), "product_name": product.name}  # a rollback expires the rows
+            our_price = Decimal(str(product.current_price)) if product.current_price else Decimal("0")
 
-            results["checked"] += 1
+            results["checked"] += len(rows)
+            unsettled = len(rows)  # the links that have no result yet
 
             try:
-                failure = token_failures.get(integration.id)
-                if failure is None:
-                    try:
-                        access_token = await get_access_token(db, integration, decrypt=decrypt_token)
-                    except TokenRefreshUnavailableError as e:
-                        failure = token_failures[integration.id] = f"Store token could not be refreshed yet: {e!s}"
-                    except SoftTimeLimitExceeded:
-                        raise  # the task's time is up (BUG-819): an Exception, but not the token's
-                    except Exception as e:
-                        failure = token_failures[integration.id] = f"Failed to decrypt credentials: {e!s}"
-                if failure is not None:
-                    results["errors"] += 1
-                    results["error_details"].append(
-                        {
-                            "product_id": str(product.id),
-                            "product_name": product.name,
-                            "error": failure,
+                external_product = await _ask_for_product(
+                    db,
+                    services,
+                    integration,
+                    external_product_id,
+                    unavailable,
+                    failed_for,
+                    seconds=time_left + LAST_ANSWER_SECONDS,
+                )
+
+                for link, _, _ in rows:
+                    platform_price = _resolve_link_price(external_product, link)
+
+                    if platform_price is None:
+                        unsettled -= 1
+                        results["errors"] += 1
+                        error = unavailable.get(integration.id, "Could not fetch price from platform")
+                        results["error_details"].append({**named, "error": error})
+                        continue
+
+                    their_price = Decimal(str(platform_price))
+                    price_diff = abs(our_price - their_price)
+                    store_prices[product_id][link.id] = their_price
+
+                    if price_diff <= PRICE_MISMATCH_THRESHOLD:
+                        # The price just read from the platform, and when: the fields the sync
+                        # code keeps for that (link_repo.update_prices). FIXED (2026-11-30): this
+                        # wrote link.last_sync_verified_at, which ProductIntegrationLink does not
+                        # have (no migration creates that column), so SQLModel raised ValueError
+                        # and every matching price was counted as matched and as an error.
+                        # Not over a link that a push or a sync has written since it was read, before
+                        # the store was asked: their price is the newer one.
+                        await db.execute(
+                            update(ProductIntegrationLink)
+                            .where(ProductIntegrationLink.id == link.id)
+                            .where(ProductIntegrationLink.updated_at == link.updated_at)
+                            .values(external_price=float(their_price), last_price_pull_at=datetime.now(UTC))
+                            .execution_options(synchronize_session=False)
+                        )
+                    else:
+                        unsettled -= 1
+                        results["mismatched"] += 1
+                        mismatch_info = {
+                            **named,
+                            "our_price": float(our_price),
+                            "platform_price": float(their_price),
+                            "difference": float(price_diff),
+                            "platform": integration.platform,
+                            "store_url": integration.store_url,
+                            "external_product_id": link.external_product_id,
+                            "last_push_at": link.last_price_push_at.isoformat() if link.last_price_push_at else None,
+                            # The link whose price this is: _auto_fix_price_mismatches pushes through it.
+                            "link_id": str(link.id),
+                            "integration_id": str(integration.id),
                         }
-                    )
-                    continue
-
-                platform_price = None
-
-                if integration.platform.lower() == "woocommerce":
-                    external_product = await woo_service.fetch_single_product(
-                        store_url=integration.store_url,
-                        access_token=access_token,
-                        external_product_id=link.external_product_id,
-                    )
-                    if external_product:
-                        platform_price = _resolve_link_price(
-                            external_product=external_product,
-                            external_variant_id=link.external_variant_id,
+                        results["mismatches"].append(mismatch_info)
+                        logger.warning(
+                            f"Price mismatch detected: {product.name} - "
+                            f"ActualPrice: ${our_price}, {integration.platform}: ${their_price} "
+                            f"(diff: ${price_diff})"
                         )
 
-                elif integration.platform.lower() == "shopify":
-                    external_product = await shopify_service.fetch_single_product(
-                        store_url=integration.store_url,
-                        access_token=access_token,
-                        external_product_id=link.external_product_id,
-                    )
-                    if external_product:
-                        platform_price = _resolve_link_price(
-                            external_product=external_product,
-                            external_variant_id=link.external_variant_id,
-                        )
-
-                if platform_price is None:
-                    results["errors"] += 1
-                    results["error_details"].append(
-                        {
-                            "product_id": str(product.id),
-                            "product_name": product.name,
-                            "error": "Could not fetch price from platform",
-                        }
-                    )
-                    continue
-
-                our_price = Decimal(str(product.current_price)) if product.current_price else Decimal("0")
-                their_price = Decimal(str(platform_price))
-                price_diff = abs(our_price - their_price)
-
-                if price_diff <= PRICE_MISMATCH_THRESHOLD:
-                    # The price just read from the platform, and when: the fields the sync
-                    # code keeps for that (link_repo.update_prices). FIXED (2026-11-30): this
-                    # wrote link.last_sync_verified_at, which ProductIntegrationLink does not
-                    # have (no migration creates that column), so SQLModel raised ValueError
-                    # and every matching price was counted as matched and as an error.
-                    link.external_price = float(their_price)
-                    link.last_price_pull_at = datetime.now(UTC)
-                    db.add(link)
-                    results["matched"] += 1
-                else:
-                    results["mismatched"] += 1
-                    mismatch_info = {
-                        "product_id": str(product.id),
-                        "product_name": product.name,
-                        "our_price": float(our_price),
-                        "platform_price": float(their_price),
-                        "difference": float(price_diff),
-                        "platform": integration.platform,
-                        "store_url": integration.store_url,
-                        "external_product_id": link.external_product_id,
-                        "last_push_at": link.last_price_push_at.isoformat() if link.last_price_push_at else None,
-                        # The link whose price this is: _auto_fix_price_mismatches pushes through it.
-                        "link_id": str(link.id),
-                        "integration_id": str(integration.id),
-                    }
-                    results["mismatches"].append(mismatch_info)
-                    logger.warning(
-                        f"Price mismatch detected: {product.name} - "
-                        f"ActualPrice: ${our_price}, {integration.platform}: ${their_price} "
-                        f"(diff: ${price_diff})"
-                    )
+                if unsettled:  # the links whose price matches
+                    await db.commit()
+                    results["matched"] += unsettled
 
             except SoftTimeLimitExceeded:
                 raise  # the task's time is up (BUG-819): an Exception, but not this product's error
             except Exception as e:
-                results["errors"] += 1
-                results["error_details"].append(
-                    {"product_id": str(product.id), "product_name": product.name, "error": str(e)}
-                )
-                logger.error(f"Error checking product {product.id}: {e}")
+                await db.rollback()
+                results["errors"] += unsettled
+                results["error_details"].extend({**named, "error": str(e)} for _ in range(unsettled))
+                logger.error(f"Error checking product {named['product_id']}: {e}")
 
-        await db.commit()
+    differing = {product_id for product_id, prices in store_prices.items() if variant_prices_differ(prices.values())}
+    for mismatch in results["mismatches"]:
+        mismatch["variants_differ"] = UUID(mismatch["product_id"]) in differing
 
     logger.info(
         f"Sync verification complete: "
@@ -310,17 +303,86 @@ async def _verify_all_price_syncs() -> dict:
     return results
 
 
-def _resolve_link_price(external_product, external_variant_id: str | None) -> float | None:
-    """Resolve the effective external price for a specific product-integration link."""
-    if not external_product:
+async def _ask_for_product(
+    db: AsyncSession,
+    services: dict,
+    integration: Integration,
+    external_product_id: str,
+    unavailable: dict[UUID, str],
+    failed_for: dict[UUID, list[float]],
+    *,
+    seconds: float,
+) -> ExternalProduct | None:
+    """
+    The product as its store has it now, or None: also when the answer takes longer than `seconds`.
+
+    `failed_for` keeps how long each product took that could not be had, by store and since the store's
+    last answer. A store that does not answer (MAX_SECONDS_WITHOUT_ANSWER) goes into `unavailable`, as
+    one does whose token could not be had (_store_token): each of its products would take as long.
+    """
+    access_token = await _store_token(db, integration, unavailable)
+    service = services.get(integration.platform.lower())
+    if access_token is None or service is None:
         return None
+    asked_at = monotonic()
+    product = None
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(seconds):
+            product = await service.fetch_single_product(
+                store_url=integration.store_url, access_token=access_token, external_product_id=external_product_id
+            )
+    took = monotonic() - asked_at
+    failed = failed_for[integration.id]
+    if product is not None:
+        failed.clear()
+    elif took > QUICK_FAILURE_SECONDS:
+        failed.append(took)
+        if len(failed) > 1 and sum(failed) > MAX_SECONDS_WITHOUT_ANSWER:
+            unavailable[integration.id] = "The store did not answer in this run"
+    return product
 
-    if external_variant_id and getattr(external_product, "variants", None):
-        for variant in external_product.variants:
-            if str(getattr(variant, "id", "")) == str(external_variant_id):
-                return variant.price
 
-    return external_product.price
+async def _store_token(db: AsyncSession, integration: Integration, failures: dict[UUID, str]) -> str | None:
+    """
+    The store's token, or None, with the reason in `failures`.
+
+    A store in `failures` is not asked for again: an expired Shopify token would otherwise be sent
+    to Shopify for a refresh, under the shop's lock, for every one of its links. Credentials that
+    cannot be read, or that the store refused, set the store to ERROR: only a reconnect helps (BUG-012).
+    """
+    if integration.id in failures:
+        return None
+    try:
+        return await get_access_token(db, integration, decrypt=credential_reader(integration, decrypt_token))
+    except SoftTimeLimitExceeded:
+        raise  # the task's time is up (BUG-819): an Exception, but not the token's
+    except TokenRefreshUnavailableError as e:
+        failures[integration.id] = f"Store token could not be refreshed yet: {e!s}"
+    except CredentialsInvalidError as e:
+        failures[integration.id] = str(e)
+        await record_reconnect_required(db, integration)
+        await db.commit()  # the store's row is locked until then
+    except Exception as e:
+        failures[integration.id] = f"Store token could not be had: {type(e).__name__}"
+    return None
+
+
+def _resolve_link_price(external_product: ExternalProduct | None, link: ProductIntegrationLink) -> float | None:
+    """
+    The price the store's answer gives for what `link` points to, None if it gives none.
+
+    As ProductSyncService._store_prices has it: the product's price is not that of a variant which the
+    answer does not name, such as one deleted in the store, or a variation in WooCommerce, whose answer
+    has only the ids of a product's variations. Taking it for that (BUG-830) could store the same price
+    for variants that differ, and the next push then overwrote theirs. A variant id that is the
+    product's own stands for no variant (migration cbc9741ade41).
+    """
+    if external_product is None:
+        return None
+    if not link.external_variant_id or link.external_variant_id == link.external_product_id:
+        return external_product.price
+    variants = external_product.variants or []
+    return next((variant.price for variant in variants if str(variant.id) == link.external_variant_id), None)
 
 
 async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
@@ -332,6 +394,9 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
     the product's first sync-enabled link, whichever integration that link belongs to, so
     for a product linked to two stores (or to two variants) the price could be pushed to
     the store that matched and never to the one that did not.
+
+    A product whose stores (or variants) do not share one price is skipped, as every other push
+    skips it (VARIANT_PRICES_DIFFER): its one price would overwrite those of the others (BUG-556).
 
     Args:
         dry_run: If True, only report what would be fixed without making changes
@@ -346,6 +411,7 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
         "found": 0,
         "fixed": 0,
         "failed": 0,
+        "skipped": 0,
         "details": [],
     }
 
@@ -360,8 +426,14 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
     async with session_maker() as db:
         woo_service = WooCommerceService()
         shopify_service = ShopifyService()
+        token_failures: dict[UUID, str] = {}
 
         for mismatch in mismatches:
+            if mismatch.get("variants_differ"):
+                results["skipped"] += 1
+                results["details"].append({**mismatch, "error_code": VARIANT_PRICES_DIFFER})
+                continue
+
             product_id = UUID(mismatch["product_id"])
 
             product_stmt = select(Product).where(Product.id == product_id)
@@ -394,7 +466,11 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
                 continue
 
             try:
-                access_token = await get_access_token(db, integration, decrypt=decrypt_token)
+                access_token = await _store_token(db, integration, token_failures)
+                if access_token is None:
+                    results["failed"] += 1
+                    logger.warning(f"{product.name} not fixed. {token_failures[integration.id]}")
+                    continue
 
                 from services.integration.schemas import PriceUpdateRequest
 
@@ -417,10 +493,11 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
                     continue
 
                 if response.result.value == "success":
-                    results["fixed"] += 1
                     link.last_price_push_at = datetime.now(UTC)
                     link.external_price = product.current_price
                     db.add(link)
+                    await db.commit()  # now: the time limit may end the run at the next push (BUG-828)
+                    results["fixed"] += 1
                     logger.info(
                         f"Auto-fixed price for {product.name}: ${mismatch['platform_price']} -> ${product.current_price}"
                     )
@@ -431,10 +508,9 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
             except SoftTimeLimitExceeded:
                 raise  # the task's time is up (BUG-819): an Exception, but not this product's error
             except Exception as e:
+                await db.rollback()
                 results["failed"] += 1
-                logger.error(f"Error fixing {product.name}: {e}")
-
-        await db.commit()
+                logger.error(f"Error fixing product {product_id}: {e}")
 
     return results
 
@@ -458,8 +534,9 @@ async def _get_sync_status_report() -> dict:
             1 for link in total_links if link.last_price_push_at and link.last_price_push_at > recent_threshold
         )
 
-        product_ids = [link.product_id for link in total_links]
-        products_stmt = select(Product).where(Product.id.in_(product_ids))
+        products_stmt = select(Product).where(
+            Product.id.in_(select(ProductIntegrationLink.product_id).where(ProductIntegrationLink.sync_enabled))
+        )
         products_result = await db.execute(products_stmt)
         products = {p.id: p for p in products_result.scalars().all()}
 
@@ -613,7 +690,18 @@ async def _check_all_integration_health() -> dict:
     Each integration gets one GraphQL `{ shop { name } }` call.
     On failure the integration status is set to ERROR with a descriptive
     error_message. On success it is set back to ACTIVE and error_message
-    is cleared.
+    is cleared, unless it is a failed sync's (BUG-952).
+
+    FIXED 2026-12-23 (BUG-809): each result is written as soon as it is there, and only
+    to a store that is still ACTIVE or in ERROR with the token that was checked
+    (connection_health.py). They were kept for one commit at the end: a store paused or
+    disconnected meanwhile was ACTIVE or in ERROR again, and a deleted one made the
+    commit fail, which lost the results of every store.
+
+    A check that learns nothing about the connection changes nothing: the store limits
+    requests, its token could not be refreshed just now, or an error of ours (FIXED
+    2026-12-23, BUG-826 and BUG-827: the first and the last set ERROR, and the store got no
+    prices until the next poll).
 
     This is the background complement to the fix in operations.py:
     - operations.py  → writes status on manual health check
@@ -629,7 +717,7 @@ async def _check_all_integration_health() -> dict:
         "healthy": 0,
         "unhealthy": 0,
         "recovered": 0,  # ERROR → ACTIVE transitions
-        "errors": 0,  # decrypt failures or unexpected exceptions
+        "errors": 0,  # stores that could not be checked
         "details": [],
     }
 
@@ -701,15 +789,27 @@ async def _check_all_integration_health() -> dict:
                 # FIXED 2026-12-21 (BUG-819): the task's time is up. An Exception, so it was
                 # taken for an unusable token: ERROR, "Stored credentials are invalid".
                 raise
-            except Exception as exc:
+            except CredentialsInvalidError as exc:
+                # FIXED 2026-12-23 (BUG-809): the store was deleted, or Shopify refused to
+                # refresh its token, which token_manager has recorded: nothing to write. It was
+                # taken for an unreadable token, as below.
+                logger.warning(f"Health poll: integration {integration.id} not checked: {exc.detail}")
+                results["errors"] += 1
+                results["details"].append(
+                    {
+                        "integration_id": str(integration.id),
+                        "store_url": integration.store_url,
+                        "platform": integration.platform.value,
+                        "result": "credentials_invalid",
+                    }
+                )
+                continue
+            except ValueError as exc:  # decrypt_token's: the stored token or keys cannot be read
                 logger.warning(
                     f"Health poll: failed to decrypt token for "
                     f"integration {integration.id} ({integration.store_url}): {exc}"
                 )
-                integration.status = IntegrationStatus.ERROR
-                integration.error_message = "Stored credentials are invalid. Please reconnect."
-                integration.updated_at = now
-                db.add(integration)
+                await record_unreadable_credentials(db, integration)
                 results["errors"] += 1
                 results["details"].append(
                     {
@@ -717,6 +817,22 @@ async def _check_all_integration_health() -> dict:
                         "store_url": integration.store_url,
                         "platform": integration.platform.value,
                         "result": "decrypt_failed",
+                    }
+                )
+                continue
+            except Exception as exc:
+                # FIXED 2026-12-23 (BUG-827): an error of ours, for example no database connection
+                # for the refresh. It was taken for an unreadable token too. The type only: the
+                # text can hold a statement's values.
+                logger.error(f"Health poll: integration {integration.id} not checked: {type(exc).__name__}")
+                results["errors"] += 1
+                results["details"].append(
+                    {
+                        "integration_id": str(integration.id),
+                        "store_url": integration.store_url,
+                        "platform": integration.platform.value,
+                        "result": "exception",
+                        "error": type(exc).__name__,
                     }
                 )
                 continue
@@ -750,11 +866,29 @@ async def _check_all_integration_health() -> dict:
                 continue
 
             # ── Persist result ─────────────────────────────────────────────
-            if connection_status == ConnectionStatus.HEALTHY:
-                integration.status = IntegrationStatus.ACTIVE
-                integration.error_message = None
-                integration.updated_at = now
+            new_status = await record_connection_status(db, integration, connection_status)
+            if new_status is None:
+                if connection_status == ConnectionStatus.RATE_LIMITED:
+                    logger.warning(f"Health poll: integration {integration.id}: the store limits requests; not checked")
+                    results["errors"] += 1
+                    not_written = "rate_limited"
+                else:
+                    logger.info(
+                        f"Health poll: integration {integration.id} was changed or deleted while it was checked: "
+                        f"result ({connection_status.value}) not written"
+                    )
+                    not_written = "changed_meanwhile"
+                results["details"].append(
+                    {
+                        "integration_id": str(integration.id),
+                        "store_url": integration.store_url,
+                        "platform": integration.platform.value,
+                        "result": not_written,
+                    }
+                )
+                continue
 
+            if new_status == IntegrationStatus.ACTIVE:
                 if previous_status == IntegrationStatus.ERROR:
                     # Token was revoked but is now valid again
                     # (e.g., merchant reconnected via Partner Dashboard)
@@ -766,19 +900,6 @@ async def _check_all_integration_health() -> dict:
                     results["healthy"] += 1
 
             else:
-                error_map = {
-                    ConnectionStatus.UNAUTHORIZED: ("Shopify access token was revoked. Reconnect your store."),
-                    ConnectionStatus.RATE_LIMITED: ("Shopify API rate limit hit. Will retry automatically."),
-                    ConnectionStatus.UNHEALTHY: ("Could not reach the store. Check the store URL."),
-                }
-                error_message = error_map.get(
-                    connection_status,
-                    f"Integration check failed: {connection_status.value}",
-                )
-
-                integration.status = IntegrationStatus.ERROR
-                integration.error_message = error_message
-                integration.updated_at = now
                 results["unhealthy"] += 1
 
                 if previous_status == IntegrationStatus.ACTIVE:
@@ -788,19 +909,16 @@ async def _check_all_integration_health() -> dict:
                         f"{connection_status.value}"
                     )
 
-            db.add(integration)
             results["details"].append(
                 {
                     "integration_id": str(integration.id),
                     "store_url": integration.store_url,
                     "platform": integration.platform.value,
                     "previous_status": previous_status.value,
-                    "new_status": integration.status.value,
+                    "new_status": new_status.value,
                     "connection_status": connection_status.value,
                 }
             )
-
-        await db.commit()
 
     logger.info(
         f"Health poll complete: {results['checked']} checked, "
@@ -969,9 +1087,11 @@ async def _migrate_shopify_tokens_to_expiring() -> dict:
             async with session_maker() as db:
                 result = await migrate_integration_token(db, integration_id)
             outcome = result.outcome
-        except SoftTimeLimitExceeded:
+        except (SoftTimeLimitExceeded, asyncio.CancelledError):
             # FIXED 2026-12-21 (BUG-819): the task's time is up. An Exception, so it was counted
             # as one more failure and the run went on until the hard limit killed it.
+            # FIXED 2026-12-23: run_async makes a cancellation of it (workers/event_loop.py), for
+            # which nothing was logged.
             logger.warning(
                 "Shopify token migration stopped at the task's time limit: %s; %s candidates left for the next run",
                 counts,

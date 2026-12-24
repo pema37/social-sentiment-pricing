@@ -31,6 +31,11 @@ Fixed 2026-12-11:
     the coroutine: asyncio.CancelledError, which is not an Exception).
   * A chunk cut off by its soft time limit while waiting on I/O is retried.
 
+Fixed 2026-12-21 (BUG-577): the chord's failure path records fixed texts. mark_sync_failed stored
+the chord error's text in integration.error_message ("Dependency ... raised ...") and in the log's
+error_details ("Chord error: ChordError: ..."); it now stores SYNC_FAILED_MESSAGE and "Chord error:
+ChordError", and the errback queues SYNC_FAILED_MESSAGE (tests/test_r3b_sync_b_sync_ends.py).
+
 The database is SQLite in memory (aiosqlite) on the worker loop, or a stand-in session; the
 Shopify client and celery.chord are stand-ins. Nothing reaches a broker, a store or Postgres.
 """
@@ -39,6 +44,7 @@ import asyncio
 import importlib
 import importlib.util
 import json
+import signal
 import sys
 import types
 import warnings
@@ -49,10 +55,11 @@ from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
+from billiard.pool import soft_timeout_sighandler
 from celery.app.task import Context
 from celery.backends.base import Backend
-from celery.canvas import maybe_signature
-from celery.exceptions import ChordError, SoftTimeLimitExceeded
+from celery.canvas import Signature, maybe_signature
+from celery.exceptions import ChordError, Retry, SoftTimeLimitExceeded
 from celery.result import AsyncResult
 from sqlalchemy import DateTime
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -144,7 +151,7 @@ def eager(celery_app, monkeypatch):
 
 
 class StandInSession:
-    """Stands in for the tasks' AsyncSession: every query finds `integration`."""
+    """Stands in for the tasks' AsyncSession: every query for a row finds `integration`, one for a value nothing."""
 
     def __init__(self, integration):
         self.integration = integration
@@ -157,7 +164,7 @@ class StandInSession:
         return False
 
     async def execute(self, statement):
-        return SimpleNamespace(scalars=lambda: SimpleNamespace(first=lambda: self.integration))
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(first=lambda: self.integration), scalar=lambda: None)
 
     async def commit(self):
         self.commits += 1
@@ -461,13 +468,15 @@ class TestTheChordEnds:
         request = Context(id="chord-body-id", errbacks=received.options["link_error"], delivery_info={})
         Backend._call_task_errbacks(SimpleNamespace(app=celery_app), request, failure, None)
 
+        # Fixed texts since 2026-12-21 (BUG-577): the chord error's own text was stored in both
         integration = database.get(Integration, store.integration)
         assert integration.sync_status == "error"
-        assert integration.error_message == str(failure)
+        assert integration.error_message == sync_tasks.SYNC_FAILED_MESSAGE
         log = database.get(IntegrationSyncLog, store.log)
         assert log.completed_at is not None
         assert log.success is False
-        assert log.error_details == f"Chord error: ChordError: {failure}"
+        assert log.error_details == "Chord error: ChordError"
+        assert "fetch_products failed" not in integration.error_message + log.error_details
 
 
 class TestTheErrback:
@@ -501,7 +510,7 @@ class TestTheErrback:
                         "user_id": USER_ID,
                         "sync_log_id": LOG_ID,
                         "error_type": "ChordError",
-                        "error_message": str(failure),
+                        "error_message": sync_tasks.SYNC_FAILED_MESSAGE,  # not str(failure), since 2026-12-21
                         "chord_id": "chord-body-id",
                     },
                     "queue": "sync",
@@ -520,7 +529,7 @@ class TestTheErrback:
         [options] = queued
         assert json.loads(json.dumps(options["kwargs"])) == options["kwargs"]
         assert options["kwargs"]["sync_log_id"] is None  # queued without a log of its own (bulk import)
-        assert len(options["kwargs"]["error_message"]) == 500
+        assert options["kwargs"]["error_message"] == sync_tasks.SYNC_FAILED_MESSAGE  # no exception's text (2026-12-21)
 
 
 class TestASyncThatAnotherHasOvertaken:
@@ -565,7 +574,7 @@ class TestASyncThatAnotherHasOvertaken:
         own = database.get(IntegrationSyncLog, store.log)
         assert own.success is False
         assert own.completed_at is not None
-        assert own.error_details == "Chord error: ChordError: Dependency 9f1c raised RuntimeError('boom')"
+        assert own.error_details == "Chord error: ChordError"  # the type only (2026-12-21, BUG-577)
         assert database.get(IntegrationSyncLog, newer_log).completed_at is None
         integration = database.get(Integration, store.integration)
         assert integration.sync_status == "syncing"
@@ -619,7 +628,7 @@ class TestTheChunks:
         assert opened == []
 
     def test_a_chunk_cut_off_by_its_soft_time_limit_is_retried(self, sync_tasks, monkeypatch):
-        """The limit usually lands while the loop waits on the store: run_async drains the coroutine, then re-raises."""
+        """The limit lands while the loop waits on the store: run_async drains the coroutine, then re-raises."""
         attempts, countdowns = [], []
 
         def cut_off(coroutine):
@@ -645,6 +654,52 @@ class TestTheChunks:
         assert set(countdowns) == {30}
         assert result.failed()
         assert isinstance(result.result, SoftTimeLimitExceeded)  # then it fails, and the chord's errback runs
+
+    @pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="needs SIGUSR1 (POSIX)")
+    @pytest.mark.parametrize("time_is_up", ["before", "while it is queued", "while its session closes", "never"])
+    def test_a_failed_chunk_is_queued_once_when_its_time_runs_out(
+        self, sync_tasks, worker_thread, monkeypatch, time_is_up
+    ):
+        """BUG-829: queued twice, it reports to the chord twice, which then ends before its last chunk has."""
+        queued, moments = [], [time_is_up]
+
+        def the_limit(moment):
+            if moment in moments:
+                moments.remove(moment)
+                signal.raise_signal(signal.SIGUSR1)  # what the worker's main process sends, once
+
+        class Session(StandInSession):
+            async def __aexit__(self, *exc_info):
+                the_limit("while its session closes")
+                await asyncio.sleep(0.01)
+
+        async def refused(_db, _integration):
+            the_limit("before")
+            await asyncio.sleep(0.01)
+            raise RuntimeError("the store answered 502")
+
+        def apply_async(signature, *args, **kwargs):
+            queued.append(signature.options["countdown"])
+            the_limit("while it is queued")
+
+        integration = SimpleNamespace(sync_status="syncing", error_message=None)
+        monkeypatch.setattr(sync_tasks, "get_task_session_maker", lambda: session_maker_for(Session(integration)))
+        monkeypatch.setattr(sync_tasks, "_access_token", refused)
+        monkeypatch.setattr(Signature, "apply_async", apply_async)
+        kwargs = {"integration_id": INTEGRATION_ID, "user_id": USER_ID, "cursor": "cursor-2", "limit": 100}
+        chunk = sync_tasks.sync_integration_products_chunk
+        chunk.push_request(id="chunk-task-id", args=(), kwargs=kwargs, retries=0, called_directly=False)
+        workers_handler = signal.signal(signal.SIGUSR1, soft_timeout_sighandler)
+        try:
+            with pytest.raises(Retry) as raised:  # so Celery tells the chord nothing yet
+                chunk.run(**kwargs)
+        finally:
+            signal.signal(signal.SIGUSR1, workers_handler)
+            chunk.pop_request()
+
+        assert len(queued) == 1
+        cause = SoftTimeLimitExceeded if time_is_up == "before" else RuntimeError
+        assert isinstance(raised.value.exc, cause)
 
 
 # =====================================================================
@@ -707,13 +762,21 @@ def sync_routes(sync_tasks, monkeypatch):
     api/v1/routes/integrations/sync.py, loaded from its file. The modules it imports that
     reach out at import (core.rate_limit, db.session's engine) or that are not needed here
     (core.deps, the price push and sync services) are stand-ins.
+
+    The route starts the sync through sync_service.start_integration_sync, which must be the
+    real one, on the real models: tests/test_sync_service.py imports the module while
+    models.integration holds stand-ins, and in a run of the whole suite that copy is still in
+    sys.modules (2026-12-23). Without it here, loading the route imports the module afresh.
     """
+    monkeypatch.delitem(sys.modules, "services.integration.sync_service", raising=False)
     package = importlib.import_module("services.integration")  # its exports are lazy
     monkeypatch.setattr(package, "PricePushService", object, raising=False)
     monkeypatch.setattr(package, "SyncService", object, raising=False)
     rate_limit = types.ModuleType("core.rate_limit")
     rate_limit.BULK_RATE_LIMIT = rate_limit.WRITE_RATE_LIMIT = "1000/minute"
-    rate_limit.limiter = SimpleNamespace(limit=lambda *args, **kwargs: lambda function: function)
+    rate_limit.limiter = SimpleNamespace(
+        limit=lambda *args, **kwargs: lambda function: function, exempt=lambda function: function
+    )
     deps = types.ModuleType("core.deps")
     deps.get_current_user = lambda: None
     session = types.ModuleType("db.session")
@@ -752,7 +815,12 @@ class TestTriggerSync:
         [log] = database.logs(store.integration)
         assert log.completed_at is None
         assert sent == [
-            {"args": [store.integration, store.user], "kwargs": {"sync_log_id": str(log.id)}, "queue": "sync"}
+            {
+                "args": [store.integration, store.user],
+                "kwargs": {"sync_log_id": str(log.id)},
+                "queue": "sync",
+                "ignore_result": True,
+            }
         ]
 
 

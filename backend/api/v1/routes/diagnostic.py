@@ -8,6 +8,7 @@ Endpoints:
 """
 
 import logging
+from collections.abc import Iterable
 from typing import Any
 from uuid import UUID
 
@@ -21,13 +22,57 @@ from db.session import get_session
 from models.integration import Integration, IntegrationStatus, ProductIntegrationLink
 from models.product import Product
 from models.user import User
+from services.integration.exceptions import CredentialsInvalidError
 from services.integration.shopify_service import ShopifyService
+from services.integration.stored_credentials import credential_reader, record_reconnect_required
 from services.integration.token_manager import get_access_token
 from services.integration.woocommerce_service import WooCommerceService
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/diagnostic", tags=["diagnostic"])
+
+# What the diagnostic advises for products with no link to any store (BUG-502, 2026-12-16).
+# Only the relink links them: "Fix Now" in the Integration Diagnostic panel (POST
+# /product-sync/sync/bulk, a sync with adopt_by_sku). A routine sync ("Sync Now") never links an
+# existing product by SKU (ProductSyncHandler._refuse_adoption). Since BUG-573 the relink also links a
+# Shopify item without a SKU to the product an earlier sync made for it, whose SKU is
+# "SHOPIFY-<variant id>" or, from an older sync, "SHOPIFY-<product id>".
+# A product can stay unlinked although the store has it (its item has no SKU, a further variant's
+# SKU: a sibling's link comes first, a store not relinked yet), so the advice never concludes that
+# it is missing. The panel shows "Fix Now" on BULK_PRODUCTS_UNLINKED, or else on the first
+# PRODUCT_NOT_LINKED issue. No page pushes a single product to a store (the product sync card is
+# not mounted, BUG-462): a product the store does not have is added to the store with its SKU,
+# then relinked.
+_WHAT_FIX_NOW_DOES = (
+    "it links the items of your store to your products with the same SKU, and a Shopify item without a SKU "
+    "to the product an earlier sync made for it"
+)
+UNLINKED_STORE_ACTIVE_SUGGESTION = (
+    "This product has no link to your store. If it is in your store, use Fix Now in this Integration "
+    f"Diagnostic: {_WHAT_FIX_NOW_DOES}. If the product is not in your store yet, add it to your store with "
+    "this SKU first, then use Fix Now."
+)
+UNLINKED_STORE_NOT_CONNECTED_SUGGESTION = (
+    "Your store is not connected, or its connection has to be renewed: reconnect it first on the "
+    f"Integrations page. Then use Fix Now in this Integration Diagnostic: {_WHAT_FIX_NOW_DOES}."
+)
+BULK_UNLINKED_SUGGESTION = (
+    f"Many products have no link to your store. Use Fix Now below: {_WHAT_FIX_NOW_DOES}. Products you "
+    "unlinked are linked again too. With several stores, use Fix Now for each of them. If products stay "
+    "unlinked when the sync has finished, look for them in your stores before you add anything: a product "
+    "can also stay unlinked when its item has no SKU, or when its SKU is on another variant of an item that "
+    "is already linked. Only a product that is in none of your stores has to be added: add it to your store "
+    "with the same SKU, then use Fix Now again."
+)
+BULK_UNLINKED_STORE_NOT_CONNECTED_SUGGESTION = (
+    "Many products have no link to your store, and a store is not connected or its connection has to be "
+    f"renewed. Reconnect it first on the Integrations page, then use Fix Now below: {_WHAT_FIX_NOW_DOES}."
+)
+STORE_IN_ERROR_SUGGESTION = (
+    "The connection to a store this product is linked to has a problem, so a new price goes to none of its "
+    "stores. Reconnect the store on the Integrations page, or disconnect it if you no longer use it."
+)
 
 
 @router.get("/integration-health")
@@ -54,6 +99,10 @@ async def check_integration_health(
     int_stmt = select(Integration).where(Integration.user_id == current_user.id)
     int_result = await db.execute(int_stmt)
     integrations = list(int_result.scalars().all())
+    # Before anything is reported: the report below says "reconnect" for a store in ERROR.
+    for integration in integrations:
+        if integration.status == IntegrationStatus.ACTIVE:
+            await _check_saved_credentials(db, integration)
 
     integration_summary = []
     integration_map = {i.id: i for i in integrations}
@@ -96,8 +145,10 @@ async def check_integration_health(
 
     # Build product-to-platform mapping
     product_platform_map = {}
+    waiting_for_a_store: set[str] = set()
     for product in products:
         product_links = [link for link in links if link.product_id == product.id]
+        store_in_error = _has_a_store_in_error(product_links, integrations)
 
         platforms_linked = []
         for link in product_links:
@@ -130,7 +181,9 @@ async def check_integration_health(
                         if live_external_price is not None
                         else (float(link.external_price) if link.external_price is not None else None),
                         "last_price_push_at": link.last_price_push_at.isoformat() if link.last_price_push_at else None,
-                        "would_push": link.sync_enabled and integration.status == IntegrationStatus.ACTIVE,
+                        "would_push": link.sync_enabled
+                        and integration.status == IntegrationStatus.ACTIVE
+                        and not store_in_error,
                     }
                 )
 
@@ -142,6 +195,8 @@ async def check_integration_health(
             "total_platforms": len(platforms_linked),
             "active_push_targets": sum(1 for p in platforms_linked if p["would_push"]),
         }
+        if store_in_error:
+            waiting_for_a_store.add(str(product.id))
 
     # 4. Identify issues
     issues = []
@@ -173,7 +228,9 @@ async def check_integration_health(
                     "severity": "HIGH",
                     "message": f"Product '{data['product_name']}' is linked but has no active push targets",
                     "product_id": product_id,
-                    "suggestion": "Check sync_enabled and integration status",
+                    "suggestion": STORE_IN_ERROR_SUGGESTION
+                    if product_id in waiting_for_a_store
+                    else "Check sync_enabled and integration status",
                 }
             )
         elif data["total_platforms"] == 0:
@@ -184,9 +241,9 @@ async def check_integration_health(
             if not integrations:
                 suggestion = "No store connected yet. Go to Integrations > Connect Store to link your Shopify or WooCommerce store, then sync products."
             elif has_disconnected and not has_active:
-                suggestion = "Your store integration is disconnected — reconnect it on the Integrations page, then re-sync products to restore links."
+                suggestion = UNLINKED_STORE_NOT_CONNECTED_SUGGESTION
             elif has_active:
-                suggestion = "Your store is connected but this product was not found during sync. Try re-syncing from Integrations > Sync Products. If the product exists only in ActualPrice, manually link it or re-import from your store."
+                suggestion = UNLINKED_STORE_ACTIVE_SUGGESTION
             else:
                 suggestion = "Sync products from your store in Integrations."
             issues.append(
@@ -237,20 +294,12 @@ async def check_integration_health(
             issue["unlinked_count"] = unlinked_total
 
     # Bulk unlinked products: if many products are unlinked, flag as HIGH severity
-    # with actionable guidance (likely a systemic issue like encryption key mismatch)
+    # with actionable guidance (likely a systemic issue like encryption key mismatch).
+    # Still from 10 products (BUG-502): below that, the panel offers the same relink on the first
+    # PRODUCT_NOT_LINKED issue, so no second issue counts the same products.
     if len(unlinked_products) >= 10:
         has_inactive = any(i.status != IntegrationStatus.ACTIVE for i in integrations)
-        suggestion = (
-            "Many unlinked products detected. This is likely caused by a disconnected "
-            "integration or credential issue. Reconnect your store first, then use "
-            "POST /api/v1/product-sync/sync/bulk to relink all products in one operation."
-        )
-        if has_inactive:
-            suggestion = (
-                "Many unlinked products detected. You have a disconnected integration — "
-                "reconnect it first (Integrations page), then use "
-                "POST /api/v1/product-sync/sync/bulk to relink all products."
-            )
+        suggestion = BULK_UNLINKED_STORE_NOT_CONNECTED_SUGGESTION if has_inactive else BULK_UNLINKED_SUGGESTION
         issues.insert(
             0,
             {
@@ -287,9 +336,12 @@ async def check_product_push_status(
     """
     Check exactly what would happen if we pushed a price for this product.
 
-    Simulates the exact query from EcommercePushService.push_price() to show:
+    Follows the rule of EcommercePushService.push_price() to show:
     - Which platforms it WOULD push to
     - Which platforms are SKIPPED and why
+
+    A price goes to every linked store or to none: while the connection of one is in error, all
+    are skipped (BUG-824).
     """
 
     # Get the product
@@ -297,8 +349,8 @@ async def check_product_push_status(
     if not product or product.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Product not found")
 
-    # Simulate the exact query from EcommercePushService.push_price()
-    # This is the query that determines what gets pushed
+    # The links of active stores: push_price() sends the price to these, unless a linked store is in
+    # error (store_in_error, below).
     stmt = (
         select(ProductIntegrationLink)
         .join(Integration, ProductIntegrationLink.integration_id == Integration.id)
@@ -322,12 +374,16 @@ async def check_product_push_status(
     else:
         integrations = {}
 
+    store_in_error = _has_a_store_in_error(all_links, integrations.values())
+
     # Build detailed status for each link
     link_details = []
     for link in all_links:
         integration = integrations.get(str(link.integration_id))
 
-        will_push = link.sync_enabled and integration and integration.status == IntegrationStatus.ACTIVE
+        will_push = (
+            link.sync_enabled and integration and integration.status == IntegrationStatus.ACTIVE and not store_in_error
+        )
 
         # Determine skip reason
         skip_reason = None
@@ -338,6 +394,10 @@ async def check_product_push_status(
             skip_reason = f"Integration status is {status_val}"
         elif not link.sync_enabled:
             skip_reason = "sync_enabled is False for this product-integration link"
+        elif store_in_error:
+            skip_reason = (
+                "The connection of another linked store is in error, and a price goes to every store or to none"
+            )
 
         platform_name = "unknown"
         int_status = "unknown"
@@ -371,7 +431,7 @@ async def check_product_push_status(
         "current_price": float(product.current_price) if product.current_price else None,
         "total_links": len(all_links),
         "active_links_count": len(active_links),
-        "would_succeed": len(active_links) > 0,
+        "would_succeed": len(active_links) > 0 and not store_in_error,
         "push_targets": push_targets,
         "skipped_targets": skipped_targets,
         "all_link_details": link_details,
@@ -385,7 +445,7 @@ def _diagnose_push_status(push_targets, skipped_targets, all_links):
         return {
             "status": "NO_LINKS",
             "message": "This product is not linked to any e-commerce platform.",
-            "action": "Go to Integrations and sync your products from your store.",
+            "action": f"Use Fix Now in the Integration Diagnostic on the Integrations page: {_WHAT_FIX_NOW_DOES}.",
         }
 
     if not push_targets:
@@ -412,6 +472,29 @@ def _diagnose_push_status(push_targets, skipped_targets, all_links):
         "platforms": [t["platform"] for t in push_targets],
         "action": None,
     }
+
+
+def _has_a_store_in_error(links: Iterable[ProductIntegrationLink], integrations: Iterable[Integration]) -> bool:
+    """
+    Whether a product with these links gets a new price in no store, because the connection of one
+    of them is in error: push_price() sends a price to every linked store or to none (BUG-824). A
+    link whose sync is off does not count, as in a push.
+    """
+    in_error = {store.id for store in integrations if store.status == IntegrationStatus.ERROR}
+    return any(link.sync_enabled and link.integration_id in in_error for link in links)
+
+
+async def _check_saved_credentials(db: AsyncSession, integration: Integration) -> None:
+    """Set a store whose saved credentials cannot be read to ERROR, as one to reconnect (BUG-012)."""
+    try:
+        await get_access_token(db, integration, decrypt=credential_reader(integration, decrypt_token))
+    except CredentialsInvalidError:
+        logger.error("Diagnostic: the saved credentials of integration %s cannot be used", integration.id)
+        await record_reconnect_required(db, integration)
+        await db.commit()
+    except Exception as exc:
+        # A token that cannot be refreshed just now, for example: not a reason to reconnect.
+        logger.warning("Diagnostic: no access token now for integration %s (%s)", integration.id, type(exc).__name__)
 
 
 async def _get_live_external_price_for_link(

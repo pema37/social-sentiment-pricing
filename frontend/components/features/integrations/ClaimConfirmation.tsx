@@ -189,8 +189,12 @@ const BUTTON_PRIMARY =
  * the confirmation has been shown in the focused, visible window for ARM_DELAY_MS without a
  * break, then acting only on a click after the pointer moved, the screen was touched or a key
  * was pressed on this page.
+ *
+ * Exported (R10-D2) for the store link inside the Shopify admin
+ * (components/features/embedded/EmbeddedClaim.tsx), which claims with a token the merchant
+ * signed in for in the frame, never with an ambient cookie session; unchanged otherwise.
  */
-function ConfirmActions({ onConfirm, onCancel }: { onConfirm: () => void; onCancel: () => void }) {
+export function ConfirmActions({ onConfirm, onCancel }: { onConfirm: () => void; onCancel: () => void }) {
   const [armed, setArmed] = useState(false);
   const [nudged, setNudged] = useState(false);
   // Set by the listeners below: armed, and the merchant has used the page since.

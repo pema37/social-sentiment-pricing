@@ -6,11 +6,18 @@
 import { TrendingUp, Check, RefreshCw, AlertCircle, Info, ExternalLink } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
+import { ConfidenceIndicator } from '@/components/features/pricing/ConfidenceIndicator';
 import Link from 'next/link';
 import {
   usePriceSuggestion,
   useApplyPriceSuggestion,
 } from '@/lib/hooks/use-products';
+import { confidenceLevel } from '@/lib/domain/confidence';
+import {
+  STORE_PRICE_NOTICE,
+  priceComesFromStore,
+  type ProductStoreLinks,
+} from '@/lib/domain/product-store-link';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -19,6 +26,14 @@ import {
 interface PriceSuggestionCardProps {
   productId: string;
   currentPrice: string | number;
+  /**
+   * The product's store links (Product.platforms_linked). BUG-527 (2026-12-21): with a link
+   * that has sync on to a store that is not disconnected, the store owns the price and
+   * PATCH /products/{id} refuses a new one (409), so Apply is not offered. Without links, or with none sent, Apply stays; a 409 then shows
+   * the server's text (useApplyPriceSuggestion). Not optional (undefined is fine): a page that
+   * forgot to pass it would offer Apply again without anyone noticing.
+   */
+  platformsLinked: ProductStoreLinks;
 }
 
 interface ApiErrorDetails {
@@ -242,11 +257,23 @@ function PriceChangeIndicator({ change }: PriceChangeIndicatorProps) {
   );
 }
 
+/** In the place of Apply for a product whose price comes from its store (BUG-527). */
+function StorePriceNotice() {
+  return (
+    <p className="flex items-start gap-2 text-sm text-gray-600 bg-gray-50 p-3 rounded-lg">
+      <Info className="h-4 w-4 text-gray-400 shrink-0 mt-0.5" />
+      <span>{STORE_PRICE_NOTICE}</span>
+    </p>
+  );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Main Component
 // ─────────────────────────────────────────────────────────────────────────────
 
-export function PriceSuggestionCard({ productId, currentPrice }: PriceSuggestionCardProps) {
+export function PriceSuggestionCard({ productId, currentPrice, platformsLinked }: PriceSuggestionCardProps) {
+  // Without the AI explanation (the hook's default since review B3 / C7): the reasoning shown
+  // is the pricing engine's own.
   const {
     data: suggestion,
     isLoading,
@@ -255,6 +282,7 @@ export function PriceSuggestionCard({ productId, currentPrice }: PriceSuggestion
   } = usePriceSuggestion(productId);
 
   const applyPrice = useApplyPriceSuggestion();
+  const priceFromStore = priceComesFromStore(platformsLinked);
 
   // Convert currentPrice to number
   const currentPriceNum = typeof currentPrice === 'string' ? parseFloat(currentPrice) : currentPrice;
@@ -291,21 +319,11 @@ export function PriceSuggestionCard({ productId, currentPrice }: PriceSuggestion
   // Suggestion exists - always show it, even with low confidence or no change
   const suggestedPrice = Number(suggestion.suggested_price) || currentPriceNum;
   const change = calculateChange(suggestedPrice, currentPriceNum);
-  const confidence = Number(suggestion.confidence) || 0;
-  const isLowConfidence = confidence < 0.3;
+  const isLowConfidence = confidenceLevel(suggestion.confidence) === 'low';
   const noChangeRecommended = Math.abs(change) < 0.01;
 
-  // ========== PATCH: Detect competitor-only recommendations (FIXED TS ERROR) ==========
-  // Safely access factors - cast suggestion to unknown first to avoid TS error
-  const suggestionAny = suggestion as unknown as Record<string, unknown>;
-  const factors = suggestionAny.factors as Record<string, unknown> | undefined;
-  const dataSource = factors?.data_source ?? suggestionAny.data_source;
-  const matchDetails = factors?.match_details as Record<string, unknown> | undefined;
-  const isCompetitorOnly = 
-    dataSource === 'competitor_only' || 
-    matchDetails?.rule_type === 'competitor_fallback';
-  const competitorPrice = matchDetails?.competitor_price as number | undefined;
-  // ========== END PATCH ==========
+  const isCompetitorOnly = suggestion.factors?.data_source === 'competitor_only';
+  const competitorAverage = Number(suggestion.factors?.competitor_avg_price ?? 0);
 
   const handleApply = () => {
     applyPrice.mutate(
@@ -352,14 +370,12 @@ export function PriceSuggestionCard({ productId, currentPrice }: PriceSuggestion
           <PriceChangeIndicator change={change} />
         </div>
 
-        {/* ========== PATCH: Show competitor price context ========== */}
-        {isCompetitorOnly && competitorPrice && (
+        {competitorAverage > 0 && (
           <div className="flex items-center gap-2 text-xs text-gray-500 bg-gray-50 p-2 rounded">
             <Info className="h-3 w-3" />
-            <span>Based on competitor price: {formatCurrency(competitorPrice)}</span>
+            <span>Average competitor price: {formatCurrency(competitorAverage)}</span>
           </div>
         )}
-        {/* ========== END PATCH ========== */}
 
         {/* Low confidence or no change warning - but not for competitor-only */}
         {(isLowConfidence || noChangeRecommended) && !isCompetitorOnly && (
@@ -394,31 +410,23 @@ export function PriceSuggestionCard({ productId, currentPrice }: PriceSuggestion
         {/* Confidence */}
         <div className="flex items-center gap-2">
           <span className="text-sm text-gray-500">Confidence:</span>
-          <div className="flex-1 h-2 bg-gray-200 rounded-full overflow-hidden">
-            <div
-              className={`h-full rounded-full ${
-                confidence >= 0.7 ? 'bg-green-500' :
-                confidence >= 0.5 ? 'bg-blue-500' : 
-                confidence >= 0.3 ? 'bg-amber-400' : 'bg-gray-400'
-              }`}
-              style={{ width: `${Math.max(confidence * 100, 5)}%` }}
-            />
-          </div>
-          <span className="text-sm font-medium text-gray-700">
-            {(confidence * 100).toFixed(0)}%
-          </span>
+          <ConfidenceIndicator score={suggestion.confidence} />
         </div>
 
-        {/* Apply Button - only show if there's a price change */}
+        {/* Apply Button - only show if there's a price change; not for a price the store owns */}
         {!noChangeRecommended && (
-          <Button
-            onClick={handleApply}
-            isLoading={applyPrice.isPending}
-            className="w-full"
-          >
-            <Check className="h-4 w-4 mr-2" />
-            Apply Suggested Price
-          </Button>
+          priceFromStore ? (
+            <StorePriceNotice />
+          ) : (
+            <Button
+              onClick={handleApply}
+              isLoading={applyPrice.isPending}
+              className="w-full"
+            >
+              <Check className="h-4 w-4 mr-2" />
+              Apply Suggested Price
+            </Button>
+          )
         )}
       </div>
     </Card>

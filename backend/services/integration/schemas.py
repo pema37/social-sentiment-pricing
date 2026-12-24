@@ -75,6 +75,9 @@ class ExternalProduct:
     variants: list[ExternalProductVariant] | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    currency: str | None = None  # of the prices, as the store gave it; None when it did not
+    # The store said that `variants` are all the product has (Shopify, BUG-656); False when that is not known
+    variants_complete: bool = False
 
 
 @dataclass
@@ -87,6 +90,7 @@ class ProductSyncResult:
     next_cursor: str | None = None
     error: str | None = None
     retries_used: int = 0
+    total: int | None = None  # how many products the store says it has, on all pages (WooCommerce)
 
 
 @dataclass

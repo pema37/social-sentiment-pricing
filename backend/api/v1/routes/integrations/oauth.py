@@ -133,11 +133,36 @@ FIXED (2026-12-21, BUG-807, third review):
     out for the token before it does not reach the new one (_keep_token_for_a_claim).
   - Each completed exchange deletes the shop's other integrations that nobody owns and that
     hold a token: it retired their pairs, and claiming one put a retired pair into the
-    merchant's integration (_delete_superseded_unowned_integrations).
+    merchant's integration (shop_integrations.delete_superseded_unowned_integrations).
   - The claim takes the shop's lock: a callback running at the same moment replaced the
     pair the claim was copying.
   - The claim puts the token into the claimer's integration that links the shop, or did,
     before one that never got a token: the product links hang on the former.
+
+FIXED (2026-12-21, R10-A): where the browser goes after the callback is chosen by who started
+  the flow, no longer by `host`. Shopify started it (no state, or a state of the install
+  routes, which starts with install_state.INSTALL_STATE_PREFIX): back into the app inside
+  the merchant's admin, https://admin.shopify.com/store/<name>/apps/<client id>, after a
+  success, a failure or a token kept for a claim alike. It used to end on the frontend at top
+  level, outside the admin, and an install completed while signed out ended on "connected"
+  with nothing connected whenever Shopify sent `host`. Inside the admin the app signs in with
+  the shop's ID token, and the exchange names the integration that waits for a claim. A flow
+  started in the app (POST /oauth/init) keeps the integrations page, the claim page and the
+  error page, without `shop` and `host` in them.
+
+FIXED (2026-12-23):
+  - BUG-813, BUG-818: the state of the install routes is signed for the shop and stored
+    nowhere (services/integration/install_state.py). The callback treats it as no state: no
+    integration of another account and no second window can make it unknown.
+  - BUG-814: a connection that another account started in the app, completed in a browser that is
+    not signed in as that account, retired the pair of the connection in use before it was
+    decided who gets the new one. When the shop has a connection in use, it is refused now before
+    the code is exchanged.
+  - BUG-822: the callback and POST /woocommerce/connect wait for the store's answer, and then
+    wrote over a pause, a disconnect or a deletion that had come in meanwhile. An error that a
+    health check recorded in that time, for the old token, stayed beside the new one. Both now
+    read the integration again after the wait, under a row lock. Two connects of one WooCommerce
+    store at once make one integration.
 """
 
 import logging
@@ -151,6 +176,7 @@ from zlib import crc32
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy import text
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -174,9 +200,18 @@ from schemas.integration import (
     WooCommerceConnectRequest,
 )
 from services.integration import ShopifyService, WebhookRegistrationService, WooCommerceService
+from services.integration.account_closing import account_is_open
 from services.integration.http_client import StoreUrlNotAllowedError, ensure_request_allowed
+from services.integration.install_state import (
+    INSTALL_STATE_PREFIX,
+    is_expired_install_state,
+    is_install_state_for,
+)
 from services.integration.schemas import OAuthResult
-from services.integration.shop_integrations import shopify_integrations_of_shop
+from services.integration.shop_integrations import (
+    delete_superseded_unowned_integrations,
+    shopify_integrations_of_shop,
+)
 from services.integration.shopify_auth import (
     OAUTH_CALLBACK_MAX_AGE_SECONDS,
     OAUTH_CALLBACK_MAX_SKEW_SECONDS,
@@ -197,6 +232,7 @@ from services.integration.shopify_service import (
     OAUTH_ERROR_REJECTED,
     OAUTH_ERROR_UNREACHABLE,
 )
+from services.integration.store_address import same_store_address, store_address_identity
 from services.integration.token_manager import shop_lock_key, store_token_pair
 
 logger = logging.getLogger(__name__)
@@ -232,6 +268,19 @@ _OAUTH_FAILURES = {
         "Please connect again with your-store.myshopify.com.",
     ),
 }
+# A connection refused before the code is exchanged (BUG-814): `reason` and `message` in the
+# redirect, stored nowhere.
+_CONNECTED_ELSEWHERE = (
+    "connected_elsewhere",
+    "This store is already connected to ActualPrice. If you are not signed in, sign in and start again. "
+    "If you are, disconnect the store first in the ActualPrice account that uses it: opening ActualPrice in "
+    "your Shopify admin brings you to that account.",
+)
+# An install whose state is too old. Read only where the app's page in the admin has no address.
+_INSTALL_EXPIRED = (
+    "install_expired",
+    "Connecting the store took too long. Open ActualPrice in your Shopify admin to start again.",
+)
 
 
 # The callback's `timestamp`: when Shopify signed the redirect, in seconds since the epoch.
@@ -250,6 +299,11 @@ _STORE_URL_NOT_ALLOWED = (
 
 # Answer to a Shopify store URL that names no shop. OAuthInitRequest refuses one first (422).
 _NOT_A_SHOP_DOMAIN = "Enter your Shopify store domain, for example my-store.myshopify.com"
+
+# Answer of POST /oauth/init for WooCommerce, whose stores connect with API keys (BUG-621).
+_WOOCOMMERCE_USES_API_KEYS = (
+    "WooCommerce stores are connected with API keys. Enter your store's consumer key and secret instead."
+)
 
 
 async def _refuse_unusable_woocommerce_url(store_url: str) -> None:
@@ -273,6 +327,76 @@ async def _refuse_unusable_woocommerce_url(store_url: str) -> None:
         ) from exc
 
 
+def _woocommerce_integration_of_the_store(own_rows: list[Integration], store_url: str) -> Integration | None:
+    """
+    Which of the merchant's own WooCommerce integrations (oldest first) POST
+    /woocommerce/connect updates for `store_url`, or None for a new one (BUG-621).
+
+    The store is the address's identity (services/integration/store_address.py): host, port
+    and path, without the scheme and trailing slashes; an address without an identity is
+    compared exactly, as before. Rows that the old exact match let share a store are
+    neither merged nor deleted; one of them is chosen, the same one every time:
+      1. the one stored exactly as sent: the card's Reconnect sends its integration's own
+         address, and that integration is the one the merchant means (also beside a PAUSED one
+         whose address is spelled differently);
+      2. otherwise a connected (ACTIVE) one, so the answer is "already connected";
+      3. otherwise a PAUSED one, which gets the keys and stays paused: made ACTIVE beside
+         it, another one would start the syncs and price pushes the merchant stopped;
+      4. otherwise the oldest (created_at, then id), which no update changes.
+    """
+    same_store = [row for row in own_rows if same_store_address(row.store_url, store_url)]
+    candidates = [row for row in same_store if row.store_url == store_url] or same_store
+    connected = [row for row in candidates if row.status == IntegrationStatus.ACTIVE]
+    paused = [row for row in candidates if row.status == IntegrationStatus.PAUSED]
+    return (connected or paused or candidates or [None])[0]
+
+
+async def _woocommerce_integration_to_connect(
+    db: AsyncSession, user_id: UUID, store_url: str, *, lock: bool = False
+) -> Integration | None:
+    """
+    The merchant's integration that POST /woocommerce/connect gives the new keys, or None for a
+    new one (_woocommerce_integration_of_the_store). 400 when the store is connected already.
+
+    The merchant's integrations are read as they are in the database now, also when this session
+    has read them before. With `lock` nobody else changes or deletes them until this transaction
+    ends. It is the lock an UPDATE takes (key_share): the product links that a running sync is
+    inserting for the store are not waited for. The rows are locked in the order of their ids, the
+    order in which a commit writes several: two transactions that take them in different orders can
+    end up waiting for each other.
+    """
+    stmt = (
+        select(Integration)
+        .where(
+            Integration.user_id == user_id,
+            Integration.platform == EcommercePlatform.WOOCOMMERCE,
+        )
+        .order_by(Integration.id)
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        stmt = stmt.with_for_update(key_share=True)
+    result = await db.execute(stmt)
+    oldest_first = sorted(result.scalars().all(), key=lambda row: (row.created_at, row.id))
+    existing = _woocommerce_integration_of_the_store(oldest_first, store_url)
+
+    if existing and existing.status == IntegrationStatus.ACTIVE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This store is already connected",
+        )
+    return existing
+
+
+def _woocommerce_lock_key(user_id: UUID, store_url: str) -> int:
+    """
+    The advisory lock key of a merchant's connection of one WooCommerce store, however its address
+    is spelled (made as token_manager.shop_lock_key makes a Shopify shop's).
+    """
+    store = store_address_identity(store_url) or store_url
+    return crc32(f"woocommerce:{user_id}:{store}".encode()) & 0x7FFFFFFF
+
+
 async def _signed_in_user_id(request: Request, db: AsyncSession) -> UUID | None:
     """
     The account this browser is signed in to, or None: the session cookie or bearer token
@@ -286,22 +410,84 @@ async def _signed_in_user_id(request: Request, db: AsyncSession) -> UUID | None:
     return user.id
 
 
+def _started_by_shopify(state: str | None) -> bool:
+    """
+    Whether Shopify started the flow a callback completes: a callback without a state (an
+    install in the legacy flow), or with a state of the install routes (it starts with
+    INSTALL_STATE_PREFIX). The states of POST /oauth/init have no dot: a flow started in
+    the app. The callback accepts only a state that is signed for the shop or stored in one of
+    its integrations, so the prefix cannot be added from outside.
+    """
+    return not state or state.startswith(INSTALL_STATE_PREFIX)
+
+
+def _back_into_the_admin(shop: str) -> RedirectResponse | None:
+    """
+    302 to the app inside the merchant's Shopify admin,
+    https://admin.shopify.com/store/<store name>/apps/<the app's client ID>: where a flow
+    that Shopify started ends (Shopify's App Store requirement 2.3.3: back to the app's UI
+    once the permissions are accepted; for an embedded app that is inside the admin). A fixed
+    host and two values the server controls: the store name of `shop`, which the callback
+    has validated as a shop host, and the app's client ID. Nothing from `host` or the query.
+
+    None when the client ID is not set, with one line in the log: the caller then sends the
+    browser where a flow started in the app goes.
+    """
+    client_id = (settings.SHOPIFY_CLIENT_ID or "").strip()
+    if not client_id:
+        logger.warning(
+            "oauth_callback: SHOPIFY_CLIENT_ID is not set, so the browser is sent to the frontend "
+            "instead of back into the Shopify admin"
+        )
+        return None
+    store_name = shop.removesuffix(".myshopify.com")
+    return RedirectResponse(
+        url=f"https://admin.shopify.com/store/{store_name}/apps/{quote(client_id, safe='')}",
+        status_code=status.HTTP_302_FOUND,
+    )
+
+
+def _not_connected(shop: str, state: str | None, reason: str, message: str) -> RedirectResponse:
+    """
+    Where a connection that ended without a token sends the browser: back into the admin when
+    Shopify started the flow. The app there finds the shop not linked, and the start route (POST
+    /shopify/install/session) turns its next automatic attempt into a button: a failing exchange
+    cannot loop. Otherwise to the integrations page, which shows `message`, a fixed text.
+    """
+    if _started_by_shopify(state) and (into_the_admin := _back_into_the_admin(shop)) is not None:
+        return into_the_admin
+
+    error_query = urlencode(
+        {
+            "error": "oauth_failed",
+            "message": message,
+            "reason": reason,
+            "platform": EcommercePlatform.SHOPIFY.value,
+        },
+        quote_via=quote,
+    )
+    error_url = f"{settings.FRONTEND_URL}/integrations?{error_query}"
+    return RedirectResponse(url=error_url, status_code=status.HTTP_302_FOUND)
+
+
 async def _keep_token_for_a_claim(
     db: AsyncSession,
     continued: Integration,
     oauth_result: OAuthResult,
     *,
     shop: str,
-    host: str | None,
+    started_by_shopify: bool,
 ) -> RedirectResponse:
     """
     Store a newly exchanged token in a new integration that nobody owns, and send the
-    browser that completed OAuth to the claim page with that integration's id.
+    browser that completed OAuth to the claim page with that integration's id. When Shopify
+    started the flow, back into the admin instead (_back_into_the_admin): there the app's
+    exchange names that integration as the one to claim (claim_integration_id).
 
     For an integration a user owns that may not have the token without that user's
     signed-in browser (see _may_have_the_token_without_a_session), when the browser
     completing OAuth is not signed in as that user. Mostly one that a user started (POST
-    /oauth/init, possibly continued by the install route) and that has never held a
+    /oauth/init, possibly continued by an install) and that has never held a
     token: typing a shop's name into /oauth/init proves nothing about the shop, so the
     token must not go to that user. Also one its owner disconnected, and one whose pair
     another account's later connection retired: these keep the token they hold and their
@@ -309,7 +495,9 @@ async def _keep_token_for_a_claim(
     Shopify claims it after signing in (POST /{id}/claim); claim_integration() puts the
     token into the claimer's own integration for the shop if there is one, so a merchant
     whose browser did not send the session cookie here still ends up with the integration
-    they started. That integration keeps everything but its state, which is used up.
+    they started. (Not when another connection of the shop is in use: the callback refuses that
+    before the code is exchanged, BUG-814. The merchant disconnects the shop there first.) That
+    integration keeps everything but its state, which is used up.
 
     Also for an integration nobody owns whose token already waited for a claim: the app was
     opened again before anyone claimed it. The new token goes into an integration with an
@@ -331,7 +519,7 @@ async def _keep_token_for_a_claim(
     continued.oauth_state = None
     db.add(continued)
     db.add(unclaimed)
-    await _delete_superseded_unowned_integrations(db, shop_host, keep=unclaimed)
+    await delete_superseded_unowned_integrations(db, shop_host, keep=unclaimed)
     await db.commit()
 
     if continued.user_id is None:
@@ -348,9 +536,9 @@ async def _keep_token_for_a_claim(
             continued.id,
             unclaimed.id,
         )
+    if started_by_shopify and (into_the_admin := _back_into_the_admin(shop)) is not None:
+        return into_the_admin
     query = {"integration_id": str(unclaimed.id), "platform": EcommercePlatform.SHOPIFY.value}
-    if host:
-        query.update(shop=shop, host=host)
     claim_url = f"{settings.FRONTEND_URL}/integrations/claim?{urlencode(query, quote_via=quote)}"
     return RedirectResponse(url=claim_url, status_code=status.HTTP_302_FOUND)
 
@@ -411,29 +599,27 @@ async def _may_have_the_token_without_a_session(db: AsyncSession, integration: I
     )
 
 
-async def _register_webhooks_after_claim(db: AsyncSession, integration_id: UUID) -> None:
+async def _may_have_the_token(request: Request, db: AsyncSession, integration: Integration, shop_host: str) -> bool:
     """
-    Register the shop's webhooks for a claimed integration, best effort, as the callback
-    does for an integration it links directly. The claim stands whatever happens here.
-
-    A connection completed through the claim page had none: the callback registers
-    nothing for a token it keeps for a claim, and nothing for an integration nobody owns
-    (only an ACTIVE integration gets webhooks, and an unowned one is DISCONNECTED).
+    Whether `integration`, which a user owns, gets the shop's new token from this browser: one that
+    may have it without that user's session, or any other when the browser is signed in as that user.
     """
-    try:
-        results = await WebhookRegistrationService(db).register_webhooks(integration_id)
-    except Exception as exc:
-        logger.warning(
-            "claim_integration: registering webhooks failed for integration %s (%s)",
-            integration_id,
-            type(exc).__name__,
-        )
-        return
-    logger.info(
-        "claim_integration: registered %d webhooks for integration %s",
-        sum(1 for result in results if result.success),
-        integration_id,
+    return (
+        await _may_have_the_token_without_a_session(db, integration, shop_host)
+        or await _signed_in_user_id(request, db) == integration.user_id
     )
+
+
+async def _has_a_connection_in_use(db: AsyncSession, shop_host: str) -> bool:
+    """
+    Whether one of the shop's integrations that a user owns may have the shop's token without that
+    user's session: it holds the shop's link and its newest pair, which a code exchange for any
+    other integration would retire.
+    """
+    for row in await shopify_integrations_of_shop(db, shop_host):
+        if row.user_id is not None and await _may_have_the_token_without_a_session(db, row, shop_host):
+            return True
+    return False
 
 
 async def _own_integration_for_the_same_shop(
@@ -514,25 +700,6 @@ async def _delete_unowned_integration(db: AsyncSession, integration: Integration
     await db.delete(integration)
 
 
-async def _delete_superseded_unowned_integrations(db: AsyncSession, shop_host: str, *, keep: Integration) -> None:
-    """
-    Delete the shop's integrations that nobody owns and that hold a token, except `keep`:
-    called when a code exchange has just given `keep` the shop's new pair, under the shop's
-    lock and in the transaction that stores it.
-
-    Shopify keeps one current pair per app and shop, so that exchange retired the tokens
-    these waited with. Left in place, one was added each time the app was opened while
-    another account's connection was in the way, and confirming the claim page of an earlier
-    opening put a retired pair into the merchant's integration (BUG-807 review).
-
-    Integrations a user owns are never touched, and neither are those without a token: an
-    install that has not been completed yet.
-    """
-    for row in await shopify_integrations_of_shop(db, shop_host):
-        if row.user_id is None and row.id != keep.id and holds_token(row):
-            await _delete_unowned_integration(db, row)
-
-
 def get_ecommerce_service(platform: EcommercePlatform):
     """Factory to get the right service for the platform."""
     if platform == EcommercePlatform.SHOPIFY:
@@ -572,6 +739,14 @@ async def init_oauth(
     completed its OAuth (POST /{id}/claim), and the claim merges it into the claimer's own
     integration of the shop, which avoids the duplicate instead.
     """
+    # WooCommerce has no OAuth here: its stores connect with API keys (POST
+    # /woocommerce/connect). This route set the merchant's WooCommerce integration to
+    # DISCONNECTED, emptied its keys and answered the store's WP admin page, with no way back
+    # to the app (BUG-503); no screen calls it for WooCommerce. Refused before anything is
+    # read, written or looked up (BUG-621).
+    if data.platform == EcommercePlatform.WOOCOMMERCE:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_WOOCOMMERCE_USES_API_KEYS)
+
     # A Shopify store_url was checked by OAuthInitRequest (it has to be a shop). The store
     # is its shop host, however the address was typed (BUG-807).
     shop_host = None
@@ -580,8 +755,6 @@ async def init_oauth(
             shop_host = normalize_shop_domain(data.store_url)
         except InvalidShopDomainError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_NOT_A_SHOP_DOMAIN) from exc
-    if data.platform == EcommercePlatform.WOOCOMMERCE:
-        await _refuse_unusable_woocommerce_url(data.store_url)
 
     # Serialize concurrent OAuth flows for the same store to prevent duplicates. A Shopify
     # shop takes the lock of its host, whichever way it was typed: the lock the callback and
@@ -669,6 +842,7 @@ async def init_oauth(
 
 
 @router.get("/oauth/callback")
+@limiter.exempt  # Shopify decides when and how often it calls
 async def oauth_callback(
     request: Request,
     code: str,
@@ -680,19 +854,26 @@ async def oauth_callback(
     db: AsyncSession = Depends(get_session),
 ):
     """
-    OAuth callback — three install paths:
+    OAuth callback. Where the browser goes afterwards depends on who started the flow
+    (R10-A; `host` selects nothing, and no redirect carries it):
 
-    1. Embedded App Store install (host param present):
-       → integrations page with connected=true
+    1. Shopify started it (no state, or a state of the install routes: _started_by_shopify):
+       → https://admin.shopify.com/store/<name>/apps/<client id>, the app inside the
+       merchant's admin, after a success, a failure or a token kept for a claim. There the
+       app signs in with the shop's ID token; the exchange names an integration that waits
+       for a claim. Without a client ID set: as below.
 
-    2. Direct install URL, merchant was logged in (user_id set, no host):
+    2. Started in the app (POST /oauth/init), integration owned (user_id set):
        → /integrations?connected=true (integration is fully linked)
 
-    3. Direct install URL, merchant was NOT logged in (user_id=None, no host):
+    3. Started in the app, integration nobody owns (user_id=None):
        → /login?redirect=/integrations/claim?integration_id=xxx
        Frontend login page redirects after auth, claim page links the integration.
 
-    The route has no login: all three paths arrive as a browser redirect from Shopify,
+    A failure in 2 or 3 → /integrations?error=oauth_failed&message=..&reason=..&platform=..,
+    fixed texts only; a token kept for a claim in 2 → /integrations/claim?integration_id=..
+
+    The route has no login: every path arrives as a browser redirect from Shopify,
     and Shopify signs that redirect. So before anything else happens (no advisory lock,
     no database read or write, no outbound request):
 
@@ -713,8 +894,9 @@ async def oauth_callback(
     a token keeps its status, token and error message, so a replay inside the window
     cannot set an ACTIVE integration to ERROR. One without a token is set to ERROR with a
     fixed message, except a PAUSED one, which keeps its status and gets the message
-    (BUG-821). Either way only the state this callback brought is used up; a callback
-    without a state leaves the state of a connection in progress where it is.
+    (BUG-821). Either way only the state this callback brought is used up; a callback without a
+    state, or with one of the install routes, leaves the state of a connection in progress where
+    it is.
 
     A signed request proves the token comes from the shop, not which of our accounts may
     have it. An integration a user owns gets the token without that user's session only
@@ -725,18 +907,32 @@ async def oauth_callback(
     has never held a token (anyone signed in can start one for any shop name), one its
     owner disconnected, one whose pair another account's later connection retired.
     Otherwise the token is kept for a claim: a new integration nobody owns, and a redirect
-    to /integrations/claim?integration_id=... instead of the three paths above (see
-    _keep_token_for_a_claim). So it is for an integration nobody owns that holds a token:
+    to /integrations/claim?integration_id=... instead of paths 2 and 3 above, or into the
+    admin (path 1; see _keep_token_for_a_claim). So it is for an integration nobody owns that holds a token:
     the app opened again before the claim. A first install is continued as before. A PAUSED
     integration stays PAUSED, whether or not it held a token: a new token does not resume
     its syncs and price pushes (BUG-821).
 
     A completed exchange retires every other token of the shop. The shop's other
     integrations that nobody owns and that hold one are deleted with it
-    (_delete_superseded_unowned_integrations).
+    (shop_integrations.delete_superseded_unowned_integrations).
 
-    The integration a state names must be a Shopify integration of the signed shop;
-    anything else is refused (400) before anything is written or sent.
+    A state must be one the install routes signed for this shop (install_state.py), which says
+    no more than no state does, or be stored in a Shopify integration of the shop (POST
+    /oauth/init), which is then the one continued. Anything else is refused (400) before
+    anything is written or sent. An install's own state that is only too old, because the merchant
+    approved the app more than a day later, ends in the admin instead, where the app starts the
+    install again (2026-12-24: the merchant was left on a page with the 400 as JSON). No other state
+    does: one that this deployment cannot verify would come back the same way, without an end.
+
+    When the token of a connection started in the app could only go to a claim, and another
+    connection of the shop is in use (_has_a_connection_in_use), the code is not exchanged at all
+    (BUG-814): the exchange would retire that connection's token. The state is used up, and the
+    browser is sent to /integrations?error=oauth_failed&reason=connected_elsewhere&...
+
+    Shopify's answer can take a while, and the merchant can pause, disconnect or delete the
+    integration meanwhile. Its status and error message are read again before anything is decided
+    or stored (BUG-822); one that is gone ends as a failed exchange does, with nothing stored.
     """
     # Shopify sends the shop host in lower case; DNS names are case-insensitive.
     shop = shop.lower()
@@ -775,6 +971,11 @@ async def oauth_callback(
             detail=_TIMESTAMP_REFUSED,
         )
 
+    # A state of the install routes says what no state says as well: Shopify started this flow. It
+    # names no integration, so the callback goes on as without one (BUG-813, BUG-818). Any other
+    # state must be stored in an integration: one of POST /oauth/init, or one that the install
+    # routes stored before 2026-12-23.
+    stored_state = None if is_install_state_for(state, shop, now=now) else state
     integration = None
 
     # Serialize concurrent callbacks for the same shop to prevent duplicate stubs
@@ -782,27 +983,36 @@ async def oauth_callback(
     await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_key})
 
     # 1. Try state match first (most reliable — set by init_oauth)
-    if state:
-        stmt = select(Integration).where(Integration.oauth_state == state)
+    if stored_state:
+        stmt = select(Integration).where(Integration.oauth_state == stored_state)
         result = await db.execute(stmt)
         integration = result.scalars().first()
 
-    # 2. Fall back to shop URL lookup ONLY for App Store installs (no state param).
-    #    If a state was provided but didn't match, that's suspicious — reject it.
+    # 2. Fall back to shop URL lookup ONLY for flows Shopify started (no state, or a signed one).
+    #    If another state was provided but didn't match, that's suspicious — reject it.
     if not integration and shop:
-        if state:
-            # State was provided but didn't match any integration — CSRF attempt
+        if is_expired_install_state(stored_state, shop, now=now):
+            logger.info("oauth_callback: the state of an install is too old for shop=%s — it starts again", shop)
+            return _not_connected(shop, state, *_INSTALL_EXPIRED)
+        if stored_state:
+            # State was provided but didn't match any integration — CSRF attempt. Not the
+            # state itself: a value the request carried, never logged (BUG-500 follow-up).
             logger.warning(
-                f"oauth_callback: state parameter provided but not found in DB. "
-                f"shop={shop} state={state} — possible CSRF attempt"
+                "oauth_callback: refused, the state matches no connection in progress for shop=%s "
+                "(possible CSRF attempt)",
+                shop,
             )
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid OAuth state parameter",
             )
-        # No state at all — App Store install path (Shopify doesn't send state).
-        # Several integrations can name the shop, however their address was typed
-        # (BUG-807); the same choice as the install route's.
+        # App Store install path. Several integrations can name the shop, among them ones that
+        # any signed-in user can create by typing its name into /oauth/init, and other
+        # accounts' connections, however their address was typed (BUG-807).
+        # choose_shop_integration prefers the merchant's connection (holding a token, not
+        # disconnected; the newest pair first), then an unowned one holding a token. Whichever
+        # it picks, one that a user owns gets the token without that user's signed-in browser
+        # only when it may (_may_have_the_token_without_a_session).
         integration = choose_shop_integration(await shopify_integrations_of_shop(db, shop))
 
     # The integration continued here must be a Shopify integration of the shop Shopify
@@ -825,8 +1035,7 @@ async def oauth_callback(
     #    user_id will be None — the claim flow links it after login.
     if not integration:
         logger.info(
-            f"oauth_callback: no existing integration found for shop={shop} "
-            f"state={state} — creating stub (App Store install path)"
+            f"oauth_callback: no existing integration found for shop={shop} — creating stub (App Store install path)"
         )
         integration = Integration(
             platform=EcommercePlatform.SHOPIFY,
@@ -838,13 +1047,35 @@ async def oauth_callback(
         db.add(integration)
         await db.flush()
 
+    # Decided before the code is exchanged when the exchange could only do harm (BUG-814): it
+    # retires every other token of the shop. When this browser may not give the token to the
+    # integration whose connection was started in the app (somebody else's authorize link, or an
+    # own one completed while signed out), the token would wait for a claim, and the connection in
+    # use, the same account's under another spelling or another account's, would ask for a
+    # reconnect within the hour. A flow that Shopify started is the shop's own: it goes on.
+    if (
+        not _started_by_shopify(state)
+        and integration.user_id is not None
+        and not await _may_have_the_token(request, db, integration, shop)
+        and await _has_a_connection_in_use(db, shop)
+    ):
+        logger.warning(
+            "oauth_callback: refused before the code exchange: integration %s belongs to an account this "
+            "browser is not signed in to, and another connection of the shop is in use",
+            integration.id,
+        )
+        integration.oauth_state = None
+        db.add(integration)
+        await db.commit()
+        return _not_connected(shop, state, *_CONNECTED_ELSEWHERE)
+
     # Whether an earlier code exchange already gave this integration a token. Taken
     # before anything below changes the integration.
     already_held_a_token = holds_token(integration)
     # Whether this callback continues the integration's own state (it was found by it).
-    # The exchange uses that state up whatever its outcome. A callback without a state
-    # uses up none: the integration's state may belong to a connection still in progress.
-    brought_its_state = state is not None and integration.oauth_state == state
+    # The exchange uses that state up whatever its outcome. A failed one of a flow Shopify
+    # started uses up none: the integration's state may belong to a connection still in progress.
+    brought_its_state = stored_state is not None and integration.oauth_state == stored_state
 
     service = get_ecommerce_service(integration.platform)
     redirect_uri = f"{settings.BACKEND_URL}/api/v1/integrations/oauth/callback"
@@ -854,6 +1085,23 @@ async def oauth_callback(
         code=code,
         redirect_uri=redirect_uri,
     )
+
+    # The merchant can have paused or disconnected the store while Shopify answered: PATCH and
+    # DELETE /integrations/{id} do not wait for the shop's lock. The status is read again, and
+    # the row stays locked until this transaction ends, before anything is decided or written
+    # (BUG-822). It is the lock an UPDATE takes (key_share): the product links that a running
+    # sync is inserting for the store are not waited for. The shop's lock comes first, then the
+    # row, everywhere.
+    # The error message as well: a health check can have found the old token refused meanwhile. The
+    # session sends only what differs from what it has read, so the text would stay beside the new
+    # token.
+    try:
+        await db.refresh(integration, attribute_names=["status", "error_message"], with_for_update={"key_share": True})
+    except InvalidRequestError:
+        logger.warning(
+            "oauth_callback: integration %s was deleted while Shopify answered; nothing is stored", integration.id
+        )
+        return _not_connected(shop, state, *_OAUTH_FAILURE_DEFAULT)
 
     if not oauth_result.success:
         # oauth_result.error is only ever used as a key here: whatever a service put
@@ -880,20 +1128,13 @@ async def oauth_callback(
             if integration.status != IntegrationStatus.PAUSED:
                 integration.status = IntegrationStatus.ERROR
             integration.error_message = failure_message
+        # Written even when nothing else changes (the integration keeps its token, or failed with
+        # the same message before): it is the only trace of this attempt, and the loop guard of
+        # the start route goes by it (shopify_install.py, _an_attempt_just_ended).
+        integration.updated_at = datetime.now(UTC)
         db.add(integration)
         await db.commit()
-
-        error_query = urlencode(
-            {
-                "error": "oauth_failed",
-                "message": failure_message,
-                "reason": reason,
-                "platform": integration.platform.value,
-            },
-            quote_via=quote,
-        )
-        error_url = f"{settings.FRONTEND_URL}/integrations?{error_query}"
-        return RedirectResponse(url=error_url, status_code=status.HTTP_302_FOUND)
+        return _not_connected(shop, state, reason, failure_message)
 
     # An integration a user owns, unless it holds the shop's link and the newest pair: one
     # a user started and that has never held a token (typing the shop's name into
@@ -903,16 +1144,15 @@ async def oauth_callback(
     #
     # An integration nobody owns, when a token already waits in it for a claim: the app
     # opened again before anyone claimed it. Nothing is connected yet, so this ends on the
-    # claim page too, not on "connected".
+    # claim page too (or in the admin, where the app is offered that claim), not on "connected".
     if integration.user_id is None:
         keep_for_a_claim = already_held_a_token
     else:
-        keep_for_a_claim = (
-            not await _may_have_the_token_without_a_session(db, integration, shop)
-            and await _signed_in_user_id(request, db) != integration.user_id
-        )
+        keep_for_a_claim = not await _may_have_the_token(request, db, integration, shop)
     if keep_for_a_claim:
-        return await _keep_token_for_a_claim(db, integration, oauth_result, shop=shop, host=host)
+        return await _keep_token_for_a_claim(
+            db, integration, oauth_result, shop=shop, started_by_shopify=_started_by_shopify(state)
+        )
 
     # OAuth succeeded — store token and activate
     # Access token, refresh token and expiry in one write: a reconnect never keeps the
@@ -935,7 +1175,7 @@ async def oauth_callback(
     integration.updated_at = datetime.now(UTC)
 
     db.add(integration)
-    await _delete_superseded_unowned_integrations(db, shop, keep=integration)
+    await delete_superseded_unowned_integrations(db, shop, keep=integration)
     await db.commit()
 
     logger.info(
@@ -943,37 +1183,26 @@ async def oauth_callback(
         f"({integration.platform.value}) user_id={integration.user_id}"
     )
 
-    # Register webhooks (non-blocking)
-    try:
-        webhook_service = WebhookRegistrationService(db)
-        results = await webhook_service.register_webhooks(integration.id)
-        success_count = sum(1 for r in results if r.success)
-        logger.info(f"Registered {success_count} webhooks for integration {integration.id}")
-    except Exception as e:
-        logger.warning(f"Auto webhook registration failed: {e}")
+    # Not for an integration nobody owns: it gets them once it is claimed.
+    await WebhookRegistrationService(db).register_if_active(integration)
 
     # =========================================================================
-    # REDIRECT LOGIC — covers all three install paths
+    # REDIRECT LOGIC — chosen by who started the flow (see the docstring), never by `host`
     # =========================================================================
 
-    if host:
-        # Path 1: Embedded App Store install — redirect to integrations page
-        logger.info(f"oauth_callback: Path 1 (embedded) for integration {integration.id} user_id={integration.user_id}")
-        # urlencode: `host` is whatever Shopify sent (base64), so it is escaped rather
-        # than pasted into the URL, where a "&" or "#" in it would add or cut parameters.
-        success_query = urlencode(
-            {
-                "shop": shop,
-                "host": host,
-                "connected": "true",
-                "integration_id": str(integration.id),
-                "platform": integration.platform.value,
-            },
-            quote_via=quote,
+    if _started_by_shopify(state) and (into_the_admin := _back_into_the_admin(shop)) is not None:
+        # Path 1: Shopify started the flow (an install, the app opened from the admin):
+        # back into the app inside the merchant's admin. An integration nobody owns is
+        # claimed there (the exchange names it); until 2026-12-21 a browser that Shopify
+        # sent `host` ended on "connected" with nothing connected.
+        logger.info(
+            "oauth_callback: Path 1 (back into the Shopify admin) for integration %s user_id=%s",
+            integration.id,
+            integration.user_id,
         )
-        success_url = f"{settings.FRONTEND_URL}/integrations?{success_query}"
+        return into_the_admin
 
-    elif integration.user_id is not None:
+    if integration.user_id is not None:
         # Path 2: Direct install, merchant was already logged in — fully linked
         logger.info(
             f"oauth_callback: Path 2 (direct+authenticated) for integration "
@@ -1006,22 +1235,20 @@ async def connect_woocommerce(
     db: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
-    """Connect a WooCommerce store using API keys."""
+    """
+    Connect a WooCommerce store using API keys.
+
+    The merchant's integration of the store, however its address was spelled, gets the new
+    keys and the address as sent (the keys were just checked there); otherwise a new one is
+    made (BUG-621, see _woocommerce_integration_of_the_store).
+
+    Which one that is, is decided after the store has checked the keys, not before (2026-12-23,
+    BUG-822): a pause or a deletion that came in meanwhile holds. Two of these requests at once
+    make one integration: the second waits for the first, then finds the store connected.
+    """
     await _refuse_unusable_woocommerce_url(data.store_url)
-
-    stmt = select(Integration).where(
-        Integration.user_id == current_user.id,
-        Integration.platform == EcommercePlatform.WOOCOMMERCE,
-        Integration.store_url == data.store_url,
-    )
-    result = await db.execute(stmt)
-    existing = result.scalars().first()
-
-    if existing and existing.status == IntegrationStatus.ACTIVE:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="This store is already connected",
-        )
+    # A store that is connected already is refused before its keys are sent anywhere.
+    await _woocommerce_integration_to_connect(db, current_user.id, data.store_url)
 
     service = WooCommerceService()
     credentials = f"{data.consumer_key}:{data.consumer_secret}"
@@ -1037,9 +1264,21 @@ async def connect_woocommerce(
             detail="Invalid API credentials. Please verify your consumer key and secret.",
         )
 
+    # Not before the store has answered: no other request waits for it. The advisory lock is for
+    # a store that has no integration yet, where there is no row to lock.
+    lock_key = _woocommerce_lock_key(current_user.id, data.store_url)
+    await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_key})
+    if not await account_is_open(db, current_user.id):  # closed while the store checked the keys
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Inactive user")
+    existing = await _woocommerce_integration_to_connect(db, current_user.id, data.store_url, lock=True)
+
     if existing:
         existing.access_token_encrypted = encrypt_token(credentials)
-        existing.status = IntegrationStatus.ACTIVE
+        existing.store_url = data.store_url  # where the keys were checked, and where requests go
+        # Not a PAUSED one: only the merchant ends a pause (PATCH /integrations/{id} with a
+        # status). New keys end an error or a disconnection, never a pause (BUG-821's rule).
+        if existing.status != IntegrationStatus.PAUSED:
+            existing.status = IntegrationStatus.ACTIVE
         existing.error_message = None
         existing.store_name = data.store_name
         existing.updated_at = datetime.now(UTC)
@@ -1062,13 +1301,7 @@ async def connect_woocommerce(
 
     logger.info(f"WooCommerce connected for user {current_user.id}: {data.store_url}")
 
-    try:
-        webhook_service = WebhookRegistrationService(db)
-        results = await webhook_service.register_webhooks(integration.id)
-        success_count = sum(1 for r in results if r.success)
-        logger.info(f"Registered {success_count} webhooks for integration {integration.id}")
-    except Exception as e:
-        logger.warning(f"Auto webhook registration failed: {e}")
+    await WebhookRegistrationService(db).register_if_active(integration)
 
     return IntegrationResponse.model_validate(integration)
 
@@ -1167,7 +1400,7 @@ async def claim_integration(
         )
 
     # Reject stubs that never completed OAuth — no real token stored yet: b"pending"
-    # (init_oauth, the install route, the callback stub) and b"revoked" (app/uninstalled).
+    # (init_oauth, the callback stub) and b"revoked" (app/uninstalled).
     if not holds_token(integration):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1197,7 +1430,7 @@ async def claim_integration(
         await db.commit()
 
         logger.info(f"Integration {integration_id} claimed by user {current_user.id} into their integration {own.id}")
-        await _register_webhooks_after_claim(db, own.id)
+        await WebhookRegistrationService(db).register_if_active(own)
 
         return {
             "ok": True,
@@ -1213,7 +1446,7 @@ async def claim_integration(
     await db.commit()
 
     logger.info(f"Integration {integration_id} claimed and activated by user {current_user.id}")
-    await _register_webhooks_after_claim(db, integration.id)
+    await WebhookRegistrationService(db).register_if_active(integration)
 
     return {
         "ok": True,

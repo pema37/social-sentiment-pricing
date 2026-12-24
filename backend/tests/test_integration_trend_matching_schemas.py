@@ -310,6 +310,14 @@ class TestPricePush:
         with pytest.raises(ValidationError):
             PricePushRequest(product_link_id=UID, new_price=Decimal("0"))
 
+    @pytest.mark.parametrize("field", ["new_price", "compare_at_price"])
+    def test_a_price_no_column_holds_is_refused(self, field):
+        """The product's price is numeric(10, 2): a larger one went to the store and failed at the commit."""
+        prices = {"new_price": Decimal("99999999.99"), "compare_at_price": Decimal("99999999.99")}
+        PricePushRequest(product_link_id=UID, **prices)
+        with pytest.raises(ValidationError):
+            PricePushRequest(product_link_id=UID, **{**prices, field: Decimal("100000000.00")})
+
     def test_push_response(self):
         r = PricePushResponse(
             success=True,
@@ -552,7 +560,6 @@ class TestTrendResponses:
             mentions_7d=312,
             volume_change_percent=15.5,
             active_opportunities=3,
-            potential_revenue_impact="$5,000",
             active_risks=1,
             highest_risk_level=RiskLevel.MEDIUM,
             trending_up=["Widget X", "Widget Y"],
@@ -560,6 +567,23 @@ class TestTrendResponses:
             last_updated=NOW,
         )
         assert r.active_opportunities == 3
+
+    def test_quick_stats_without_an_earlier_week(self):
+        r = QuickStatsResponse(
+            current_sentiment=0,
+            sentiment_trend=TrendDirection.STABLE,
+            sentiment_change_7d=None,
+            mentions_today=0,
+            mentions_7d=2,
+            volume_change_percent=None,
+            active_opportunities=0,
+            active_risks=0,
+            highest_risk_level=RiskLevel.LOW,
+            trending_up=[],
+            trending_down=[],
+            last_updated=NOW,
+        )
+        assert (r.sentiment_change_7d, r.volume_change_percent) == (None, None)
 
 
 # =====================================================================
@@ -643,7 +667,7 @@ class TestMatchedProductSchema:
             source="serpapi_google_shopping",
         )
         assert m.in_stock is True
-        assert m.currency == "USD"
+        assert m.currency == ""  # not known (BUG-625)
 
 
 class TestCompetitorSearchResponse:

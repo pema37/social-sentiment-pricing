@@ -23,10 +23,23 @@ import {
 
 interface WooCommerceConnectModalProps {
   onClose: () => void;
+  /**
+   * Reconnect a store that is connected already (BUG-503): its URL, filled in and read-only.
+   * POST /woocommerce/connect finds the existing integration by this URL and stores the new
+   * keys on it; another URL would connect another store instead.
+   */
+  initialStoreUrl?: string;
+  /** The reconnected store's name, filled in: the connect request replaces the stored name. */
+  initialStoreName?: string | null;
 }
 
-export function WooCommerceConnectModal({ onClose }: WooCommerceConnectModalProps) {
-  const [formData, setFormData] = useState<WooCommerceConnectFormData>(DEFAULT_WOOCOMMERCE_FORM);
+export function WooCommerceConnectModal({ onClose, initialStoreUrl, initialStoreName }: WooCommerceConnectModalProps) {
+  const isReconnect = Boolean(initialStoreUrl);
+  const [formData, setFormData] = useState<WooCommerceConnectFormData>(() => ({
+    ...DEFAULT_WOOCOMMERCE_FORM,
+    store_url: initialStoreUrl ?? DEFAULT_WOOCOMMERCE_FORM.store_url,
+    store_name: initialStoreName ?? DEFAULT_WOOCOMMERCE_FORM.store_name,
+  }));
   const [errors, setErrors] = useState<WooCommerceConnectFormErrors>({});
 
   const connectWoo = useConnectWooCommerce();
@@ -47,9 +60,20 @@ export function WooCommerceConnectModal({ onClose }: WooCommerceConnectModalProp
       return;
     }
 
-    connectWoo.mutate(result.data, {
-      onSuccess: () => {
-        toast.success('WooCommerce connected!');
+    // Reconnect: the address goes back exactly as stored, so the integration keeps its spelling
+    // of it. (The backend finds a store's integration by host, port and path since 2026-12-21,
+    // BUG-621; it needed the exact store_url before.)
+    const request =
+      isReconnect && initialStoreUrl ? { ...result.data, store_url: initialStoreUrl } : result.data;
+
+    connectWoo.mutate(request, {
+      onSuccess: (integration) => {
+        // New keys never end a pause: the store's syncs and price pushes stay off.
+        if (integration.status === 'paused') {
+          toast.success('The new keys are saved. This store is still paused.');
+        } else {
+          toast.success(isReconnect ? 'WooCommerce store reconnected!' : 'WooCommerce connected!');
+        }
         onClose();
       },
     });
@@ -67,10 +91,12 @@ export function WooCommerceConnectModal({ onClose }: WooCommerceConnectModalProp
         {/* Header */}
         <div className="border-b border-gray-200 px-6 py-4">
           <h2 id="woo-modal-title" className="text-lg font-semibold text-gray-900">
-            Connect WooCommerce
+            {isReconnect ? 'Reconnect WooCommerce' : 'Connect WooCommerce'}
           </h2>
           <p className="mt-1 text-sm text-gray-500">
-            Enter your store URL and REST API credentials.
+            {isReconnect
+              ? 'Enter new REST API credentials for this store.'
+              : 'Enter your store URL and REST API credentials.'}
           </p>
         </div>
 
@@ -88,11 +114,12 @@ export function WooCommerceConnectModal({ onClose }: WooCommerceConnectModalProp
                 placeholder="yourstore.com"
                 value={formData.store_url}
                 onChange={(e) => handleChange('store_url', e.target.value)}
+                readOnly={isReconnect}
                 className={`mt-1 w-full rounded-md border px-3 py-2 text-sm placeholder-gray-400 focus:outline-none focus:ring-1 ${
                   errors.store_url
                     ? 'border-red-300 focus:border-red-500 focus:ring-red-500'
                     : 'border-gray-300 focus:border-blue-500 focus:ring-blue-500'
-                }`}
+                }${isReconnect ? ' bg-gray-50 text-gray-600' : ''}`}
               />
               {errors.store_url && (
                 <p className="mt-1 text-xs text-red-600">{errors.store_url}</p>
@@ -174,7 +201,7 @@ export function WooCommerceConnectModal({ onClose }: WooCommerceConnectModalProp
 
           {/* API Error */}
           {connectWoo.isError && (
-            <div className="mt-4 rounded-md bg-red-50 p-3">
+            <div role="alert" className="mt-4 rounded-md bg-red-50 p-3">
               <p className="text-sm text-red-700">
                 {connectWoo.error?.message || 'Failed to connect. Please check your credentials.'}
               </p>
@@ -187,7 +214,9 @@ export function WooCommerceConnectModal({ onClose }: WooCommerceConnectModalProp
               Cancel
             </Button>
             <Button type="submit" variant="primary" disabled={connectWoo.isPending}>
-              {connectWoo.isPending ? 'Connecting...' : 'Connect Store'}
+              {isReconnect
+                ? connectWoo.isPending ? 'Reconnecting...' : 'Reconnect Store'
+                : connectWoo.isPending ? 'Connecting...' : 'Connect Store'}
             </Button>
           </div>
         </form>

@@ -51,6 +51,9 @@ CODE = "c0de4the5hop1ssued8y5hopify"
 HOST = "YWRtaW4uc2hvcGlmeS5jb20vc3RvcmUvdmljdGltLXN0b3Jl"
 MERCHANTS_TOKEN = "shpat_the_merchants_real_offline_token"
 OLD_TOKEN = "shpat_an_older_token_of_the_same_shop"
+# Where a flow Shopify started (an install route's state, or none) ends since R10-A: the app
+# inside the merchant's admin (conftest.CLIENT_ID). test_shopify_embedded_entry.py has the rule.
+APP_IN_THE_ADMIN = "https://admin.shopify.com/store/victim-store/apps/test-client-id"
 
 
 # ---------------------------------------------------------------------------
@@ -186,21 +189,31 @@ def app(make_app, routes, network, session_factory, signed):
     return SimpleNamespace(client=client, start=start, install=install, complete=complete, claim=claim, network=network)
 
 
-async def assert_kept_for_a_claim(response, db, tables, settings, before, *, host=None) -> SimpleNamespace:
+async def assert_kept_for_a_claim(response, db, tables, settings, before, *, into_the_admin=False) -> SimpleNamespace:
     """
     The token went into a new integration nobody owns, the browser was sent to the claim
     page with that integration's id, and the integration that had been started (`before`,
     a snapshot) is as it was except that its state is used up. Returns the new one.
+
+    into_the_admin: Shopify started the flow (an install route's state, or none). Since
+    R10-A the browser goes back into the app inside the admin, and there the exchange
+    offers that integration's claim (ShopifySessionService.link_for_shop, which the
+    embedded session uses).
     """
     assert response.status_code == 302, response.text
-    target = location(response)
-    assert (target.origin, target.path) == (settings.FRONTEND_URL, "/integrations/claim")
-    expected = {"platform": "shopify", "integration_id": target.query.get("integration_id")}
-    if host is not None:
-        expected.update(shop=SHOP, host=host)
-    assert target.query == expected
+    if into_the_admin:
+        assert response.headers["location"] == APP_IN_THE_ADMIN
+        session_service = importlib.import_module("services.integration.shopify_session_service")
+        link = await session_service.ShopifySessionService(db).link_for_shop(SHOP)
+        claim_id = link.claim_integration_id
+        assert claim_id is not None
+    else:
+        target = location(response)
+        assert (target.origin, target.path) == (settings.FRONTEND_URL, "/integrations/claim")
+        assert target.query == {"platform": "shopify", "integration_id": target.query.get("integration_id")}
+        claim_id = UUID(target.query["integration_id"])
 
-    unclaimed = snapshot(await integration(db, tables, UUID(target.query["integration_id"])))
+    unclaimed = snapshot(await integration(db, tables, claim_id))
     assert unclaimed.id != before.id
     assert (unclaimed.user_id, unclaimed.status, unclaimed.store_url, unclaimed.oauth_state) == (
         None,
@@ -234,7 +247,7 @@ class TestShopRegisteredInAdvanceBySomeoneElse:
 
         response = await app.complete(state=state, host=HOST)
 
-        await assert_kept_for_a_claim(response, db, tables, settings, started, host=HOST)
+        await assert_kept_for_a_claim(response, db, tables, settings, started, into_the_admin=True)
         assert app.network.sent == [("POST", TOKEN_URL)]  # and no webhooks registered with the merchant's token
 
     async def test_b_signed_callback_without_state(self, app, db, tables, people, settings):
@@ -243,7 +256,7 @@ class TestShopRegisteredInAdvanceBySomeoneElse:
 
         response = await app.complete(host=HOST)
 
-        await assert_kept_for_a_claim(response, db, tables, settings, started, host=HOST)
+        await assert_kept_for_a_claim(response, db, tables, settings, started, into_the_admin=True)
         assert app.network.sent == [("POST", TOKEN_URL)]
 
     @pytest.mark.parametrize("merchant_signed_in", [False, True], ids=["merchant-signed-out", "merchant-signed-in"])
@@ -264,7 +277,7 @@ class TestShopRegisteredInAdvanceBySomeoneElse:
         await app.start(people.attacker)
         [started] = map(snapshot, await integrations(db, tables))
         response = await app.complete(state=await app.install(), host=HOST)
-        unclaimed = await assert_kept_for_a_claim(response, db, tables, settings, started, host=HOST)
+        unclaimed = await assert_kept_for_a_claim(response, db, tables, settings, started, into_the_admin=True)
 
         attackers_own = await app.claim(started.id, people.attacker)
         merchants = await app.claim(unclaimed.id, people.merchant)
@@ -297,7 +310,7 @@ class TestShopRegisteredInAdvanceBySomeoneElse:
             headers=signed_in(people.attacker),
         )
 
-        assert forced.status_code == 200, forced.text
+        assert forced.status_code == 409, forced.text  # it stays DISCONNECTED (BUG-816)
         assert app.network.requests == []
         assert (await integration(db, tables, started.id)).access_token_encrypted == b"pending"
 
@@ -333,9 +346,8 @@ class TestConnectionStartedInTheApp:
 
         response = await app.complete(state=state, host=HOST, headers=signed_in(people.merchant))
 
+        # started in the app: Path 2; `host` selects nothing and is not passed on (R10-A)
         assert location(response).query == {
-            "shop": SHOP,
-            "host": HOST,
             "connected": "true",
             "integration_id": str(started.id),
             "platform": "shopify",
@@ -343,14 +355,14 @@ class TestConnectionStartedInTheApp:
         assert (await integration(db, tables, started.id)).status == tables.IntegrationStatus.ACTIVE
 
     async def test_through_the_install_route_while_signed_in(self, app, db, tables, people):
-        """Connect pressed in the app, then Shopify loads the app's install URL: the state lands in the merchant's row."""
+        """Connect pressed in the app, then Shopify loads the app's install URL: its callback finds the merchant's row."""
         await app.start(people.merchant)
         [started] = map(snapshot, await integrations(db, tables))
         state = await app.install()
 
         response = await app.complete(state=state, host=HOST, headers=signed_in(people.merchant))
 
-        assert location(response).query["integration_id"] == str(started.id)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # the install route's state (R10-A)
         [row] = await integrations(db, tables)
         assert (row.id, row.user_id, row.status) == (started.id, people.merchant.id, tables.IntegrationStatus.ACTIVE)
 
@@ -445,7 +457,7 @@ class TestConnectionStartedInTheApp:
 
 
 # ---------------------------------------------------------------------------
-# Reinstalls and the install route's choice of row
+# Reinstalls, and which row an install continues
 # ---------------------------------------------------------------------------
 
 
@@ -462,7 +474,7 @@ class TestReinstall:
 
         response = await app.complete(state=await app.install(), host=HOST)
 
-        assert location(response).query["integration_id"] == str(existing.id)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # the install route's state (R10-A)
         [row] = await integrations(db, tables)
         assert (row.id, row.status) == (existing.id, tables.IntegrationStatus.ACTIVE)
         assert decrypt(row.access_token_encrypted) == MERCHANTS_TOKEN
@@ -478,7 +490,7 @@ class TestReinstall:
 
         response = await app.complete(state=await app.install(), host=HOST)
 
-        await assert_kept_for_a_claim(response, db, tables, settings, started, host=HOST)
+        await assert_kept_for_a_claim(response, db, tables, settings, started, into_the_admin=True)
 
 
 # ---------------------------------------------------------------------------
@@ -498,7 +510,7 @@ class TestOAuthInitLeavesUnownedIntegrationsAlone:
     async def test_typing_the_shops_name_does_not_undo_an_unclaimed_install(self, app, db, tables, people):
         first = await app.complete(state=await app.install(), host=HOST)  # App Store install, nobody signed in
         [installed] = map(snapshot, await integrations(db, tables))
-        assert location(first).query["integration_id"] == str(installed.id)
+        assert first.headers["location"] == APP_IN_THE_ADMIN  # the install route's state (R10-A)
         assert decrypt(installed.access_token_encrypted) == MERCHANTS_TOKEN
 
         await app.start(people.attacker)  # someone else types the shop's name
@@ -515,13 +527,15 @@ class TestOAuthInitLeavesUnownedIntegrationsAlone:
         ]
 
         # The merchant opens the app again: that exchange retires the install's token, so the
-        # new one waits in an integration of its own, and the browser goes to the claim page.
-        reopened = location(await app.complete(state=await app.install(), host=HOST))
-        kept = UUID(reopened.query["integration_id"])
+        # new one waits in an integration of its own, and the browser goes back into the admin
+        # (R10-A), where the exchange offers that integration's claim.
+        reopened = await app.complete(state=await app.install(), host=HOST)
+        session_service = importlib.import_module("services.integration.shopify_session_service")
+        kept = (await session_service.ShopifySessionService(db).link_for_shop(SHOP)).claim_integration_id
         claimed = await app.claim(kept, people.merchant)
 
-        assert reopened.path == "/integrations/claim"
-        assert kept != installed.id
+        assert reopened.headers["location"] == APP_IN_THE_ADMIN
+        assert kept is not None and kept != installed.id
         assert claimed.json() == {"ok": True, "integration_id": str(kept), "status": "active"}
         row = await integration(db, tables, kept)
         assert (row.user_id, row.status) == (people.merchant.id, tables.IntegrationStatus.ACTIVE)
@@ -530,28 +544,23 @@ class TestOAuthInitLeavesUnownedIntegrationsAlone:
             row.access_token_encrypted for row in await integrations(db, tables) if row.user_id == people.attacker.id
         ] == [b"pending"]
 
-    async def test_someone_elses_init_during_an_install_leaves_the_install_to_complete(self, app, db, tables, people):
+    async def test_someone_elses_init_during_an_install_leaves_the_install_to_complete(
+        self, app, db, tables, people, settings
+    ):
         """
-        The install route has stored its integration (nobody owns it, no token yet) and
-        handed its state to Shopify. Before Shopify's redirect comes back, someone else
-        types the shop's name into /oauth/init. Taking that integration over would replace
-        its state, and the merchant's install would end in a 400.
+        The merchant is on Shopify's page. Before Shopify's redirect comes back, someone else
+        types the shop's name into /oauth/init: the only integration of the shop is theirs. The
+        merchant's install completes all the same, and they get nothing of it. (Until 2026-12-23
+        the install waited in an integration of its own, whose state /oauth/init must not replace.)
         """
         state = await app.install()
-        [stub] = map(snapshot, await integrations(db, tables))
 
         await app.start(people.attacker)
+        [started] = map(snapshot, await integrations(db, tables))
         response = await app.complete(state=state, host=HOST)
 
-        assert response.status_code == 302, response.text
-        assert location(response).query["integration_id"] == str(stub.id)
-        row = await integration(db, tables, stub.id)
-        assert (row.user_id, row.oauth_state) == (None, None)
-        assert decrypt(row.access_token_encrypted) == MERCHANTS_TOKEN
-        attackers = [row for row in await integrations(db, tables) if row.user_id == people.attacker.id]
-        assert [(row.id == stub.id, row.access_token_encrypted, row.status) for row in attackers] == [
-            (False, b"pending", tables.IntegrationStatus.DISCONNECTED)
-        ]
+        await assert_kept_for_a_claim(response, db, tables, settings, started, into_the_admin=True)
+        assert (started.user_id, started.access_token_encrypted) == (people.attacker.id, b"pending")
 
     async def test_the_merchant_connecting_in_the_app_next_to_an_unclaimed_install(self, app, db, tables, people):
         """
@@ -585,21 +594,20 @@ class TestAppStoreInstallWhileSignedIn:
         (The regression verifier's test.)
         """
         state = await app.install()
-        [stub] = map(snapshot, await integrations(db, tables))
 
         response = await app.complete(state=state, host=host, headers=signed_in(people.merchant))
 
         [row] = await integrations(db, tables)  # no second integration
-        assert (row.id, row.user_id) == (stub.id, None)
+        assert row.user_id is None
         assert decrypt(row.access_token_encrypted) == MERCHANTS_TOKEN
-        target = location(response)
-        assert target.path == ("/integrations" if host else "/login")
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # with a host or without (R10-A)
 
 
-class TestInstallRouteChoosesTheRow:
+class TestTheRowAnInstallContinues:
     """
     The row registered in advance is stored first (the database returns it first) and
-    changed last: neither "the first row" nor "the latest row" may decide.
+    changed last: neither "the first row" nor "the latest row" may decide. (The callback chooses;
+    until 2026-12-23 the install route did, and wrote its state into the row.)
     """
 
     @pytest_asyncio.fixture
@@ -622,10 +630,11 @@ class TestInstallRouteChoosesTheRow:
         )
         await registered.touch()
 
-        state = await app.install()
+        await app.complete(state=await app.install(), headers=signed_in(people.merchant))  # its row is DISCONNECTED
 
-        assert (await integration(db, tables, merchants.id)).oauth_state == state
-        assert (await integration(db, tables, registered.row.id)).oauth_state is None
+        assert decrypt((await integration(db, tables, merchants.id)).access_token_encrypted) == MERCHANTS_TOKEN
+        assert (await integration(db, tables, registered.row.id)).access_token_encrypted == b"pending"
+        assert len(await integrations(db, tables)) == 2
 
     async def test_an_unowned_row_before_one_registered_in_advance(
         self, app, db, tables, registered_first_and_touched_last
@@ -634,10 +643,11 @@ class TestInstallRouteChoosesTheRow:
         unowned = await add_integration(db, tables)
         await registered.touch()
 
-        state = await app.install()
+        await app.complete(state=await app.install())
 
-        assert (await integration(db, tables, unowned.id)).oauth_state == state
-        assert (await integration(db, tables, registered.row.id)).oauth_state is None
+        assert decrypt((await integration(db, tables, unowned.id)).access_token_encrypted) == MERCHANTS_TOKEN
+        assert (await integration(db, tables, registered.row.id)).access_token_encrypted == b"pending"
+        assert len(await integrations(db, tables)) == 2
 
     async def test_a_callback_without_state_uses_the_same_order(
         self, app, db, tables, people, registered_first_and_touched_last
@@ -659,7 +669,7 @@ class TestInstallRouteChoosesTheRow:
 
         response = await app.complete(host=HOST)
 
-        assert location(response).query["integration_id"] == str(merchants.id)
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # no state: Shopify started it (R10-A)
         assert decrypt((await integration(db, tables, merchants.id)).access_token_encrypted) == MERCHANTS_TOKEN
         assert (await integration(db, tables, registered.row.id)).access_token_encrypted == b"pending"
 
@@ -849,10 +859,10 @@ class TestWebhooksAfterAClaim:
         assert len((await integration(db, tables, started.id)).webhook_ids) == 5
 
     async def test_a_claim_of_an_app_store_install(self, app, db, tables, people, settings):
-        """Path 3, nobody signed in: the integration nobody owns becomes the claimer's."""
+        """No state, nobody signed in: the integration nobody owns becomes the claimer's."""
         response = await app.complete()
         [installed] = map(snapshot, await integrations(db, tables))
-        assert location(response).path == "/login"
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # Shopify started it (R10-A)
         assert app.network.sent == [("POST", TOKEN_URL)]  # nothing registered for an integration nobody owns
         app.network.requests.clear()
 
@@ -869,14 +879,10 @@ class TestWebhooksAfterAClaim:
         unowned = await add_integration(db, tables, access_token_encrypted=encrypt(MERCHANTS_TOKEN))
         if failure == "service-raises":
 
-            class Broken:
-                def __init__(self, _db):
-                    pass
+            async def broken(_service, _integration_id):
+                raise RuntimeError("registration broke")
 
-                async def register_webhooks(self, _integration_id):
-                    raise RuntimeError("registration broke")
-
-            monkeypatch.setattr(routes.oauth, "WebhookRegistrationService", Broken)
+            monkeypatch.setattr(routes.oauth.WebhookRegistrationService, "register_webhooks", broken)
         else:
             app.network.answer("POST", GRAPHQL_URL, httpx.ConnectError("shop unreachable"))
 

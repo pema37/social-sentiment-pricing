@@ -4,6 +4,7 @@ import { api } from './client';
 import type {
   Product,
   PaginatedProducts,
+  ProductListParams,
   CreateProductRequest,
   UpdateProductRequest,
   PriceSuggestion,
@@ -41,7 +42,7 @@ export interface ImportProductsResponse {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const productsApi = {
-  getAll: (params?: { page?: number; page_size?: number; search?: string }) =>
+  getAll: (params?: ProductListParams) =>
     api.get<PaginatedProducts>('/api/v1/products', params),
 
   getById: (id: string) =>
@@ -56,9 +57,14 @@ export const productsApi = {
   delete: (id: string) =>
     api.delete<void>(`/api/v1/products/${id}`),
 
-  getSuggestion: (id: string, useAi: boolean = true) =>
+  // The pricing engine's suggestion. use_ai defaults to false, as on the backend: with true, the
+  // route makes a model call and puts the model's text in place of the engine's reasoning
+  // (review B3, C7).
+  getSuggestion: (id: string, useAi: boolean = false) =>
     api.get<PriceSuggestion>(`/api/v1/products/${id}/price-suggestion?use_ai=${useAi}`),
 
+  // The product's price changes, newest first: `days` keeps the last N days (1-365), `limit`
+  // the first N rows (1-1000). Each row as the route sends it (PriceHistoryEntry).
   getPriceHistory: (id: string, params?: { days?: number; limit?: number }) =>
     api.get<PriceHistoryEntry[]>(`/api/v1/products/${id}/price-history`, params),
 

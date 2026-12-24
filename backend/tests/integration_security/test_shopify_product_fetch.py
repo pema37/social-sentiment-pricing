@@ -382,7 +382,9 @@ class TestPagesThatAreNotCounted:
 
         result = await svc.fetch_products(SHOP, TOKEN)
 
-        assert (result.success, result.error) == (False, "GraphQL error: Access denied for products field")
+        # A fixed text, not Shopify's message (R8-G, 2026-12-16): the sync stores it where the
+        # merchant reads it (tests/integration_security/test_sync_error_texts.py).
+        assert (result.success, result.error) == (False, "Shopify answered the products query with an error")
         assert fake.count_queries == []
 
 

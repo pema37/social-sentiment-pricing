@@ -359,7 +359,7 @@ class TestAppUninstalled:
 
     @pytest.mark.parametrize("name", ["shop", "http"])
     async def test_only_addresses_that_start_with_the_name_are_read(
-        self, client, routes, world, settings, monkeypatch, case_sensitive_like, name
+        self, client, world, settings, monkeypatch, case_sensitive_like, name
     ):
         """
         "shop" is part of every shop address (".myshopify.com"): a pattern that looked for
@@ -374,14 +374,15 @@ class TestAppUninstalled:
         starting_with_the_name, others = ROWS_READ[name]
         for store_url in starting_with_the_name + others:
             await world.integration(store_url=store_url, access_token_encrypted=encrypt("shpat_any"))
-        module = routes.shopify_billing_webhooks
+        # Where the addresses read are compared (until 2026-12-23: _is_shop of the route module).
+        module = importlib.import_module("services.integration.shop_integrations")
         read = []
 
-        def is_shop(store_url, shop_host, real=module._is_shop):
+        def is_shop(store_url, shop_host, real=module.is_store_url_of_shop):
             read.append(store_url)
             return real(store_url, shop_host)
 
-        monkeypatch.setattr(module, "_is_shop", is_shop)
+        monkeypatch.setattr(module, "is_store_url_of_shop", is_shop)
         body, headers = webhook({"myshopify_domain": shop}, settings.SHOPIFY_CLIENT_SECRET, shop=shop)
 
         response = await client.post(UNINSTALLED, content=body, headers=headers)
@@ -485,6 +486,22 @@ class TestSubscriptionUpdate:
         # subscription it names, and no subscription holds that AppSubscription id.
         assert response.json() == {"status": "acknowledged", "message": "Subscription not found"}
         assert (await world.state()).subscriptions[attacker] == ("professional", "pending")
+
+    async def test_an_integration_without_a_token_activates_no_charge_it_started(self, client, world, tables, settings):
+        """An uninstall leaves the started charge in the settings, but no token to ask Shopify about it with."""
+        merchant = await world.account("merchant", tier="free")
+        await world.integration(
+            user_id=merchant,
+            status=tables.IntegrationStatus.DISCONNECTED,
+            access_token_encrypted=b"revoked",
+            settings={"pending_shopify_subscription_id": CHARGE, "pending_tier": "professional"},
+        )
+        body, headers = webhook(subscription_update("ACTIVE"), settings.SHOPIFY_CLIENT_SECRET)
+
+        response = await client.post(SUBSCRIPTION, content=body, headers=headers)
+
+        assert response.json() == {"status": "acknowledged", "message": "Subscription not found"}
+        assert (await world.state()).subscriptions[merchant] == ("free", "active")
 
     async def test_an_unowned_connection_does_not_hide_the_merchants(self, client, world, db, tables, settings):
         """A connection waiting for a claim, changed more recently, has no subscription: the merchant's is updated."""

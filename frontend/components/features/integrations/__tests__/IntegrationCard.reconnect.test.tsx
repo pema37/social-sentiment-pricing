@@ -11,6 +11,17 @@
 // - Its pending label said "Redirecting to Shopify…" for every platform.
 // The button is now offered only for a known platform, a failed request shows its message on
 // the card, and the pending label names the integration's platform.
+//
+// BUG-503 (R8-F1, 2026-12-16): for WooCommerce (an API-key platform) the button called the same
+// OAuth init, which sets the integration to "disconnected" and sends the browser to the store's
+// WP admin with no way back. It now opens WooCommerceConnectModal with the store's URL filled in
+// (read-only) and its name, and the modal's submit stores the new keys on this integration.
+// Shopify still starts its OAuth. These tests asserted the old WooCommerce OAuth call, its
+// "Redirecting to WooCommerce…" label and its init failure; those rows are now Shopify only.
+//
+// R8-F1: the card shows the stored error through integrationErrorText, so the fixture's
+// error_message is one of the backend's merchant sentences (shown as it is); a code and an
+// unknown text are tested at the end.
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
@@ -28,6 +39,12 @@ const mocks = vi.hoisted(() => ({
     isError: false,
     error: null as unknown,
   },
+  connectWoo: {
+    mutate: vi.fn(),
+    isPending: false,
+    isError: false,
+    error: null as Error | null,
+  },
 }));
 
 vi.mock('next/image', () => ({
@@ -42,11 +59,12 @@ vi.mock('@/lib/hooks/use-integrations', () => ({
   useSyncStatus: () => ({ data: undefined }),
   useInitOAuth: () => mocks.initOAuth,
   useProductLinks: () => ({ data: undefined }),
+  useConnectWooCommerce: () => mocks.connectWoo,
 }));
 
 import { IntegrationCard } from '../IntegrationCard';
 
-const STORE_ERROR = 'Your store refused the saved credentials.';
+const STORE_ERROR = 'Stored credentials are invalid. Please reconnect.';
 
 function integrationOn(platform: unknown, overrides: Partial<Omit<Integration, 'platform'>> = {}): Integration {
   const fromApi: IntegrationFromApi = {
@@ -79,12 +97,15 @@ beforeEach(() => {
   mocks.initOAuth.isPending = false;
   mocks.initOAuth.isError = false;
   mocks.initOAuth.error = null;
+  mocks.connectWoo.mutate.mockReset();
+  mocks.connectWoo.isPending = false;
+  mocks.connectWoo.isError = false;
+  mocks.connectWoo.error = null;
 });
 
 describe('IntegrationCard reconnect (BUG-493)', () => {
   it.each([
     ['shopify', 'demo.myshopify.com'],
-    ['woocommerce', 'https://shop.example.com'],
   ])('offers to reconnect a %s store in error, and starts its OAuth', (platform, storeUrl) => {
     render(<IntegrationCard integration={integrationOn(platform, { store_url: storeUrl })} />);
 
@@ -113,7 +134,6 @@ describe('IntegrationCard reconnect (BUG-493)', () => {
 
   it.each([
     ['shopify', 'Redirecting to Shopify…'],
-    ['woocommerce', 'Redirecting to WooCommerce…'],
   ])('names the %s platform while the request is pending', (platform, label) => {
     mocks.initOAuth.isPending = true;
     render(<IntegrationCard integration={integrationOn(platform)} />);
@@ -123,7 +143,7 @@ describe('IntegrationCard reconnect (BUG-493)', () => {
     expect(button?.hasAttribute('disabled')).toBe(true);
   });
 
-  it.each(['shopify', 'woocommerce'])('shows why the reconnect request failed, for %s', (platform) => {
+  it.each(['shopify'])('shows why the reconnect request failed, for %s', (platform) => {
     mocks.initOAuth.isError = true;
     mocks.initOAuth.error = new ApiError(400, 'This store is already connected', ErrorCodes.VALIDATION_ERROR, {
       detail: 'This store is already connected',
@@ -154,6 +174,104 @@ describe('IntegrationCard reconnect (BUG-493)', () => {
 
   it('offers no reconnect for a store that is not in error, as before', () => {
     render(<IntegrationCard integration={integrationOn('shopify', { status: 'active', error_message: null })} />);
+    expect(reconnectButton()).toBeNull();
+  });
+});
+
+describe('IntegrationCard reconnect for WooCommerce (BUG-503)', () => {
+  const WOO_URL = 'https://shop.example.com';
+
+  function wooInError(overrides: Partial<Omit<Integration, 'platform'>> = {}): Integration {
+    return integrationOn('woocommerce', { store_url: WOO_URL, store_name: 'Example Shop', ...overrides });
+  }
+
+  it('opens the WooCommerce form for this store instead of starting an OAuth', () => {
+    render(<IntegrationCard integration={wooInError()} />);
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    fireEvent.click(reconnectButton() as HTMLElement);
+
+    expect(mocks.initOAuth.mutate).not.toHaveBeenCalled();
+    const dialog = screen.getByRole('dialog', { name: 'Reconnect WooCommerce' });
+    expect(dialog).toBeTruthy();
+    const url = screen.getByLabelText('Store URL') as HTMLInputElement;
+    expect(url.value).toBe(WOO_URL);
+    expect(url.readOnly).toBe(true);
+    expect((screen.getByLabelText(/Store Name/) as HTMLInputElement).value).toBe('Example Shop');
+    // Never a "Redirecting to WooCommerce…" label: nothing leaves the app.
+    expect(reconnectButton()?.textContent).toBe('↻ Reconnect this store');
+  });
+
+  it('sends the new keys for the same store, which updates this integration', () => {
+    render(<IntegrationCard integration={wooInError()} />);
+    fireEvent.click(reconnectButton() as HTMLElement);
+
+    fireEvent.change(screen.getByLabelText('Consumer Key'), { target: { value: 'ck_0123456789abcdef' } });
+    fireEvent.change(screen.getByLabelText('Consumer Secret'), { target: { value: 'cs_0123456789abcdef' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect Store' }));
+
+    expect(mocks.connectWoo.mutate).toHaveBeenCalledTimes(1);
+    expect(mocks.connectWoo.mutate.mock.calls[0][0]).toEqual({
+      store_url: WOO_URL,
+      store_name: 'Example Shop',
+      consumer_key: 'ck_0123456789abcdef',
+      consumer_secret: 'cs_0123456789abcdef',
+    });
+    expect(mocks.initOAuth.mutate).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unnamed store unnamed', () => {
+    render(<IntegrationCard integration={wooInError({ store_name: null })} />);
+    fireEvent.click(reconnectButton() as HTMLElement);
+    expect((screen.getByLabelText(/Store Name/) as HTMLInputElement).value).toBe('');
+  });
+
+  it('closes the form on Cancel, and the card is as it was', () => {
+    render(<IntegrationCard integration={wooInError()} />);
+    fireEvent.click(reconnectButton() as HTMLElement);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByText(STORE_ERROR)).toBeTruthy();
+    expect(mocks.connectWoo.mutate).not.toHaveBeenCalled();
+  });
+
+  it('shows a refused reconnect in the form', () => {
+    mocks.connectWoo.isError = true;
+    mocks.connectWoo.error = new Error('Invalid API credentials. Please verify your consumer key and secret.');
+    render(<IntegrationCard integration={wooInError()} />);
+    fireEvent.click(reconnectButton() as HTMLElement);
+
+    expect(screen.getByText('Invalid API credentials. Please verify your consumer key and secret.')).toBeTruthy();
+  });
+});
+
+describe('IntegrationCard stored error text (R8-F1)', () => {
+  it('turns the refused-credentials code into a sentence, and keeps the reconnect action', () => {
+    render(
+      <IntegrationCard
+        integration={integrationOn('shopify', { error_message: 'CREDENTIALS_INVALID_RECONNECT_REQUIRED' })}
+      />
+    );
+
+    expect(screen.queryByText('CREDENTIALS_INVALID_RECONNECT_REQUIRED')).toBeNull();
+    expect(screen.getByText(/Your store refused ActualPrice's saved credentials\. Reconnect this store/)).toBeTruthy();
+    expect(reconnectButton()?.textContent).toBe('↻ Reconnect this store');
+  });
+
+  it('shows a generic sentence for an exception text', () => {
+    const raw = 'IntegrityError: duplicate key value violates unique constraint "uq_links"';
+    render(<IntegrationCard integration={integrationOn('shopify', { error_message: raw })} />);
+
+    expect(screen.queryByText(raw)).toBeNull();
+    expect(
+      screen.getByText('Something went wrong with this store connection. Try again; if it keeps happening, contact support.')
+    ).toBeTruthy();
+    expect(reconnectButton()).not.toBeNull();
+  });
+
+  it('shows no error box for a blank stored error', () => {
+    render(<IntegrationCard integration={integrationOn('shopify', { error_message: '  ' })} />);
     expect(reconnectButton()).toBeNull();
   });
 });

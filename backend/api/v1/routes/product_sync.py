@@ -13,6 +13,7 @@ Endpoints:
 - POST /product-sync/sync/bulk - Relink a store's products: a full sync of one store (integration_id) that links its items to the merchant's products by SKU
 """
 
+from collections.abc import Sequence
 from typing import Literal
 from uuid import UUID
 
@@ -34,6 +35,7 @@ from services.integration.sync_service import (
     SyncNotQueuedError,
     start_integration_sync,
 )
+from services.integration.unlinked_items import read_unlinked_items, store_item, unlink
 
 router = APIRouter(prefix="/products", tags=["product-sync"])
 import_router = APIRouter(prefix="/product-sync", tags=["product-sync-import"])
@@ -121,6 +123,16 @@ class AvailableIntegrationResponse(BaseModel):
     store_url: str
 
 
+class UnlinkedItemResponse(BaseModel):
+    """A store item the merchant unlinked from the product; POST /integrations/{id}/links links it again."""
+
+    integration_id: str
+    platform: str
+    store_url: str
+    external_product_id: str
+    external_variant_id: str | None = None
+
+
 class ProductSyncStatusResponse(BaseModel):
     """Response showing sync status for a product."""
 
@@ -135,6 +147,13 @@ class ProductSyncStatusResponse(BaseModel):
             "The active stores without an active link for the product, which POST /products/{id}/sync "
             "can push it to. A store whose links to it are all not_found is one: a push there relinks "
             "the product the store still has, or pushes it again when the store says it is gone."
+        ),
+    )
+    unlinked_items: list[UnlinkedItemResponse] = Field(
+        default_factory=list,
+        description=(
+            "The items of active stores the merchant unlinked from this product and nothing is linked to "
+            "since. A sync leaves them alone."
         ),
     )
 
@@ -280,6 +299,7 @@ async def get_product_sync_status(
       "not_found" for a link disabled because the store did not have the product)
     - Which integrations are available for syncing: the active stores without an active
       link, a store whose links are all not_found included (a push relinks or recreates)
+    - Which store items the merchant unlinked from it (BUG-575)
     - Last sync timestamps
     """
     # Get the product
@@ -350,7 +370,41 @@ async def get_product_sync_status(
         has_active_links=bool(linked_integration_ids),
         links=links,
         available_integrations=available_integrations,
+        unlinked_items=await _unlinked_items_of(db, product_id, all_integrations),
     )
+
+
+async def _unlinked_items_of(
+    db: AsyncSession, product_id: UUID, integrations: Sequence[Integration]
+) -> list[UnlinkedItemResponse]:
+    """The items of these stores the merchant unlinked from the product and nothing is linked to since."""
+    found = [
+        (integration, item)
+        for integration in integrations
+        for item in read_unlinked_items(integration.settings)
+        if item.product_id == str(product_id)
+    ]
+    if not found:
+        return []
+    stmt = select(ProductIntegrationLink).where(
+        ProductIntegrationLink.integration_id.in_({integration.id for integration, _ in found}),
+        ProductIntegrationLink.external_product_id.in_({item.external_product_id for _, item in found}),
+    )
+    linked = {
+        (link.integration_id, *store_item(link.external_product_id, link.external_variant_id))
+        for link in (await db.execute(stmt)).scalars()
+    }
+    return [
+        UnlinkedItemResponse(
+            integration_id=str(integration.id),
+            platform=integration.platform.value,
+            store_url=integration.store_url,
+            external_product_id=item.external_product_id,
+            external_variant_id=item.external_variant_id,
+        )
+        for integration, item in found
+        if (integration.id, item.external_product_id, item.external_variant_id) not in linked
+    ]
 
 
 # What bulk_push_products refuses before pushing anything, as the caller's HTTP error.
@@ -414,6 +468,9 @@ async def unlink_product_from_store(
     This does NOT delete the product from either system - it just
     removes the sync relationship. Price changes will no longer be pushed.
 
+    A sync leaves the store item unlinked from then on (BUG-575). GET /products/{id}/sync-status
+    lists it, and it can be linked again.
+
     link_id names the one link to delete: 404 unless it is this product's link to this
     store. The Store Sync card sends the link of the row clicked (BUG-473): a store can
     have an active link to the product next to a not-found one. Without link_id, a product
@@ -447,7 +504,7 @@ async def unlink_product_from_store(
 
     [link] = links
     deleted_link_id = str(link.id)
-    await db.delete(link)
+    await unlink(db, link)
     await db.commit()
 
     return {
@@ -486,9 +543,12 @@ async def bulk_import_from_store(
     links each item of the store to the merchant's existing product with the same SKU, products
     the merchant unlinked included. Of the products the BULK_PRODUCTS_UNLINKED diagnostic counts
     (no link at all; the diagnostic panel's "Fix Now" calls this route), it links those whose
-    SKU an item of the store has. It never links through a SKU made from the store's id (an item
-    without a SKU of its own), nor a product actively linked to another store
-    (ProductSyncHandler._refuse_adoption); the sync's log counts the items it skipped, by reason.
+    SKU an item of the store has, except a further variant's: all variants of an item go to one
+    product. A Shopify item without a SKU is linked to the product an earlier sync made for it
+    (BUG-573), whose SKU is "SHOPIFY-<variant id>" or, from an older sync, "SHOPIFY-<product id>".
+    It never links through a SKU made from a WooCommerce store's id (post ids repeat between
+    sites), nor a product actively linked to another store (ProductSyncHandler._refuse_adoption);
+    the sync's log counts the items it skipped, by reason.
     A routine sync (POST /integrations/{id}/sync) never links by SKU (round 2b): this route's
     sync was a routine one until 2026-12-14, and linked none of those products while it
     answered that they would be linked.
@@ -532,10 +592,13 @@ async def bulk_import_from_store(
 
     try:
         sync_log_id = await start_integration_sync(db, integration, current_user.id, adopt_by_sku=True)
-    except SyncAlreadyRunningError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=SYNC_ALREADY_RUNNING_MESSAGE) from exc
-    except SyncNotQueuedError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=SYNC_NOT_QUEUED_MESSAGE) from exc
+    # from None: Sentry's FastAPI integration captures a 5xx HTTPException with its cause chain,
+    # and nothing of the broker's error (its text can carry the broker URL) belongs there; the
+    # helper has logged its type (R8-G, 2026-12-16).
+    except SyncAlreadyRunningError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=SYNC_ALREADY_RUNNING_MESSAGE) from None
+    except SyncNotQueuedError:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=SYNC_NOT_QUEUED_MESSAGE) from None
 
     return {
         "queued": True,

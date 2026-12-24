@@ -147,7 +147,7 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
   
   const createProduct = useCreateProduct();
   const updateProduct = useUpdateProduct();
-  const { data: productsData, isLoading: isLoadingProducts } = useProducts({ page_size: 100 });
+  const { data: productsData, isLoading: isLoadingProducts } = useProducts('all');
   
   const [formState, setFormState] = useState<FormState>(() => toFormState(product));
   const [errors, setErrors] = useState<ProductFormErrors>({});

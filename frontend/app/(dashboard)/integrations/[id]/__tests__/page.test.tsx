@@ -7,10 +7,18 @@
 // an inherited Object key ('constructor', 'toString', '__proto__') did not crash, but showed
 // "Object" / "toString" / nothing as the platform name with no logo. The page now shows a generic
 // name and icon for any platform it has no config for, and the rest of the page keeps working.
+//
+// BUG-617 follow-up (2026-12-21): the error box printed integration.error_message as stored, so a
+// merchant could read "CREDENTIALS_INVALID_RECONNECT_REQUIRED" or an exception's text. It now shows
+// the sentence lib/domain/integration-errors.ts gives, as the integration card does.
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import type { Integration } from '@/types/integration';
+import {
+  GENERIC_INTEGRATION_ERROR,
+  RECONNECT_REQUIRED_SENTENCE,
+} from '@/lib/domain/integration-errors';
 
 // The API may send a platform outside the EcommercePlatform union, so the fixture types it loosely.
 type IntegrationFromApi = Omit<Integration, 'platform'> & { platform: unknown };
@@ -118,5 +126,46 @@ describe('IntegrationDetailPage platform display (BUG-099)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Disconnect' }));
     expect(screen.getByRole('heading', { name: 'Disconnect Demo Store?' })).toBeTruthy();
+  });
+});
+
+describe('IntegrationDetailPage error text', () => {
+  /** The red error box: the last paragraph of the header card, or null when there is none. */
+  function errorBoxText(): string | null {
+    const box = document.querySelector('.bg-red-50');
+    return box?.textContent ?? null;
+  }
+
+  it('says what to do when the store refused the saved credentials', () => {
+    mocks.integration = { ...integrationOn('shopify'), error_message: 'CREDENTIALS_INVALID_RECONNECT_REQUIRED' };
+    render(<IntegrationDetailPage />);
+
+    expect(errorBoxText()).toBe(RECONNECT_REQUIRED_SENTENCE);
+    expect(document.body.textContent).not.toContain('CREDENTIALS_INVALID');
+  });
+
+  it('never shows an exception text', () => {
+    mocks.integration = {
+      ...integrationOn('woocommerce'),
+      error_message: 'Failed for https://shop.example/wp-json: SSLError(CERTIFICATE_VERIFY_FAILED)',
+    };
+    render(<IntegrationDetailPage />);
+
+    expect(errorBoxText()).toBe(GENERIC_INTEGRATION_ERROR);
+    expect(document.body.textContent).not.toContain('SSLError');
+  });
+
+  it('shows a sentence the backend writes for the merchant as it is', () => {
+    mocks.integration = { ...integrationOn('shopify'), error_message: 'Sync was interrupted. Please try again.' };
+    render(<IntegrationDetailPage />);
+
+    expect(errorBoxText()).toBe('Sync was interrupted. Please try again.');
+  });
+
+  it('shows no box without an error', () => {
+    mocks.integration = integrationOn('shopify');
+    render(<IntegrationDetailPage />);
+
+    expect(errorBoxText()).toBeNull();
   });
 });

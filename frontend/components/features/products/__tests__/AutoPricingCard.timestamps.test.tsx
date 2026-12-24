@@ -42,7 +42,9 @@ function lastUpdated(): string | null {
 
 describe('AutoPricingCard "Last Updated"', () => {
   it('prints a valid timestamp exactly as before', () => {
-    const value = '2026-12-10T12:00:00Z';
+    // Noon on Dec 10 in the runner's time zone, as the API sends it (UTC ISO 8601): its local day
+    // is Dec 10 in every zone, so the literal holds wherever the test runs.
+    const value = new Date(2026, 11, 10, 12).toISOString();
     render(<AutoPricingCard product={product(value)} />);
 
     expect(lastUpdated()).toBe(

@@ -23,6 +23,7 @@ from schemas.integration import (
     ProductLinkListResponse,
     ProductLinkResponse,
 )
+from services.integration.unlinked_items import unlink
 
 router = APIRouter()
 
@@ -142,7 +143,7 @@ async def delete_product_link(
     db: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
-    """Remove a product link."""
+    """Remove a product link. A sync leaves the store item unlinked from then on (BUG-575)."""
     stmt = select(Integration).where(
         Integration.id == integration_id,
         Integration.user_id == current_user.id,
@@ -169,5 +170,5 @@ async def delete_product_link(
             detail="Product link not found",
         )
 
-    await db.delete(link)
+    await unlink(db, link)
     await db.commit()

@@ -305,7 +305,7 @@ class TestReturnUrl:
         shopify.requests.clear()
         back = await world.browser.get(shopify_redirect(return_url))
         assert back.status_code == 302, back.text
-        assert location(back).query == {"charge_id": CHARGE, "shop": LONGEST_SHOP}
+        assert back.headers["location"] == app_in_the_admin(settings, LONGEST_SHOP)  # BUG-601
         assert shopify.requests == []
         await world.reload()
         assert world.victor_subscription.tier == "free"
@@ -340,9 +340,7 @@ class TestMerchantComingBackFromShopify:
         response = await world.browser.get(shopify_redirect(return_url))
 
         assert response.status_code == 302, response.text
-        target = location(response)
-        assert target.page == f"{settings.FRONTEND_URL}/settings/billing"
-        assert target.query == {"charge_id": CHARGE, "shop": VICTOR_SHOP}
+        assert response.headers["location"] == app_in_the_admin(settings)  # BUG-601: back into the admin
         # Shopify was asked about this charge, with Victor's own token, before anything changed
         assert world.victor_shopify.checks == [{"id": CHARGE_GID}]
         assert world.victor_shopify.tokens == {VICTOR_TOKEN}
@@ -384,14 +382,14 @@ class TestMerchantComingBackFromShopify:
         assert world.victor_subscription.shopify_charge_id == CHARGE_GID
 
     @pytest.mark.parametrize("status", ["PENDING", "DECLINED", "EXPIRED", "CANCELLED", "FROZEN"])
-    async def test_a_charge_shopify_does_not_report_active_activates_nothing(self, world, status):
+    async def test_a_charge_shopify_does_not_report_active_activates_nothing(self, world, status, settings):
         return_url = await subscribe_as_victor(world)
         world.victor_shopify.status = status
 
         response = await world.browser.get(shopify_redirect(return_url))
 
         assert response.status_code == 302, response.text
-        assert location(response).query == {"charge_id": CHARGE, "shop": VICTOR_SHOP}
+        assert response.headers["location"] == app_in_the_admin(settings)  # BUG-601
         assert world.victor_shopify.checks == [{"id": CHARGE_GID}]
         await assert_victor_still_on_free(world)
         assert_mallory_left_alone(world)
@@ -449,9 +447,7 @@ class TestAReturnThatFailsStillReachesTheBillingPage:
     @staticmethod
     def assert_forwarded(response, settings):
         assert response.status_code == 302, response.text
-        target = location(response)
-        assert target.page == f"{settings.FRONTEND_URL}/settings/billing"
-        assert target.query == {"charge_id": CHARGE, "shop": VICTOR_SHOP}
+        assert response.headers["location"] == app_in_the_admin(settings)  # BUG-601: into the admin
 
     @staticmethod
     def assert_logged_without_secrets(logs, return_url):
@@ -477,7 +473,7 @@ class TestAReturnThatFailsStillReachesTheBillingPage:
         await assert_victor_still_on_free(world)
         assert_mallory_left_alone(world)
         logged = [record.getMessage() for record in logs.records if record.name == billing_module().logger.name]
-        assert f"Verifying the Shopify subscription for {VICTOR_SHOP} failed (ValueError)" in logged
+        assert f"Verifying the Shopify subscription for {VICTOR_SHOP} failed (CredentialsInvalidError)" in logged
         self.assert_logged_without_secrets(logs, return_url)
 
     async def test_a_database_error(self, world, settings, logs, routes, monkeypatch):
@@ -501,7 +497,7 @@ class TestAReturnThatFailsStillReachesTheBillingPage:
         assert_mallory_left_alone(world)
         logged = [record.getMessage() for record in logs.records if record.name == routes.shopify_billing.logger.name]
         assert logged == [
-            f"Shopify billing return for charge {CHARGE} failed (OperationalError); forwarding to the billing page"
+            f"Shopify billing return for charge {CHARGE} failed (OperationalError); sending the browser on"
         ]
         assert all("SELECT" not in line and "locked" not in line for line in logged)
         self.assert_logged_without_secrets(logs, return_url)
@@ -572,9 +568,12 @@ class TestStateThatDoesNotHold:
 
     def assert_forwarded_and_nothing_else(self, response, settings, shop):
         assert response.status_code == 302, response.text
-        target = location(response)
-        assert target.page == f"{settings.FRONTEND_URL}/settings/billing"
-        assert target.query == ({"charge_id": CHARGE, "shop": shop} if shop else {"charge_id": CHARGE})
+        if shop:  # BUG-601: back into the shop's admin
+            assert response.headers["location"] == app_in_the_admin(settings, shop)
+        else:  # no store name: the frontend's billing page, as before
+            target = location(response)
+            assert target.page == f"{settings.FRONTEND_URL}/settings/billing"
+            assert target.query == {"charge_id": CHARGE}
         assert self.network.requests == []
         assert self.network.lookups == []
         assert self.db.used == []
@@ -704,3 +703,129 @@ class TestStateRules:
 
         assert security.decode_access_token(_state(VICTOR)) is None
         assert security.decode_refresh_token(_state(VICTOR)) is None
+
+
+# ---------------------------------------------------------------------------
+# Where the browser goes: into the Shopify admin (BUG-601, the return half)
+# ---------------------------------------------------------------------------
+
+
+def app_in_the_admin(settings, shop: str = VICTOR_SHOP) -> str:
+    """The app inside the merchant's Shopify admin: what a return with a shop is sent to."""
+    return f"https://admin.shopify.com/store/{shop.removesuffix('.myshopify.com')}/apps/{settings.SHOPIFY_CLIENT_ID}"
+
+
+class TestTheReturnGoesBackIntoTheAdmin:
+    """
+    BUG-601: the return went to FRONTEND_URL/settings/billing at top level, outside the
+    Shopify admin, where the standalone (MNEE) billing view ignores charge_id. Now a return
+    with a shop goes to the app inside that shop's admin,
+    https://admin.shopify.com/store/<store name>/apps/<SHOPIFY_CLIENT_ID>, with nothing
+    added: no page path and no query (whether the admin passes them on to the frame is not
+    known, and an unsigned parameter would break the signature the install route checks).
+    The store name comes from the validated shop only. Without a client ID, or without a
+    shop, the browser goes to the frontend's billing page with charge_id, and without the shop
+    (2026-12-23): App Bridge moves a top-level page whose address names a shop into the admin.
+    """
+
+    @pytest.fixture
+    def browser(self, make_app, routes, network, untouched_db):
+        self.network, self.db = network, untouched_db
+        return make_app(routes.shopify_billing, session=untouched_db)
+
+    async def test_a_return_with_a_shop_goes_to_the_app_in_that_shops_admin(self, browser, settings):
+        response = await browser.get(CALLBACK, params={"charge_id": CHARGE, "shop": VICTOR_SHOP})
+
+        assert response.status_code == 302, response.text
+        assert response.headers["location"] == app_in_the_admin(settings)
+        assert (self.network.requests, self.db.used) == ([], [])
+
+    async def test_a_charge_activated_here_goes_there_too(self, world, settings):
+        return_url = await subscribe_as_victor(world)
+
+        response = await world.browser.get(shopify_redirect(return_url))
+
+        assert response.status_code == 302, response.text
+        assert response.headers["location"] == app_in_the_admin(settings)
+        await world.reload()
+        assert (world.victor_subscription.tier, world.victor_subscription.shopify_charge_id) == ("starter", CHARGE_GID)
+
+    async def test_a_return_whose_state_does_not_hold_goes_there_too(self, browser, settings):
+        params = {"charge_id": CHARGE, "shop": VICTOR_SHOP, "state": "not-a-state"}
+
+        response = await browser.get(CALLBACK, params=params)
+
+        assert response.headers["location"] == app_in_the_admin(settings)
+        assert (self.network.requests, self.db.used) == ([], [])
+
+    async def test_the_shop_is_read_in_lower_case(self, browser, settings):
+        response = await browser.get(CALLBACK, params={"charge_id": CHARGE, "shop": "Victor-Store.MyShopify.COM"})
+
+        assert response.headers["location"] == "https://admin.shopify.com/store/victor-store/apps/test-client-id"
+
+    async def test_the_longest_shop_name(self, browser, settings):
+        response = await browser.get(CALLBACK, params={"charge_id": CHARGE, "shop": LONGEST_SHOP})
+
+        assert response.headers["location"] == f"https://admin.shopify.com/store/{'a' * 63}/apps/test-client-id"
+
+    async def test_nothing_of_the_query_is_passed_on(self, browser, settings):
+        """Not the charge, not the state, and nothing a link could add (host, a path, another target)."""
+        params = {
+            "charge_id": CHARGE,
+            "shop": VICTOR_SHOP,
+            "state": "x" * 56,
+            "host": "ZXZpbC5leGFtcGxlL2FkbWlu",
+            "return_to": "https://evil.example/",
+            "path": "/../../evil",
+        }
+
+        response = await browser.get(CALLBACK, params=params)
+
+        target = urlsplit(response.headers["location"])
+        assert (target.scheme, target.netloc) == ("https", "admin.shopify.com")
+        assert target.path == "/store/victor-store/apps/test-client-id"
+        assert (target.query, target.fragment) == ("", "")
+
+    async def test_the_client_id_is_escaped_as_one_path_segment(self, browser, settings, monkeypatch):
+        monkeypatch.setattr(settings, "SHOPIFY_CLIENT_ID", "a/b?c#d e")
+
+        response = await browser.get(CALLBACK, params={"charge_id": CHARGE, "shop": VICTOR_SHOP})
+
+        target = urlsplit(response.headers["location"])
+        assert target.netloc == "admin.shopify.com"
+        assert target.path == "/store/victor-store/apps/a%2Fb%3Fc%23d%20e"
+        assert (target.query, target.fragment) == ("", "")
+
+    @pytest.mark.parametrize("client_id", ["", "   ", None], ids=["empty", "blank", "none"])
+    async def test_without_a_client_id_it_goes_to_the_billing_page_without_naming_the_shop(
+        self, browser, settings, monkeypatch, client_id, caplog
+    ):
+        caplog.set_level(logging.WARNING)
+        monkeypatch.setattr(settings, "SHOPIFY_CLIENT_ID", client_id)
+
+        response = await browser.get(CALLBACK, params={"charge_id": CHARGE, "shop": VICTOR_SHOP})
+
+        assert response.status_code == 302, response.text
+        target = location(response)
+        assert target.page == f"{settings.FRONTEND_URL}/settings/billing"
+        assert target.query == {"charge_id": CHARGE}
+        assert "shop" not in response.headers["location"]
+        assert VICTOR_SHOP not in response.headers["location"]
+        warnings = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+        assert any("SHOPIFY_CLIENT_ID is not set" in line for line in warnings), warnings
+
+    async def test_without_a_shop_it_goes_where_it_went_before(self, browser, settings):
+        """No shop, no store name: there is no admin to go back into."""
+        response = await browser.get(CALLBACK, params={"charge_id": CHARGE})
+
+        assert response.status_code == 302, response.text
+        target = location(response)
+        assert target.page == f"{settings.FRONTEND_URL}/settings/billing"
+        assert target.query == {"charge_id": CHARGE}
+
+    @pytest.mark.parametrize("shop", ["attacker.example", f"{VICTOR_SHOP}.attacker.example", "victor-store"])
+    async def test_a_shop_that_is_not_a_shop_host_is_still_refused(self, browser, shop):
+        response = await browser.get(CALLBACK, params={"charge_id": CHARGE, "shop": shop})
+
+        assert (response.status_code, response.json()) == (400, {"detail": "Invalid shop domain format"})
+        assert "location" not in response.headers

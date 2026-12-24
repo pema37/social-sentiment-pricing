@@ -46,6 +46,7 @@ Expiring Shopify offline access tokens (required for public apps from 2027-01-01
 https://shopify.dev/docs/apps/build/authentication-authorization/migrate-to-expiring-offline-access-tokens
 """
 
+import asyncio
 import importlib
 import logging
 from datetime import UTC, datetime, timedelta
@@ -1591,8 +1592,8 @@ class TestSoftTimeLimit:
     BUG-819 (2026-12-21). Celery's soft time limit is an Exception (billiard). When it
     landed while the token code ran, a broad except took it for an unreadable answer or an
     unusable token, and the task went on until the hard limit killed it, without its
-    failure handlers. (While the loop waits on the network, run_async cancels the
-    coroutine instead: workers/event_loop.py.)
+    failure handlers. (Since 2026-12-23 run_async makes a cancellation of it wherever it
+    lands: workers/event_loop.py. Raised here by a stand-in, it is still let through.)
     """
 
     @pytest.fixture
@@ -1652,16 +1653,20 @@ class TestSoftTimeLimit:
 
         assert holds(await reload(session_factory, tables, row.id), OLD_ACCESS, None)
 
-    async def test_the_migration_task_stops_at_it(self, tasks, db, tables, network, session_factory, monkeypatch):
+    # What the coroutine gets is a cancellation (workers/event_loop.py, 2026-12-23).
+    @pytest.mark.parametrize("raised", [SoftTimeLimitExceeded, asyncio.CancelledError])
+    async def test_the_migration_task_stops_at_it(
+        self, tasks, db, tables, network, session_factory, monkeypatch, raised
+    ):
         rows = [await add(db, tables, **non_expiring(store_url=f"shop-{index}.myshopify.com")) for index in range(3)]
         first, second, third = sorted(rows, key=lambda row: row.id)
         network.answer("POST", token_url(first.store_url), pair_answer())
-        network.answer("POST", token_url(second.store_url), SoftTimeLimitExceeded())
+        network.answer("POST", token_url(second.store_url), raised())
         network.answer("POST", token_url(third.store_url), pair_answer())
         logger = MagicMock()
         monkeypatch.setattr(tasks, "logger", logger)  # structlog's: caplog does not see it
 
-        with pytest.raises(SoftTimeLimitExceeded):
+        with pytest.raises(raised):
             await tasks._migrate_shopify_tokens_to_expiring()
 
         assert network.sent == [("POST", token_url(first.store_url)), ("POST", token_url(second.store_url))]

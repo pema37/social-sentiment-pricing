@@ -42,6 +42,9 @@ CODE = "0907a61c0c8d55e99db179b68161bc00"
 HOST = "YWRtaW4uc2hvcGlmeS5jb20vc3RvcmUvbXktc3RvcmU"
 OLD_TOKEN = "shpat_the_token_the_merchant_has_been_using"
 NEW_TOKEN = "shpat_token_from_the_new_authorization"
+# Where a flow Shopify started (no state, or an install route's) ends since R10-A, success or
+# failure: the app inside the merchant's admin (conftest.CLIENT_ID). test_shopify_embedded_entry.py has the rule.
+APP_IN_THE_ADMIN = "https://admin.shopify.com/store/my-store/apps/test-client-id"
 
 # What Shopify answers to a code that was already exchanged (or expired).
 CODE_ALREADY_USED = httpx.Response(
@@ -193,7 +196,7 @@ class TestTimestampInsideTheWindow:
         response = await client.get(CALLBACK, params=signed(callback_params(timestamp=str(now() + offset), host=HOST)))
 
         assert response.status_code == 302, response.text
-        assert location(response).query["connected"] == "true"
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # no state: Shopify started it (R10-A)
         assert self.network.sent == [("POST", TOKEN_URL)]
         [row] = await rows(db, tables)
         assert decrypt(row.access_token_encrypted) == NEW_TOKEN
@@ -278,6 +281,13 @@ class TestReplayAgainstAnActiveIntegration:
         client = make_app(routes.shopify_install, routes.oauth, session=session_factory)
         return SimpleNamespace(id=row.id, user_id=user_id, client=client, network=network)
 
+    async def start_in_the_app(self, db, tables) -> str:
+        """The state that POST /oauth/init stored in the merchant's integration, waiting for its callback."""
+        [row] = await rows(db, tables)
+        row.oauth_state = "the-state-of-a-connection-in-progress"
+        await db.commit()
+        return row.oauth_state
+
     async def assert_untouched(self, db, tables, merchant, *, oauth_state=None):
         [row] = await rows(db, tables)
         assert (row.id, row.user_id, row.status) == (merchant.id, merchant.user_id, tables.IntegrationStatus.ACTIVE)
@@ -291,9 +301,7 @@ class TestReplayAgainstAnActiveIntegration:
         response = await merchant.client.get(CALLBACK, params=signed(callback_params(host=HOST)))
 
         assert response.status_code == 302, response.text
-        target = location(response)
-        assert target.path == "/integrations"
-        assert (target.query["error"], target.query["reason"]) == ("oauth_failed", "token_exchange_rejected")
+        assert response.headers["location"] == APP_IN_THE_ADMIN  # no state: Shopify started it (R10-A)
         assert merchant.network.sent == [("POST", TOKEN_URL)]
         await self.assert_untouched(db, tables, merchant)
 
@@ -309,17 +317,16 @@ class TestReplayAgainstAnActiveIntegration:
 
     async def test_replay_does_not_use_up_the_state_of_a_connection_in_progress(self, merchant, signed, db, tables):
         """
-        The merchant opens the app: the install route writes a state into the row. A replay
-        arriving before Shopify's callback used to clear that state, and the merchant's own
-        callback was then refused as an unknown state.
+        The merchant connects the store in the app: POST /oauth/init writes a state into the row.
+        A replay arriving before Shopify's callback used to clear that state, and the merchant's
+        own callback was then refused as an unknown state.
         """
-        install = await merchant.client.get(INSTALL, params=signed(install_params()))
-        state = dict(parse_qsl(urlsplit(install.headers["location"]).query))["state"]
+        state = await self.start_in_the_app(db, tables)
         merchant.network.answer("POST", TOKEN_URL, CODE_ALREADY_USED)
 
         replay = await merchant.client.get(CALLBACK, params=signed(callback_params()))
 
-        assert location(replay).query["error"] == "oauth_failed"
+        assert replay.headers["location"] == APP_IN_THE_ADMIN  # no state: Shopify started it (R10-A)
         await self.assert_untouched(db, tables, merchant, oauth_state=state)
 
         merchant.network.answer("POST", TOKEN_URL, token_response())
@@ -327,25 +334,26 @@ class TestReplayAgainstAnActiveIntegration:
         completed = await merchant.client.get(CALLBACK, params=signed(callback_params(state=state, host=HOST)))
 
         assert completed.status_code == 302, completed.text
-        assert location(completed).query["connected"] == "true"
+        where = location(completed)
+        assert (where.path, where.query["connected"]) == ("/integrations", "true")  # started in the app (R10-A)
         [row] = await rows(db, tables)
         assert (row.id, row.status, row.oauth_state) == (merchant.id, tables.IntegrationStatus.ACTIVE, None)
         assert decrypt(row.access_token_encrypted) == NEW_TOKEN
 
     async def test_a_failed_exchange_with_the_rows_own_state_keeps_it_active(self, merchant, signed, db, tables):
         """
-        Not a replay: Shopify's callback for the state the install route wrote, but Shopify
+        Not a replay: Shopify's callback for the state that POST /oauth/init wrote, but Shopify
         cannot be reached. The token the row holds still works; the state is used up, so the
         same URL sent again is refused before anything is sent.
         """
-        install = await merchant.client.get(INSTALL, params=signed(install_params()))
-        state = dict(parse_qsl(urlsplit(install.headers["location"]).query))["state"]
+        state = await self.start_in_the_app(db, tables)
         merchant.network.answer("POST", TOKEN_URL, httpx.ConnectError("unreachable"))
         params = signed(callback_params(state=state, host=HOST))
 
         response = await merchant.client.get(CALLBACK, params=params)
 
-        assert location(response).query["reason"] == "token_exchange_unreachable"
+        where = location(response)
+        assert (where.path, where.query["error"]) == ("/integrations", "oauth_failed")  # started in the app (R10-A)
         await self.assert_untouched(db, tables, merchant)
         sent = len(merchant.network.requests)
 
@@ -355,13 +363,37 @@ class TestReplayAgainstAnActiveIntegration:
         assert len(merchant.network.requests) == sent
         await self.assert_untouched(db, tables, merchant)
 
+    async def test_a_replay_with_an_install_routes_state_changes_nothing(self, merchant, signed, db, tables):
+        """
+        That state is signed and stored nowhere, so it is not used up (BUG-813): inside the window
+        the URL is taken as often as one without a state. Shopify refuses the code, the merchant's
+        integration keeps the token that code brought, and a connection started in the app
+        meanwhile keeps its state.
+        """
+        merchant.network.answer("POST", TOKEN_URL, token_response())
+        merchant.network.answer("POST", GRAPHQL_URL, webhook_created)
+        install = await merchant.client.get(INSTALL, params=signed(install_params()))
+        state = dict(parse_qsl(urlsplit(install.headers["location"]).query))["state"]
+        params = signed(callback_params(state=state, host=HOST))
+        completed = await merchant.client.get(CALLBACK, params=params)
+        in_progress = await self.start_in_the_app(db, tables)
+        merchant.network.answer("POST", TOKEN_URL, CODE_ALREADY_USED)
+
+        replay = await merchant.client.get(CALLBACK, params=params)
+
+        assert completed.headers["location"] == APP_IN_THE_ADMIN  # the install route's state (R10-A)
+        assert (replay.status_code, replay.headers["location"]) == (302, APP_IN_THE_ADMIN)
+        [row] = await rows(db, tables)
+        assert (row.id, row.status, row.error_message) == (merchant.id, tables.IntegrationStatus.ACTIVE, None)
+        assert row.oauth_state == in_progress
+        assert decrypt(row.access_token_encrypted) == NEW_TOKEN
+
     async def test_a_row_without_a_token_still_records_the_failure(
         self, make_app, routes, network, session_factory, signed, db, tables
     ):
         """
-        A first install (the install route's unowned stub, no token yet): the failure is
-        recorded on it as before, but the state of the install in progress stays, and
-        Shopify's callback for it still completes the installation.
+        A first install, nothing connected yet: the failure is recorded on the integration the
+        callback makes, and Shopify's callback for the install in progress still completes it there.
         """
         client = make_app(routes.shopify_install, routes.oauth, session=session_factory)
         install = await client.get(INSTALL, params=signed(install_params()))
@@ -370,19 +402,19 @@ class TestReplayAgainstAnActiveIntegration:
 
         replay = await client.get(CALLBACK, params=signed(callback_params()))
 
-        assert location(replay).query["reason"] == "token_exchange_rejected"
+        assert replay.headers["location"] == APP_IN_THE_ADMIN  # no state: Shopify started it (R10-A)
         [row] = await rows(db, tables)
         assert (row.status, row.access_token_encrypted, row.oauth_state) == (
             tables.IntegrationStatus.ERROR,
             b"pending",
-            state,
+            None,
         )
         assert row.error_message == "Shopify did not accept the authorization. Please connect your store again."
 
         network.answer("POST", TOKEN_URL, token_response())
         completed = await client.get(CALLBACK, params=signed(callback_params(state=state, host=HOST)))
 
-        assert location(completed).query["connected"] == "true"
+        assert completed.headers["location"] == APP_IN_THE_ADMIN  # the install route's state (R10-A)
         [row] = await rows(db, tables)
         assert (row.user_id, row.status, row.error_message, row.oauth_state) == (
             None,

@@ -35,10 +35,11 @@ const mockToast = vi.hoisted(() => ({
 vi.mock('sonner', () => ({ toast: mockToast }));
 
 import { ApiError } from '@/lib/api/client';
-import { productKeys } from '@/lib/api/query-keys';
+import { integrationKeys, productKeys } from '@/lib/api/query-keys';
 import {
   useAutoSyncAfterCreate,
   useBulkSyncProducts,
+  useLinkItemAgain,
   useLinkProduct,
   useProductSyncStatus,
   useSyncProduct,
@@ -53,6 +54,7 @@ import {
   type SyncResult,
   type SyncResultItem,
   type SyncStatus,
+  type UnlinkedItem,
   type UnlinkProductResult,
 } from '@/lib/hooks/use-product-sync';
 
@@ -745,5 +747,60 @@ describe('useBulkSyncProducts', () => {
     expect(mockToast.error).toHaveBeenCalledWith('Bulk sync failed', {
       description: 'Integration is not active. Reconnect the store, then try again.',
     });
+  });
+});
+
+// ─────────────────────────────────────────────────
+// useLinkItemAgain — POST /api/v1/integrations/{integration_id}/links
+// ─────────────────────────────────────────────────
+
+describe('useLinkItemAgain', () => {
+  // A product without variants: the backend sends null, and wants null back.
+  const ITEM: UnlinkedItem = {
+    integration_id: 'int-2',
+    platform: 'woocommerce',
+    store_url: 'https://shop.example.com',
+    external_product_id: '501',
+    external_variant_id: null,
+  };
+  const REFRESHED = [
+    [{ queryKey: productKeys.syncStatusDetail('p-1') }],
+    [{ queryKey: integrationKeys.linkedProducts('int-2') }],
+  ];
+
+  it("links the item to the product, and refreshes the product's stores and the store's links", async () => {
+    mockApi.post.mockResolvedValue({ id: 'l-9' });
+    const { wrapper, invalidate } = setup();
+    const { result } = renderHook(() => useLinkItemAgain(), { wrapper });
+
+    await act(async () => {
+      await result.current.mutateAsync({ productId: 'p-1', item: ITEM });
+    });
+
+    expect(mockApi.post).toHaveBeenCalledTimes(1);
+    expect(mockApi.post).toHaveBeenCalledWith('/api/v1/integrations/int-2/links', {
+      product_id: 'p-1',
+      external_product_id: '501',
+      external_variant_id: null,
+    });
+    expect(invalidate.mock.calls).toEqual(REFRESHED);
+    expect(mockToast.success).toHaveBeenCalledWith('Product linked again');
+  });
+
+  it('shows why the backend refused, and refreshes both all the same', async () => {
+    const refused = new ApiError(400, 'This external product variant is already linked');
+    mockApi.post.mockRejectedValue(refused);
+    const { wrapper, invalidate } = setup();
+    const { result } = renderHook(() => useLinkItemAgain(), { wrapper });
+
+    await act(async () => {
+      await expect(result.current.mutateAsync({ productId: 'p-1', item: ITEM })).rejects.toBe(refused);
+    });
+
+    expect(invalidate.mock.calls).toEqual(REFRESHED);
+    expect(mockToast.error).toHaveBeenCalledWith('Failed to link product', {
+      description: 'This external product variant is already linked',
+    });
+    expect(mockToast.success).not.toHaveBeenCalled();
   });
 });

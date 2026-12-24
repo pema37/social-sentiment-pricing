@@ -2,8 +2,9 @@
 
 // lib/hooks/use-products.ts
 
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQueries, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { productsApi } from '@/lib/api';
+import { allPages } from '@/lib/api/all-pages';
 import { toast } from '@/lib/hooks/use-toast';
 import { productKeys } from '@/lib/api/query-keys';
 import type { 
@@ -11,6 +12,7 @@ import type {
   CreateProductRequest, 
   UpdateProductRequest,
   PaginatedProducts,
+  ProductListParams,
 } from '@/types';
 import type { ImportProductRow, ImportProductsResponse } from '@/lib/api/products';
 
@@ -28,12 +30,18 @@ export { productKeys };
 // Queries
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Get paginated products
-export function useProducts(params?: { page?: number; page_size?: number; search?: string }) {
+// Get paginated products, or with 'all' every one, by name: what a select or a map of names needs.
+// With keepPrevious, the answer for the parameters before stays (isPlaceholderData) until the one
+// for new parameters is there.
+export function useProducts(params?: ProductListParams | 'all', { keepPrevious = false } = {}) {
   return useQuery({
     queryKey: productKeys.list(params),
-    queryFn: () => productsApi.getAll(params),
+    queryFn: () =>
+      params === 'all'
+        ? allPages((page) => productsApi.getAll({ ...page, sort_by: 'name', sort_order: 'asc' }))
+        : productsApi.getAll(params),
     staleTime: 30 * 1000,
+    placeholderData: keepPrevious ? keepPreviousData : undefined,
     retry: 2,
     retryDelay: (attemptIndex) => Math.min(1000 * 2 ** attemptIndex, 5000),
   });
@@ -49,8 +57,37 @@ export function useProduct(id: string | null) {
   });
 }
 
-// Get price suggestion for a product (with AI explanation)
-export function usePriceSuggestion(id: string | null, useAi: boolean = true) {
+/** What a screen that only has a product's id shows for it. */
+export interface ProductLabel {
+  /** Undefined while it loads, and when it cannot be loaded. */
+  name: string | undefined;
+  sku: string | null | undefined;
+  isLoading: boolean;
+}
+
+/**
+ * The names of the products `ids`, by id: one request each (the API has no lookup by several ids),
+ * in the cache useProduct reads.
+ */
+export function useProductLabels(ids: readonly string[]): Record<string, ProductLabel> {
+  const unique = [...new Set(ids)];
+  const products = useQueries({
+    queries: unique.map((id) => ({
+      queryKey: productKeys.detail(id),
+      queryFn: () => productsApi.getById(id),
+      staleTime: 5 * 60 * 1000,
+    })),
+  });
+  return Object.fromEntries(
+    products.map(({ data, isLoading }, index) => [unique[index], { name: data?.name, sku: data?.sku, isLoading }])
+  );
+}
+
+// Get the pricing engine's price suggestion for a product.
+// Review B3 / C7 (2026-12-21): without AI by default, as on the backend. With useAi the route
+// makes a model call and replaces the engine's reasoning (which cites the competitor prices)
+// with the model's text; only a caller that asks for the AI explanation passes true.
+export function usePriceSuggestion(id: string | null, useAi: boolean = false) {
   return useQuery({
     queryKey: [...productKeys.priceSuggestion(id || ''), useAi],
     queryFn: () => productsApi.getSuggestion(id!, useAi),
@@ -98,6 +135,10 @@ export function useUpdateProduct() {
       productsApi.update(id, data),
     onSuccess: (_, variables) => {
       queryClient.invalidateQueries({ queryKey: productKeys.detail(variables.id) });
+      // The edit form changes what the price suggestion is worked out from (base, min and max
+      // price, sentiment multiplier), and the suggestion is cached for 5 minutes: without this
+      // the product page could still offer a price outside the new limits.
+      queryClient.invalidateQueries({ queryKey: productKeys.priceSuggestion(variables.id) });
       queryClient.invalidateQueries({ queryKey: productKeys.lists() });
       toast.success({ title: 'Product updated', message: 'Product details have been saved' });
     },
@@ -206,7 +247,7 @@ export function useApplyPriceSuggestion() {
       // FIXED (2026-12-11, audit-v-1): the applied price is a new row of the price history.
       // By prefix: productKeys.priceHistory(id) ends in `undefined` (no params), which does not
       // match the Price History card's key (params { limit: 10 }).
-      queryClient.invalidateQueries({ queryKey: productKeys.priceHistory(variables.id).slice(0, -1) });
+      queryClient.invalidateQueries({ queryKey: productKeys.priceHistoryAll(variables.id) });
       toast.success({ 
         title: 'Price updated', 
         message: `Price has been updated to $${(variables.price ?? 0).toFixed(2)}` 

@@ -30,10 +30,16 @@ import {
   useInitOAuth,
   useProductLinks,
 } from '@/lib/hooks/use-integrations';
+import { useShopifyEmbedded } from '@/lib/context/shopify-embedded';
+import { embeddedSessionMessage } from '@/lib/domain/embedded-session';
 import { getPlatformConfig, UNKNOWN_PLATFORM_NAME } from '@/lib/domain/integrations';
+import { integrationErrorText, missingProductCount } from '@/lib/domain/integration-errors';
 import { getErrorMessage } from '@/lib/api/errors';
 import { Button } from '@/components/ui';
 import { formatRelativeTime } from '@/lib/utils';
+import { parseTimestamp } from '@/lib/domain/dates';
+import { UnlinkMissingProducts } from './UnlinkMissingProducts';
+import { WooCommerceConnectModal } from './WooCommerceConnectModal';
 
 // Type for the cached sync data we want to persist
 interface CachedSyncData {
@@ -48,6 +54,7 @@ interface IntegrationCardProps {
 
 export function IntegrationCard({ integration }: IntegrationCardProps) {
   const [showConfirm, setShowConfirm] = useState(false);
+  const [showWooModal, setShowWooModal] = useState(false);
   const [pollEnabled, setPollEnabled] = useState(false);
   const [syncTimedOut, setSyncTimedOut] = useState(false);
 
@@ -131,10 +138,49 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
   // Check if this is a disconnected/invalid integration
   const isDisconnected = integration.status === 'disconnected';
 
-  const handleSync = useCallback(() => {
+  // The stored error as a merchant reads it: a code becomes a sentence, other text that is
+  // not one of the backend's merchant sentences becomes a generic one (R8-F1).
+  const errorText = integrationErrorText(integration.error_message);
+  const missingProducts = missingProductCount(integration.error_message);
+
+  // Reconnect (BUG-493, BUG-503): an OAuth platform (Shopify) starts its OAuth again; an API-key
+  // platform (WooCommerce) asks for new keys in WooCommerceConnectModal, which stores them on
+  // this integration. /oauth/init would set a WooCommerce integration to "disconnected" and send
+  // the browser to the store's WP admin, with no way back to the app.
+  //
+  // Inside the Shopify admin, the store the app is open in is connected by the embedded sign-in
+  // (as the Reconnect banner does it): Shopify then sends the merchant back into the admin.
+  // /oauth/init ends on the integrations page outside it, where they are not signed in.
+  const { isEmbedded, session: embedded } = useShopifyEmbedded();
+  const isTheAdminsStore = isEmbedded && embedded.session?.integrationId === integration.id;
+  const { connectStore, install } = embedded;
+  const handleReconnect = useCallback(() => {
+    if (config?.authType === 'api_key') {
+      setShowWooModal(true);
+      return;
+    }
+    if (isTheAdminsStore) {
+      connectStore();
+      return;
+    }
+    initOAuth.mutate({
+      platform: integration.platform,
+      store_url: integration.store_url,
+    });
+  }, [config?.authType, isTheAdminsStore, connectStore, initOAuth, integration.platform, integration.store_url]);
+
+  const isReconnecting = isTheAdminsStore ? install.phase === 'starting' : initOAuth.isPending;
+  let reconnectError: string | null = null;
+  if (isTheAdminsStore) {
+    if (install.phase === 'failed') reconnectError = embeddedSessionMessage(install.failure ?? 'error');
+  } else if (initOAuth.isError) {
+    reconnectError = getErrorMessage(initOAuth.error);
+  }
+
+  const startSync = useCallback((confirmMissing?: number) => {
     setSyncTimedOut(false);
     setPollEnabled(true);
-    triggerSync.mutate({ integrationId: integration.id, syncType: 'full' });
+    triggerSync.mutate({ integrationId: integration.id, syncType: 'full', confirmMissing });
   }, [triggerSync, integration.id]);
 
   // Both disconnect and delete use the same API endpoint.
@@ -221,10 +267,13 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
           <p className="text-sm font-medium text-gray-900">
             {isSyncing ? (
               <span className="text-blue-600">In progress...</span>
-            ) : displayLastSyncAt ? (
+            ) : !displayLastSyncAt ? (
+              'Never'
+            ) : parseTimestamp(displayLastSyncAt) ? (
               formatRelativeTime(displayLastSyncAt)
             ) : (
-              'Never'
+              // An unreadable last_sync_at (BUG-505): never "Invalid date" or a 1970 date.
+              'Date unknown'
             )}
           </p>
         </div>
@@ -239,7 +288,7 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
           <button
             onClick={() => {
               setSyncTimedOut(false);
-              handleSync();
+              startSync();
             }}
             className="text-xs font-semibold text-amber-800 underline hover:no-underline"
           >
@@ -249,30 +298,32 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
       )}
 
       {/* Error message */}
-      {integration.error_message && (
+      {errorText && (
         <div className="mt-3 rounded-md bg-red-50 p-3 space-y-2">
-          <p className="text-xs text-red-700">{integration.error_message}</p>
+          <p className="text-xs text-red-700">{errorText}</p>
+          {missingProducts !== null && integration.status === 'active' && !isSyncing && (
+            <UnlinkMissingProducts
+              count={missingProducts}
+              disabled={triggerSync.isPending}
+              onConfirm={() => startSync(missingProducts)}
+            />
+          )}
           {/* Reconnect only a platform the app knows (BUG-493): the OAuth init takes shopify or
               woocommerce, so for another platform the click got a 422. */}
           {integration.status === 'error' && config && (
             <button
-              onClick={() =>
-                initOAuth.mutate({
-                  platform: integration.platform,
-                  store_url: integration.store_url,
-                })
-              }
-              disabled={initOAuth.isPending}
+              onClick={handleReconnect}
+              disabled={isReconnecting}
               className="text-xs font-semibold text-red-700 underline hover:no-underline disabled:opacity-50"
             >
-              {initOAuth.isPending ? `Redirecting to ${config.name}…` : '↻ Reconnect this store'}
+              {isReconnecting ? `Redirecting to ${config.name}…` : '↻ Reconnect this store'}
             </button>
           )}
-          {/* A failed reconnect says why, here (BUG-493): useInitOAuth has no onError, and the
-              app-wide mutation toast is not shown (no sonner <Toaster /> is mounted). */}
-          {initOAuth.isError && (
+          {/* A failed reconnect says why, here (BUG-493). useInitOAuth does not ask for the
+              app-wide mutation toast (meta toastErrors), so the failure is not shown twice. */}
+          {reconnectError && (
             <p role="alert" className="text-xs text-red-700">
-              Could not reconnect this store: {getErrorMessage(initOAuth.error)}
+              Could not reconnect this store: {reconnectError}
             </p>
           )}
         </div>
@@ -285,7 +336,7 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
           <Button
             variant="secondary"
             size="sm"
-            onClick={handleSync}
+            onClick={() => startSync()}
             disabled={isSyncing || triggerSync.isPending}
           >
             {isSyncing ? 'Syncing...' : 'Sync Now'}
@@ -328,6 +379,14 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
           </div>
         )}
       </div>
+
+      {showWooModal && (
+        <WooCommerceConnectModal
+          onClose={() => setShowWooModal(false)}
+          initialStoreUrl={integration.store_url}
+          initialStoreName={integration.store_name}
+        />
+      )}
     </article>
   );
 }

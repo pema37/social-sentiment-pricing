@@ -81,10 +81,24 @@ class EcommerceService(ABC):
 
     @abstractmethod
     async def fetch_single_product(
-        self, store_url: str, access_token: str, external_product_id: str
+        self, store_url: str, access_token: str, external_product_id: str, *, raise_on_failure: bool = False
     ) -> ExternalProduct | None:
-        """Fetch a single product by ID."""
+        """
+        Fetch a single product by ID. None: the store does not have it, or could not be asked.
+
+        raise_on_failure: ProductFetchError instead of None when it could not be asked, for a
+        caller that must not take a store that did not answer for a product that is gone. None is
+        then the store not having the product, or having it in its trash (WooCommerce), where a
+        full sync does not find it either.
+        """
         pass
+
+    async def fetch_currency(self, store_url: str, access_token: str) -> str | None:
+        """
+        The currency the store sells in, as the store gives it, for a platform that does not say
+        it with its products (ExternalProduct.currency). None when it does, or the store did not.
+        """
+        return None
 
     @abstractmethod
     async def update_price(self, store_url: str, access_token: str, request: PriceUpdateRequest) -> PriceUpdateResponse:

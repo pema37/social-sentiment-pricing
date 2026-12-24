@@ -5,56 +5,87 @@
 /**
  * Shopify Embedded Context
  *
- * Detects when ActualPrice is running inside Shopify Admin iframe
- * and provides App Bridge session token auth to all dashboard components.
+ * Whether ActualPrice runs inside the Shopify admin, and its sign-in there, for all dashboard
+ * components.
  *
  * Usage in any component:
  *   const { isEmbedded, shopDomain } = useShopifyEmbedded();
  *
- * What this solves:
- * - Detects ?shop=xxx&host=xxx&embedded=1 URL params
- * - Acquires session tokens from Shopify App Bridge (window.shopify.idToken())
- * - Exposes isEmbedded flag so billing, payments, auth pages can conditionally render
- * - Keeps standalone (non-Shopify) auth flow untouched
+ * - Embedded means framed, or in the web view in which Shopify's mobile app shows the app without
+ *   a frame. Any other top-level document is not, whatever its URL says (documentMode,
+ *   lib/domain/embedded.ts).
+ * - In embedded mode the sign-in is useEmbeddedSession (lib/hooks/use-embedded-session.ts): the
+ *   Shopify ID token of App Bridge is exchanged for the app JWT, which lib/auth/embedded-session.ts
+ *   holds in memory. `session` carries its state and actions for the embedded gate.
+ * - Exposes isEmbedded so billing, payments and auth pages can render conditionally.
+ * - Keeps the standalone (non-Shopify) auth flow untouched.
+ *
+ * CHANGED (2026-12-21, R10-D1; BUG-902's frontend half, design R9 4.2, 4.5 and 4.6):
+ * - The mode came from `?embedded=1&shop&host`: a top-level page with those parameters ran as
+ *   embedded (and put a Shopify token into the bearer slot of a page whose cookies were valid),
+ *   and the app inside the admin lost the mode on any link without them. It is "framed" now.
+ * - The raw Shopify ID token was stored as the bearer (setTokens(token, token)) and sent to every
+ *   route, none of which accepts it. It now goes only to the exchange and the install start.
+ * - refreshSessionToken is gone: the API client renews the app JWT through the renewer the hook
+ *   registers. hostParam is gone (no consumer; App Bridge reads `host` itself).
+ * - The session mode of lib/auth/embedded-session.ts is set while this provider renders, before
+ *   any child's effect can call the API (in a framed page, no cookie may ever be sent).
  */
 
+import { createContext, useContext, useMemo, useSyncExternalStore, type ReactNode } from 'react';
+import { setSessionMode } from '@/lib/auth/embedded-session';
+import { documentMode, shopDomainOrNull, type DocumentMode } from '@/lib/domain/embedded';
 import {
-  createContext,
-  useContext,
-  useEffect,
-  useState,
-  useCallback,
-  useRef,
-  type ReactNode,
-} from 'react';
-import { useSearchParams } from 'next/navigation';
-import { setTokens } from '@/lib/auth/token';
-import { useAuthStore } from '@/lib/stores/auth-store';
+  embeddedSessionMessage,
+  initialEmbeddedSessionState,
+  isSessionSettled,
+} from '@/lib/domain/embedded-session';
+import { useEmbeddedSession, type EmbeddedSession } from '@/lib/hooks/use-embedded-session';
 
 // ─── Types ───────────────────────────────────────────────────────────
 
-interface ShopifyEmbeddedState {
-  /** True when running inside Shopify Admin iframe */
+export interface ShopifyEmbeddedState {
+  /**
+   * 'embedded' inside Shopify (framed in the admin, or in the mobile app's web view), 'standalone'
+   * in any other top-level document, 'unknown' until the browser has said which (the server render
+   * and the first render of a hydration).
+   */
+  mode: DocumentMode;
+  /** True when running inside the Shopify admin (mode 'embedded'). */
   isEmbedded: boolean;
-  /** The merchant's myshopify.com domain (e.g., "cool-store.myshopify.com") */
+  /**
+   * The shop host (e.g. "cool-store.myshopify.com"), in embedded mode only: the exchange's once
+   * it answered, else the URL's or App Bridge's. Null in standalone mode.
+   */
   shopDomain: string | null;
-  /** The base64-encoded host param Shopify passes for App Bridge */
-  hostParam: string | null;
-  /** Whether session token auth has completed */
+  /**
+   * True once the mode is known and, in embedded mode, the sign-in has settled (any state but
+   * connecting and needs_install): ready, or a state the gate shows instead of the app.
+   */
   isSessionReady: boolean;
-  /** Any error during session token acquisition */
+  /** In embedded mode, the fixed text of a settled state other than ready; null otherwise. */
   sessionError: string | null;
-  /** Force refresh the session token (e.g., before an important API call) */
-  refreshSessionToken: () => Promise<string | null>;
+  /** The embedded sign-in: its state (table 4.4) and actions, for the embedded gate. */
+  session: EmbeddedSession;
 }
 
+function doNothing(): void {}
+
 const defaultState: ShopifyEmbeddedState = {
+  mode: 'unknown',
   isEmbedded: false,
   shopDomain: null,
-  hostParam: null,
   isSessionReady: false,
   sessionError: null,
-  refreshSessionToken: async () => null,
+  session: {
+    ...initialEmbeddedSessionState(),
+    message: embeddedSessionMessage('connecting'),
+    retryAction: null,
+    banner: null,
+    retry: doNothing,
+    refresh: doNothing,
+    connectStore: doNothing,
+  },
 };
 
 // ─── Context ─────────────────────────────────────────────────────────
@@ -72,141 +103,25 @@ interface Props {
 }
 
 export function ShopifyEmbeddedProvider({ children }: Props) {
-  const searchParams = useSearchParams();
-  const { checkAuth } = useAuthStore();
+  const mode = useDocumentMode();
+  const isEmbedded = mode === 'embedded';
+  const urlShop = useSyncExternalStore(subscribeToNothing, readUrlShop, readNoShop);
 
-  // Detect embedded context from URL params
-  const shopParam = searchParams.get('shop');
-  const hostParam = searchParams.get('host');
-  const embeddedParam = searchParams.get('embedded');
-  const isEmbedded = embeddedParam === '1' && !!shopParam && !!hostParam;
+  // The sign-in inside the admin. It runs only in embedded mode, and stops on unmount (BUG-103):
+  // the App Bridge poll is cleared, and nothing that answers later is stored or shown.
+  const session = useEmbeddedSession({ enabled: isEmbedded, shopHint: urlShop });
 
-  const [isSessionReady, setIsSessionReady] = useState(false);
-  const [sessionError, setSessionError] = useState<string | null>(null);
-  const initAttempted = useRef(false);
-
-  // ── Stop on unmount (BUG-103) ──────────────────────────────────────
-  // Aborted when the provider unmounts: the App Bridge poll is cleared, and a token or error
-  // that arrives later is dropped instead of being stored or set on the unmounted provider.
-  const lifetime = useRef<AbortController | null>(null);
-
-  // Made on first use: a child's effect can ask for a token before this provider's effects run.
-  const lifetimeSignal = useCallback((): AbortSignal => {
-    if (lifetime.current === null) lifetime.current = new AbortController();
-    return lifetime.current.signal;
-  }, []);
-
-  // Must stay above the init effect, which reads the signal this effect renews.
-  useEffect(() => {
-    // React Strict Mode unmounts and remounts once in development: the remount needs a live one.
-    if (lifetime.current === null || lifetime.current.signal.aborted) {
-      lifetime.current = new AbortController();
-    }
-    const controller = lifetime.current;
-    return () => {
-      controller.abort();
-      initAttempted.current = false; // so a remount starts the embedded auth again
+  const value = useMemo<ShopifyEmbeddedState>(() => {
+    const isSessionReady = isEmbedded ? isSessionSettled(session.status) : mode === 'standalone';
+    return {
+      mode,
+      isEmbedded,
+      shopDomain: isEmbedded ? session.shop : null,
+      isSessionReady,
+      sessionError: isEmbedded && isSessionReady && session.status !== 'ready' ? session.message : null,
+      session,
     };
-  }, []);
-
-  // ── Get session token from App Bridge ──────────────────────────────
-
-  const acquireSessionToken = useCallback(async (signal: AbortSignal): Promise<string | null> => {
-    // Not in embedded context — nothing to do
-    if (!isEmbedded) return null;
-
-    try {
-      const appBridge = await waitForAppBridge(10000, signal);
-      if (signal.aborted) return null; // unmounted meanwhile: nothing to report
-
-      if (!appBridge) {
-        throw new Error('App Bridge not available after 10s');
-      }
-
-      if (typeof appBridge.idToken !== 'function') {
-        throw new Error('App Bridge missing idToken method');
-      }
-
-      // Get fresh session token
-      const token = await appBridge.idToken();
-      if (signal.aborted) return null;
-
-      if (!token) {
-        throw new Error('App Bridge returned empty session token');
-      }
-
-      return token;
-    } catch (err) {
-      if (signal.aborted) return null;
-      const message = err instanceof Error ? err.message : 'Session token acquisition failed';
-      if (process.env.NODE_ENV !== 'production') {
-        console.error('[ShopifyEmbedded] Token error:', message);
-      }
-      setSessionError(message);
-      return null;
-    }
-  }, [isEmbedded]);
-
-  // ── Initialize embedded auth on mount ──────────────────────────────
-
-  useEffect(() => {
-    // Only run once, only in embedded context
-    if (!isEmbedded || initAttempted.current) return;
-    initAttempted.current = true;
-    const signal = lifetimeSignal();
-
-    async function initEmbeddedAuth() {
-      const token = await acquireSessionToken(signal);
-      // Unmounted meanwhile: store no token and set no state on the unmounted provider.
-      if (signal.aborted) return;
-
-      if (token) {
-        // Store the session token so the API client sends it as Bearer token.
-        // We pass it as both access and refresh since App Bridge handles refresh.
-        setTokens(token, token);
-
-        // Now verify the token with our backend (calls GET /auth/me)
-        await checkAuth();
-        if (signal.aborted) return;
-        setIsSessionReady(true);
-      } else {
-        setSessionError('Could not acquire Shopify session token');
-        setIsSessionReady(true); // Mark ready so UI doesn't hang
-      }
-    }
-
-    initEmbeddedAuth();
-  }, [isEmbedded, acquireSessionToken, checkAuth, lifetimeSignal]);
-
-  // ── If not embedded, immediately mark ready ────────────────────────
-
-  useEffect(() => {
-    if (!isEmbedded) {
-      setIsSessionReady(true);
-    }
-  }, [isEmbedded]);
-
-  // ── Expose refresh function for child components ───────────────────
-
-  const refreshSessionToken = useCallback(async (): Promise<string | null> => {
-    const signal = lifetimeSignal();
-    const token = await acquireSessionToken(signal);
-    if (token && !signal.aborted) {
-      setTokens(token, token);
-    }
-    return token;
-  }, [acquireSessionToken, lifetimeSignal]);
-
-  // ── Context value ──────────────────────────────────────────────────
-
-  const value: ShopifyEmbeddedState = {
-    isEmbedded,
-    shopDomain: shopParam,
-    hostParam,
-    isSessionReady,
-    sessionError,
-    refreshSessionToken,
-  };
+  }, [mode, isEmbedded, session]);
 
   return (
     <ShopifyEmbeddedContext.Provider value={value}>
@@ -217,69 +132,47 @@ export function ShopifyEmbeddedProvider({ children }: Props) {
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
-interface ShopifyGlobal {
-  idToken?: () => Promise<string>;
+/**
+ * Nothing to subscribe to: a document is framed or top-level for its whole life, and the mobile
+ * web view has its user agent and `MobileWebView` before any script of the page runs (App Bridge,
+ * the page's first script, reads them only once, as it loads).
+ */
+function subscribeToNothing(): () => void {
+  return doNothing;
 }
 
-declare global {
-  interface Window {
-    shopify?: ShopifyGlobal;
-  }
+function clientDocumentMode(): DocumentMode {
+  return documentMode(window);
+}
+
+function serverDocumentMode(): DocumentMode {
+  return 'unknown';
+}
+
+/** The URL's `shop`, if it is a shop host: shown while connecting, never trusted for anything. */
+function readUrlShop(): string | null {
+  return shopDomainOrNull(new URLSearchParams(window.location.search).get('shop'));
+}
+
+function readNoShop(): string | null {
+  return null;
 }
 
 /**
- * Polls for window.shopify (App Bridge global) with exponential backoff.
- * App Bridge CDN script loads async, so it may not be available immediately.
- * Starts polling at 50ms intervals, backs off to 500ms max.
- * Resolves null after timeoutMs, or at once when `signal` aborts (the provider unmounted):
- * the pending poll is cleared then, so no timer outlives the provider (BUG-103).
+ * The mode of this document: 'unknown' on the server and in the first render of a hydration
+ * (so that both render the same), then 'embedded' or 'standalone'.
+ *
+ * Also sets the session mode of lib/auth/embedded-session.ts, which the API client and the token
+ * module decide by, while this provider renders: a child's effect runs before this provider's
+ * own, so an effect would be too late, and a child that called the API first (the dashboard
+ * gate's checkAuth, for example) would run as a standalone page: with the browser's cookies,
+ * /auth/refresh, and /login on a refusal. Idempotent: the value never changes in one document.
  */
-function waitForAppBridge(timeoutMs: number, signal: AbortSignal): Promise<ShopifyGlobal | null> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve(null);
-      return;
-    }
-
-    if (typeof window !== 'undefined' && window.shopify) {
-      resolve(window.shopify);
-      return;
-    }
-
-    let interval = 50;
-    let elapsed = 0;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve(null);
-    };
-
-    const settle = (appBridge: ShopifyGlobal | null) => {
-      signal.removeEventListener('abort', onAbort);
-      resolve(appBridge);
-    };
-
-    const poll = () => {
-      elapsed += interval;
-
-      if (typeof window !== 'undefined' && window.shopify) {
-        settle(window.shopify);
-        return;
-      }
-
-      if (elapsed >= timeoutMs) {
-        settle(null);
-        return;
-      }
-
-      // Exponential backoff: 50 → 100 → 200 → 400 → 500 (cap)
-      interval = Math.min(interval * 2, 500);
-      timer = setTimeout(poll, interval);
-    };
-
-    signal.addEventListener('abort', onAbort, { once: true });
-    timer = setTimeout(poll, interval);
-  });
+function useDocumentMode(): DocumentMode {
+  if (typeof window !== 'undefined') {
+    const mode = documentMode(window);
+    if (mode !== 'unknown') setSessionMode(mode);
+  }
+  return useSyncExternalStore(subscribeToNothing, clientDocumentMode, serverDocumentMode);
 }
 

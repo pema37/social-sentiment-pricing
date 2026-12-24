@@ -231,6 +231,62 @@ class TestCallerWithoutAnIntegration:
         assert (world.victor_subscription.tier, world.victor_integration.settings) == ("professional", {})
 
 
+class TestAnIntegrationInErrorIsOnlyEverTheCallersOwn:
+    """
+    R7-D review follow-up: the caller's own integration in ERROR now answers "reconnect your
+    store" instead of "not connected" (test_billing_cannot_check.py). Another merchant's
+    integration in ERROR tells Mallory nothing: naming that shop gets her the answers for a
+    shop that is not hers, exactly as while it was ACTIVE. Nor is her own integration in ERROR
+    taken for another shop she names.
+    """
+
+    @staticmethod
+    async def put_in_error(db, tables, integration):
+        integration.status = tables.IntegrationStatus.ERROR
+        integration.error_message = "Stored credentials are invalid. Please reconnect."
+        db.add(integration)
+        await db.commit()
+
+    @staticmethod
+    async def every_route(client, named):
+        return SimpleNamespace(
+            status=await client.get(f"{BILLING}/status", params={"shop_domain": named}),
+            subscribe=await client.post(f"{BILLING}/subscribe", json={"tier": "starter", "shop_domain": named}),
+            free=await client.post(f"{BILLING}/change-plan", json={"new_tier": "free", "shop_domain": named}),
+            cancel=await client.post(f"{BILLING}/cancel", json={"shop_domain": named}),
+            verify=await client.post(f"{BILLING}/verify", json={"charge_id": "111", "shop_domain": named}),
+        )
+
+    @staticmethod
+    def assert_answered_as_not_her_shop(answers):
+        assert (answers.status.status_code, answers.status.json()["has_active_subscription"]) == (200, False)
+        assert (answers.subscribe.status_code, answers.subscribe.json()) == (400, NO_INTEGRATION)
+        assert (answers.free.status_code, answers.free.json()) == (400, NO_INTEGRATION)
+        assert (answers.cancel.status_code, answers.cancel.json()) == (
+            400,
+            {"detail": "No active Shopify subscription to cancel."},
+        )
+        assert (answers.verify.status_code, answers.verify.json()["status"]) == (200, "declined")
+
+    @pytest.mark.parametrize("named", VICTORS_SHOP_AS_NAMED)
+    async def test_the_other_merchants_integration_in_error_reveals_nothing(self, world, db, tables, named):
+        await self.put_in_error(db, tables, world.victor_integration)
+
+        answers = await self.every_route(world.as_mallory, named)
+
+        self.assert_answered_as_not_her_shop(answers)
+        assert_victor_was_left_alone(world)
+        assert world.network.requests == []
+
+    async def test_the_callers_own_integration_in_error_is_not_taken_for_another_shop(self, world, db, tables):
+        await self.put_in_error(db, tables, world.mallory_integration)
+
+        answers = await self.every_route(world.as_mallory, VICTOR_SHOP)
+
+        self.assert_answered_as_not_her_shop(answers)
+        assert world.network.requests == []
+
+
 class TestTheCallersOwnShop:
     """Positive control: the routes still work for the merchant, with their own token, on their own shop."""
 
@@ -340,11 +396,16 @@ class TestWithoutALogin:
         assert world.victor_subscription.tier == "professional"
 
     async def test_the_return_url_without_a_state_only_forwards(self, world):
-        """It used to answer 401 here; now it forwards to the billing page and changes nothing."""
+        """
+        It used to answer 401 here; now it forwards the browser and changes nothing.
+
+        Into the shop's Shopify admin, to the app (BUG-601's return half), as every return with a
+        shop; conftest.py here pins SHOPIFY_CLIENT_ID.
+        """
         response = await world.anonymous.get(f"{BILLING}/callback?charge_id=111&shop=" + VICTOR_SHOP)
 
         assert response.status_code == 302
-        assert response.headers["location"].endswith(f"/settings/billing?charge_id=111&shop={VICTOR_SHOP}")
+        assert response.headers["location"] == "https://admin.shopify.com/store/victor-store/apps/test-client-id"
         assert world.network.requests == []
         await world.reload()
         assert (world.victor_subscription.tier, world.victor_subscription.shopify_charge_id) == (
@@ -379,12 +440,40 @@ class TestServiceLookup:
         assert (own.id, named_own.id) == (world.mallory_integration.id, world.mallory_integration.id)
         assert named_other is None
 
-    async def test_an_integration_that_is_not_active_is_not_returned(self, service, world, db, tables):
-        world.mallory_integration.status = tables.IntegrationStatus.ERROR
+    @pytest.mark.parametrize("status_name", ["PAUSED", "DISCONNECTED"])
+    async def test_an_integration_that_is_not_active_is_not_returned(self, service, world, db, tables, status_name):
+        world.mallory_integration.status = getattr(tables.IntegrationStatus, status_name)
         db.add(world.mallory_integration)
         await db.commit()
 
         assert await service._get_shopify_integration(user_id=world.mallory) is None
+
+    @pytest.mark.parametrize("named", [None, MALLORY_SHOP])
+    async def test_an_integration_in_error_is_not_returned_either_it_asks_for_a_reconnect(
+        self, service, world, db, tables, named
+    ):
+        """
+        R7-D review follow-up: this returned None, as for no integration, so every billing route
+        answered as if the shop were not connected ("declined", "install the app first",
+        "nothing to cancel"). ERROR is the state the app puts a store whose token cannot be
+        used into: the lookup raises BillingReconnectRequiredError, carrying neither the token
+        nor the integration's error message, and still returns nothing to use.
+        """
+        world.mallory_integration.status = tables.IntegrationStatus.ERROR
+        world.mallory_integration.error_message = "Stored credentials are invalid. Please reconnect."
+        db.add(world.mallory_integration)
+        await db.commit()
+        billing = importlib.import_module("services.integration.shopify_billing")
+
+        with pytest.raises(billing.BillingReconnectRequiredError) as raised:
+            await service._get_shopify_integration(user_id=world.mallory, shop_domain=named)
+
+        assert (raised.value.store_url, raised.value.integration_id) == (
+            MALLORY_SHOP,
+            str(world.mallory_integration.id),
+        )
+        assert MALLORY_TOKEN not in str(raised.value) and "Stored credentials" not in str(raised.value)
+        assert world.network.requests == []
 
     async def test_a_woocommerce_integration_is_not_a_shopify_one(self, service, world, db, tables):
         other_user = uuid4()

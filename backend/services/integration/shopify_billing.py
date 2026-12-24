@@ -15,6 +15,12 @@ Flow:
      Shopify that the charge is ACTIVE (POST /verify does the same for a signed-in page)
   5. We update our local Subscription model
 
+When no browser comes back to step 4 (R9-G), the charge is still recorded: the
+app_subscriptions/update webhook (activate_approved_charge) and GET /status
+(get_subscription_status) record an approved charge the store's integration started, once
+Shopify lists it among the app's active subscriptions on that shop. See "Recording an
+approved charge without the browser" below.
+
 FIXED (2026-12-11, BUG-361): the returnUrl (GET /shopify/billing/callback) required a
 login, and the browser coming back from Shopify may carry no session for this API: the
 merchant got 401 right after approving. The state in the returnUrl now stands in for the
@@ -23,6 +29,7 @@ session there; see "The state in the returnUrl" below.
 Ref: https://shopify.dev/docs/apps/launch/billing/subscription-billing
 """
 
+import asyncio
 import base64
 import contextlib
 import hashlib
@@ -30,8 +37,10 @@ import hmac
 import logging
 import re
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Literal
 from urllib.parse import urlencode
 from uuid import UUID
@@ -49,10 +58,12 @@ from schemas.shopify_billing import (
     ShopifyCancelResponse,
     ShopifySubscribeResponse,
 )
+from services.integration.exceptions import CredentialsInvalidError, IntegrationError
 from services.integration.http_client import RetryableClient
 from services.integration.retry import RetryConfig
-from services.integration.shopify_auth import InvalidShopDomainError, normalize_shop_domain
-from services.integration.shopify_service import ShopifyService
+from services.integration.shopify_auth import InvalidShopDomainError, holds_token, normalize_shop_domain
+from services.integration.shopify_service import ShopifyGraphQLError, ShopifyService
+from services.integration.stored_credentials import credential_reader, record_reconnect_required
 from services.integration.token_manager import get_access_token
 
 logger = logging.getLogger(__name__)
@@ -68,22 +79,140 @@ _STATUS_UNREADABLE_MESSAGE = (
 _CANCEL_NOT_CONFIRMED_MESSAGE = (
     "Shopify did not confirm that the subscription was cancelled, so your plan was not changed. Please try again."
 )
+# Answer when the shop's stored access token cannot be used (BUG-507): nothing was asked of
+# Shopify, and only reconnecting the store helps. The routes answer it for POST /verify and
+# GET /status too (ShopifyBillingService.RECONNECT_REQUIRED_MESSAGE).
+RECONNECT_REQUIRED_MESSAGE = (
+    "ActualPrice can no longer use your Shopify store's connection, so your subscription could not be "
+    "checked or changed. Reconnect your store in Settings → Integrations, then try again."
+)
+# Answers when a create or a cancel could not be sent or answered (BUG-507). They were
+# "Failed to ...: <the error's text>": Shopify's error messages, an httpx error naming the
+# shop's URL, whatever the exception said.
+_CREATE_FAILED_MESSAGE = "Could not start the subscription with Shopify right now. Please try again."
+_CANCEL_FAILED_MESSAGE = (
+    "Could not cancel your subscription with Shopify right now, so your plan was not changed. Please try again."
+)
+# Answers for an account with several Shopify stores (BUG-825). It has one plan, which Shopify
+# bills on one of them: a change, or a charge to verify, that names no store asks which one is
+# meant, and in a store that does not pay for the plan neither a change to Free nor a
+# cancellation ends the plan.
+_NAME_THE_STORE_MESSAGE = (
+    "Several Shopify stores are connected, so nothing was changed. Open ActualPrice in the Shopify admin "
+    "of the store you mean, then try again (API requests name it as shop_domain)."
+)
+_PAID_BY_ANOTHER_STORE_MESSAGE = (
+    "Your plan is paid through another of your Shopify stores, so it was not changed. "
+    "To change it, open ActualPrice in the Shopify admin of that store. "
+    "If you have uninstalled ActualPrice there, delete that store under Settings → Integrations first."
+)
+_CANCELLED_HERE_ONLY_MESSAGE = (
+    "The subscription of this store was cancelled. Your plan is unchanged: "
+    "it is paid through another of your Shopify stores."
+)
+# How long the app_subscriptions/update webhook waits for Shopify's list of active
+# subscriptions when it confirms an approved charge (activate_approved_charge): Shopify wants
+# a webhook answered within 5 seconds. A confirmation that takes longer is given up, and the
+# charge is left for GET /status to record (R9-G).
+WEBHOOK_CONFIRMATION_SECONDS = 3.0
+# What recording an approved charge without the browser came to (R9-G): activate_approved_charge()
+# and get_subscription_status() log it; the webhook answers Shopify with a fixed text for it.
+#   activated: recorded now. already_recorded: a local subscription holds the charge already.
+#   not_started_here: no integration of the shop (or the caller's) started this charge.
+#   unclaimed: only integrations without an owner started it. integration_not_active: the one
+#   that started it is not ACTIVE (ERROR: the store must be reconnected first).
+#   reconnect_required: its stored token cannot be used. not_confirmed: Shopify could not be
+#   asked, its answer could not be read, or the database failed. not_active: Shopify does not
+#   list it as an ACTIVE subscription of the app on that shop. refused: listed, but a test
+#   charge in production, not one of the paid plans, or it would lower a plan Shopify may
+#   still bill.
+ChargeRecording = Literal[
+    "activated",
+    "already_recorded",
+    "not_started_here",
+    "unclaimed",
+    "integration_not_active",
+    "reconnect_required",
+    "not_confirmed",
+    "not_active",
+    "refused",
+]
 # AppSubscriptionStatus values (Admin API 2026-01; ACCEPTED is deprecated): what a log line
 # may repeat of the status Shopify answered. Anything else is logged as unknown.
 _SUBSCRIPTION_STATUSES = frozenset({"ACTIVE", "CANCELLED", "DECLINED", "EXPIRED", "FROZEN", "PENDING", "ACCEPTED"})
+# The errors' extensions.code values the GraphQL Admin API documents (admin-graphql/2026-01,
+# "Status and error codes": THROTTLED, ACCESS_DENIED, SHOP_INACTIVE, INTERNAL_SERVER_ERROR,
+# "Additional error codes may also be shown"; MAX_COST_EXCEEDED in its sample answers): what a
+# log line may repeat of a ShopifyGraphQLError's codes. The codes are Shopify's text: any
+# other is logged as "an undocumented code".
+_DOCUMENTED_ERROR_CODES = frozenset(
+    {"THROTTLED", "ACCESS_DENIED", "SHOP_INACTIVE", "INTERNAL_SERVER_ERROR", "MAX_COST_EXCEEDED"}
+)
+
+
+def _error_codes(exc: Exception) -> str | None:
+    """
+    A ShopifyGraphQLError's codes for the log: each documented one by name, each once, "an
+    undocumented code" for any other, "an error without a code" for an error that has none.
+    None for any other exception.
+    """
+    if not isinstance(exc, ShopifyGraphQLError):
+        return None
+    names = [code if code in _DOCUMENTED_ERROR_CODES else "an undocumented code" for code in exc.codes]
+    if exc.has_codeless_error:
+        names.append("an error without a code")
+    return ", ".join(dict.fromkeys(names)) or "no code"
 
 
 def _log_failure(what: str, shop: str, exc: Exception) -> None:
     """
-    Log a Shopify billing call that raised: what failed, for which shop, and the exception's
-    type. Nothing the exception carries, and no traceback.
+    Log a Shopify billing call that raised: what failed, for which shop, the exception's
+    type and, for an answer with errors (ShopifyGraphQLError), its error codes
+    (_error_codes; BUG-507). Not the exception's message (Shopify's error messages, URLs),
+    nothing else it carries, and no traceback.
 
     Not logger.exception(): Sentry (core/sentry.py; the SDK's include_local_variables is on
     by default) sends the local variables of every frame of a logged exception's traceback,
     and these frames hold the shop's decrypted access token (`access_token` here and in the
     GraphQL client below; the SDK's scrubber only knows names such as "token").
     """
-    logger.error("%s for %s failed (%s)", what, shop, type(exc).__name__)
+    codes = _error_codes(exc)
+    if codes is None:
+        logger.error("%s for %s failed (%s)", what, shop, type(exc).__name__)
+    else:
+        logger.error("%s for %s failed (%s; error codes: %s)", what, shop, type(exc).__name__, codes)
+
+
+class BillingReconnectRequiredError(CredentialsInvalidError):
+    """
+    The shop's stored access token cannot be used (_read_access_token), or the integration
+    is in ERROR, the state the app puts such a store in (_get_shopify_integration): nothing was
+    sent to Shopify, and only reconnecting the store helps (BUG-507). verify_subscription() and
+    get_subscription_status() raise it; the routes answer RECONNECT_REQUIRED_MESSAGE. A
+    CredentialsInvalidError, the type services/integration/exceptions.py gives a credential
+    failure, so a caller tells it from a failed request without importing this module. It
+    carries the store URL and the integration id: neither the token nor the cause's text.
+    """
+
+    def __init__(self, integration: Integration) -> None:
+        super().__init__(
+            store_url=integration.store_url,
+            integration_id=str(integration.id),
+            detail="the stored access token cannot be used",
+        )
+
+
+class BillingCallFailedError(IntegrationError):
+    """
+    A billing request to Shopify could not be sent or answered (BUG-507): the access token
+    could not be had for a reason that may pass (TokenRefreshUnavailableError, ...), the
+    request failed, or Shopify's answer had errors or could not be read. Nothing is known of
+    what was asked; trying again may help. verify_subscription() raises it: "could not
+    verify", where it used to answer "not active". It carries no text of the cause.
+    """
+
+    def __init__(self) -> None:
+        super().__init__("The Shopify billing request could not be completed")
 
 
 # A charge id as Shopify gives it: the AppSubscription's number, or its GID.
@@ -101,6 +230,142 @@ def subscription_gid(charge_id: object) -> str | None:
         return None
     match = _CHARGE_ID.fullmatch(charge_id)
     return None if match is None else f"{_SUBSCRIPTION_GID_PREFIX}{match.group(1)}"
+
+
+# =============================================================================
+# Recording an approved charge without the browser (R9-G)
+# =============================================================================
+#
+# Only verify_subscription() activated a plan, and only when the merchant's browser came back
+# (GET /callback with a state that holds, or POST /verify from the billing page inside the
+# admin). Every other approval was billed by Shopify and never recorded here. Two paths that
+# need no browser now record it, through _activate_local_subscription() as verify does:
+# activate_approved_charge() for the app_subscriptions/update webhook (ACTIVE), and
+# get_subscription_status() from the list GET /status reads anyway. Both record a charge only
+# when all of these hold:
+#   - an integration of the shop started it: its settings still hold the charge's id as
+#     pending_shopify_subscription_id (create_subscription writes it, activation removes it).
+#     That integration is ACTIVE and owned; for the webhook, no other account's integration
+#     holds the same id. The owner is the account whose plan it is, as for POST /verify;
+#   - Shopify, asked with that integration's own token, lists it among the app's active
+#     subscriptions on that shop (currentAppInstallation.activeSubscriptions), with status
+#     ACTIVE; never the webhook's payload alone;
+#   - it is not a test charge where this API makes real ones (production): a test charge is
+#     not paid;
+#   - its name is one of the paid plans (SHOPIFY_PLANS), exactly: the tier and the price come
+#     from there, never from the payload;
+#   - no local subscription holds it yet (it would be recorded already, perhaps for another
+#     account), and recording it does not lower a plan Shopify may still bill. A lower plan is
+#     recorded only once Shopify itself ended the held one (_shopify_ended_the_held_plan): the
+#     plan is a Shopify billing tier billed as a charge, Shopify's list for this shop no longer
+#     holds that charge, and that charge can only be on this shop. create_subscription asks for
+#     APPLY_IMMEDIATELY, which "Cancels the merchant's current app subscription immediately"
+#     (Admin API 2026-01) as the new one is approved, and Shopify does not guarantee the order
+#     of the ACTIVE and CANCELLED updates: refusing the lower plan then left the CANCELLED
+#     update to move the account to Free while Shopify billed the lower plan (R9-G review).
+#     A plan paid otherwise (MNEE), a tier Shopify billing does not know (enterprise), a held
+#     charge Shopify still lists, or an account with a Shopify connection to another shop is
+#     left as it is, for the merchant's own POST /verify.
+# Activation removes the pending id, so a replayed webhook or a second status read records
+# nothing more. When anything fails, nothing changes and the pending id stays, so the next
+# GET /status (the billing page inside the admin) records the charge.
+
+
+def _pending_charge(integration: Integration) -> str | None:
+    """The GID of the charge `integration` started and nothing has recorded yet, None if none."""
+    stored = integration.settings
+    value = stored.get("pending_shopify_subscription_id") if isinstance(stored, dict) else None
+    return subscription_gid(value)
+
+
+def _paid_tier_named(name: object) -> str | None:
+    """The paid tier whose Shopify plan is called exactly `name` (create_subscription's name), None otherwise."""
+    for tier, plan in SHOPIFY_PLANS.items():
+        if plan.name == name and Decimal(plan.price_amount) > 0:
+            return tier
+    return None
+
+
+def _plan_price(tier: object) -> Decimal | None:
+    """The monthly price of a Shopify billing tier, None for a tier Shopify billing does not know."""
+    plan = SHOPIFY_PLANS.get(tier) if isinstance(tier, str) else None
+    return None if plan is None else Decimal(plan.price_amount)
+
+
+def _lowers_the_plan(current: Subscription | None, tier: str) -> bool:
+    """
+    True if recording `tier` would put the account on a lower plan than the one it holds, or
+    the one it holds is not a Shopify billing tier (enterprise, say): such a plan is left as it
+    is unless Shopify itself ended it (_shopify_ended_the_held_plan). Without a subscription
+    the account is on Free.
+    """
+    if current is None:
+        return False
+    held = _plan_price(current.tier)
+    new = _plan_price(tier)
+    return held is None or new is None or new < held
+
+
+def _held_charge_ended(current: Subscription, listed: list) -> bool:
+    """
+    True when the charge the account's plan is billed as (shopify_charge_id, GID or number)
+    is not in `listed`, the app's active subscriptions Shopify just answered for one shop.
+    False for a plan without a charge, and for a list with an entry whose id cannot be read:
+    that entry may be the held charge. Says nothing of a charge on another shop.
+    """
+    held = subscription_gid(current.shopify_charge_id)
+    if held is None:
+        return False
+    listed_ids = [subscription_gid(entry.get("id")) if isinstance(entry, dict) else None for entry in listed]
+    return None not in listed_ids and held not in listed_ids
+
+
+def _stored_token(integration: Integration) -> object:
+    """access_token_encrypted as bytes, whichever of the types decrypt_token() accepts it comes in."""
+    token = integration.access_token_encrypted
+    if isinstance(token, str):
+        return token.encode()
+    return bytes(token) if isinstance(token, bytearray | memoryview) else token
+
+
+def _held_a_token(integration: Integration) -> bool:
+    """
+    True for an integration that holds an access token or held one, False for one that never
+    completed OAuth (anyone signed in creates one for any shop name with POST /oauth/init):
+    only the first kind can have paid for a plan. The app/uninstalled webhook's test
+    (services/integration/shopify_uninstall.py, _held_a_token): a completed code exchange
+    records the scopes, an uninstall writes b"revoked" over the token, and neither a reconnect
+    nor an uninstall removes the scopes.
+    """
+    return holds_token(integration) or _stored_token(integration) == b"revoked" or bool(integration.scopes)
+
+
+def _may_still_bill(integration: Integration) -> bool:
+    """
+    True for an integration whose shop may be billed for the app today (BUG-825): it holds or
+    held a token (_held_a_token), and the app was not uninstalled there, which ends the app's
+    subscription (app/uninstalled writes b"revoked" with DISCONNECTED). A store the merchant
+    only disconnected here keeps its token, and Shopify goes on billing it. So it does for a store of
+    an account its owner closed (account_closing.py), which reads as uninstalled here: that matters
+    only if an administrator opens the account again.
+    """
+    uninstalled = integration.status == IntegrationStatus.DISCONNECTED and _stored_token(integration) == b"revoked"
+    return _held_a_token(integration) and not uninstalled
+
+
+@dataclass
+class _SubscriptionsRead:
+    """
+    What _read_subscriptions() learnt: the status and message _read_subscription_status()
+    answers, and, for an answer read in full, the integration it was asked for, its shop and
+    Shopify's list of active subscriptions (for get_subscription_status to record from).
+    """
+
+    status: ShopifyBillingStatusResponse
+    unreadable: str | None = None
+    integration: Integration | None = None
+    shop: str | None = None
+    active: list | None = None
 
 
 # =============================================================================
@@ -343,6 +608,12 @@ class ShopifyBillingService:
     maintaining consistent retry, rate limiting, and circuit breaker behavior.
     """
 
+    # For the routes, which import nothing else from this module (tests/test_shopify_billing.py
+    # loads them with a stand-in for it): what they answer for BillingReconnectRequiredError,
+    # and for a charge to verify that names none of several stores (_leaves_the_store_open).
+    RECONNECT_REQUIRED_MESSAGE = RECONNECT_REQUIRED_MESSAGE
+    NAME_THE_STORE_MESSAGE = _NAME_THE_STORE_MESSAGE
+
     def __init__(self, session: AsyncSession):
         self.session = session
         self.shopify = ShopifyService()
@@ -353,7 +624,7 @@ class ShopifyBillingService:
     # =========================================================================
 
     async def _get_shopify_integration(
-        self, user_id: UUID | None = None, shop_domain: str | None = None
+        self, user_id: UUID | None = None, shop_domain: str | None = None, *, changes_plan: bool = False
     ) -> Integration | None:
         """
         The active Shopify integration of `user_id`: the caller's own, never anyone else's.
@@ -374,14 +645,53 @@ class ShopifyBillingService:
         first, with no owner condition, so a signed-in user could name another
         merchant's shop and have that merchant's access token used to read, change or
         cancel their subscription.
+
+        Raises BillingReconnectRequiredError when none of them is ACTIVE but one is in
+        ERROR (the same owner, platform and shop conditions), and returns nothing to use:
+        an integration in ERROR is never used here, whatever its token. ERROR is where the
+        app puts a store whose token it cannot use (token_manager for a refresh token
+        Shopify refused, the health poll and the manual health check for a token that
+        cannot be decrypted or that Shopify refused), and the integrations page offers to
+        reconnect every integration in ERROR. This returned None for it, as for a store
+        that was never connected, so once the token was found unusable every billing route
+        answered "declined", "install the app first" or "nothing to cancel" instead of
+        asking for the reconnect (R7-D review of BUG-507).
+
+        `changes_plan` (create, cancel), for a caller that named no shop: it raises too when
+        another shop than the ACTIVE ones is in ERROR and holds or held a token
+        (_held_a_token). The account's one plan can be billed there, and a change made in the
+        ACTIVE shop would end the plan here while that charge goes on (BUG-012: a token that
+        cannot be read puts its store in ERROR at the first request).
         """
         if user_id is None:
             return None
 
+        active = await self._owned_shopify_integrations(user_id, shop_domain, IntegrationStatus.ACTIVE)
+        if active and (shop_domain or not changes_plan):
+            return active[0]
+        in_error = await self._owned_shopify_integrations(user_id, shop_domain, IntegrationStatus.ERROR)
+        if active:
+            usable = {self._shop_host_or_none(i.store_url) for i in active}
+            in_error = [i for i in in_error if self._shop_host_or_none(i.store_url) not in usable and _held_a_token(i)]
+            if not in_error:
+                return active[0]
+        if in_error:
+            # The id only: not the integration's error_message, and never its token.
+            logger.warning(
+                "Billing refused for integration %s: it is in error, so the store must be reconnected",
+                in_error[0].id,
+            )
+            raise BillingReconnectRequiredError(in_error[0])
+        return None
+
+    async def _owned_shopify_integrations(
+        self, user_id: UUID, shop_domain: str | None, status: IntegrationStatus
+    ) -> list[Integration]:
+        """The user's Shopify integrations in `status`, of the shop `shop_domain` names (any spelling) if it names one."""
         stmt = select(Integration).where(
             Integration.user_id == user_id,
             Integration.platform == EcommercePlatform.SHOPIFY,
-            Integration.status == IntegrationStatus.ACTIVE,
+            Integration.status == status,
         )
         result = await self.session.execute(stmt)
         owned = list(result.scalars().all())
@@ -390,7 +700,70 @@ class ShopifyBillingService:
             wanted = self._shop_host_or_none(shop_domain)
             owned = [i for i in owned if wanted is not None and self._shop_host_or_none(i.store_url) == wanted]
 
-        return owned[0] if owned else None
+        return owned
+
+    async def _leaves_the_store_open(self, user_id: UUID | None, shop_domain: str | None) -> bool:
+        """
+        True for a request that names no shop from an account with several (BUG-825): Shopify
+        integrations that are not DISCONNECTED, each shop counted once, without those that never
+        held a token (a connection that was refused is in ERROR). The lookup would take any
+        ACTIVE one of them, and leave out the one that pays for the plan when it is in ERROR or
+        paused.
+        """
+        if user_id is None or shop_domain:
+            return False
+        connected = await self.session.execute(
+            select(Integration).where(
+                Integration.user_id == user_id,
+                Integration.platform == EcommercePlatform.SHOPIFY,
+                Integration.status != IntegrationStatus.DISCONNECTED,
+            )
+        )
+        shops = {self._shop_host_or_none(row.store_url) for row in connected.scalars().all() if _held_a_token(row)}
+        return len(shops - {None}) > 1
+
+    async def _paid_by_another_shop(self, integration: Integration, active_here: str | None) -> bool:
+        """
+        True when the plan of `integration`'s owner is billed on another of their shops
+        (BUG-825): it goes on when the subscription of this shop is cancelled, or when this shop
+        has none. `active_here`: this shop's active subscription, None without one.
+
+        The plan records its charge (shopify_charge_id), not the shop. So this shop is asked for
+        that charge, unless the answer is known: it is `active_here`, or no other shop may still
+        bill the account (_may_still_bill). Shopify answers null for a charge of another shop,
+        and the subscription for one of this shop that has ended.
+
+        Raises what _read_access_token() raises, and BillingCallFailedError when Shopify could
+        not be asked.
+        """
+        plan = (
+            await self.session.execute(select(Subscription).where(Subscription.user_id == integration.user_id))
+        ).scalar_one_or_none()
+        charge = subscription_gid(plan.shopify_charge_id) if plan is not None else None
+        if charge is None or charge == subscription_gid(active_here):
+            return False
+        shop = self._get_shop_domain(integration)
+        connections = await self.session.execute(
+            select(Integration).where(
+                Integration.user_id == integration.user_id,
+                Integration.platform == EcommercePlatform.SHOPIFY,
+            )
+        )
+        if not any(
+            self._shop_host_or_none(row.store_url) != shop and _may_still_bill(row)
+            for row in connections.scalars().all()
+        ):
+            return False
+
+        what = "Checking which store the plan is billed on"
+        access_token = await self._read_access_token(integration, what, shop)
+        try:
+            async with RetryableClient(shop, "shopify", RetryConfig(max_retries=2), 15.0) as rc:
+                data = await self.shopify._graphql(rc, shop, access_token, CHECK_SUBSCRIPTION_QUERY, {"id": charge})
+            return data["node"] is None
+        except Exception as exc:
+            _log_failure(what, shop, exc)
+            raise BillingCallFailedError() from None
 
     @staticmethod
     def _shop_host_or_none(store_url: str) -> str | None:
@@ -402,7 +775,41 @@ class ShopifyBillingService:
 
     async def _get_access_token(self, integration: Integration) -> str:
         """The stored access token, refreshed first if it is about to expire (token_manager)."""
-        return await get_access_token(self.session, integration, decrypt=decrypt_token)
+        return await get_access_token(self.session, integration, decrypt=credential_reader(integration, decrypt_token))
+
+    async def _read_access_token(self, integration: Integration, what: str, shop: str) -> str:
+        """
+        The shop's access token (_get_access_token) for the billing request `what` is about
+        to send. When there is none to send, the failure is logged (_log_failure) and raised
+        as BillingReconnectRequiredError if the stored token cannot be used
+        (CredentialsInvalidError: it cannot be read, or Shopify refused to refresh it), else as
+        BillingCallFailedError: trying again may help.
+
+        BUG-507: create, cancel and the status read read the token before their error
+        handling, so a token that cannot be used answered 500; verify read it inside its own
+        and answered "not active", which the billing page showed as a declined charge.
+        BUG-012: a store whose token cannot be read is also set to ERROR; left ACTIVE, the
+        merchant told to reconnect it could not.
+        """
+        try:
+            return await self._get_access_token(integration)
+        except CredentialsInvalidError as exc:
+            _log_failure(what, shop, exc)
+            reconnect = BillingReconnectRequiredError(integration)
+            await self._save_reconnect_required(integration)
+            raise reconnect from None
+        except Exception as exc:
+            _log_failure(what, shop, exc)
+            raise BillingCallFailedError() from None
+
+    async def _save_reconnect_required(self, integration: Integration) -> None:
+        """Set the store to ERROR and commit; a failure is logged by its type, the answer stays the same."""
+        try:
+            await record_reconnect_required(self.session, integration)
+            await self.session.commit()
+        except Exception as exc:
+            logger.error("The reconnect state of a store could not be saved (%s)", type(exc).__name__)
+            await self._roll_back()
 
     def _get_shop_domain(self, integration: Integration) -> str:
         """
@@ -481,10 +888,28 @@ class ShopifyBillingService:
 
         Returns:
             ShopifySubscribeResponse with confirmationUrl
+
+        BUG-825: an account with several Shopify stores has to name the one it means, and its
+        plan becomes free only in the store that pays for it (_paid_by_another_shop).
         """
+        # Validate tier
+        plan_config = SHOPIFY_PLANS.get(tier)
+        if not plan_config:
+            return ShopifySubscribeResponse(
+                success=False,
+                tier=tier,
+                message=f"Invalid tier: {tier}. Must be one of: {list(SHOPIFY_PLANS.keys())}",
+            )
+
+        if await self._leaves_the_store_open(user_id, shop_domain):
+            return ShopifySubscribeResponse(success=False, tier=tier, message=_NAME_THE_STORE_MESSAGE)
+
         # Short-circuit: "free" tier = cancel existing subscription + downgrade locally
         if tier == "free":
-            integration = await self._get_shopify_integration(user_id, shop_domain)
+            try:
+                integration = await self._get_shopify_integration(user_id, shop_domain, changes_plan=True)
+            except BillingReconnectRequiredError:  # the integration is in ERROR
+                return ShopifySubscribeResponse(success=False, tier="free", message=RECONNECT_REQUIRED_MESSAGE)
             if not integration:
                 return ShopifySubscribeResponse(
                     success=False,
@@ -497,13 +922,24 @@ class ShopifyBillingService:
             # Shopify's subscriptions cannot be read, nothing changes: an error is no proof that
             # there is nothing to cancel. Both used to answer "Downgraded" in any case, and a
             # failed read moved the merchant to free while the charge went on.
-            status_resp, unreadable = await self._read_subscription_status(user_id, shop_domain)
-            if unreadable:
-                return ShopifySubscribeResponse(success=False, tier="free", message=unreadable)
-            if status_resp.has_active_subscription and status_resp.shopify_subscription_id:
+            try:
+                status_resp, unreadable = await self._read_subscription_status(user_id, shop_domain)
+                if unreadable:
+                    return ShopifySubscribeResponse(success=False, tier="free", message=unreadable)
+                if not status_resp.has_active_subscription and await self._paid_by_another_shop(integration, None):
+                    return ShopifySubscribeResponse(success=False, tier="free", message=_PAID_BY_ANOTHER_STORE_MESSAGE)
+            except BillingReconnectRequiredError:
+                return ShopifySubscribeResponse(success=False, tier="free", message=RECONNECT_REQUIRED_MESSAGE)
+            except BillingCallFailedError:
+                return ShopifySubscribeResponse(success=False, tier="free", message=_STATUS_UNREADABLE_MESSAGE)
+            # An active subscription is cancelled, never downgraded past: one Shopify reported
+            # without its id came back as unreadable above (R4-D review: it was taken for
+            # "nothing to cancel" and the plan moved to free).
+            if status_resp.has_active_subscription:
                 cancelled = await self.cancel_subscription(prorate=True, user_id=user_id, shop_domain=shop_domain)
-                if not cancelled.success:
-                    return ShopifySubscribeResponse(success=False, tier="free", message=cancelled.message)
+                # BUG-825: the plan goes on when another store pays for it. Only this store's charge ended.
+                if not cancelled.success or cancelled.message == _CANCELLED_HERE_ONLY_MESSAGE:
+                    return ShopifySubscribeResponse(success=cancelled.success, tier="free", message=cancelled.message)
             else:
                 await self._downgrade_local_subscription(integration)
             return ShopifySubscribeResponse(
@@ -514,17 +950,11 @@ class ShopifyBillingService:
                 message="Downgraded to free tier.",
             )
 
-        # Validate tier
-        plan_config = SHOPIFY_PLANS.get(tier)
-        if not plan_config:
-            return ShopifySubscribeResponse(
-                success=False,
-                tier=tier,
-                message=f"Invalid tier: {tier}. Must be one of: {list(SHOPIFY_PLANS.keys())}",
-            )
-
         # Find integration
-        integration = await self._get_shopify_integration(user_id, shop_domain)
+        try:
+            integration = await self._get_shopify_integration(user_id, shop_domain, changes_plan=True)
+        except BillingReconnectRequiredError:  # the integration is in ERROR
+            return ShopifySubscribeResponse(success=False, tier=tier, message=RECONNECT_REQUIRED_MESSAGE)
         if not integration:
             return ShopifySubscribeResponse(
                 success=False,
@@ -537,7 +967,12 @@ class ShopifyBillingService:
         except InvalidShopDomainError:
             logger.warning(f"Billing refused for integration {integration.id}: store URL is not a Shopify shop domain")
             return ShopifySubscribeResponse(success=False, tier=tier, message=_NOT_A_SHOP_MESSAGE)
-        access_token = await self._get_access_token(integration)
+        try:
+            access_token = await self._read_access_token(integration, "Creating the Shopify subscription", shop)
+        except BillingReconnectRequiredError:
+            return ShopifySubscribeResponse(success=False, tier=tier, message=RECONNECT_REQUIRED_MESSAGE)
+        except BillingCallFailedError:
+            return ShopifySubscribeResponse(success=False, tier=tier, message=_CREATE_FAILED_MESSAGE)
         return_url = self._build_return_url(shop, integration.user_id)
 
         # Build GraphQL variables
@@ -623,11 +1058,7 @@ class ShopifyBillingService:
 
         except Exception as e:
             _log_failure("Creating the Shopify subscription", shop, e)
-            return ShopifySubscribeResponse(
-                success=False,
-                tier=tier,
-                message=f"Failed to create subscription: {e!s}",
-            )
+            return ShopifySubscribeResponse(success=False, tier=tier, message=_CREATE_FAILED_MESSAGE)
 
     # =========================================================================
     # VERIFY SUBSCRIPTION (after merchant approves)
@@ -654,7 +1085,17 @@ class ShopifyBillingService:
                 theirs, nothing is verified.
 
         Returns:
-            Tuple of (is_active, tier, shopify_subscription_gid)
+            Tuple of (is_active, tier, shopify_subscription_gid): what Shopify reported, or
+            (False, None, None) when there is nothing to ask about (no charge id, no
+            integration of this user for the shop, a store that is not a shop).
+
+        Raises (BUG-507: both were (False, None, None), "not active", which POST /verify
+        answered as a declined charge):
+            BillingReconnectRequiredError: the shop's stored access token cannot be used, or
+                the user's integration of the shop is in ERROR (_get_shopify_integration);
+                nothing was asked.
+            BillingCallFailedError: Shopify could not be asked, or its answer could not be
+                read (or the local subscription not activated): nothing is known.
         """
         gid = subscription_gid(charge_id)
         if gid is None:
@@ -672,12 +1113,14 @@ class ShopifyBillingService:
             logger.warning(f"Billing refused for integration {integration.id}: store URL is not a Shopify shop domain")
             return False, None, None
 
+        # A token that cannot be decrypted (stored under another ENCRYPTION_KEY, the Bug 313.01
+        # situation) or refreshed is a charge that could not be verified (BUG-361 follow-up),
+        # raised as such (BUG-507): Shopify's return to GET /callback still forwards the
+        # merchant to the billing page (complete_billing_return), and POST /verify asks them to
+        # reconnect the store or to try again instead of reporting the charge declined.
+        access_token = await self._read_access_token(integration, "Verifying the Shopify subscription", shop)
+
         try:
-            # Inside the try (BUG-361 follow-up): a token that cannot be decrypted (stored under
-            # another ENCRYPTION_KEY, the Bug 313.01 situation) is a charge that could not be
-            # verified, not an error: Shopify's return to GET /callback still forwards the
-            # merchant to the billing page instead of answering 500.
-            access_token = await self._get_access_token(integration)
             async with RetryableClient(shop, "shopify", RetryConfig(max_retries=2), 15.0) as rc:
                 data = await self.shopify._graphql(
                     rc,
@@ -720,11 +1163,11 @@ class ShopifyBillingService:
 
         except Exception as e:
             _log_failure("Verifying the Shopify subscription", shop, e)
-            return False, None, None
+            raise BillingCallFailedError() from None
 
     async def complete_billing_return(
         self, charge_id: str, shop: str | None, state: str | None
-    ) -> Literal["activated", "not_active", "state_refused"]:
+    ) -> Literal["activated", "not_active", "not_verified", "reconnect_required", "state_refused"]:
         """
         Shopify's redirect to the returnUrl after the merchant approved a charge, which may
         come without a session (BUG-361): activate the local subscription if the request's
@@ -737,16 +1180,24 @@ class ShopifyBillingService:
            user, for the user and the shop the state names (verify_subscription): only that
            user's ACTIVE integration of that shop, its own stored token, node(id:) on
            Shopify, and the local subscription activated only if Shopify answers ACTIVE:
-           "activated", else "not_active".
+           "activated", else "not_active". When the charge could not be verified (BUG-507):
+           "reconnect_required" for a stored token that cannot be used or an integration in
+           ERROR, "not_verified" when Shopify could not be asked or its answer could not be
+           read.
         """
         returned = read_billing_return_state(state, shop)
         if returned is None:
             # A fixed text: the state and the shop are whatever the request carried.
             logger.warning("Billing return: the state does not hold (altered, expired or of another shop)")
             return "state_refused"
-        is_active, _tier, _gid = await self.verify_subscription(
-            charge_id=charge_id, shop_domain=returned.shop, user_id=returned.user_id
-        )
+        try:
+            is_active, _tier, _gid = await self.verify_subscription(
+                charge_id=charge_id, shop_domain=returned.shop, user_id=returned.user_id
+            )
+        except BillingReconnectRequiredError:
+            return "reconnect_required"
+        except BillingCallFailedError:
+            return "not_verified"
         return "activated" if is_active else "not_active"
 
     # =========================================================================
@@ -765,15 +1216,38 @@ class ShopifyBillingService:
         Also answers "no active subscription" when Shopify's answer could not be had or read
         (a store URL that is not a shop, an error); what changes the plan reads the status
         through _read_subscription_status(), which tells the two apart (BUG-488).
+
+        Raises BillingReconnectRequiredError when the shop's stored access token cannot be
+        used, or the caller's integration of the shop is in ERROR: only reconnecting the store
+        helps, and GET /status says so (BUG-507; it was a 500, and "no active subscription"
+        for an integration in ERROR).
+
+        Records the approved charge the caller's integration started when Shopify's answer
+        lists it as active and nothing recorded it (R9-G; _record_pending_charge): the repair
+        for an approval whose browser never came back and whose webhook could not confirm it.
+        From the same answer: no request more than before. Whatever that comes to, the status
+        is answered as before.
         """
-        status, _unreadable = await self._read_subscription_status(user_id, shop_domain)
-        return status
+        read = await self._read_subscriptions(user_id, shop_domain)
+        if read.unreadable is None and read.active and read.integration is not None:
+            await self._record_pending_charge(read.integration, read.shop, read.active)
+        return read.status
 
     async def _read_subscription_status(
         self,
         user_id: UUID | None,
         shop_domain: str | None,
     ) -> tuple[ShopifyBillingStatusResponse, str | None]:
+        """
+        What Shopify reports about the caller's subscription (_read_subscriptions), as
+        get_subscription_status() answers it, and the message for the merchant when it could
+        not be read. What changes the plan (the change to Free, cancel) reads it here; it
+        records nothing.
+        """
+        read = await self._read_subscriptions(user_id, shop_domain)
+        return read.status, read.unreadable
+
+    async def _read_subscriptions(self, user_id: UUID | None, shop_domain: str | None) -> _SubscriptionsRead:
         """
         What Shopify reports about the caller's subscription, as get_subscription_status()
         answers it, and None; or, when Shopify could not be asked or its answer could not be
@@ -783,37 +1257,42 @@ class ShopifyBillingService:
 
         An answer reads as "no active subscription" only when Shopify returned the
         installation with an empty activeSubscriptions list: nothing else proves that there
-        is no charge to cancel before the local plan moves to free (BUG-488).
+        is no charge to cancel before the local plan moves to free (BUG-488). An active
+        subscription Shopify gave no id for is returned as read, with
+        _STATUS_UNREADABLE_MESSAGE: it cannot be cancelled, and it does not prove there is
+        nothing to cancel either (R4-D review).
+
+        Raises BillingReconnectRequiredError when the shop's stored access token cannot be
+        used, or the caller's integration of the shop is in ERROR (_get_shopify_integration;
+        nothing was asked; BUG-507). An access token that could not be had for another
+        reason is an answer that could not be had: _STATUS_UNREADABLE_MESSAGE.
+
+        Returned as a _SubscriptionsRead: an answer read in full (no message) also carries the
+        integration, its shop and Shopify's list.
         """
         no_subscription = ShopifyBillingStatusResponse(has_active_subscription=False)
         integration = await self._get_shopify_integration(user_id, shop_domain)
         if not integration:
-            return no_subscription, None
+            return _SubscriptionsRead(no_subscription)
 
         try:
             shop = self._get_shop_domain(integration)
         except InvalidShopDomainError:
             logger.warning(f"Billing refused for integration {integration.id}: store URL is not a Shopify shop domain")
-            return no_subscription, _NOT_A_SHOP_MESSAGE
-        access_token = await self._get_access_token(integration)
+            return _SubscriptionsRead(no_subscription, _NOT_A_SHOP_MESSAGE)
+        try:
+            access_token = await self._read_access_token(integration, "Checking the Shopify subscription", shop)
+        except BillingCallFailedError:
+            return _SubscriptionsRead(no_subscription, _STATUS_UNREADABLE_MESSAGE)
 
         try:
-            async with RetryableClient(shop, "shopify", RetryConfig(max_retries=2), 15.0) as rc:
-                data = await self.shopify._graphql(
-                    rc,
-                    shop,
-                    access_token,
-                    ACTIVE_SUBSCRIPTIONS_QUERY,
-                )
-
-            installation = data.get("currentAppInstallation")
-            active_subs = installation.get("activeSubscriptions") if isinstance(installation, dict) else None
-            if not isinstance(active_subs, list):
+            active_subs = await self._fetch_active_subscriptions(shop, access_token)
+            if active_subs is None:
                 logger.warning(f"Subscription status for {shop}: Shopify's answer has no list of active subscriptions")
-                return no_subscription, _STATUS_UNREADABLE_MESSAGE
+                return _SubscriptionsRead(no_subscription, _STATUS_UNREADABLE_MESSAGE)
 
             if not active_subs:
-                return no_subscription, None
+                return _SubscriptionsRead(no_subscription, None, integration, shop, active_subs)
 
             # Take the first (should only be one per app)
             sub = active_subs[0]
@@ -831,7 +1310,7 @@ class ShopifyBillingService:
                     price = price_info.get("amount")
                     currency = price_info.get("currencyCode")
 
-            return ShopifyBillingStatusResponse(
+            status = ShopifyBillingStatusResponse(
                 has_active_subscription=True,
                 tier=tier,
                 plan_name=plan_name,
@@ -842,11 +1321,224 @@ class ShopifyBillingService:
                 test=sub.get("test", False),
                 price=price,
                 currency=currency,
-            ), None
+            )
+            if not status.shopify_subscription_id:
+                # AppSubscription.id is ID! in the schema: an answer that cannot be fully read.
+                logger.warning(
+                    "Subscription status for %s: Shopify reported an active subscription without its id", shop
+                )
+                return _SubscriptionsRead(status, _STATUS_UNREADABLE_MESSAGE)
+            return _SubscriptionsRead(status, None, integration, shop, active_subs)
 
         except Exception as e:
             _log_failure("Checking the Shopify subscription", shop, e)
-            return no_subscription, _STATUS_UNREADABLE_MESSAGE
+            return _SubscriptionsRead(no_subscription, _STATUS_UNREADABLE_MESSAGE)
+
+    async def _fetch_active_subscriptions(
+        self, shop: str, access_token: str, *, max_retries: int = 2, timeout: float = 15.0
+    ) -> list | None:
+        """
+        One request for the app's active subscriptions on `shop`
+        (currentAppInstallation.activeSubscriptions, [AppSubscription!]! in Admin API 2026-01):
+        the list Shopify answered, None for an answer without one. Raises what _graphql raises.
+        """
+        async with RetryableClient(shop, "shopify", RetryConfig(max_retries=max_retries), timeout) as rc:
+            data = await self.shopify._graphql(
+                rc,
+                shop,
+                access_token,
+                ACTIVE_SUBSCRIPTIONS_QUERY,
+            )
+        installation = data.get("currentAppInstallation")
+        active = installation.get("activeSubscriptions") if isinstance(installation, dict) else None
+        return active if isinstance(active, list) else None
+
+    # =========================================================================
+    # RECORDING AN APPROVED CHARGE WITHOUT THE BROWSER (R9-G)
+    # =========================================================================
+
+    async def activate_approved_charge(self, charge_id: object, integrations: Iterable[Integration]) -> ChargeRecording:
+        """
+        The app_subscriptions/update webhook's ACTIVE for a charge no local subscription
+        holds (R9-G): record it if the shop's integration started it and Shopify confirms it
+        (the rules above _pending_charge). Never raises: every failure is logged by its type
+        and leaves everything as it was, the pending charge id included, for GET /status.
+
+        `charge_id`: the payload's admin_graphql_api_id, the GID or its number. Nothing else
+        of the payload is used. `integrations`: the shop's Shopify integrations that hold a
+        token (the webhook's own lookup); only the one that started the charge is used.
+
+        One request to Shopify at most, given up after WEBHOOK_CONFIRMATION_SECONDS and not
+        retried: Shopify wants the webhook answered within 5 seconds. Reading the token may
+        take longer when it has to be refreshed first (token_manager).
+        """
+        gid = subscription_gid(charge_id)
+        if gid is None:
+            return "not_started_here"
+        started = [integration for integration in integrations if _pending_charge(integration) == gid]
+        if not started:
+            return "not_started_here"
+        owned = [integration for integration in started if integration.user_id is not None]
+        if not owned:
+            logger.warning("Approved Shopify subscription %s: only an unclaimed integration started it", gid)
+            return "unclaimed"
+        if len({integration.user_id for integration in owned}) > 1:
+            logger.warning("Approved Shopify subscription %s: integrations of several accounts hold it", gid)
+            return "refused"
+        active = [integration for integration in owned if integration.status == IntegrationStatus.ACTIVE]
+        if not active:
+            # ERROR above all: its token is never read here (as _get_shopify_integration).
+            logger.warning(
+                "Approved Shopify subscription %s: integration %s that started it is not active; "
+                "left for GET /status once it is",
+                gid,
+                owned[0].id,
+            )
+            return "integration_not_active"
+        integration = active[0]
+
+        try:
+            shop = self._get_shop_domain(integration)
+        except InvalidShopDomainError:
+            logger.warning(f"Billing refused for integration {integration.id}: store URL is not a Shopify shop domain")
+            return "not_confirmed"
+        what = "Confirming an approved Shopify subscription"
+        try:
+            access_token = await self._read_access_token(integration, what, shop)
+        except BillingReconnectRequiredError:
+            return "reconnect_required"
+        except BillingCallFailedError:
+            return "not_confirmed"
+        try:
+            listed = await asyncio.wait_for(
+                self._fetch_active_subscriptions(
+                    shop, access_token, max_retries=0, timeout=WEBHOOK_CONFIRMATION_SECONDS
+                ),
+                timeout=WEBHOOK_CONFIRMATION_SECONDS,
+            )
+        except Exception as exc:
+            _log_failure(what, shop, exc)
+            return "not_confirmed"
+        if listed is None:
+            logger.warning("%s for %s: Shopify's answer has no list of active subscriptions", what, shop)
+            return "not_confirmed"
+        return await self._record_charge(integration, shop, gid, listed)
+
+    async def _record_pending_charge(self, integration: Integration, shop: str, listed: list) -> ChargeRecording:
+        """
+        GET /status's part (R9-G): record the charge `integration` started if `listed`, the
+        active subscriptions Shopify just answered for its shop, holds it. Never raises.
+        """
+        gid = _pending_charge(integration)
+        if gid is None:
+            return "not_started_here"
+        outcome = await self._record_charge(integration, shop, gid, listed)
+        logger.info("Billing status for %s: the subscription %s this store started: %s", shop, gid, outcome)
+        return outcome
+
+    async def _record_charge(self, integration: Integration, shop: str, gid: str, listed: list) -> ChargeRecording:
+        """
+        Record the charge `gid` that `integration` started, as Shopify lists it in `listed`
+        (its active subscriptions on `shop`, read with this integration's token), through
+        _activate_local_subscription() as verify_subscription() does. The checks are the rules
+        above _pending_charge. Never raises: a database failure is rolled back and logged by
+        its type, and nothing changes.
+        """
+        reported = next(
+            (entry for entry in listed if isinstance(entry, dict) and subscription_gid(entry.get("id")) == gid), None
+        )
+        if reported is None or reported.get("status") != "ACTIVE":
+            return "not_active"
+        is_test = reported.get("test")
+        if not isinstance(is_test, bool) or (is_test and not self._is_test):
+            # A test charge is not paid: never a plan in production. Boolean! in the schema.
+            logger.warning(
+                "Approved Shopify subscription %s for %s: a test charge or an unreadable test flag", gid, shop
+            )
+            return "refused"
+        plan_name = reported.get("name")
+        tier = _paid_tier_named(plan_name)
+        if tier is None:
+            logger.warning("Approved Shopify subscription %s for %s: its name is not one of the paid plans", gid, shop)
+            return "refused"
+        user_id = integration.user_id
+        if user_id is None:
+            return "unclaimed"
+        period_end = reported.get("currentPeriodEnd")
+        trial_days = reported.get("trialDays")
+
+        try:
+            number = gid.removeprefix(_SUBSCRIPTION_GID_PREFIX)
+            holders = await self.session.execute(
+                select(Subscription.id).where(Subscription.shopify_charge_id.in_([gid, number]))
+            )
+            if holders.first() is not None:
+                return "already_recorded"
+            current = (
+                await self.session.execute(select(Subscription).where(Subscription.user_id == user_id))
+            ).scalar_one_or_none()
+            if _lowers_the_plan(current, tier) and not await self._shopify_ended_the_held_plan(
+                current, integration, shop, listed
+            ):
+                logger.warning(
+                    "Approved Shopify subscription %s for %s: not recorded, %s would lower a plan Shopify may "
+                    "still bill or replace one Shopify billing does not know",
+                    gid,
+                    shop,
+                    tier,
+                )
+                return "refused"
+            await self._activate_local_subscription(
+                integration=integration,
+                tier=tier,
+                shopify_subscription_id=gid,
+                plan_name=plan_name,
+                is_test=is_test,
+                trial_days=trial_days if isinstance(trial_days, int) else None,
+                current_period_end=period_end if isinstance(period_end, str) else None,
+            )
+        except Exception as exc:
+            logger.error(
+                "Recording the approved Shopify subscription %s for %s failed (%s); nothing was changed",
+                gid,
+                shop,
+                type(exc).__name__,
+            )
+            await self._roll_back()
+            return "not_confirmed"
+        logger.info("Recorded the approved Shopify subscription %s for %s (%s), as Shopify lists it", gid, shop, tier)
+        return "activated"
+
+    async def _shopify_ended_the_held_plan(
+        self, current: Subscription, integration: Integration, shop: str, listed: list
+    ) -> bool:
+        """
+        True when recording a lower plan only records what Shopify already did (R9-G review):
+        the account's plan is a Shopify billing tier billed as a charge, `listed` (the app's
+        active subscriptions Shopify just answered for `shop`) no longer holds that charge
+        (_held_charge_ended), and that charge can only be on `shop`: the account (the owner of
+        `integration`) has no Shopify integration of another shop that holds or held a token
+        (_held_a_token, as app/uninstalled decides which plans a shop bills). A charge on
+        another shop is never in this shop's list, so its absence there proves nothing.
+        """
+        if _plan_price(current.tier) is None or not _held_charge_ended(current, listed):
+            return False
+        connections = await self.session.execute(
+            select(Integration).where(
+                Integration.user_id == integration.user_id,
+                Integration.platform == EcommercePlatform.SHOPIFY,
+            )
+        )
+        return not any(
+            self._shop_host_or_none(row.store_url) != shop and _held_a_token(row) for row in connections.scalars().all()
+        )
+
+    async def _roll_back(self) -> None:
+        """Undo this session's uncommitted changes after a failed recording; a failure here is logged by its type."""
+        try:
+            await self.session.rollback()
+        except Exception as exc:
+            logger.error("Rolling back a failed subscription recording failed too (%s)", type(exc).__name__)
 
     # =========================================================================
     # CANCEL SUBSCRIPTION
@@ -866,16 +1558,37 @@ class ShopifyBillingService:
         not report a cancelled subscription (appSubscription null, or another status); the
         merchant used to be moved to free then, while Shopify could go on billing the charge.
         Every other answer is a failure, and nothing changes here.
+
+        The subscription to cancel is read as the change to free reads it
+        (_read_subscription_status, BUG-507): subscriptions Shopify's answer did not tell are
+        no longer "No active Shopify subscription to cancel.", and a stored token that cannot
+        be used (it was a 500), or an integration in ERROR, asks for the store to be
+        reconnected.
+
+        BUG-825: an account with several Shopify stores has to name the one it means. Its plan
+        stays as it is when another of them pays for it (_paid_by_another_shop): only this
+        store's subscription ends.
         """
+        if await self._leaves_the_store_open(user_id, shop_domain):
+            return ShopifyCancelResponse(success=False, message=_NAME_THE_STORE_MESSAGE)
+
         # First get the current active subscription ID from Shopify
-        status = await self.get_subscription_status(user_id, shop_domain)
+        try:
+            status, unreadable = await self._read_subscription_status(user_id, shop_domain)
+        except BillingReconnectRequiredError:
+            return ShopifyCancelResponse(success=False, message=RECONNECT_REQUIRED_MESSAGE)
+        if unreadable:
+            return ShopifyCancelResponse(success=False, message=unreadable)
         if not status.has_active_subscription or not status.shopify_subscription_id:
             return ShopifyCancelResponse(
                 success=False,
                 message="No active Shopify subscription to cancel.",
             )
 
-        integration = await self._get_shopify_integration(user_id, shop_domain)
+        try:
+            integration = await self._get_shopify_integration(user_id, shop_domain, changes_plan=True)
+        except BillingReconnectRequiredError:  # put in ERROR since the subscription was read
+            return ShopifyCancelResponse(success=False, message=RECONNECT_REQUIRED_MESSAGE)
         if not integration:
             return ShopifyCancelResponse(
                 success=False,
@@ -887,7 +1600,13 @@ class ShopifyBillingService:
         except InvalidShopDomainError:
             logger.warning(f"Billing refused for integration {integration.id}: store URL is not a Shopify shop domain")
             return ShopifyCancelResponse(success=False, message=_NOT_A_SHOP_MESSAGE)
-        access_token = await self._get_access_token(integration)
+        try:
+            access_token = await self._read_access_token(integration, "Cancelling the Shopify subscription", shop)
+            paid_elsewhere = await self._paid_by_another_shop(integration, status.shopify_subscription_id)
+        except BillingReconnectRequiredError:
+            return ShopifyCancelResponse(success=False, message=RECONNECT_REQUIRED_MESSAGE)
+        except BillingCallFailedError:
+            return ShopifyCancelResponse(success=False, message=_CANCEL_FAILED_MESSAGE)
 
         try:
             async with RetryableClient(shop, "shopify", RetryConfig(max_retries=2), 15.0) as rc:
@@ -929,10 +1648,12 @@ class ShopifyBillingService:
                 )
                 return ShopifyCancelResponse(success=False, message=_CANCEL_NOT_CONFIRMED_MESSAGE)
 
+            logger.info(f"Cancelled Shopify subscription for {shop}")
+            if paid_elsewhere:
+                return ShopifyCancelResponse(success=True, message=_CANCELLED_HERE_ONLY_MESSAGE, status="cancelled")
+
             # Downgrade local subscription to free
             await self._downgrade_local_subscription(integration)
-
-            logger.info(f"Cancelled Shopify subscription for {shop}")
 
             return ShopifyCancelResponse(
                 success=True,
@@ -942,10 +1663,7 @@ class ShopifyBillingService:
 
         except Exception as e:
             _log_failure("Cancelling the Shopify subscription", shop, e)
-            return ShopifyCancelResponse(
-                success=False,
-                message=f"Failed to cancel: {e!s}",
-            )
+            return ShopifyCancelResponse(success=False, message=_CANCEL_FAILED_MESSAGE)
 
     # =========================================================================
     # LOCAL SUBSCRIPTION MANAGEMENT

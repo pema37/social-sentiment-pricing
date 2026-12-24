@@ -15,6 +15,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useIntegrations } from '@/lib/hooks/use-integrations';
 import { getAllSyncStatus } from '@/lib/api/integrations';
 import { integrationKeys } from '@/lib/api/query-keys';
+import { useShopifyEmbedded } from '@/lib/context/shopify-embedded';
+import { platformsToConnect, syncEndNotice } from '@/lib/domain/integrations';
 import { SectionHeader } from '@/components/ui';
 import { IntegrationsList } from '@/components/features/integrations/IntegrationsList';
 import { ConnectPlatformCard } from '@/components/features/integrations/ConnectPlatformCard';
@@ -22,7 +24,7 @@ import { IntegrationsEmptyState } from '@/components/features/integrations/Integ
 import { ConnectionSuccessToast } from '@/components/features/integrations/ConnectionSuccessToast';
 import { SyncProgressBanner } from '@/components/features/integrations/sync-progress-banner';
 import { DiagnosticPanel } from '@/components/features/integrations/diagnostic-panel';
-import { PLATFORM_CONFIGS, type EcommercePlatform } from '@/types/integration';
+import { PLATFORM_CONFIGS } from '@/types/integration';
 
 export default function IntegrationsPage() {
   return (
@@ -45,6 +47,7 @@ function IntegrationsContent() {
   const searchParams = useSearchParams();
   const queryClient = useQueryClient();
   const { data, isLoading, error } = useIntegrations();
+  const { isEmbedded } = useShopifyEmbedded();
   
   // ========== Sync status polling ==========
   const { data: syncStatus } = useQuery({
@@ -58,8 +61,8 @@ function IntegrationsContent() {
     refetchIntervalInBackground: true,
   });
   
-  // Track previous sync state to detect completion
-  const wasSyncingRef = useRef(false);
+  // The stores seen syncing since the last time none was
+  const syncingRef = useRef(new Set<string>());
   
   // Handle OAuth callback params
   const [toast, setToast] = useState<{
@@ -71,25 +74,20 @@ function IntegrationsContent() {
   // Track if we've processed the OAuth callback params
   const hasProcessedCallback = useRef(false);
 
-  // Detect sync completion
+  // Detect the end of the last running sync
   useEffect(() => {
-    const isSyncing = syncStatus?.any_syncing ?? false;
-    
-    if (wasSyncingRef.current && !isSyncing) {
-      // Sync just completed - refresh data and show toast
-      queryClient.invalidateQueries({ queryKey: ['products'] });
-      queryClient.invalidateQueries({ queryKey: ['integrations'] });
-      // Defer setState to avoid cascading render warning
-      queueMicrotask(() => {
-        setToast({
-          type: 'success',
-          message: 'Sync complete! Your products are up to date.',
-        });
-      });
-    }
-    
-    wasSyncingRef.current = isSyncing;
-  }, [syncStatus?.any_syncing, queryClient]);
+    if (!syncStatus) return;
+    const syncing = syncingRef.current;
+    syncStatus.integrations.filter((store) => store.is_syncing).forEach((store) => syncing.add(store.integration_id));
+    if (syncStatus.any_syncing || syncing.size === 0) return;
+
+    const notice = syncEndNotice(syncStatus.integrations.filter((store) => syncing.has(store.integration_id)));
+    syncing.clear();
+    queryClient.invalidateQueries({ queryKey: ['products'] });
+    queryClient.invalidateQueries({ queryKey: ['integrations'] });
+    // Defer setState to avoid cascading render warning
+    queueMicrotask(() => setToast(notice));
+  }, [syncStatus, queryClient]);
 
   useEffect(() => {
     // Only process once
@@ -127,15 +125,8 @@ function IntegrationsContent() {
     });
   }, [searchParams]);
 
-  // Get platforms that aren't connected yet
-  const connectedPlatforms = new Set(
-    data?.integrations
-      .filter((i) => i.status === 'active')
-      .map((i) => i.platform) || []
-  );
-  
-  const availablePlatforms = (Object.keys(PLATFORM_CONFIGS) as EcommercePlatform[])
-    .filter((p) => !connectedPlatforms.has(p));
+  // Get platforms that aren't connected yet (inside the Shopify admin, never Shopify)
+  const availablePlatforms = platformsToConnect(data?.integrations, { embedded: isEmbedded });
 
   const hasIntegrations = (data?.integrations?.length || 0) > 0;
 

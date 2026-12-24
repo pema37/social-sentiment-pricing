@@ -19,6 +19,18 @@ terminal paths (success, failure, chord error, orchestrator safety net).
 FIX (2026-12-11): trigger_sync passes that log's id to the task (sync_log_id), so the
 sync closes its own log rather than the newest open one, and leaves the integration's
 status alone once a newer sync has started.
+
+FIX (2026-12-21, sync-a): trigger_sync starts the sync through start_integration_sync
+(services/integration/sync_service.py, BUG-489), as the merchant's relink does. It checked
+the row it had loaded ("syncing"?) and then wrote: two requests at once both passed, and
+started two full syncs of the store. The helper claims the store with one conditional
+UPDATE (the second request gets 400 "Sync already in progress"), writes the same log and
+sends the same task (a routine sync: no adopt_by_sku). A task the queue did not take
+raised out of the route (a 500) and left the store "syncing" for recover_stuck_syncs; it is
+now recorded as a failed sync and answered 503 with a fixed text, chaining nothing.
+push_prices_to_platform answered any ValueError with 404 and the exception's own text: it
+answers the two refusals PricePushService raises with fixed texts, and leaves any other
+ValueError to the application's handler (a 500 with a fixed text).
 """
 
 import logging
@@ -42,10 +54,22 @@ from schemas.integration import (
     SyncTriggerRequest,
 )
 from services.integration import PricePushService, SyncService
+from services.integration.sync_service import (
+    SYNC_ALREADY_RUNNING_MESSAGE,
+    SYNC_NOT_QUEUED_MESSAGE,
+    SyncAlreadyRunningError,
+    SyncNotQueuedError,
+    start_integration_sync,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# What push_prices_to_platform answers for PricePushService's refusals (its _get_integration):
+# fixed texts, never an exception's.
+INTEGRATION_NOT_FOUND_MESSAGE = "Integration not found"
+INTEGRATION_NOT_ACTIVE_MESSAGE = "Integration is not active"
 
 
 @router.post("/{integration_id}/sync", response_model=SyncStatusResponse)
@@ -62,6 +86,17 @@ async def trigger_sync(
 
     The sync runs in a Celery worker via the sync queue.
     Poll GET /{integration_id}/sync/progress for real-time updates.
+
+    Started by start_integration_sync (2026-12-21): it claims the store with one conditional
+    UPDATE, so of two requests at once only one starts a sync (the other: 400), creates the
+    IntegrationSyncLog that recover_stuck_syncs anchors on (AP-005 BUG 303.01) and the task
+    closes by its id, and sends sync_integration_products to the "sync" queue. A routine
+    sync: it never adopts the merchant's products by SKU (only the relink, POST
+    /product-sync/sync/bulk, asks for that). A task the queue does not take is recorded as a
+    failed sync and answered 503.
+
+    confirm_missing (BUG-574): a sync that would unlink most of the store's products unlinks
+    nothing and ends as failed, with their number; the merchant confirms it with that number.
     """
     stmt = select(Integration).where(
         Integration.id == integration_id,
@@ -76,43 +111,23 @@ async def trigger_sync(
     if integration.status not in (IntegrationStatus.ACTIVE, IntegrationStatus.ERROR):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Integration is not active")
 
-    if integration.sync_status == "syncing":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Sync already in progress")
+    try:
+        sync_log_id = await start_integration_sync(
+            db, integration, current_user.id, confirm_missing=sync_request.confirm_missing
+        )
+    except SyncAlreadyRunningError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=SYNC_ALREADY_RUNNING_MESSAGE) from None
+    except SyncNotQueuedError:
+        # from None: Sentry's FastAPI integration reports a 5xx HTTPException with its cause
+        # chain, and the broker's error (its text can carry the broker URL) has no place there.
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=SYNC_NOT_QUEUED_MESSAGE) from None
 
-    now = datetime.now(UTC)
-
-    # Mark syncing immediately so the UI starts polling
-    integration.sync_status = "syncing"
-    db.add(integration)
-
-    # AP-005 BUG 303.01: Create IntegrationSyncLog here so recover_stuck_syncs
-    # has a reliable anchor to detect and recover stuck syncs.
-    # Without a log record, recover_stuck_syncs falls to a fragile else branch
-    # that only recovers when there is no recent completed log — it silently
-    # skips integrations that have successfully synced before.
-    # The Celery task closes this log (success=True/False, completed_at) via
-    # _close_open_sync_log() in _mark_sync_complete and _sync_single_pass.
-    sync_log = IntegrationSyncLog(
-        integration_id=integration.id,
-        sync_type="full",
-        started_at=now,
+    logger.info(
+        "Sync dispatched to Celery for integration %s by user %s (sync log %s)",
+        integration_id,
+        current_user.id,
+        sync_log_id,
     )
-    sync_log_id = str(sync_log.id)  # made on construction (uuid4)
-    db.add(sync_log)
-    await db.commit()
-
-    # Dispatch to Celery sync queue — proper retries, error handling, status reset.
-    # The task gets the log's id (2026-12-11): it closes this log, and its terminal steps
-    # change the integration's status only while this log is the integration's newest.
-    from workers.tasks.sync_tasks import sync_integration_products
-
-    sync_integration_products.apply_async(
-        args=[str(integration_id), str(current_user.id)],
-        kwargs={"sync_log_id": sync_log_id},
-        queue="sync",
-    )
-
-    logger.info(f"Sync dispatched to Celery for integration {integration_id} by user {current_user.id}")
 
     return SyncStatusResponse(
         integration_id=integration.id,
@@ -234,6 +249,7 @@ async def get_sync_progress(
 
 
 @router.get("/sync/status/all")
+@limiter.exempt  # the Integrations page asks every 2 seconds, per open tab, while a store syncs
 async def get_all_sync_status(
     db: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
@@ -316,7 +332,13 @@ async def push_prices_to_platform(
     db: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
-    """Push all pending price changes to the e-commerce platform."""
+    """Push all pending price changes to the e-commerce platform.
+
+    404 with a fixed text for the two refusals PricePushService raises as ValueError (its
+    _get_integration): an integration that is not the user's, or not active (2026-12-21: the
+    answer was the exception's own text, for any ValueError). Any other ValueError is not a
+    refusal: it goes on to the application's handler (a 500 with a fixed text, and Sentry).
+    """
     price_push_service = PricePushService(db)
 
     try:
@@ -324,19 +346,27 @@ async def push_prices_to_platform(
             integration_id=integration_id,
             user_id=current_user.id,
         )
+    except ValueError as exc:
+        refusal = str(exc)
+        if refusal not in (INTEGRATION_NOT_FOUND_MESSAGE, INTEGRATION_NOT_ACTIVE_MESSAGE):
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=INTEGRATION_NOT_ACTIVE_MESSAGE
+            if refusal == INTEGRATION_NOT_ACTIVE_MESSAGE
+            else INTEGRATION_NOT_FOUND_MESSAGE,
+        ) from None
 
-        logger.info(
-            f"Price push for integration {integration_id}: "
-            f"pushed={result['pushed']}, failed={result['failed']}, skipped={result['skipped']}"
-        )
+    logger.info(
+        f"Price push for integration {integration_id}: "
+        f"pushed={result['pushed']}, failed={result['failed']}, skipped={result['skipped']}"
+    )
 
-        return result
-
-    except ValueError as e:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e)) from e
+    return result
 
 
 @router.get("/{integration_id}/sync/status", response_model=SyncStatusResponse)
+@limiter.exempt  # the Integrations page asks every 2 seconds, per open tab, while a store syncs
 async def get_sync_status(
     request: Request,
     integration_id: UUID,

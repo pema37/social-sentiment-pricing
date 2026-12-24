@@ -35,6 +35,8 @@ import pytest
 SHOP = "my-store.myshopify.com"
 GRAPHQL_URL = f"https://{SHOP}/admin/api/2025-10/graphql.json"
 TOKEN = "shpat_the_merchants_access_token"
+# Shopify's own words, or an exception's: in no message and no log line (2026-12-23).
+REMOTE_WORDS = "words-of-the-remote-answer"
 LOGGER = "services.integration.shopify_products"
 
 NO_PRODUCT_LIST = "Shopify's answer has no product list (the products field is missing or null)"
@@ -173,6 +175,66 @@ class TestTheCompleteList:
 
 
 # ---------------------------------------------------------------------------
+# The products' ids: which linked products the store no longer has (BUG-655)
+# ---------------------------------------------------------------------------
+
+
+def page_of(*products, has_next_page: bool) -> dict:
+    """The data of an answer with these (cursor, node) edges."""
+    edges = [{"cursor": cursor, "node": node} for cursor, node in products]
+    return {"products": {"edges": edges, "pageInfo": {"hasNextPage": has_next_page}}}
+
+
+def a_product(number: int) -> dict:
+    return {"id": f"gid://shopify/Product/{number}"}
+
+
+class TestTheIdsOfTheProducts:
+    async def test_every_page_s_products_as_links_name_them(self, svc, shop):
+        """The number alone, as fetch_products gives it and external_product_id holds it."""
+        fake = shop(
+            page_of(("a1", a_product(1)), ("a2", a_product(2)), has_next_page=True),
+            page_of(("b1", a_product(3)), has_next_page=False),
+        )
+        ids: set[str] = set()
+
+        assert await svc.fetch_product_cursors(SHOP, TOKEN, product_ids=ids) == [None, "a2"]
+
+        assert ids == {"1", "2", "3"}
+        assert all("edges { cursor node { id } }" in " ".join(query.split()) for query in fake.queries)
+
+    async def test_an_empty_store_has_none(self, svc, shop):
+        shop(page_of(has_next_page=False))
+        ids: set[str] = set()
+
+        await svc.fetch_product_cursors(SHOP, TOKEN, product_ids=ids)
+
+        assert ids == set()
+
+    @pytest.mark.parametrize("node", [None, {}, {"id": None}, {"id": ""}, {"id": 7}, "7"], ids=repr)
+    async def test_a_product_without_an_id_leaves_a_gap_so_none_is_given(self, svc, shop, node):
+        """The pages are listed all the same: only the unlinking needs the ids."""
+        shop(
+            page_of(("a1", a_product(1)), ("a2", node), has_next_page=True),
+            page_of(("b1", a_product(3)), has_next_page=False),
+        )
+        ids: set[str] = set()
+
+        assert await svc.fetch_product_cursors(SHOP, TOKEN, product_ids=ids) == [None, "a2"]
+
+        assert ids == set()
+
+    async def test_a_page_that_cannot_be_read_leaves_none(self, svc, shop, error_class):
+        """Not the ids of the pages before it: the products of the others would look deleted."""
+        shop(page_of(("a1", a_product(1)), has_next_page=True), http_status_error(503))
+        ids: set[str] = set()
+
+        await enumeration_error(svc, error_class, product_ids=ids)
+
+        assert ids == set()
+
+
+# ---------------------------------------------------------------------------
 # A page that cannot be read: an error, never the cursors read so far
 # ---------------------------------------------------------------------------
 
@@ -186,7 +248,10 @@ def failure(name: str, products):
     circuit_breaker = importlib.import_module("services.integration.circuit_breaker")
     service = importlib.import_module("services.integration.shopify_service")
     return {
-        "graphql-error": lambda: ValueError("GraphQL error: Throttled"),
+        "graphql-error": lambda: ValueError(f"GraphQL error: {REMOTE_WORDS}"),
+        "access-denied": lambda: service.ShopifyGraphQLError(
+            f"GraphQL error: {REMOTE_WORDS}", codes=("ACCESS_DENIED", REMOTE_WORDS), has_codeless_error=True
+        ),
         "throttled": lambda: service.ShopifyThrottledError(store_url=SHOP, retry_after=3),
         "errors-unreadable": lambda: ValueError(service.GRAPHQL_ERRORS_UNREADABLE),
         "http-503": lambda: http_status_error(503),
@@ -196,8 +261,8 @@ def failure(name: str, products):
         "answer-refused": lambda: http_client.StoreAnswerRefusedError(),
         "circuit-open": lambda: circuit_breaker.CircuitOpenError(f"Circuit {SHOP} is OPEN. Try again in 30.0s."),
         "request-refused": lambda: http_client.StoreUrlNotAllowedError(),
-        "other-value-error": lambda: ValueError("an error no store call is known to raise"),
-        "not-json": lambda: json.JSONDecodeError("Expecting value", "<html>maintenance</html>", 0),
+        "other-value-error": lambda: ValueError(f"an error no store call is known to raise: {REMOTE_WORDS}"),
+        "not-json": lambda: json.JSONDecodeError(REMOTE_WORDS, "<html>maintenance</html>", 0),
         "answer-not-an-object": lambda: ValueError(service.GRAPHQL_ANSWER_NOT_AN_OBJECT),
         "data-not-an-object": lambda: ValueError(service.GRAPHQL_DATA_NOT_AN_OBJECT),
     }[name]()
@@ -206,22 +271,36 @@ def failure(name: str, products):
 # ShopifyService._graphql's messages for an answer it cannot read (BUG-471).
 ANSWER_NOT_AN_OBJECT = "GraphQL answer cannot be read: it is not a JSON object"
 DATA_NOT_AN_OBJECT = "GraphQL answer cannot be read: its data is not a JSON object"
-ERRORS_UNREADABLE = "GraphQL error: the answer's errors cannot be read (not a list of objects)"
+# This app's own words for an answer with errors (ERROR_SHOPIFY_REFUSED, ERROR_THROTTLED).
+REFUSED = "Shopify answered the products query with an error"
+THROTTLED = "Shopify is limiting the app's requests to the store for now; try again in a few minutes"
 NO_DATA = "GraphQL answer cannot be read: it has no data and no errors"
 
 FAILURES = [
-    pytest.param("graphql-error", "GRAPHQL_ERROR", "GraphQL error: Throttled", id="graphql-error"),
-    pytest.param("throttled", "GRAPHQL_ERROR", "GraphQL error: Throttled", id="throttled"),
-    pytest.param("errors-unreadable", "GRAPHQL_ERROR", ERRORS_UNREADABLE, id="errors-unreadable"),
+    pytest.param("graphql-error", "GRAPHQL_ERROR", REFUSED, id="graphql-error"),
+    # The codes Shopify documents are named; another code is Shopify's text, and is not.
+    pytest.param(
+        "access-denied",
+        "GRAPHQL_ERROR",
+        f"{REFUSED} (ACCESS_DENIED, an undocumented code, an error without a code)",
+        id="access-denied",
+    ),
+    pytest.param("throttled", "GRAPHQL_ERROR", f"{THROTTLED} (THROTTLED)", id="throttled"),
+    pytest.param("errors-unreadable", "GRAPHQL_ERROR", REFUSED, id="errors-unreadable"),
     pytest.param("http-503", "HTTP_ERROR", "Shopify answered HTTP 503", id="http-503"),
     pytest.param("http-401", "HTTP_ERROR", "Shopify answered HTTP 401", id="http-401"),
     pytest.param("connection-error", "CONNECTION_ERROR", "(ConnectError)", id="connection-error"),
     pytest.param("timeout", "CONNECTION_ERROR", "(ReadTimeout)", id="timeout"),
     pytest.param("answer-refused", "CONNECTION_ERROR", "(StoreAnswerRefusedError)", id="answer-refused"),
-    pytest.param("circuit-open", "CIRCUIT_OPEN", "circuit breaker is open", id="circuit-open"),
+    pytest.param(
+        "circuit-open",
+        "CIRCUIT_OPEN",
+        "Service temporarily unavailable (the store's circuit breaker is open); nothing was sent",
+        id="circuit-open",
+    ),
     pytest.param("request-refused", "REQUEST_FAILED", "Store URL is not allowed", id="request-refused"),
     pytest.param(
-        "other-value-error", "REQUEST_FAILED", "an error no store call is known to raise", id="other-value-error"
+        "other-value-error", "REQUEST_FAILED", "the request to Shopify failed (ValueError)", id="other-value-error"
     ),
     pytest.param("not-json", "UNUSABLE_ANSWER", "Shopify's answer is not JSON", id="not-json"),
     # Sent and answered, but _graphql could not read the answer: not request_failed (a request never sent).
@@ -262,8 +341,10 @@ class TestAPageThatCannotBeRead:
         assert detail in str(error)
         assert error.__cause__ is cause
         assert len(fake.queries) == 1
+        assert str(error).endswith(detail)  # and nothing after it: no text of the exception's
         assert logged(caplog) == [f"fetch_product_cursors for shop={SHOP}: {error}"]
         assert TOKEN not in caplog.text and TOKEN not in str(error)
+        assert REMOTE_WORDS not in caplog.text and REMOTE_WORDS not in str(error)
 
     @pytest.mark.parametrize(("name", "reason", "detail"), FAILURES)
     async def test_on_a_later_page_the_pages_read_are_not_returned(
@@ -393,24 +474,17 @@ class TestPagesThatWouldNeverEnd:
 
 
 class TestTheError:
-    async def test_the_token_is_in_neither_the_message_nor_the_log(self, svc, shop, error_class, caplog):
-        """Even when the text of a GraphQL error repeats it."""
+    async def test_shopifys_words_are_in_neither_the_message_nor_the_log(self, svc, shop, error_class, caplog):
+        """A GraphQL error's messages, even when they repeat the token or run over many lines (2026-12-23;
+        until then they were quoted, with the token replaced, on one line of at most 300 characters)."""
         caplog.set_level(logging.DEBUG)
-        shop(ValueError(f"GraphQL error: Invalid access token {TOKEN} for this shop"))
+        shop(ValueError(f"GraphQL error: Invalid access token {TOKEN} for this shop\nsecond\x1b[31m line" + "x" * 5000))
 
         error = await enumeration_error(svc, error_class)
 
-        assert TOKEN not in str(error) and TOKEN not in caplog.text
-        assert "Invalid access token [redacted] for this shop" in str(error)
-
-    async def test_text_from_the_answer_is_one_bounded_line(self, svc, shop, error_class):
-        shop(ValueError("GraphQL error: first line\nsecond\x1b[31m line\t" + "x" * 5000))
-
-        error = await enumeration_error(svc, error_class)
-
-        assert "GraphQL error: first line second [31m line x" in str(error)
-        assert "\n" not in str(error) and "\x1b" not in str(error) and "\t" not in str(error)
-        assert len(str(error)) <= 400
+        assert str(error) == f"Shopify product pages could not be listed (page 1): {REFUSED}"
+        assert logged(caplog) == [f"fetch_product_cursors for shop={SHOP}: {error}"]
+        assert TOKEN not in caplog.text and "Invalid access token" not in caplog.text
 
     def test_a_runtime_error_that_can_be_raised_with_a_message_only(self, error_class):
         """As the orchestrator's own tests raise it."""
@@ -508,7 +582,7 @@ class TestOnTheWire:
         error = await enumeration_error(svc, error_class)
 
         assert (error.reason, error.pages_read) == (error_class.GRAPHQL_ERROR, 2)
-        assert str(error) == "Shopify product pages could not be listed (page 3): GraphQL error: Throttled"
+        assert str(error) == f"Shopify product pages could not be listed (page 3): {THROTTLED} (THROTTLED)"
         assert len(network.sent) == 3
 
     async def test_no_answer(self, svc, network, error_class):
@@ -569,7 +643,9 @@ class TestOnTheWire:
         error = await enumeration_error(svc, error_class)
 
         assert (error.reason, error.pages_read) == (error_class.GRAPHQL_ERROR, 0)
-        assert str(error) == f"Shopify product pages could not be listed (page 1): {ERRORS_UNREADABLE}"
+        assert str(error) == (
+            f"Shopify product pages could not be listed (page 1): {REFUSED} (an error without a code)"
+        )
 
     async def test_a_refused_address_is_a_request_never_sent(self, svc, network, error_class):
         """request_failed: the shop's host gave an address that is not public, so nothing went out."""

@@ -108,6 +108,7 @@ export interface IntegrationUpdate {
  */
 export interface SyncTriggerRequest {
   sync_type?: SyncType;  // Default: "incremental"
+  confirm_missing?: number;  // How many linked products the merchant says are gone from the store
 }
 
 /**

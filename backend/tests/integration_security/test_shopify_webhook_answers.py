@@ -64,18 +64,33 @@ def created(topic: str) -> dict:
     return {"webhookSubscription": {"id": f"gid://shopify/WebhookSubscription/{CREATED_IDS[topic]}"}, "userErrors": []}
 
 
-def shop_answering(payload_for_topic: Callable[[str], object]) -> Callable[[httpx.Request], httpx.Response]:
-    """The shop's endpoint: each webhookSubscriptionCreate answered with payload_for_topic(topic) as its payload."""
+def shop_answering(
+    payload_for_topic: Callable[[str], object], subscriptions: list | None = None
+) -> Callable[[httpx.Request], httpx.Response]:
+    """
+    The shop's endpoint: each webhookSubscriptionCreate answered with payload_for_topic(topic) as
+    its payload; the webhookSubscriptions query asked after userErrors (BUG-506) with the nodes
+    `subscriptions` (none by default: the shop has no subscription at the address).
+    """
 
     def answer(request: httpx.Request) -> httpx.Response:
-        topic = json.loads(request.content)["variables"]["topic"]
+        body = json.loads(request.content)
+        if "webhookSubscriptions(" in body["query"]:
+            return httpx.Response(200, json={"data": {"webhookSubscriptions": {"nodes": subscriptions or []}}})
+        topic = body["variables"]["topic"]
         return httpx.Response(200, json={"data": {"webhookSubscriptionCreate": payload_for_topic(topic)}})
 
     return answer
 
 
+def _mutations(network, field: str) -> list[dict]:
+    """The variables of the requests that sent the mutation `field`, in order."""
+    bodies = [json.loads(request.content) for request in network.requests]
+    return [body["variables"] for body in bodies if field in body["query"]]
+
+
 def topics_asked(network) -> list[str]:
-    return [json.loads(request.content)["variables"]["topic"] for request in network.requests]
+    return [variables["topic"] for variables in _mutations(network, "webhookSubscriptionCreate")]
 
 
 def deleted(gid) -> dict:
@@ -266,15 +281,24 @@ GIDS = [f"gid://shopify/WebhookSubscription/{wid}" for wid in WEBHOOK_IDS]
 
 
 def deletes_answering(payload_for_gid: Callable[[str], object]) -> Callable[[httpx.Request], httpx.Response]:
+    """
+    Each webhookSubscriptionDelete answered with payload_for_gid(gid) as its payload; the
+    webhookSubscription(id:) query asked after a delete that was not confirmed (BUG-506)
+    answers that the subscription is still there.
+    """
+
     def answer(request: httpx.Request) -> httpx.Response:
-        gid = json.loads(request.content)["variables"]["id"]
+        body = json.loads(request.content)
+        gid = body["variables"]["id"]
+        if "webhookSubscriptionDelete" not in body["query"]:
+            return httpx.Response(200, json={"data": {"webhookSubscription": {"id": gid}}})
         return httpx.Response(200, json={"data": {"webhookSubscriptionDelete": payload_for_gid(gid)}})
 
     return answer
 
 
 def gids_asked(network) -> list[str]:
-    return [json.loads(request.content)["variables"]["id"] for request in network.requests]
+    return [variables["id"] for variables in _mutations(network, "webhookSubscriptionDelete")]
 
 
 class TestUnregisterWebhooks:

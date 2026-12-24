@@ -3,6 +3,8 @@
 // Last synced: 2026-01-08
 // Source: components["schemas"]["ProductCreate"], ProductRead, ProductUpdate
 
+import type { IntegrationStatus } from './integration';
+
 // ============================================
 // PRODUCT TYPES - Matches backend exactly
 // ============================================
@@ -31,11 +33,15 @@ export interface Product {
   created_at: string;
   updated_at: string;
   // FIX BUG-005: Platform connection badges
+  // The product's store links, as every answer with a product tells them (a new product has none).
+  // Whether the store owns the price: priceComesFromStore (lib/domain/product-store-link.ts).
   platforms_linked?: Array<{
     platform: string;
     store_url?: string;
     external_price?: number;
     sync_enabled: boolean;
+    // The store's state. A store the merchant disconnected keeps its links, sync_enabled included.
+    integration_status?: IntegrationStatus | null;
   }>;
 }
 
@@ -101,13 +107,34 @@ export interface PaginatedProducts {
   total_pages: number;
 }
 
+/**
+ * A store platform the list can be narrowed to: products with a link to a store of it, whatever
+ * the store's state. 'unlinked': products linked to no store, or to disconnected ones only.
+ */
+export type ProductPlatformFilter = 'shopify' | 'woocommerce' | 'unlinked';
+
+/** What the list can be ordered by. */
+export type ProductSortField = 'name' | 'category' | 'base_price' | 'current_price' | 'status';
+
+/** The parameters of GET /api/v1/products. They hold for the whole list, not for one page of it. */
+export type ProductListParams = {
+  page?: number;
+  page_size?: number;
+  search?: string;
+  platform?: ProductPlatformFilter;
+  /** The newest products first without it. */
+  sort_by?: ProductSortField;
+  sort_order?: 'asc' | 'desc';
+};
+
 // ============================================
-// PRICE SUGGESTION (AI-generated)
+// PRICE SUGGESTION
 // ============================================
 
 /**
- * Price suggestion from AI endpoint
- * Note: This is returned from /products/{id}/suggestion
+ * The pricing engine's price suggestion: GET /products/{id}/price-suggestion.
+ * With use_ai=true (not the default) the backend puts a model's explanation in `reasoning`
+ * and sets factors.ai_powered.
  */
 export interface PriceSuggestion {
   product_id: string;
@@ -117,9 +144,13 @@ export interface PriceSuggestion {
   reasoning: string;
   confidence: number;
   factors: {
+    /** What the price comes from. */
+    data_source?: 'sentiment_and_competitor' | 'competitor_only' | 'sentiment_only' | 'none';
+    /** Said when there is neither sentiment nor a competitor's price. */
+    warning?: string;
     sentiment_score: number | null;
-    competitor_avg_price?: number | null;
-    mention_count?: number;
+    /** The average of the linked competitors' prices, as text ("19.99"); missing without one. */
+    competitor_avg_price?: number | string | null;
     mention_volume?: number;
     trend?: string;
     ai_key_factors?: string[];
@@ -132,15 +163,24 @@ export interface PriceSuggestion {
 // ============================================
 
 /**
- * Price history entry
- * Matches: components["schemas"]["PriceHistoryResponse"]
+ * One change of a product's price: GET /products/{id}/price-history sends a list of these,
+ * newest first (backend api/v1/routes/products.py PriceHistoryEntry).
+ * Matches: components["schemas"]["PriceHistoryEntry"]. Decimals arrive as text ("29.99").
+ * Until 2026-12-21 this type named `price` and `source`, which the route has never sent.
  */
 export interface PriceHistoryEntry {
   id: string;
   product_id: string;
-  price: string;
-  source: string;
-  change_reason: string | null;
+  old_price: string;
+  new_price: string;
+  change_percent: string;
+  /** Why the price changed: backend ChangeReason, e.g. "manual", "recommendation_applied", "sync". */
+  change_reason: string;
+  /** The recommendation whose price this is, if any. */
+  recommendation_id: string | null;
+  revenue_before: string | null;
+  revenue_after: string | null;
+  revenue_impact: string | null;
   created_at: string;
 }
 

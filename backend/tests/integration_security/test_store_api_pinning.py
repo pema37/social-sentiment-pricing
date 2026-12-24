@@ -37,7 +37,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -49,7 +49,34 @@ HOST = "shop.example"
 STORE = f"https://{HOST}"
 PRODUCTS_URL = f"{STORE}/wp-json/wc/v3/products"
 WEBHOOKS_URL = f"{STORE}/wp-json/wc/v3/webhooks"
+WEBHOOK_LIST = f"{WEBHOOKS_URL}?per_page=100&page=1"
 KEYS = "ck_0123456789:cs_0123456789"
+# fetch_product_sales_data's only page for 2026-11-01 to 2026-11-30: 14 hours and a second more on both sides.
+ORDERS_PAGE = str(
+    httpx.URL(
+        f"{STORE}/wp-json/wc/v3/orders",
+        params={
+            "product": 42,
+            "status": "any",
+            "after": "2026-10-31T09:59:59",
+            "before": "2026-11-30T14:00:01",
+            "dates_are_gmt": "true",
+            "orderby": "id",
+            "order": "asc",
+            "per_page": 100,
+            "_fields": "id,status,date_created_gmt,date_paid_gmt,currency,line_items",
+            "offset": 0,
+        },
+    )
+)
+WOO_ORDER = {
+    "id": 1,
+    "status": "completed",
+    "date_created_gmt": "2026-11-15T10:00:00",
+    "date_paid_gmt": "2026-11-15T10:00:00",
+    "currency": "USD",
+    "line_items": [{"product_id": 42, "variation_id": 0, "quantity": 2, "subtotal": "39.98"}],
+}
 WOO_CALLBACK = "https://api.actualprice.test/api/v1/webhooks/woocommerce/1"
 
 SHOP = "my-store.myshopify.com"
@@ -66,6 +93,10 @@ UNREACHABLE = "Could not reach the store"
 STORE_ERROR = "The store returned an error"
 REFUSED = "Store URL is not allowed"  # str(StoreUrlNotAllowedError), which some Shopify results carry
 ANSWER_REFUSED = "The store's answer was refused"  # str(StoreAnswerRefusedError)
+# shopify_webhooks.WEBHOOK_HTTP_ERROR: register_webhooks' error for an answer with an HTTP error
+# status, a redirect included (BUG-490 follow-up: it was str() of httpx's HTTPStatusError,
+# which names the redirect's Location).
+SHOPIFY_HTTP_ERROR = "Shopify answered the request with an HTTP error"
 
 # A Location httpx is not allowed to read (a host longer than any host name):
 # PinnedTransport refuses the answer.
@@ -98,6 +129,8 @@ class WooStore:
         )
         network.answer("GET", f"{PRODUCTS_URL}/42", lambda _request: httpx.Response(200, json=woo_product(self.price)))
         network.answer("PUT", f"{PRODUCTS_URL}/42", self._put)
+        network.answer("GET", WEBHOOK_LIST, httpx.Response(200, json=[], headers={"X-WP-TotalPages": "1"}))
+        network.answer("GET", ORDERS_PAGE, httpx.Response(200, json=[WOO_ORDER], headers={"X-WP-Total": "1"}))
         network.answer("POST", WEBHOOKS_URL, httpx.Response(201, json={"id": 7}))
         network.answer("DELETE", f"{WEBHOOKS_URL}/1?force=true", httpx.Response(200, json={"id": 1}))
         network.answer("DELETE", f"{WEBHOOKS_URL}/2?force=true", httpx.Response(200, json={"id": 2}))
@@ -238,7 +271,8 @@ async def woo_update_price(ctx):
 
 
 async def woo_register_webhooks(ctx):
-    return [(r.success, r.webhook_id, r.error) for r in await ctx.woo.register_webhooks(STORE, KEYS, WOO_CALLBACK)]
+    results = await ctx.woo.register_webhooks(STORE, KEYS, WOO_CALLBACK, "the-secret")
+    return [(r.success, r.webhook_id, r.error) for r in results]
 
 
 async def woo_unregister_webhooks(ctx):
@@ -303,8 +337,27 @@ async def shop_unregister_webhooks(ctx):
     return await ctx.shopify.unregister_webhooks(SHOP, TOKEN, ["1"])
 
 
+# fetch_product_sales_data raises for a failure that may pass, a failure on the way among them
+# (R7-A, BUG-484 follow-up); it returned None before.
+SALES_UNAVAILABLE = ("unavailable", "the request to the store failed on the way")
+
+
 async def shop_fetch_product_sales_data(ctx):
-    return await ctx.shopify.fetch_product_sales_data(SHOP, TOKEN, "42", "2026-11-01", "2026-11-30")
+    """The sales, None, or ("unavailable", the reason of the SalesDataUnavailableError raised instead)."""
+    error_class = importlib.import_module("services.integration.shopify_orders").SalesDataUnavailableError
+    try:
+        return await ctx.shopify.fetch_product_sales_data(SHOP, TOKEN, "42", "2026-11-01", "2026-11-30")
+    except error_class as exc:
+        return ("unavailable", exc.reason)
+
+
+async def woo_fetch_product_sales_data(ctx):
+    """As shop_fetch_product_sales_data."""
+    error_class = importlib.import_module("services.integration.shopify_orders").SalesDataUnavailableError
+    try:
+        return await ctx.woo.fetch_product_sales_data(STORE, KEYS, "42", "2026-11-01", "2026-11-30")
+    except error_class as exc:
+        return ("unavailable", exc.reason)
 
 
 async def shop_push_product(ctx):
@@ -319,7 +372,6 @@ WOO_PUSH_FAILED = {
     "error_code": "UNKNOWN_ERROR",
 }
 SHOP_PUSH_FAILED = {"success": False, "error": "Could not push the product to Shopify", "error_code": "UNKNOWN_ERROR"}
-NO_VARIANT = ("product_not_found", None, "No variant found")
 
 WOOCOMMERCE = [
     Operation(
@@ -381,12 +433,12 @@ WOOCOMMERCE = [
         "woocommerce.register_webhooks",
         HOST,
         woo_register_webhooks,
-        [("POST", WEBHOOKS_URL)] * 3,
-        [(True, "7", None)] * 3,
-        [(False, None, NOT_ALLOWED)] * 3,
-        3,
-        [(False, None, STORE_ERROR)] * 3,
-        [(False, None, UNREACHABLE)] * 3,
+        [("GET", WEBHOOK_LIST), *[("POST", WEBHOOKS_URL)] * 4],
+        [(True, "7", None)] * 4,
+        [(False, None, NOT_ALLOWED)] * 4,
+        1,  # the list: nothing is created without it
+        [(False, None, STORE_ERROR)] * 4,
+        [(False, None, UNREACHABLE)] * 4,
     ),
     Operation(
         "woocommerce.unregister_webhooks",
@@ -485,10 +537,10 @@ SHOPIFY = [
         shop_update_price,
         [("POST", GRAPHQL_URL)] * 3,
         ("success", 19.99, None),
-        NO_VARIANT,
+        ("failed", None, REFUSED),
         1,
-        NO_VARIANT,
-        NO_VARIANT,
+        ("failed", None, "HTTP 302"),
+        ("failed", None, UNREACHABLE),
     ),
     Operation(
         "shopify.register_webhooks",
@@ -498,7 +550,7 @@ SHOPIFY = [
         [(True, "9", None)] * 5,
         [(False, None, REFUSED)] * 5,
         5,
-        [(False, None, ANY)] * 5,  # str() of httpx's HTTPStatusError, as before
+        [(False, None, SHOPIFY_HTTP_ERROR)] * 5,  # it was str() of httpx's HTTPStatusError
         [(False, None, ANSWER_REFUSED)] * 5,
     ),
     Operation(
@@ -513,6 +565,17 @@ SHOPIFY = [
         False,
     ),
     Operation(
+        "woocommerce.fetch_product_sales_data",
+        HOST,
+        woo_fetch_product_sales_data,
+        [("GET", ORDERS_PAGE)],
+        {"revenue": Decimal("39.98"), "units": 2, "currency": "USD"},
+        SALES_UNAVAILABLE,  # a name that cannot be looked up is refused too, and may be found later
+        1,
+        None,
+        SALES_UNAVAILABLE,
+    ),
+    Operation(
         "shopify.fetch_product_sales_data",
         SHOP,
         shop_fetch_product_sales_data,
@@ -521,7 +584,7 @@ SHOPIFY = [
         None,
         1,
         None,
-        None,
+        SALES_UNAVAILABLE,  # StoreAnswerRefusedError, an httpx.RequestError, as fetch_product_cursors reads it
     ),
     Operation(
         "shopify.product_push",
@@ -770,30 +833,39 @@ class TestTheCircuitBreaker:
 
 class TestCookies:
     @pytest.mark.parametrize(
-        ("method", "url", "run", "requests"),
+        ("answers", "run", "topics"),
         [
-            pytest.param("POST", WEBHOOKS_URL, woo_register_webhooks, 3, id="woocommerce"),
-            pytest.param("POST", GRAPHQL_URL, shop_register_webhooks, 5, id="shopify"),
+            pytest.param(
+                {
+                    ("GET", WEBHOOK_LIST): lambda _request: httpx.Response(200, json=[]),
+                    ("POST", WEBHOOKS_URL): lambda _request: httpx.Response(201, json={"id": 7}),
+                },
+                woo_register_webhooks,
+                4,
+                id="woocommerce",
+            ),
+            pytest.param({("POST", GRAPHQL_URL): Shop()}, shop_register_webhooks, 5, id="shopify"),
         ],
     )
-    async def test_a_cookie_the_store_sets_is_not_sent_back(self, ctx, method, url, run, requests):
+    async def test_a_cookie_the_store_sets_is_not_sent_back(self, ctx, answers, run, topics):
         """The webhook registrations send several requests through one client: none carries the store's cookie."""
-        shop = Shop()
 
         def with_a_cookie(request):
-            answer = shop(request) if url == GRAPHQL_URL else httpx.Response(201, json={"id": 7})
+            answer = answers[(request.method, str(request.url))](request)
             return httpx.Response(
                 answer.status_code,
                 headers=[(b"Set-Cookie", b"store_session=s3cr3t; Path=/"), (b"Content-Type", b"application/json")],
                 content=answer.content,
             )
 
-        ctx.network.answer(method, url, with_a_cookie)
+        for method, url in answers:
+            ctx.network.answer(method, url, with_a_cookie)
 
         results = await run(ctx)
 
-        assert [success for success, _webhook_id, _error in results] == [True] * requests
-        assert [request.headers.get("cookie") for request in ctx.network.requests] == [None] * requests
+        assert [success for success, _webhook_id, _error in results] == [True] * topics
+        assert len(ctx.network.requests) >= topics
+        assert {request.headers.get("cookie") for request in ctx.network.requests} == {None}
 
 
 class TestLookupThreads:

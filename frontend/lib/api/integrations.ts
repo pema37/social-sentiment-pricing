@@ -6,7 +6,7 @@
  * Functions for e-commerce platform integration endpoints.
  */
 
-import { api } from './client';
+import { api, apiClient } from './client';
 import type {
   Integration,
   IntegrationListResponse,
@@ -64,16 +64,44 @@ export interface ClaimResult {
 }
 
 /**
+ * Options of the two claim calls (R10-D2, design R9 4.4.2).
+ *
+ * `bearer`: a token for this one request, sent as its Authorization header and never stored (the
+ * API client's per-request bearer option). Inside the Shopify admin it is the linking token of a
+ * sign-in in the frame, which must never enter the session's bearer slot; its 401 comes back as
+ * it is. Without it the call uses the session, as before.
+ */
+export interface ClaimRequestOptions {
+  bearer?: string;
+}
+
+/** An empty bearer would send the request with no Authorization header at all. */
+function claimBearerOf(options: ClaimRequestOptions): string | undefined {
+  if (options.bearer !== undefined && (typeof options.bearer !== 'string' || options.bearer === '')) {
+    throw new TypeError('A claim bearer must be a non-empty token.');
+  }
+  return options.bearer;
+}
+
+/**
  * The shop a claim would attach, and to which account. Writes nothing.
  * 404 for anything that cannot be claimed (owned, without a token, unknown).
  */
-export async function getClaimPreview(integrationId: string): Promise<ClaimPreview> {
-  return api.get<ClaimPreview>(`${BASE}/${encodeURIComponent(integrationId)}/claim`);
+export async function getClaimPreview(integrationId: string, options: ClaimRequestOptions = {}): Promise<ClaimPreview> {
+  const endpoint = `${BASE}/${encodeURIComponent(integrationId)}/claim`;
+  const bearer = claimBearerOf(options);
+  return bearer === undefined
+    ? api.get<ClaimPreview>(endpoint)
+    : apiClient<ClaimPreview>(endpoint, { method: 'GET', bearer });
 }
 
 /** Attach the connection to the signed-in account. Only after the merchant confirmed it. */
-export async function claimIntegration(integrationId: string): Promise<ClaimResult> {
-  return api.post<ClaimResult>(`${BASE}/${encodeURIComponent(integrationId)}/claim`, {});
+export async function claimIntegration(integrationId: string, options: ClaimRequestOptions = {}): Promise<ClaimResult> {
+  const endpoint = `${BASE}/${encodeURIComponent(integrationId)}/claim`;
+  const bearer = claimBearerOf(options);
+  return bearer === undefined
+    ? api.post<ClaimResult>(endpoint, {})
+    : apiClient<ClaimResult>(endpoint, { method: 'POST', body: {}, bearer });
 }
 
 // ==================== Integration CRUD ====================
@@ -109,13 +137,17 @@ export async function disconnectIntegration(id: string): Promise<void> {
 // ==================== Sync Operations ====================
 
 /**
- * Trigger a product sync from the e-commerce platform
+ * Trigger a product sync from the e-commerce platform.
+ *
+ * confirmMissing: the merchant's word that so many linked products are gone from the store
+ * (BUG-574). A sync that misses most of them otherwise unlinks nothing and fails.
  */
 export async function triggerSync(
   integrationId: string,
-  syncType: SyncType = 'full'
+  syncType: SyncType = 'full',
+  confirmMissing?: number
 ): Promise<SyncStatusResponse> {
-  const data: SyncTriggerRequest = { sync_type: syncType };
+  const data: SyncTriggerRequest = { sync_type: syncType, confirm_missing: confirmMissing };
   return api.post<SyncStatusResponse>(`${BASE}/${integrationId}/sync`, data);
 }
 

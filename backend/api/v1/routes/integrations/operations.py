@@ -11,9 +11,17 @@ init_oauth to block reconnects with "already connected".
 Now:
 - UNHEALTHY / UNAUTHORIZED  → writes IntegrationStatus.ERROR + error_message
 - HEALTHY                   → writes IntegrationStatus.ACTIVE, clears error_message
+                              unless it is a failed sync's (2026-12-23, BUG-952)
+- RATE_LIMITED              → Shopify: writes nothing (2026-12-23, BUG-826; it was ERROR)
+                              WooCommerce: writes IntegrationStatus.ERROR + error_message
 - decrypt failure           → writes IntegrationStatus.ERROR immediately
 
 This is the single source of truth for integration health state.
+
+FIXED (2026-12-23, BUG-816): only over ACTIVE and ERROR (services/integration/
+connection_health.py, shared with the scheduled check). Written over every status, a check
+ended a store's pause or disconnection. A PAUSED store is still checked, a DISCONNECTED one
+is not asked.
 
 FIXED (2026-12-11, audit-r2-5): push_price changed the store's price and recorded only the
 link's store price: the product's current_price stayed stale and no PriceHistory row recorded
@@ -23,14 +31,19 @@ its MANUAL PriceHistory row; a price outside the product's min/max bounds is ref
 Neither route logs an exception's text when a token cannot be decrypted, only its type.
 When one store took the price and another did not, nothing changes in ActualPrice (AP-003) and
 the answer names the stores that already have the new price.
+FIXED (2026-12-24, BUG-930): when every store took the price and it cannot be committed, the answer
+says so (METADATA_FLUSH_FAILED's text); it was a generic error. Those names come from
+ecommerce_push_service now, for the applies too (BUG-913).
 """
 
+import contextlib
 import logging
 from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -57,12 +70,22 @@ from services.integration import (
     ShopifyService,
     WooCommerceService,
 )
+from services.integration.connection_health import record_connection_status, record_unreadable_credentials
+from services.integration.exceptions import CredentialsInvalidError
 from services.integration.schemas import ConnectionStatus
 from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 from services.pricing.ecommerce_push_service import (
+    INTEGRATION_NOT_ACTIVE,
+    INTEGRATION_NOT_ACTIVE_MESSAGE,
+    METADATA_FLUSH_FAILED,
+    METADATA_FLUSH_FAILED_MESSAGE,
+    STORE_RATE_LIMITED,
+    STORE_RATE_LIMITED_MESSAGE,
     VARIANT_PRICES_DIFFER,
     VARIANT_PRICES_DIFFER_MESSAGE,
     EcommercePushService,
+    name_stores_that_took_the_price,
+    record_links_after_commit,
 )
 from services.pricing.price_audit import record_price_change
 from services.pricing.price_events import emit_price_changed
@@ -75,33 +98,13 @@ router = APIRouter()
 _SYNC_OFF = "Price sync is turned off for this product link. Turn it on to push prices to it."
 _PUSH_FAILED = "The price could not be updated in every linked store. Check your store and try again."
 _PUSH_FAILURE_TEXT = {
+    INTEGRATION_NOT_ACTIVE: INTEGRATION_NOT_ACTIVE_MESSAGE,
+    STORE_RATE_LIMITED: STORE_RATE_LIMITED_MESSAGE,
     "CREDENTIALS_INVALID_RECONNECT_REQUIRED": (
         "Your store refused ActualPrice's credentials. Reconnect your store in Settings → Integrations."
     ),
-    "METADATA_FLUSH_FAILED": "The store took the new price, but ActualPrice could not record the push. Try again.",
+    METADATA_FLUSH_FAILED: METADATA_FLUSH_FAILED_MESSAGE,
 }
-
-
-async def _stores_that_took_the_price(db: AsyncSession, push: dict) -> list[str]:
-    """
-    The stores (their URLs) of the links that took the new price in a push that failed at
-    another link, in the order of the pushes; [] when none did, or when they cannot be read.
-    """
-    took = [detail.get("link_id") for detail in push.get("details") or [] if detail.get("success")]
-    took = [link_id for link_id in took if link_id]
-    if not took:
-        return []
-    try:
-        rows = await db.execute(
-            select(ProductIntegrationLink.id, Integration.store_url)
-            .join(Integration, ProductIntegrationLink.integration_id == Integration.id)
-            .where(ProductIntegrationLink.id.in_([UUID(link_id) for link_id in took]))
-        )
-        store_of = {str(link_id): store_url for link_id, store_url in rows.all()}
-    except Exception as exc:
-        logger.warning(f"Could not read the stores that took the new price: {type(exc).__name__}")
-        return []
-    return list(dict.fromkeys(store_of[link_id] for link_id in took if link_id in store_of))
 
 
 def get_ecommerce_service(platform: EcommercePlatform) -> EcommerceService:
@@ -171,7 +174,9 @@ async def push_price(
             detail="Product link not found",
         )
 
-    product = await db.get(Product, link.product_id)
+    # Locked until the commit, as an apply locks it (approval_service._hold_price): the history row
+    # names the price this one replaces, not one that was replaced meanwhile.
+    product = await db.get(Product, link.product_id, populate_existing=True, with_for_update={"key_share": True})
     if product is None or product.user_id != user_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -216,40 +221,49 @@ async def push_price(
 
     if not push.get("success"):
         error_code = push.get("error_code")
-        # Nothing of the push is kept: the product's price and the links' store prices.
-        await db.rollback()
+        # Nothing of the push is kept: the product's price and the links' store prices. (On a
+        # connection lost meanwhile the rollback raises: the database has undone it by itself.)
+        with contextlib.suppress(Exception):
+            await db.rollback()
         logger.warning(
             f"Price push failed for product link {link_id} (product {product_id}): {error_code}; "
             f"{push.get('platforms_pushed') or 0} store link(s) took the new price"
         )
         if error_code == VARIANT_PRICES_DIFFER:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=VARIANT_PRICES_DIFFER_MESSAGE)
-        text = _PUSH_FAILURE_TEXT.get(error_code, _PUSH_FAILED)
-        # A store that took the price keeps it (AP-003 keeps the old one in ActualPrice): say which.
-        stores = await _stores_that_took_the_price(db, push)
-        if stores:
-            text = (
-                f"{text} Stores that already have the new price: {', '.join(stores)}. ActualPrice kept the old price."
-            )
         return PricePushResponse(
             success=False,
             product_link_id=link_id,
             old_price=None,
             new_price=new_price,
-            error=text,
+            # A store that took the price keeps it (AP-003 keeps the old one in ActualPrice): say which.
+            error=name_stores_that_took_the_price(_PUSH_FAILURE_TEXT.get(error_code, _PUSH_FAILED), push),
         )
 
-    product.updated_at = datetime.now(UTC)
-    db.add(product)
-    record_price_change(
-        db,
-        product_id=product_id,
-        user_id=user_id,
-        old_price=old_price,
-        new_price=new_price,
-        reason=ChangeReason.MANUAL,
-    )
-    await db.commit()
+    try:
+        product.updated_at = datetime.now(UTC)
+        db.add(product)
+        record_price_change(
+            db,
+            product_id=product_id,
+            user_id=user_id,
+            old_price=old_price,
+            new_price=new_price,
+            reason=ChangeReason.MANUAL,
+        )
+        await db.commit()
+    except (SQLAlchemyError, OSError) as exc:
+        logger.error(f"Product {product_id}: every store took {new_price}, not committed: {type(exc).__name__}")
+        with contextlib.suppress(Exception):
+            await db.rollback()
+        return PricePushResponse(
+            success=False,
+            product_link_id=link_id,
+            old_price=None,
+            new_price=new_price,
+            error=METADATA_FLUSH_FAILED_MESSAGE,
+        )
+    await record_links_after_commit(db, push)
     await emit_price_changed(product_id, user_id, old_price, new_price)
 
     # The store's price of the requested link before the push, as the store reported it.
@@ -285,6 +299,9 @@ async def check_integration_health(
     - A failed token is immediately visible in the DB (status = ERROR)
     - init_oauth can detect the ERROR state and allow reconnect
     - The Celery health-poll task and this endpoint share the same write path
+
+    Only for a store that is ACTIVE or in ERROR (BUG-816). For a PAUSED one the answer still
+    says what the check found; for a DISCONNECTED one it is "unhealthy".
     """
     stmt = select(Integration).where(
         Integration.id == integration_id,
@@ -299,6 +316,19 @@ async def check_integration_health(
             detail="Integration not found",
         )
 
+    def answer(found: ConnectionStatus) -> IntegrationHealthResponse:
+        return IntegrationHealthResponse(
+            integration_id=integration.id,
+            platform=integration.platform,
+            store_url=integration.store_url,
+            status=found.value,
+            checked_at=datetime.now(UTC),
+        )
+
+    if integration.status == IntegrationStatus.DISCONNECTED:
+        # Before get_access_token, which would refresh an expired token (BUG-816).
+        return answer(ConnectionStatus.UNHEALTHY)
+
     # ── Decrypt token ──────────────────────────────────────────────────────
     # Guard: if the stored blob is corrupt / placeholder, fail fast and
     # write ERROR immediately so the frontend shows the reconnect CTA.
@@ -308,29 +338,19 @@ async def check_integration_health(
         # FIXED (2026-12-15): the Shopify token expired and could not be refreshed just
         # now. Transient, not a reconnect: answered as unhealthy, the status left as it is.
         logger.warning("Integration %s: the Shopify token could not be refreshed yet", integration_id)
-        return IntegrationHealthResponse(
-            integration_id=integration.id,
-            platform=integration.platform,
-            store_url=integration.store_url,
-            status=ConnectionStatus.UNHEALTHY.value,
-            checked_at=datetime.now(UTC),
-        )
-    except Exception as exc:
+        return answer(ConnectionStatus.UNHEALTHY)
+    except CredentialsInvalidError as exc:
+        # The store was deleted, or Shopify refused to refresh its token, which token_manager
+        # has recorded: nothing to write (BUG-809).
+        logger.warning("Integration %s not checked: %s", integration_id, exc.detail)
+        return answer(ConnectionStatus.UNHEALTHY)
+    except ValueError as exc:
+        # decrypt_token's. Any other exception is an error of ours, a 500, and says nothing
+        # about the store (FIXED 2026-12-23, BUG-827: it set ERROR too).
         # The exception's type only: never a token, nor text that could hold one.
         logger.warning(f"Failed to decrypt token for integration {integration_id}: {type(exc).__name__}")
-        integration.status = IntegrationStatus.ERROR
-        integration.error_message = "Stored credentials are invalid. Please reconnect."
-        integration.updated_at = datetime.now(UTC)
-        db.add(integration)
-        await db.commit()
-
-        return IntegrationHealthResponse(
-            integration_id=integration.id,
-            platform=integration.platform,
-            store_url=integration.store_url,
-            status=ConnectionStatus.UNHEALTHY.value,
-            checked_at=datetime.now(UTC),
-        )
+        await record_unreadable_credentials(db, integration)
+        return answer(ConnectionStatus.UNHEALTHY)
 
     # ── Run health check ───────────────────────────────────────────────────
     service = get_ecommerce_service(integration.platform)
@@ -342,44 +362,10 @@ async def check_integration_health(
     # ── Persist result back to DB ──────────────────────────────────────────
     # This is the fix: previously the status was returned to the caller
     # but never written to the DB, leaving a revoked token as ACTIVE forever.
-    now = datetime.now(UTC)
+    new_status = await record_connection_status(db, integration, connection_status)
+    if new_status == IntegrationStatus.ACTIVE and integration.status != IntegrationStatus.ACTIVE:
+        logger.info(f"Integration {integration_id} recovered → set to ACTIVE")
+    elif new_status == IntegrationStatus.ERROR and integration.status != IntegrationStatus.ERROR:
+        logger.warning(f"Integration {integration_id} health check failed ({connection_status.value}) → set to ERROR")
 
-    if connection_status == ConnectionStatus.HEALTHY:
-        if integration.status != IntegrationStatus.ACTIVE:
-            logger.info(f"Integration {integration_id} recovered → setting ACTIVE")
-        integration.status = IntegrationStatus.ACTIVE
-        integration.error_message = None
-
-    else:
-        # UNAUTHORIZED, RATE_LIMITED, UNHEALTHY all become ERROR in our model.
-        # RATE_LIMITED is transient but we still surface it — the next
-        # successful health check (manual or scheduled) will clear it.
-        error_map = {
-            ConnectionStatus.UNAUTHORIZED: ("Shopify access token was revoked. Reconnect your store."),
-            ConnectionStatus.RATE_LIMITED: ("Shopify API rate limit hit. Will retry automatically."),
-            ConnectionStatus.UNHEALTHY: ("Could not reach the store. Check the store URL."),
-        }
-        error_message = error_map.get(
-            connection_status,
-            f"Integration check failed: {connection_status.value}",
-        )
-
-        if integration.status != IntegrationStatus.ERROR:
-            logger.warning(
-                f"Integration {integration_id} health check failed ({connection_status.value}) → setting ERROR"
-            )
-
-        integration.status = IntegrationStatus.ERROR
-        integration.error_message = error_message
-
-    integration.updated_at = now
-    db.add(integration)
-    await db.commit()
-
-    return IntegrationHealthResponse(
-        integration_id=integration.id,
-        platform=integration.platform,
-        store_url=integration.store_url,
-        status=connection_status.value,
-        checked_at=now,
-    )
+    return answer(connection_status)

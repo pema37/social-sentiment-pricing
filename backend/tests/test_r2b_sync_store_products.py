@@ -137,6 +137,10 @@ def sync(monkeypatch):
                     next_cursor=f"after-{page[-1].id}" if remaining else None,
                 )
 
+            async def fetch_products_by_id(self, store_url, access_token, product_ids):
+                """A WooCommerce store is asked about the products its pages did not have (BUG-666): it has none."""
+                return schemas.ProductSyncResult(success=True, products=[])
+
         monkeypatch.setitem(handlers.ProductSyncHandler._services, platform, Store())
 
     return SimpleNamespace(
@@ -273,7 +277,7 @@ async def unlink_like_the_route(db, product_id, integration_id):
     )
     link = (await db.execute(statement)).scalars().first()
     assert link is not None, "nothing to unlink"
-    await db.delete(link)
+    await importlib.import_module("services.integration.unlinked_items").unlink(db, link)
     await db.commit()
 
 
@@ -296,7 +300,7 @@ class TestARoutineSyncDoesNotAdoptBySku:
 
         assert result == (0, 0, 0)
         assert await links_of(db, mug.id) == []  # nothing is pushed to the store item again
-        assert dict(handler.skipped) == {sync.handlers.SKIP_SKU_TAKEN: 1}
+        assert dict(handler.skipped) == {sync.handlers.SKIP_UNLINKED_BY_MERCHANT: 1}
         mug = (await products_by_sku(db, merchant.id))["MUG-1"]
         assert (mug.name, mug.base_price) == ("Mug", Decimal("12.00"))  # the store no longer writes to it
         assert len(await products_by_sku(db, merchant.id)) == 1
@@ -317,7 +321,7 @@ class TestARoutineSyncDoesNotAdoptBySku:
 
         assert result == (2, 0, 0)
         assert await links_of(db, mug.id) == []
-        assert dict(handler.skipped) == {sync.handlers.SKIP_SKU_TAKEN: 1}
+        assert dict(handler.skipped) == {sync.handlers.SKIP_UNLINKED_BY_MERCHANT: 1}
         assert set(await products_by_sku(db, merchant.id)) == {"MUG-1", "A-1", "B-1"}
 
     async def test_a_product_added_by_hand_with_a_store_items_sku_is_not_linked(self, sync, db, merchant, shop):

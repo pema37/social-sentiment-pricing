@@ -5,6 +5,7 @@ import { useState, useCallback, useRef } from 'react';
 import { Upload, X, FileText, AlertCircle, CheckCircle2, Info } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { useImportProducts } from '@/lib/hooks/use-products';
+import { decodeCsv, readProductFile, type ProductFile } from '@/lib/domain/product-csv';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -16,242 +17,47 @@ interface ImportCSVModalProps {
   onSuccess: () => void;
 }
 
-interface ParsedRow {
-  name: string;
-  sku?: string;
-  base_price: number;
-  description?: string;
-  category?: string;
-  image_url?: string;
-  stock_quantity?: number;
-}
-
-interface PreviewData {
-  headers: string[];
-  rows: string[][];
-  mappedRows: ParsedRow[];
-  errors: string[];
-  unmappedColumns: string[];  // FIX BUG-007: Track columns we can't map
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Column Mapping - WooCommerce & Shopify compatible
-// ─────────────────────────────────────────────────────────────────────────────
-
-const COLUMN_MAPPINGS: Record<string, keyof ParsedRow> = {
-  // Name variations
-  'name': 'name',
-  'product name': 'name',
-  'title': 'name',
-  'product title': 'name',
-  
-  // SKU variations
-  'sku': 'sku',
-  'product sku': 'sku',
-  'item number': 'sku',
-  'item_number': 'sku',
-  
-  // Price variations
-  'price': 'base_price',
-  'base_price': 'base_price',
-  'base price': 'base_price',
-  'regular_price': 'base_price',
-  'regular price': 'base_price',
-  
-  // Description variations
-  'description': 'description',
-  'short_description': 'description',
-  'short description': 'description',
-  'product description': 'description',
-  
-  // Category variations
-  'category': 'category',
-  'categories': 'category',
-  'product category': 'category',
-  'type': 'category',
-  
-  // Image variations
-  'image': 'image_url',
-  'image_url': 'image_url',
-  'image url': 'image_url',
-  'images': 'image_url',
-  'featured_image': 'image_url',
-  
-  // Stock variations
-  'stock': 'stock_quantity',
-  'stock_quantity': 'stock_quantity',
-  'stock quantity': 'stock_quantity',
-  'quantity': 'stock_quantity',
-  'inventory': 'stock_quantity',
-};
-
-// ─────────────────────────────────────────────────────────────────────────────
-// CSV Parser
-// ─────────────────────────────────────────────────────────────────────────────
-
-function parseCSV(text: string): { headers: string[]; rows: string[][] } {
-  const lines = text.split(/\r?\n/).filter(line => line.trim());
-  if (lines.length === 0) return { headers: [], rows: [] };
-
-  const headers = parseCSVLine(lines[0]);
-  
-  const rows: string[][] = [];
-  for (let i = 1; i < lines.length; i++) {
-    const row = parseCSVLine(lines[i]);
-    if (row.length > 0 && row.some(cell => cell.trim())) {
-      rows.push(row);
-    }
-  }
-
-  return { headers, rows };
-}
-
-function parseCSVLine(line: string): string[] {
-  const result: string[] = [];
-  let current = '';
-  let inQuotes = false;
-
-  for (let i = 0; i < line.length; i++) {
-    const char = line[i];
-    const nextChar = line[i + 1];
-
-    if (inQuotes) {
-      if (char === '"' && nextChar === '"') {
-        current += '"';
-        i++;
-      } else if (char === '"') {
-        inQuotes = false;
-      } else {
-        current += char;
-      }
-    } else {
-      if (char === '"') {
-        inQuotes = true;
-      } else if (char === ',') {
-        result.push(current.trim());
-        current = '';
-      } else {
-        current += char;
-      }
-    }
-  }
-  result.push(current.trim());
-
-  return result;
-}
-
-function mapRowToProduct(
-  headers: string[],
-  row: string[]
-): { product: ParsedRow | null; error: string | null } {
-  const mapped: Partial<ParsedRow> = {};
-  
-  headers.forEach((header, index) => {
-    const normalizedHeader = header.toLowerCase().trim();
-    const fieldName = COLUMN_MAPPINGS[normalizedHeader];
-    
-    if (fieldName && row[index]) {
-      const value = row[index].trim();
-      
-      if (fieldName === 'base_price' || fieldName === 'stock_quantity') {
-        const num = parseFloat(value.replace(/[^0-9.-]/g, ''));
-        if (!isNaN(num)) {
-          mapped[fieldName] = num;
-        }
-      } else if (fieldName === 'image_url' && value.includes(',')) {
-        mapped[fieldName] = value.split(',')[0].trim();
-      } else {
-        mapped[fieldName] = value;
-      }
-    }
-  });
-
-  if (!mapped.name) {
-    return { product: null, error: 'Missing product name' };
-  }
-  if (!mapped.base_price || mapped.base_price <= 0) {
-    return { product: null, error: `Invalid price for "${mapped.name}"` };
-  }
-
-  return {
-    product: {
-      name: mapped.name,
-      sku: mapped.sku,
-      base_price: mapped.base_price,
-      description: mapped.description,
-      category: mapped.category,
-      image_url: mapped.image_url,
-      stock_quantity: mapped.stock_quantity,
-    },
-    error: null,
-  };
-}
-
-// FIX BUG-007: Detect columns that don't match any known mapping
-function detectUnmappedColumns(headers: string[]): string[] {
-  return headers.filter((header) => {
-    const normalized = header.toLowerCase().trim();
-    return !COLUMN_MAPPINGS[normalized] && normalized.length > 0;
-  });
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Component
 // ─────────────────────────────────────────────────────────────────────────────
 
 export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalProps) {
   const [file, setFile] = useState<File | null>(null);
-  const [preview, setPreview] = useState<PreviewData | null>(null);
+  const [preview, setPreview] = useState<ProductFile | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   
   const importProducts = useImportProducts();
 
   const processFile = useCallback(async (selectedFile: File) => {
-    setFile(selectedFile);
-    
-    const text = await selectedFile.text();
-    const { headers, rows } = parseCSV(text);
-    
-    const mappedRows: ParsedRow[] = [];
-    const errors: string[] = [];
-    
-    rows.forEach((row, index) => {
-      const { product, error } = mapRowToProduct(headers, row);
-      if (product) {
-        mappedRows.push(product);
-      } else if (error) {
-        errors.push(`Row ${index + 2}: ${error}`);
-      }
-    });
-
-    // FIX BUG-007: Detect and surface unmapped columns
-    const unmappedColumns = detectUnmappedColumns(headers);
-    
-    setPreview({
-      headers,
-      rows: rows.slice(0, 5),
-      mappedRows,
-      errors,
-      unmappedColumns,
-    });
+    // By its name: Windows gives a .csv file the type of Excel.
+    if (!selectedFile.name.toLowerCase().endsWith('.csv')) {
+      setFileError(`"${selectedFile.name}" is not a CSV file. Save your list as CSV and choose that file.`);
+      return;
+    }
+    try {
+      const text = decodeCsv(await selectedFile.arrayBuffer());
+      setFile(selectedFile);
+      setPreview(readProductFile(text));
+      setFileError(null);
+    } catch {
+      setFileError(`"${selectedFile.name}" could not be read. Try again.`);
+    }
   }, []);
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const selectedFile = e.target.files?.[0];
-    if (selectedFile && (selectedFile.type === 'text/csv' || selectedFile.name.endsWith('.csv'))) {
-      processFile(selectedFile);
-    }
+    if (selectedFile) processFile(selectedFile);
+    e.target.value = ''; // the same file can be chosen again
   };
 
   const handleDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
     setIsDragging(false);
-    
+
     const droppedFile = e.dataTransfer.files[0];
-    if (droppedFile && (droppedFile.type === 'text/csv' || droppedFile.name.endsWith('.csv'))) {
-      processFile(droppedFile);
-    }
+    if (droppedFile) processFile(droppedFile);
   }, [processFile]);
 
   const handleDragOver = (e: React.DragEvent) => {
@@ -268,10 +74,10 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
   };
 
   const handleImport = () => {
-    if (!preview || preview.mappedRows.length === 0) return;
+    if (!preview || preview.products.length === 0) return;
     
     importProducts.mutate(
-      { products: preview.mappedRows },
+      { products: preview.products },
       {
         onSuccess: (result) => {
           // FIX BUG-001: Only trigger parent refresh if products were actually created
@@ -286,10 +92,8 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
   const handleReset = () => {
     setFile(null);
     setPreview(null);
+    setFileError(null);
     importProducts.reset();
-    if (fileInputRef.current) {
-      fileInputRef.current.value = '';
-    }
   };
 
   if (!isOpen) return null;
@@ -435,13 +239,16 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
               <Button variant="secondary" onClick={handleBrowseClick}>
                 Browse Files
               </Button>
+              {fileError && (
+                <p role="alert" className="mt-3 text-sm text-red-600">{fileError}</p>
+              )}
               
               <div className="mt-6 text-left bg-gray-50 rounded-lg p-4">
                 <p className="text-sm font-medium text-gray-700 mb-2">
                   Supported columns:
                 </p>
                 <p className="text-xs text-gray-500">
-                  name, sku, price/regular_price, description, category, image_url, stock_quantity
+                  name, sku, price/regular_price, description, category, image_url
                 </p>
                 <p className="text-xs text-gray-500 mt-2">
                   Compatible with WooCommerce and Shopify CSV exports.
@@ -459,7 +266,7 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
                 <div className="flex-1 min-w-0">
                   <p className="font-medium text-gray-900 truncate">{file?.name}</p>
                   <p className="text-sm text-gray-500">
-                    {preview.mappedRows.length} products ready to import
+                    {preview.products.length} product{preview.products.length !== 1 ? 's' : ''} ready to import
                   </p>
                 </div>
                 <Button variant="ghost" size="sm" onClick={handleReset}>
@@ -470,21 +277,35 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
               {/* ═══════════════════════════════════════════════════════════ */}
               {/* FIX BUG-007: Show unmapped columns warning                */}
               {/* ═══════════════════════════════════════════════════════════ */}
-              {preview.unmappedColumns.length > 0 && (
+              {preview.ignoredColumns.length > 0 && (
                 <div className="bg-blue-50 border border-blue-200 rounded-lg p-3">
                   <div className="flex items-start gap-2">
                     <Info className="w-5 h-5 text-blue-500 shrink-0 mt-0.5" />
                     <div>
                       <p className="font-medium text-blue-800">
-                        {preview.unmappedColumns.length} column{preview.unmappedColumns.length !== 1 ? 's' : ''} will be ignored
+                        {preview.ignoredColumns.length} column{preview.ignoredColumns.length !== 1 ? 's' : ''} will be ignored
                       </p>
                       <p className="text-sm text-blue-700 mt-1">
-                        {preview.unmappedColumns.join(', ')}
+                        {preview.ignoredColumns.join(', ')}
                       </p>
                       <p className="text-xs text-blue-600 mt-1">
                         These columns don&apos;t match any supported product fields and will not be imported.
                       </p>
                     </div>
+                  </div>
+                </div>
+              )}
+
+              {/* About the file as a whole */}
+              {preview.notes.length > 0 && (
+                <div className="bg-amber-50 border border-amber-200 rounded-lg p-3">
+                  <div className="flex items-start gap-2">
+                    <Info className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+                    <ul className="text-sm text-amber-800 space-y-1">
+                      {preview.notes.map((note) => (
+                        <li key={note}>{note}</li>
+                      ))}
+                    </ul>
                   </div>
                 </div>
               )}
@@ -496,7 +317,7 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
                     <AlertCircle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
                     <div>
                       <p className="font-medium text-amber-800">
-                        {preview.errors.length} rows skipped
+                        {preview.errors.length} row{preview.errors.length !== 1 ? 's' : ''} skipped
                       </p>
                       <ul className="text-sm text-amber-700 mt-1 space-y-0.5">
                         {preview.errors.slice(0, 3).map((error, i) => (
@@ -526,7 +347,7 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
                         </tr>
                       </thead>
                       <tbody className="divide-y">
-                        {preview.mappedRows.slice(0, 5).map((product, i) => (
+                        {preview.products.slice(0, 5).map((product, i) => (
                           <tr key={i}>
                             <td className="px-3 py-2 text-gray-900">{product.name}</td>
                             <td className="px-3 py-2 text-gray-500">{product.sku || '-'}</td>
@@ -537,9 +358,9 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
                       </tbody>
                     </table>
                   </div>
-                  {preview.mappedRows.length > 5 && (
+                  {preview.products.length > 5 && (
                     <div className="px-3 py-2 bg-gray-50 text-sm text-gray-500 text-center border-t">
-                      ...and {preview.mappedRows.length - 5} more products
+                      ...and {preview.products.length - 5} more products
                     </div>
                   )}
                 </div>
@@ -549,7 +370,7 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
         </div>
 
         {/* Footer */}
-        {!importDone && preview && preview.mappedRows.length > 0 && (
+        {!importDone && preview && preview.products.length > 0 && (
           <div className="flex justify-end gap-2 p-4 border-t bg-gray-50">
             <Button variant="secondary" onClick={onClose}>
               Cancel
@@ -559,7 +380,7 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
               isLoading={importProducts.isPending}
               disabled={importProducts.isPending}
             >
-              Import {preview.mappedRows.length} Products
+              Import {preview.products.length} Product{preview.products.length !== 1 ? 's' : ''}
             </Button>
           </div>
         )}

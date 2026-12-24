@@ -20,9 +20,12 @@ pre-2026-02-21 copy of this file and silently dropped the 2026-02-21 patch. It
 is re-applied here on top of the sync_enabled argument that merge brought in.
 
 PATCHED (2026-12-11): find_active_for_product (BUG-324, adopting a product by SKU).
+
+PATCHED (2026-12-23): find_active_of_products, keys_touched_since and turn_off (BUG-655).
 """
 
 import logging
+from collections.abc import Collection, Iterable
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -80,6 +83,22 @@ class LinkRepository:
         result = await self.db.execute(stmt)
         return result.scalars().first()
 
+    async def find_by_external_product(
+        self, integration_id: UUID, external_product_id: str
+    ) -> dict[str | None, ProductIntegrationLink]:
+        """
+        Every link of a store product, by its variant's id (None: of a product without variants).
+
+        Added 2026-12-24 (BUG-656): one query for a product, not one for each of its variants, which
+        can be 2,048.
+        """
+        stmt = select(ProductIntegrationLink).where(
+            ProductIntegrationLink.integration_id == integration_id,
+            ProductIntegrationLink.external_product_id == external_product_id,
+        )
+        result = await self.db.execute(stmt)
+        return {link.external_variant_id: link for link in result.scalars().all()}
+
     async def find_any_by_external_product(
         self,
         integration_id: UUID,
@@ -135,6 +154,31 @@ class LinkRepository:
         )
         result = await self.db.execute(stmt)
         return list(result.scalars().all())
+
+    async def find_active_of_products(
+        self,
+        integration_id: UUID,
+        external_product_ids: Collection[str],
+    ) -> list[ProductIntegrationLink]:
+        """The active links of these store products (a page of them, not a store's)."""
+        stmt = select(ProductIntegrationLink).where(
+            ProductIntegrationLink.integration_id == integration_id,
+            ProductIntegrationLink.external_product_id.in_(external_product_ids),
+            ProductIntegrationLink.sync_enabled,
+        )
+        return list((await self.db.execute(stmt)).scalars().all())
+
+    async def keys_touched_since(self, integration_id: UUID, since: datetime) -> set[tuple[str, str | None]]:
+        """
+        (external_product_id, external_variant_id) of the active links written since then. While a sync
+        runs, a webhook links a product made after the sync listed the store: it is not missing.
+        """
+        stmt = select(ProductIntegrationLink.external_product_id, ProductIntegrationLink.external_variant_id).where(
+            ProductIntegrationLink.integration_id == integration_id,
+            ProductIntegrationLink.sync_enabled,
+            ProductIntegrationLink.updated_at >= since,
+        )
+        return {tuple(key) for key in (await self.db.execute(stmt)).all()}
 
     async def count_active(self, integration_id: UUID) -> int:
         """Count active links for an integration.
@@ -213,6 +257,16 @@ class LinkRepository:
         await self.db.commit()
         return link
 
+    def turn_off(self, links: Iterable[ProductIntegrationLink]) -> int:
+        """Turn off the links of items the store no longer has, and return their number. Does NOT commit."""
+        number = 0
+        for link in links:
+            link.sync_enabled = False
+            link.updated_at = utc_now()
+            self.db.add(link)
+            number += 1
+        return number
+
     async def disable_missing(
         self,
         integration_id: UUID,
@@ -240,17 +294,12 @@ class LinkRepository:
             logger.warning("disable_missing called with no seen products; nothing disabled")
             return 0
 
-        links = await self.find_active_by_integration(integration_id)
-
-        disabled_count = 0
-        for link in links:
-            # FIX: Check (product_id, variant_id) tuple, not just product_id
-            key = (link.external_product_id, link.external_variant_id)
-            if key not in seen_link_keys:
-                link.sync_enabled = False
-                link.updated_at = utc_now()
-                self.db.add(link)
-                disabled_count += 1
+        # FIX: Check (product_id, variant_id) tuple, not just product_id
+        disabled_count = self.turn_off(
+            link
+            for link in await self.find_active_by_integration(integration_id)
+            if (link.external_product_id, link.external_variant_id) not in seen_link_keys
+        )
 
         if disabled_count > 0:
             await self.db.commit()

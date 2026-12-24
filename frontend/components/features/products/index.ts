@@ -7,6 +7,7 @@ export { PriceSuggestionCard } from './PriceSuggestionCard';
 export { PriceHistoryCard } from './PriceHistoryCard';
 export { KeywordsManager } from './KeywordsManager';
 // List page components
+export { ProductsFilterBar } from './ProductsFilterBar';
 export { ProductRow } from './ProductRow';
 export { ProductCard } from './ProductCard';  
 export { ProductsTable } from './ProductsTable';

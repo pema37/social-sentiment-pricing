@@ -19,7 +19,7 @@ from uuid import uuid4
 import pytest
 
 from schemas.shopify_billing import ShopifyBillingStatusResponse, ShopifyCancelResponse
-from services.integration.shopify_billing import ShopifyBillingService
+from services.integration.shopify_billing import BillingReconnectRequiredError, ShopifyBillingService
 
 NO_SUBSCRIPTION = ShopifyBillingStatusResponse(has_active_subscription=False)
 ACTIVE_SUBSCRIPTION = ShopifyBillingStatusResponse(
@@ -45,12 +45,17 @@ def _service(*, integration, status=NO_SUBSCRIPTION, unreadable=None, cancelled=
         "get_subscription_status",
         "cancel_subscription",
         "_downgrade_local_subscription",
+        "_leaves_the_store_open",
+        "_paid_by_another_shop",
     ):
         setattr(svc, name, create_autospec(getattr(svc, name)))
     svc._get_shopify_integration.return_value = integration
     svc._read_subscription_status.return_value = (status, unreadable)
     svc.get_subscription_status.return_value = status
     svc.cancel_subscription.return_value = cancelled
+    # One store, so none of BUG-825's cases (tests/integration_security/test_billing_several_stores.py).
+    svc._leaves_the_store_open.return_value = False
+    svc._paid_by_another_shop.return_value = False
     return svc
 
 
@@ -111,6 +116,24 @@ class TestFreeTier:
         svc._downgrade_local_subscription.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_when_the_stored_token_cannot_be_used_it_asks_to_reconnect_and_changes_nothing(self):
+        """BUG-507: reading the subscription raised past the change to Free, a 500."""
+        svc = _service(integration=MagicMock(name="integration"))
+        svc._read_subscription_status.side_effect = BillingReconnectRequiredError(
+            SimpleNamespace(id=uuid4(), store_url="shop.myshopify.com")
+        )
+
+        response = await svc.create_subscription("free", user_id=uuid4())
+
+        assert (response.success, response.tier, response.message) == (
+            False,
+            "free",
+            ShopifyBillingService.RECONNECT_REQUIRED_MESSAGE,
+        )
+        svc.cancel_subscription.assert_not_awaited()
+        svc._downgrade_local_subscription.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_without_an_integration_it_fails_and_changes_nothing(self):
         svc = _service(integration=None)
 
@@ -136,6 +159,7 @@ class TestUnknownTier:
         assert response.tier == "enterprise"
         assert "Invalid tier" in response.message
         svc._get_shopify_integration.assert_not_awaited()
+        svc._leaves_the_store_open.assert_not_awaited()
         svc.shopify._graphql.assert_not_awaited()
 
 
@@ -241,18 +265,22 @@ class TestEveryOperationLooksUpForTheCaller:
 
     @pytest.mark.asyncio
     async def test_cancel_subscription(self):
+        # Reads the subscription through _read_subscription_status, as the change to Free does
+        # (BUG-507: an answer it could not read was "No active Shopify subscription to cancel.").
         svc = ShopifyBillingService(session=AsyncMock())
         svc.shopify = MagicMock()
         svc.shopify._graphql = AsyncMock(side_effect=AssertionError("no Shopify call is expected"))
         svc._get_shopify_integration = create_autospec(svc._get_shopify_integration, return_value=None)
-        svc.get_subscription_status = create_autospec(svc.get_subscription_status, return_value=ACTIVE_SUBSCRIPTION)
+        svc._read_subscription_status = create_autospec(
+            svc._read_subscription_status, return_value=(ACTIVE_SUBSCRIPTION, None)
+        )
         user_id = uuid4()
 
         response = await svc.cancel_subscription(user_id=user_id, shop_domain="shop.myshopify.com")
 
         assert response.success is False  # the user has no such integration
-        svc.get_subscription_status.assert_awaited_once_with(user_id, "shop.myshopify.com")
-        svc._get_shopify_integration.assert_awaited_once_with(user_id, "shop.myshopify.com")
+        svc._read_subscription_status.assert_awaited_once_with(user_id, "shop.myshopify.com")
+        svc._get_shopify_integration.assert_awaited_once_with(user_id, "shop.myshopify.com", changes_plan=True)
 
     @pytest.mark.asyncio
     async def test_create_subscription_for_a_paid_tier(self):
@@ -262,5 +290,30 @@ class TestEveryOperationLooksUpForTheCaller:
         response = await svc.create_subscription("starter", user_id=user_id, shop_domain="shop.myshopify.com")
 
         assert response.success is False
-        svc._get_shopify_integration.assert_awaited_once_with(user_id, "shop.myshopify.com")
+        svc._get_shopify_integration.assert_awaited_once_with(user_id, "shop.myshopify.com", changes_plan=True)
+        svc.shopify._graphql.assert_not_awaited()
+
+
+class TestAnIntegrationPutInErrorMeanwhile:
+    """R7-D review follow-up: the lookup raises BillingReconnectRequiredError for an integration in ERROR."""
+
+    @pytest.mark.asyncio
+    async def test_cancel_after_the_subscription_was_read_asks_to_reconnect_and_cancels_nothing(self):
+        """The integration went to ERROR between reading the subscription and cancelling it (the health poll, say)."""
+        svc = ShopifyBillingService(session=AsyncMock())
+        svc.shopify = MagicMock()
+        svc.shopify._graphql = AsyncMock(side_effect=AssertionError("no Shopify call is expected"))
+        svc._read_subscription_status = create_autospec(
+            svc._read_subscription_status, return_value=(ACTIVE_SUBSCRIPTION, None)
+        )
+        svc._get_shopify_integration = create_autospec(
+            svc._get_shopify_integration,
+            side_effect=BillingReconnectRequiredError(SimpleNamespace(id=uuid4(), store_url="shop.myshopify.com")),
+        )
+        svc._downgrade_local_subscription = create_autospec(svc._downgrade_local_subscription)
+
+        response = await svc.cancel_subscription(user_id=uuid4(), shop_domain="shop.myshopify.com")
+
+        assert (response.success, response.message) == (False, ShopifyBillingService.RECONNECT_REQUIRED_MESSAGE)
+        svc._downgrade_local_subscription.assert_not_awaited()
         svc.shopify._graphql.assert_not_awaited()

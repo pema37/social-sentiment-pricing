@@ -416,8 +416,15 @@ async def _refresh_under_lock(
         from .shopify_service import OAUTH_ERROR_TOKEN_DEAD
 
         if result.error == OAUTH_ERROR_TOKEN_DEAD:
-            # The newest pair is dead, and every older one was retired by it.
-            changed = [other for other in rows if _holds_pair(other) and _mark_reconnect_required(other, now)]
+            # The newest pair is dead, and every older one was retired by it. The statuses are
+            # read again, and locked until the commit (FIXED 2026-12-23, BUG-809): a pause or a
+            # disconnection made while Shopify was asked was overwritten with ERROR. The lock is
+            # the one an UPDATE takes: it does not wait for the product links that a sync is
+            # inserting. In the order of the ids, as the uninstall webhook's commit takes them.
+            holding = sorted((other for other in rows if _holds_pair(other)), key=lambda other: other.id)
+            for other in holding:
+                await session.refresh(other, _STATUS_COLUMNS, with_for_update={"key_share": True})
+            changed = [other for other in holding if _mark_reconnect_required(other, now)]
             await session.commit()
             row_changed = any(other is row for other in changed)
             _copy_columns(row, integration, _PAIR_COLUMNS + (_STATUS_COLUMNS if row_changed else ()))

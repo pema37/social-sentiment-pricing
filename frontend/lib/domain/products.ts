@@ -3,7 +3,12 @@
 // Single place to fix when API changes - components don't know API details
 
 import { z } from 'zod';
-import type { Product, CreateProductRequest, UpdateProductRequest } from '@/types/product';
+import type {
+  Product,
+  CreateProductRequest,
+  ProductPlatformFilter,
+  UpdateProductRequest,
+} from '@/types/product';
 
 
 // ============================================
@@ -22,6 +27,12 @@ const validDecimalString = z.string().refine((val) => {
   return !isNaN(parseFloat(cleaned));
 }, { message: 'Must be a valid number' });
 
+/** The largest price the API stores (backend/schemas/product.py: MAX_PRICE). */
+const MAX_PRICE = 99_999_999.99;
+
+const notTooLarge = (val: string) => !(parseFloat(val) > MAX_PRICE);
+const TOO_LARGE = { message: 'Must be at most 99,999,999.99' };
+
 /**
  * Required positive decimal
  */
@@ -32,10 +43,11 @@ const requiredPositiveDecimal = z.string()
     if (cleaned.startsWith('.')) cleaned = '0' + cleaned;
     const num = parseFloat(cleaned);
     return !isNaN(num) && num > 0;
-  }, { message: 'Must be a positive number' });
+  }, { message: 'Must be a positive number' })
+  .refine(notTooLarge, TOO_LARGE);
 
 /**
- * Optional positive decimal (empty allowed, but if provided must be positive)
+ * Optional decimal, 0 or more (empty allowed)
  */
 const optionalPositiveDecimal = z.string().refine((val) => {
   if (val === '') return true;
@@ -43,7 +55,14 @@ const optionalPositiveDecimal = z.string().refine((val) => {
   if (cleaned.startsWith('.')) cleaned = '0' + cleaned;
   const num = parseFloat(cleaned);
   return !isNaN(num) && num >= 0;
-}, { message: 'Must be a positive number' });
+}, { message: 'Must be a positive number' }).refine(notTooLarge, TOO_LARGE);
+
+/**
+ * Optional price limit: the API takes no limit of 0
+ */
+const optionalPriceLimit = optionalPositiveDecimal.refine((val) => parseFloat(val) !== 0, {
+  message: 'Must be more than 0, or left empty',
+});
 
 /**
  * Form data schema - validates the raw form input
@@ -57,8 +76,8 @@ export const productFormSchema = z.object({
   is_active: z.boolean(),
   base_price: requiredPositiveDecimal,
   cost: optionalPositiveDecimal,
-  min_price: optionalPositiveDecimal,
-  max_price: optionalPositiveDecimal,
+  min_price: optionalPriceLimit,
+  max_price: optionalPriceLimit,
   sentiment_multiplier: validDecimalString,
   auto_pricing_enabled: z.boolean(),
   keywords: z.array(z.string()),
@@ -317,6 +336,23 @@ export function validateAndUpdate(form: ProductFormData):
   return { success: true, data: formDataToUpdateRequest(form) };
 }
 
+// ============================================
+// PRODUCTS LIST
+// ============================================
 
-
-
+/** What the products list says when it is empty: what to change, or how to begin. */
+export function productsEmptyMessage(search: string, platform: ProductPlatformFilter | 'all'): string {
+  if (search) {
+    return platform === 'all' ? 'Try a different search term' : 'Try a different search term or platform';
+  }
+  switch (platform) {
+    case 'all':
+      return 'Add your first product to get started';
+    case 'unlinked':
+      return 'You have no unlinked products';
+    case 'shopify':
+      return 'You have no products linked to a Shopify store';
+    case 'woocommerce':
+      return 'You have no products linked to a WooCommerce store';
+  }
+}

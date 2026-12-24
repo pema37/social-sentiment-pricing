@@ -8,7 +8,22 @@ import {
   validateProductForm,
   validateAndCreate,
   DEFAULT_PRODUCT_FORM,
+  productsEmptyMessage,
 } from '../products';
+
+describe('productsEmptyMessage', () => {
+  it.each([
+    ['', 'all', 'Add your first product to get started'],
+    ['', 'unlinked', 'You have no unlinked products'],
+    ['', 'shopify', 'You have no products linked to a Shopify store'],
+    ['', 'woocommerce', 'You have no products linked to a WooCommerce store'],
+    ['serum', 'all', 'Try a different search term'],
+    ['serum', 'unlinked', 'Try a different search term or platform'],
+    ['serum', 'shopify', 'Try a different search term or platform'],
+  ] as const)('says for the search "%s" and the filter "%s": %s', (search, platform, message) => {
+    expect(productsEmptyMessage(search, platform)).toBe(message);
+  });
+});
 
 describe('normalizeDecimal', () => {
   it('handles empty values', () => {
@@ -100,6 +115,28 @@ describe('validateProductForm', () => {
     };
     const errors = validateProductForm(form);
     expect(errors.base_price).toBeDefined();
+  });
+
+  // The API's bounds (backend/schemas/product.py). It refused these with a text that did not say
+  // which of the form's prices it meant.
+  it.each(['base_price', 'cost', 'min_price', 'max_price'] as const)('refuses a %s the API cannot store', (field) => {
+    const priced = (value: string) =>
+      validateProductForm({ ...DEFAULT_PRODUCT_FORM, name: 'Test', base_price: '10', [field]: value });
+
+    for (const tooLarge of ['100000000', '99999999.991', ' 123456789 ']) {
+      expect(priced(tooLarge)[field]).toBe('Must be at most 99,999,999.99');
+    }
+    expect(priced('99999999.99')[field]).toBeUndefined();
+  });
+
+  it.each(['min_price', 'max_price'] as const)('refuses a %s of 0', (field) => {
+    const errors = validateProductForm({ ...DEFAULT_PRODUCT_FORM, name: 'Test', base_price: '10', [field]: '0' });
+
+    expect(errors[field]).toBe('Must be more than 0, or left empty');
+  });
+
+  it('allows a cost of 0', () => {
+    expect(validateProductForm({ ...DEFAULT_PRODUCT_FORM, name: 'Test', base_price: '10', cost: '0' })).toEqual({});
   });
 
   it('passes with valid data', () => {

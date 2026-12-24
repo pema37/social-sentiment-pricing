@@ -17,19 +17,37 @@ SECURITY (2026-11-30): the store URL is whatever host a user typed, so
   their usual failure result;
 - nothing the remote host sent comes back as text: no status line, no response body,
   no exception message. Failures are reported with the fixed texts below.
+
+FIXED (2026-12-23): BUG-640. register_webhooks sent no secret, so WooCommerce signed the
+deliveries with a random one nobody here knew, and the webhook route refused every one of
+them. It takes the secret now, and it uses the webhooks the store already has for the
+integration's address again: before, connecting a store another time added three more.
+A product in the store's trash, which the product list leaves out, is no product to the webhooks
+either (is_in_trash).
+
+FIXED (2026-12-24): BUG-1108. A variation's price is read at the variation's own address: the
+product names its variations by id only, so the price before an update, and the check after it, took
+the product's price, and an update of a variation counted as failed. When the check cannot read the
+store, the store's answer to the update decides, as for Shopify (BUG-911).
+
+ADDED (2026-12-24): BUG-666, fetch_products_by_id. The product list is read by page number, and a
+product deleted meanwhile moves the ones behind it to other pages.
 """
 
 import base64
 import hashlib
 import hmac
 import logging
+from collections.abc import Sequence
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 import httpx
+from celery.exceptions import SoftTimeLimitExceeded
 
 from .base import EcommerceService
 from .circuit_breaker import CircuitOpenError
+from .exceptions import ProductFetchError
 from .http_client import RetryableClient, StoreUrlNotAllowedError
 from .retry import RetryConfig
 from .schemas import (
@@ -52,10 +70,41 @@ ERROR_URL_NOT_ALLOWED = "Store URL is not allowed. Check the store address."
 ERROR_UNREACHABLE = "Could not reach the store"
 ERROR_STORE_ERROR = "The store returned an error"
 ERROR_UNEXPECTED_ANSWER = "The store returned an unexpected answer"
+# fetch_products before any request (R8-G, 2026-12-16): it answered f"Invalid credentials: {e}",
+# for a page cursor that is not a number too, with the cursor's value.
+ERROR_CREDENTIALS_UNREADABLE = "The store's saved API keys could not be read. Reconnect the store."
+ERROR_BAD_PAGE_CURSOR = "The sync asked for a page of products that does not exist. Run the sync again."
+
+# update_price: the check after the update could not read the store.
+_CHECK_FAILED_TEXT = "Verification error"
 
 # A response that is not what the WooCommerce API sends: not JSON, not the expected
 # structure, a price that is not a number.
 _UNEXPECTED_ANSWER = (ValueError, TypeError, AttributeError, KeyError, IndexError)
+
+# What one request about the store's webhooks can fail with. CircuitOpenError is not among
+# them: the store is left alone for now, and the caller says so.
+_WEBHOOK_FAILURES = (httpx.HTTPStatusError, httpx.RequestError, *_UNEXPECTED_ANSWER)
+
+
+def _webhook_error_text(failure: Exception) -> str:
+    """The fixed text for one of _WEBHOOK_FAILURES."""
+    if isinstance(failure, StoreUrlNotAllowedError):  # a ValueError, so before the others
+        return ERROR_URL_NOT_ALLOWED
+    if isinstance(failure, httpx.HTTPStatusError):
+        return ERROR_STORE_ERROR
+    if isinstance(failure, httpx.RequestError):
+        return ERROR_UNREACHABLE
+    return ERROR_UNEXPECTED_ANSWER
+
+
+def is_in_trash(product: dict) -> bool:
+    """
+    Whether a product, as WooCommerce answers or delivers it, is in the store's trash. The list a
+    full sync reads leaves it out (every status but this one), so its link is turned off there; a
+    request for the product itself still answers it, and a change of it is still delivered.
+    """
+    return product.get("status") == "trash"
 
 
 def parse_credentials(stored: str) -> tuple[str, str]:
@@ -87,6 +136,19 @@ class WooCommerceService(EcommerceService):
     # Allow small rounding differences (e.g., $19.999 -> $20.00)
     PRICE_VERIFICATION_TOLERANCE = Decimal("0.02")
     # ========== END NEW ==========
+
+    # The topics the store's webhooks are registered for, and the last word of their names. A
+    # product put in the trash is "deleted"; one taken out of it is "restored" and nothing else.
+    WEBHOOK_TOPICS = {
+        "product.created": "Created",
+        "product.updated": "Updated",
+        "product.deleted": "Deleted",
+        "product.restored": "Restored",
+    }
+    WEBHOOKS_PER_PAGE = 100  # the most WooCommerce's list gives at once
+    WEBHOOK_PAGES = 10
+
+    PRODUCTS_PER_PAGE = 100  # the same limit, for the products asked for by id
 
     def __init__(self, retry_config: RetryConfig | None = None):
         config = retry_config or RetryConfig(
@@ -128,6 +190,16 @@ class WooCommerceService(EcommerceService):
 
     # ========== Products ==========
 
+    async def fetch_currency(self, store_url: str, access_token: str) -> str | None:
+        """
+        The code of the currency the store sells in. The route needs keys whose user can manage the
+        shop, as the webhooks do. Raises what RetryableClient raises, and ValueError.
+        """
+        url = f"{self.normalize_store_url(store_url)}/wp-json/{self.API_VERSION}/data/currencies/current"
+        async with RetryableClient(store_url, "woocommerce", RetryConfig(max_retries=1), 10.0) as client:
+            answer = (await client.get(url, auth=self._parse_credentials(access_token))).json()
+        return answer.get("code") if isinstance(answer, dict) else None
+
     async def fetch_products(
         self,
         store_url: str,
@@ -135,6 +207,7 @@ class WooCommerceService(EcommerceService):
         cursor: str | None = None,
         limit: int = 100,
         include_all_statuses: bool = True,  # FIX Bug #4: Include draft/private products by default
+        product_ids: Sequence[str] | None = None,
     ) -> ProductSyncResult:
         """
         Fetch products from WooCommerce.
@@ -146,6 +219,7 @@ class WooCommerceService(EcommerceService):
             limit: Max products per page (capped at 100)
             include_all_statuses: If True (default), fetches ALL products regardless of status
                                   (publish, draft, private, pending). If False, only published.
+            product_ids: Only those of these products that the list has (see fetch_products_by_id)
 
         Returns:
             ProductSyncResult with fetched products
@@ -156,9 +230,13 @@ class WooCommerceService(EcommerceService):
         """
         try:
             key, secret = self._parse_credentials(access_token)
+        except ValueError:
+            return ProductSyncResult(success=False, error=ERROR_CREDENTIALS_UNREADABLE)
+        try:
             page = int(cursor) if cursor else 1
-        except ValueError as e:
-            return ProductSyncResult(success=False, error=f"Invalid credentials: {e}")
+        except ValueError:
+            logger.warning("WooCommerce fetch_products: the page cursor is not a page number")
+            return ProductSyncResult(success=False, error=ERROR_BAD_PAGE_CURSOR)
 
         try:
             base_url = self.normalize_store_url(store_url)
@@ -174,6 +252,8 @@ class WooCommerceService(EcommerceService):
             # WooCommerce API returns all statuses when 'status' param is omitted
             if not include_all_statuses:
                 params["status"] = "publish"
+            if product_ids is not None:
+                params["include"] = ",".join(product_ids)
 
             async with RetryableClient(store_url, "woocommerce", self.retry_config, 30.0) as client:
                 response = await client.get(
@@ -199,11 +279,13 @@ class WooCommerceService(EcommerceService):
                         len(products),
                     )
 
+                total = response.headers.get("X-WP-Total") or ""
                 return ProductSyncResult(
                     success=True,
                     products=products,
                     has_more=has_more,
                     next_cursor=str(page + 1) if has_more else None,
+                    total=int(total) if total.isdecimal() else None,
                 )
         except CircuitOpenError:
             return ProductSyncResult(success=False, error="Service temporarily unavailable")
@@ -217,9 +299,40 @@ class WooCommerceService(EcommerceService):
         except _UNEXPECTED_ANSWER:
             return ProductSyncResult(success=False, error=ERROR_UNEXPECTED_ANSWER)
 
+    async def fetch_products_by_id(
+        self, store_url: str, access_token: str, product_ids: Sequence[str]
+    ) -> ProductSyncResult:
+        """
+        Those of `product_ids`, however many, that the store's product list has (BUG-666). A product can
+        move from one page of that list to another while the pages are read; asked for by its id it
+        cannot be missed. The request is the list's own, so what the list leaves out (a product in the
+        trash) is not found here either.
+
+        A store that says there are more than it gave is asked for the rest by their ids again: its
+        page 2 could miss one, too. One that says so and gave none of them has not answered.
+        """
+        found: list[ExternalProduct] = []
+        # An id that is no number is no WooCommerce product's, and a store may refuse the whole request for it
+        post_ids = [product_id for product_id in product_ids if product_id.isdecimal()]
+        for start in range(0, len(post_ids), self.PRODUCTS_PER_PAGE):
+            left = set(post_ids[start : start + self.PRODUCTS_PER_PAGE])
+            has_more = True
+            while left and has_more:
+                answer = await self.fetch_products(store_url, access_token, product_ids=sorted(left))
+                if not answer.success:
+                    return answer
+                given = [product for product in answer.products if product.id in left]
+                has_more = answer.has_more
+                if has_more and not given:
+                    return ProductSyncResult(success=False, error=ERROR_UNEXPECTED_ANSWER)
+                found += given
+                left -= {product.id for product in given}
+        return ProductSyncResult(success=True, products=found)
+
     async def fetch_single_product(
-        self, store_url: str, access_token: str, external_product_id: str
+        self, store_url: str, access_token: str, external_product_id: str, *, raise_on_failure: bool = False
     ) -> ExternalProduct | None:
+        """Fetch one product by ID (raise_on_failure: see EcommerceService)."""
         try:
             base_url = self.normalize_store_url(store_url)
             key, secret = self._parse_credentials(access_token)
@@ -228,25 +341,77 @@ class WooCommerceService(EcommerceService):
                     f"{base_url}/wp-json/{self.API_VERSION}/products/{external_product_id}",
                     auth=(key, secret),
                 )
-                return self._parse_product(response.json())
-        except (httpx.HTTPStatusError, httpx.RequestError, *_UNEXPECTED_ANSWER):
+                data = response.json()
+                if raise_on_failure and is_in_trash(data):
+                    return None
+                return self._parse_product(data)
+        except (httpx.HTTPStatusError, httpx.RequestError, *_UNEXPECTED_ANSWER) as exc:
             # Includes StoreUrlNotAllowedError (a ValueError) and credentials in the wrong format.
+            gone = isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404
+            if raise_on_failure and not gone:
+                raise ProductFetchError(exc) from exc
             return None
+
+    def product_in_webhook(self, payload: dict) -> ExternalProduct | None:
+        """
+        The product that a product.created or product.updated delivery carries: WooCommerce puts in
+        it what GET /products/<id> answers at that moment. None for a delivery without it (the id
+        alone) or one that cannot be read.
+        """
+        if not payload.get("name"):
+            return None
+        try:
+            return self._parse_product(payload)
+        except _UNEXPECTED_ANSWER:
+            return None
+
+    # ========== Orders ==========
+
+    async def fetch_product_sales_data(
+        self,
+        store_url: str,
+        access_token: str,
+        external_product_id: str,
+        created_at_min: str,
+        created_at_max: str,
+    ) -> dict | None:
+        """
+        A product's {revenue, units, currency} in the orders created from created_at_min to created_at_max,
+        None, or SalesDataUnavailableError: ShopifyService's method for a WooCommerce store
+        (woocommerce_orders.py says which orders count).
+        """
+        # Imported here: tests/test_woocommerce_service.py imports this module on stand-ins of
+        # http_client, retry and circuit_breaker.
+        from .shopify_orders import SalesDataUnavailableError
+        from .woocommerce_orders import fetch_product_sales
+
+        try:
+            keys = self._parse_credentials(access_token)
+        except ValueError:
+            keys = None
+        if keys is None:
+            raise SalesDataUnavailableError(SalesDataUnavailableError.TOKEN_UNUSABLE)
+        return await fetch_product_sales(
+            store_url=store_url,
+            orders_url=f"{self.normalize_store_url(store_url)}/wp-json/{self.API_VERSION}/orders",
+            keys=keys,
+            external_product_id=external_product_id,
+            created_at_min=created_at_min,
+            created_at_max=created_at_max,
+        )
 
     async def update_price(self, store_url: str, access_token: str, request: PriceUpdateRequest) -> PriceUpdateResponse:
         try:
             base_url = self.normalize_store_url(store_url)
             key, secret = self._parse_credentials(access_token)
 
+            item = self._priced_item(request.external_product_id, request.external_variant_id)
+
             # Get old price
-            current = await self.fetch_single_product(store_url, access_token, request.external_product_id)
+            current = await self.fetch_single_product(store_url, access_token, item)
             old_price = current.price if current else None
 
-            # Build URL
-            if request.external_variant_id:
-                url = f"{base_url}/wp-json/{self.API_VERSION}/products/{request.external_product_id}/variations/{request.external_variant_id}"
-            else:
-                url = f"{base_url}/wp-json/{self.API_VERSION}/products/{request.external_product_id}"
+            url = f"{base_url}/wp-json/{self.API_VERSION}/products/{item}"
 
             # Build payload
             update_data = {"regular_price": str(request.new_price)}
@@ -255,7 +420,7 @@ class WooCommerceService(EcommerceService):
                 update_data["regular_price"] = str(request.compare_at_price)
 
             async with RetryableClient(store_url, "woocommerce", self.retry_config, 15.0) as client:
-                await client.put(url, auth=(key, secret), json=update_data)
+                answer = await client.put(url, auth=(key, secret), json=update_data)
 
                 # ========== NEW: Verify price was actually set ==========
                 verification_result = await self._verify_price_update(
@@ -265,6 +430,10 @@ class WooCommerceService(EcommerceService):
                     external_variant_id=request.external_variant_id,
                     expected_price=request.new_price,
                 )
+                if verification_result["error"] == _CHECK_FAILED_TEXT and self._took_the_price(
+                    answer, request.new_price
+                ):
+                    verification_result = {"success": True}
 
                 if not verification_result["success"]:
                     logger.error(
@@ -281,7 +450,7 @@ class WooCommerceService(EcommerceService):
                     )
 
                 logger.info(
-                    f"Price update verified for product {request.external_product_id}: "
+                    f"Price update confirmed for product {request.external_product_id}: "
                     f"${old_price} -> ${request.new_price}"
                 )
                 # ========== END NEW ==========
@@ -329,6 +498,19 @@ class WooCommerceService(EcommerceService):
                 error=ERROR_UNEXPECTED_ANSWER,
             )
 
+    @staticmethod
+    def _priced_item(product_id: str, variation_id: str | None) -> str:
+        """What holds the price, as in the address after /products/: a variation has one of its own."""
+        return f"{product_id}/variations/{variation_id}" if variation_id else str(product_id)
+
+    def _took_the_price(self, answer: httpx.Response, expected_price: Decimal) -> bool:
+        """Whether the store's answer to the update, the product or variation as it is now, has the expected price."""
+        try:
+            price = self._parse_product(answer.json()).price
+            return abs(Decimal(str(price)) - Decimal(str(expected_price))) <= self.PRICE_VERIFICATION_TOLERANCE
+        except (*_UNEXPECTED_ANSWER, InvalidOperation):
+            return False
+
     # ========== NEW: Price verification method ==========
     async def _verify_price_update(
         self,
@@ -358,21 +540,17 @@ class WooCommerceService(EcommerceService):
         """
         try:
             # Fetch the product/variant to get current price
-            updated_product = await self.fetch_single_product(store_url, access_token, external_product_id)
+            updated_product = await self.fetch_single_product(
+                store_url,
+                access_token,
+                self._priced_item(external_product_id, external_variant_id),
+                raise_on_failure=True,
+            )
 
             if not updated_product:
                 return {"success": False, "actual_price": None, "error": "Could not fetch product after update"}
 
-            # Get the actual price (handle variants if needed)
             actual_price = updated_product.price
-
-            # If we updated a variant, check variant price
-            if external_variant_id and updated_product.variants:
-                for variant in updated_product.variants:
-                    if variant.id == external_variant_id:
-                        actual_price = variant.price
-                        break
-
             if actual_price is None:
                 return {"success": False, "actual_price": None, "error": "Product has no price after update"}
 
@@ -392,63 +570,137 @@ class WooCommerceService(EcommerceService):
                     "error": f"Expected ${expected_price}, but WooCommerce shows ${actual_price}",
                 }
 
-        except Exception:
-            logger.exception(f"Error verifying price update for product {external_product_id}")
+        except SoftTimeLimitExceeded:
+            # An Exception, but Celery's soft time limit ends the task: not a failed read-back (BUG-633).
+            raise
+        except Exception as e:
+            # The type only, no traceback (R10-F): a traceback ends with the exception's text,
+            # and Sentry sends its frames' locals, access_token (the store's keys) among them.
+            logger.warning(
+                "Could not verify the price update for product %s: the check failed (%s)",
+                external_product_id,
+                e if isinstance(e, ProductFetchError) else type(e).__name__,
+            )
             # Not the exception text: it can quote the store's answer.
-            return {"success": False, "actual_price": None, "error": "Verification error"}
+            return {"success": False, "actual_price": None, "error": _CHECK_FAILED_TEXT}
 
     # ========== END NEW ==========
 
     # ========== Webhooks ==========
 
     async def register_webhooks(
-        self, store_url: str, access_token: str, callback_url: str
+        self, store_url: str, access_token: str, callback_url: str, secret: str
     ) -> list[WebhookRegistration]:
-        base_url = self.normalize_store_url(store_url)
-        key, secret = self._parse_credentials(access_token)
-        topics = [("product.created", "Created"), ("product.updated", "Updated"), ("product.deleted", "Deleted")]
-        results = []
+        """
+        Have the store send its product changes to `callback_url`, signed with `secret`: one
+        webhook per topic.
+
+        `secret` has no default: for a webhook made without one WooCommerce picks a random
+        secret that no answer of its API shows, and nothing here can verify its deliveries
+        (BUG-640).
+
+        The webhooks the store already sends to `callback_url` are used again. Each gets the
+        secret and is set active, for WooCommerce disables a webhook whose deliveries keep
+        failing; duplicates are deleted. One that the merchant paused in the store ("paused";
+        WooCommerce itself only ever sets "disabled") stays paused: this runs every day. When the
+        store's list cannot be read nothing is created: each try would add them all again.
+
+        One result per topic. A webhook that is there but could not be updated is a failure that
+        carries its id, for the caller to delete it when the store is disconnected.
+        """
+        auth = self._parse_credentials(access_token)
+        webhooks_url = self._webhooks_url(store_url)
+        results: list[WebhookRegistration] = []
 
         async with RetryableClient(store_url, "woocommerce", self.retry_config, 15.0) as client:
-            for topic, name in topics:
+            try:
+                known = await self._webhooks_sent_to(client, webhooks_url, auth, callback_url)
+            except _WEBHOOK_FAILURES as failure:
+                error = _webhook_error_text(failure)
+                return [WebhookRegistration(success=False, topic=topic, error=error) for topic in self.WEBHOOK_TOPICS]
+
+            for topic, name in self.WEBHOOK_TOPICS.items():
+                (webhook_id, paused), *duplicates = known.get(topic) or [(None, False)]
                 try:
-                    response = await client.post(
-                        f"{base_url}/wp-json/{self.API_VERSION}/webhooks",
-                        auth=(key, secret),
-                        json={
-                            "name": f"SSP - {name}",
-                            "topic": topic,
-                            "delivery_url": callback_url,
-                            "status": "active",
-                        },
+                    if webhook_id is None:
+                        response = await client.post(
+                            webhooks_url,
+                            auth=auth,
+                            json={
+                                "name": f"SSP - {name}",
+                                "topic": topic,
+                                "delivery_url": callback_url,
+                                "secret": secret,
+                                "status": "active",
+                            },
+                        )
+                        webhook_id = int(response.json()["id"])
+                    else:
+                        changes = {"secret": secret} if paused else {"secret": secret, "status": "active"}
+                        await client.put(f"{webhooks_url}/{webhook_id}", auth=auth, json=changes)
+                except _WEBHOOK_FAILURES as failure:
+                    results.append(
+                        WebhookRegistration(
+                            success=False,
+                            webhook_id=None if webhook_id is None else str(webhook_id),
+                            topic=topic,
+                            error=_webhook_error_text(failure),
+                        )
                     )
-                    data = response.json()
-                    results.append(WebhookRegistration(success=True, webhook_id=str(data.get("id")), topic=topic))
-                except StoreUrlNotAllowedError:
-                    results.append(WebhookRegistration(success=False, topic=topic, error=ERROR_URL_NOT_ALLOWED))
-                except httpx.HTTPStatusError:
-                    results.append(WebhookRegistration(success=False, topic=topic, error=ERROR_STORE_ERROR))
-                except httpx.RequestError:
-                    results.append(WebhookRegistration(success=False, topic=topic, error=ERROR_UNREACHABLE))
-                except _UNEXPECTED_ANSWER:
-                    results.append(WebhookRegistration(success=False, topic=topic, error=ERROR_UNEXPECTED_ANSWER))
+                    continue
+                results.append(WebhookRegistration(success=True, webhook_id=str(webhook_id), topic=topic))
+                extra = [duplicate for duplicate, _paused in duplicates]
+                if not await self._delete_webhooks(client, webhooks_url, auth, extra):
+                    logger.warning("WooCommerce kept a duplicate webhook for %s: it could not be deleted", topic)
         return results
 
     async def unregister_webhooks(self, store_url: str, access_token: str, webhook_ids: list[str]) -> bool:
-        base_url = self.normalize_store_url(store_url)
-        key, secret = self._parse_credentials(access_token)
-        success = True
-
+        auth = self._parse_credentials(access_token)
         async with RetryableClient(store_url, "woocommerce", self.retry_config, 15.0) as client:
-            for wid in webhook_ids:
-                try:
-                    await client.delete(
-                        f"{base_url}/wp-json/{self.API_VERSION}/webhooks/{wid}",
-                        auth=(key, secret),
-                        params={"force": "true"},
-                    )
-                except (httpx.HTTPStatusError, httpx.RequestError, StoreUrlNotAllowedError):
-                    success = False
+            return await self._delete_webhooks(client, self._webhooks_url(store_url), auth, webhook_ids)
+
+    def _webhooks_url(self, store_url: str) -> str:
+        return f"{self.normalize_store_url(store_url)}/wp-json/{self.API_VERSION}/webhooks"
+
+    async def _webhooks_sent_to(
+        self, client: RetryableClient, webhooks_url: str, auth: tuple[str, str], callback_url: str
+    ) -> dict[str, list[tuple[int, bool]]]:
+        """
+        The store's webhooks that are sent to `callback_url`: topic -> (id, whether the merchant
+        paused it). The first of several is the one to keep: the oldest that is not paused, so
+        that every registration keeps the same one.
+
+        Looks through WEBHOOK_PAGES pages at most (the list has the newest first).
+        """
+        found: dict[str, list[tuple[int, bool]]] = {}
+        for page in range(1, self.WEBHOOK_PAGES + 1):
+            response = await client.get(
+                webhooks_url, auth=auth, params={"per_page": self.WEBHOOKS_PER_PAGE, "page": page}
+            )
+            webhooks = response.json()
+            for webhook in webhooks:
+                if webhook.get("delivery_url") == callback_url:
+                    paused = webhook.get("status") == "paused"
+                    found.setdefault(webhook["topic"], []).append((int(webhook["id"]), paused))
+            total_pages = response.headers.get("X-WP-TotalPages")
+            if total_pages is not None:
+                more = page < int(total_pages)
+            else:  # some hosts strip it (see fetch_products): a full page means there may be more
+                more = len(webhooks) >= self.WEBHOOKS_PER_PAGE
+            if not more:
+                break
+        return {topic: sorted(several, key=lambda one: (one[1], one[0])) for topic, several in found.items()}
+
+    async def _delete_webhooks(
+        self, client: RetryableClient, webhooks_url: str, auth: tuple[str, str], webhook_ids: list[int] | list[str]
+    ) -> bool:
+        """Delete the webhooks one by one; True when the store confirmed every one."""
+        success = True
+        for webhook_id in webhook_ids:
+            try:
+                await client.delete(f"{webhooks_url}/{webhook_id}", auth=auth, params={"force": "true"})
+            except (httpx.HTTPStatusError, httpx.RequestError, StoreUrlNotAllowedError):
+                success = False
         return success
 
     def verify_webhook_signature(self, payload: bytes, signature: str, secret: str) -> bool:

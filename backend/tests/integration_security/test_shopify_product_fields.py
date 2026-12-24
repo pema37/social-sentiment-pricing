@@ -105,9 +105,20 @@ class TestTheFragment:
         fragment = squeezed(products.ShopifyProductsMixin._PRODUCT_FIELDS)
 
         assert "vendor productType tags status createdAt updatedAt" in fragment
+        # pageInfo since BUG-656: it says whether the product has more variants than came with it
         assert (
-            "variants(first: 100) { edges { node { id title price sku compareAtPrice inventoryQuantity } } }"
-            in fragment
+            "variants(first: 250) { edges { node { id title price sku compareAtPrice inventoryQuantity } } "
+            "pageInfo { hasNextPage } }" in fragment
+        )
+
+    def test_the_query_for_one_product_asks_for_the_same_and_all_variants(self, products):
+        """Shopify: "first cannot exceed 2048" for one product, "... 250" for the products of a list (BUG-656)."""
+        mixin = products.ShopifyProductsMixin
+        fragment = squeezed(mixin._PRODUCT_FIELDS)
+
+        assert squeezed(mixin._SINGLE_PRODUCT_QUERY) == (
+            fragment.replace("variants(first: 250)", "variants(first: 2048)")
+            + " query FetchProduct($id: ID!) { product(id: $id) { ...ProductFields } }"
         )
 
     def test_its_braces_balance(self, products):

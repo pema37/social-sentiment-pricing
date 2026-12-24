@@ -4,11 +4,12 @@ GET /api/v1/integrations/shopify/install: a signed install URL cannot be replaye
 The install route is the app's application_url: Shopify sends the merchant's browser there
 on every install and every time the app is opened, with a query string it signs
 (`timestamp` included). The route checked that signature but not the timestamp, and a
-signature never expires. Each request writes a new oauth_state into the shop's integration
-before it redirects to Shopify's consent screen. So whoever kept a signed install URL
+signature never expires. Each request wrote a new oauth_state into the shop's integration
+before it redirected to Shopify's consent screen. So whoever kept a signed install URL
 (browser history, a proxy or access log) could send it again at any time, and the callback
 of a connection in progress then failed with 400 "Invalid OAuth state parameter": the state
-it brought back had been overwritten.
+it brought back had been overwritten. (Since 2026-12-23 the state is signed and the route
+stores nothing: BUG-813.)
 
 Now the install route applies the rule of the OAuth callback (BUG-361), shared in
 services/integration/shopify_auth.py (is_fresh_shopify_timestamp): right after the HMAC
@@ -63,6 +64,11 @@ def state_sent_to_shopify(response) -> str:
     """The state the install route put into its redirect to Shopify's consent screen."""
     assert response.status_code == 307, response.text
     return dict(parse_qsl(urlsplit(response.headers["location"]).query))["state"]
+
+
+def holds_for(state: str, shop: str) -> bool:
+    """Whether the callback of `shop` accepts `state` as one of the install routes."""
+    return importlib.import_module("services.integration.install_state").is_install_state_for(state, shop)
 
 
 async def rows(db, tables) -> list:
@@ -183,12 +189,10 @@ class TestTheWindowAtTheRoute:
         response = await client.get(INSTALL, params=signed(install_params(timestamp=str(self.NOW + offset))))
 
         if accepted:
-            state = state_sent_to_shopify(response)
-            [row] = await rows(db, tables)
-            assert row.oauth_state == state
+            assert holds_for(state_sent_to_shopify(response), SHOP)
         else:
             assert (response.status_code, response.json()) == (401, TIMESTAMP_REFUSED)
-            assert await rows(db, tables) == []
+        assert await rows(db, tables) == []
         assert self.network.requests == []
 
 
@@ -204,9 +208,8 @@ class TestTimestampInsideTheWindow:
     async def test_is_accepted(self, client, signed, db, tables, offset):
         response = await client.get(INSTALL, params=signed(install_params(timestamp=str(now() + offset))))
 
-        state = state_sent_to_shopify(response)
-        [row] = await rows(db, tables)
-        assert (row.store_url, row.oauth_state, row.access_token_encrypted) == (SHOP, state, b"pending")
+        assert holds_for(state_sent_to_shopify(response), SHOP)
+        assert await rows(db, tables) == []
         assert self.network.requests == []
 
     async def test_an_app_load_from_the_shopify_admin_is_accepted(self, client, signed, db, tables):
@@ -215,20 +218,22 @@ class TestTimestampInsideTheWindow:
 
         response = await client.get(INSTALL, params=signed(params))
 
-        state = state_sent_to_shopify(response)
-        [row] = await rows(db, tables)
-        assert row.oauth_state == state
+        # Accepted: since R10-A the frame is passed on to the frontend and nothing is written
+        # (test_shopify_embedded_entry.py has the rest).
+        assert response.status_code == 302, response.text
+        assert urlsplit(response.headers["location"]).path == "/dashboard"
+        assert await rows(db, tables) == []
 
 
 class TestReplayOfAnInstallUrl:
     """The reported case: a kept install URL, sent while the merchant connects the shop."""
 
-    async def test_does_not_overwrite_the_state_of_a_connection_in_progress(
+    async def test_leaves_the_connection_in_progress_to_complete(
         self, make_app, routes, network, session_factory, signed, db, tables, sqlite
     ):
         client = make_app(routes.shopify_install, routes.oauth, session=session_factory)
         kept = signed(install_params(timestamp=str(now() - 660)))  # signed 11 minutes ago
-        # The merchant opens the app: the install route writes the state Shopify will bring back
+        # The merchant opens the app: the install route makes the state Shopify will bring back
         state = state_sent_to_shopify(await client.get(INSTALL, params=signed(install_params())))
         statements_before = len(sqlite.statements)
 
@@ -237,17 +242,16 @@ class TestReplayOfAnInstallUrl:
         assert replay.status_code == 401, f"{replay.status_code}: the replay went through"
         assert len(sqlite.statements) == statements_before  # not one statement
         assert replay.json() == TIMESTAMP_REFUSED
-        [row] = await rows(db, tables)
-        assert row.oauth_state == state
 
-        # ... so Shopify's callback for the merchant's own state still completes the installation
+        # ... and Shopify's callback for the merchant's own state still completes the installation
         network.answer(
             "POST", TOKEN_URL, httpx.Response(200, json={"access_token": NEW_TOKEN, "scope": "read_products"})
         )
         completed = await client.get(CALLBACK, params=signed(callback_params(state=state, host=HOST)))
 
         assert completed.status_code == 302, completed.text
-        assert dict(parse_qsl(urlsplit(completed.headers["location"]).query))["connected"] == "true"
+        # the install route's state: back into the app inside the admin (R10-A; conftest.CLIENT_ID)
+        assert completed.headers["location"] == "https://admin.shopify.com/store/my-store/apps/test-client-id"
         [row] = await rows(db, tables)
         decrypt = importlib.import_module("core.encryption").decrypt_token
         assert (row.oauth_state, decrypt(row.access_token_encrypted)) == (None, NEW_TOKEN)

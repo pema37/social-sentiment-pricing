@@ -14,7 +14,9 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useCallback, useState } from 'react';
 import * as integrationsApi from '@/lib/api/integrations';
-import { integrationKeys } from '@/lib/api/query-keys';
+import { checkedShopifyAuthorizeUrl } from '@/lib/domain/embedded';
+import { integrationErrorText } from '@/lib/domain/integration-errors';
+import { integrationKeys, productKeys } from '@/lib/api/query-keys';
 import type {
   IntegrationUpdate,
   OAuthInitRequest,
@@ -70,16 +72,30 @@ export function useIntegration(id: string | null) {
 }
 
 // ==================== Connection ====================
+// A product carries its stores' state (Product.platforms_linked), and the screens offer or hide
+// "Apply" by it, so whatever changes a store's connection makes the products stale as well.
+
+/** Shown when the answer holds no Shopify authorize page (the backend gives nothing else). */
+const SHOPIFY_NOT_OPENED = 'Shopify could not be opened to connect this store. Please try again.';
 
 /**
  * Start Shopify OAuth flow
+ *
+ * Shopify's authorize page is opened at the top, open(url, '_top'), as the embedded sign-in and
+ * the billing pages do. Until 2026-12-23 it was assigned to window.location: inside the Shopify
+ * admin that is the app's frame, where Shopify's page does not belong. At top level it is the same
+ * ordinary navigation. Nothing but Shopify's authorize page is opened.
  */
 export function useInitOAuth() {
   return useMutation({
-    mutationFn: (data: OAuthInitRequest) => integrationsApi.initOAuth(data),
-    onSuccess: (response) => {
-      // Redirect user to authorization URL
-      window.location.href = response.authorization_url;
+    mutationFn: async (data: OAuthInitRequest) => {
+      const response = await integrationsApi.initOAuth(data);
+      const authorizeUrl = checkedShopifyAuthorizeUrl(response.authorization_url);
+      if (authorizeUrl === null) throw new Error(SHOPIFY_NOT_OPENED);
+      return authorizeUrl;
+    },
+    onSuccess: (authorizeUrl) => {
+      window.open(authorizeUrl, '_top');
     },
   });
 }
@@ -94,6 +110,7 @@ export function useConnectWooCommerce() {
     mutationFn: (data: WooCommerceConnectRequest) => integrationsApi.connectWooCommerce(data),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: integrationKeys.all });
+      queryClient.invalidateQueries({ queryKey: productKeys.all });
     },
   });
 }
@@ -108,7 +125,11 @@ export function useDisconnectIntegration() {
     mutationFn: (id: string) => integrationsApi.disconnectIntegration(id),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: integrationKeys.all });
+      queryClient.invalidateQueries({ queryKey: productKeys.all });
     },
+    // IntegrationCard and integrations/[id] show nothing when it fails: the app-wide toast
+    // says why (app/providers.tsx, R8-F1).
+    meta: { toastErrors: true },
   });
 }
 
@@ -124,6 +145,7 @@ export function useUpdateIntegration() {
     onSuccess: (_, variables) => {
       queryClient.invalidateQueries({ queryKey: integrationKeys.detail(variables.id) });
       queryClient.invalidateQueries({ queryKey: integrationKeys.lists() });
+      queryClient.invalidateQueries({ queryKey: productKeys.all });
     },
   });
 }
@@ -252,6 +274,12 @@ export function useSyncLogs(
   });
 }
 
+interface TriggerSyncVariables {
+  integrationId: string;
+  syncType?: SyncType;
+  confirmMissing?: number;
+}
+
 /**
  * Trigger a product sync
  */
@@ -259,12 +287,15 @@ export function useTriggerSync() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: ({ integrationId, syncType = 'full' }: { integrationId: string; syncType?: SyncType }) =>
-      integrationsApi.triggerSync(integrationId, syncType),
+    mutationFn: ({ integrationId, syncType = 'full', confirmMissing }: TriggerSyncVariables) =>
+      integrationsApi.triggerSync(integrationId, syncType, confirmMissing),
     onSuccess: (_, variables) => {
       queryClient.invalidateQueries({ queryKey: integrationKeys.syncStatus(variables.integrationId) });
       queryClient.invalidateQueries({ queryKey: integrationKeys.detail(variables.integrationId) });
     },
+    // IntegrationCard, integrations/[id] and SyncStatus show nothing when it fails: the
+    // app-wide toast says why (app/providers.tsx, R8-F1).
+    meta: { toastErrors: true },
   });
 }
 
@@ -309,6 +340,8 @@ export function useDeleteProductLink() {
     onSuccess: (_, variables) => {
       queryClient.invalidateQueries({ queryKey: integrationKeys.linkedProducts(variables.integrationId) });
     },
+    // LinkedProducts shows nothing when it fails: the app-wide toast says why (R8-F1).
+    meta: { toastErrors: true },
   });
 }
 
@@ -517,7 +550,7 @@ export function useSyncWithTimeout(integrationId: string | null) {
     isLoading: triggerMutation.isPending,
     isPolling,
     isTimedOut,
-    error: triggerMutation.error?.message || statusError || null,
+    error: triggerMutation.error?.message || integrationErrorText(statusError) || null,
     refetch: statusQuery.refetch,
   };
 }

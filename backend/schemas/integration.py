@@ -17,6 +17,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from schemas.product import MAX_PRICE
+
 # The one rule for what a Shopify shop is. A pure module (no I/O, no settings); it lives
 # with the Shopify client because that is where the rule protects the requests.
 from services.integration.shopify_auth import InvalidShopDomainError, normalize_shop_domain
@@ -202,6 +204,15 @@ class SyncTriggerRequest(BaseModel):
     """Request to trigger a product sync"""
 
     sync_type: str = Field(default="full", pattern="^(full|incremental)$")
+    confirm_missing: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "How many linked products are gone from the store, as the refused sync said ('<n> of the <m> linked "
+            "products were not in what the store returned'). The sync then unlinks up to that many, and links "
+            "the store's products with their SKUs in their place."
+        ),
+    )
 
 
 class SyncStatusResponse(BaseModel):
@@ -279,8 +290,8 @@ class PricePushRequest(BaseModel):
     """Request to push a price update to the platform"""
 
     product_link_id: UUID
-    new_price: Decimal = Field(..., gt=0, decimal_places=2)
-    compare_at_price: Decimal | None = Field(None, gt=0, decimal_places=2)
+    new_price: Decimal = Field(..., gt=0, le=MAX_PRICE, decimal_places=2)
+    compare_at_price: Decimal | None = Field(None, gt=0, le=MAX_PRICE, decimal_places=2)
 
 
 class PricePushResponse(BaseModel):

@@ -965,7 +965,8 @@ class ShopifyService(
         except ValueError as e:
             # GraphQL-level error on a { shop { id } } query is unusual —
             # log it but don't treat as a credential failure
-            logger.warning(f"validate_token_or_raise: GraphQL error for store={store_url}: {e}")
+            # The type only (R10-F): the text is Shopify's error messages.
+            logger.warning("validate_token_or_raise: GraphQL error for store=%s: %s", store_url, type(e).__name__)
             raise
 
     # ================================================================
@@ -996,17 +997,13 @@ class ShopifyService(
 
     async def health_check(self, store_url: str, access_token: str) -> ConnectionStatus:
         """
-        Lightweight liveness check — called by Celery every 30 minutes.
+        Lightweight liveness check: every 30 minutes (check_all_integration_health) and for
+        GET /integrations/{id}/health.
 
-        Returns ConnectionStatus.UNAUTHORIZED when the token is revoked.
-        The Celery task (sync_tasks.py: check_all_integration_health) must
-        handle UNAUTHORIZED by setting:
-            integration.status = IntegrationStatus.ERROR
-            integration.error_message = CredentialsInvalidError.DEFAULT_MESSAGE
-
-        This causes the frontend IntegrationCard.tsx to render a reconnect CTA.
-        The OAuth init already allows reconnect from ERROR state — see
-        _RECONNECTABLE_STATUSES in oauth.py.
+        Returns ConnectionStatus.UNAUTHORIZED when the token is revoked. What a result does to
+        the store's status is in connection_health.py: UNAUTHORIZED is ERROR, and the frontend's
+        IntegrationCard.tsx then offers to reconnect. The OAuth init allows that from ERROR (see
+        _RECONNECTABLE_STATUSES in oauth.py).
         """
         if not self._is_shop(store_url, "health_check"):
             return ConnectionStatus.UNHEALTHY
@@ -1077,26 +1074,33 @@ class ShopifyService(
         store_url: str,
         access_token: str,
         page_size: int = 100,
+        *,
+        product_ids: set[str] | None = None,
     ) -> list[str | None]:
         if not self._is_shop(store_url, "fetch_product_cursors"):
             # What a store whose pages cannot be listed raises (BUG-467 follow-up). [None], what
-            # this returned, is one chunk of a store with products: the sync dispatched it, and
-            # it failed only in fetch_products.
+            # this returned, read as one page of a store that has products, and callers then
+            # failed later in fetch_products (the sync orchestrator stops earlier, at
+            # validate_token_or_raise, for a URL that is not a shop).
             raise ProductCursorEnumerationError(
                 f"Shopify product pages could not be listed (page 1): {InvalidShopDomainError.MESSAGE}",
                 reason=ProductCursorEnumerationError.REQUEST_FAILED,
             )
-        return await super().fetch_product_cursors(store_url, access_token, page_size)
+        return await super().fetch_product_cursors(store_url, access_token, page_size, product_ids=product_ids)
 
     async def fetch_single_product(
         self,
         store_url: str,
         access_token: str,
         external_product_id: str,
+        *,
+        raise_on_failure: bool = False,
     ) -> "ExternalProduct | None":
         if not self._is_shop(store_url, "fetch_single_product"):
             return None
-        return await super().fetch_single_product(store_url, access_token, external_product_id)
+        return await super().fetch_single_product(
+            store_url, access_token, external_product_id, raise_on_failure=raise_on_failure
+        )
 
     async def update_price(
         self,

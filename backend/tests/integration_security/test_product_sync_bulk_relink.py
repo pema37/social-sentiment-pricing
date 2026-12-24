@@ -695,6 +695,7 @@ class TestDisabledShopifyLink:
     async def test_credentials_that_cannot_be_read_send_nothing_and_create_nothing(
         self, service, merchant, db, network, links_of, user_id
     ):
+        """No later try would work: the store is one to reconnect (BUG-012), not to check later."""
         shopify = await merchant.shopify()
         shopify.access_token_encrypted = b"not-a-fernet-token"
         db.add(shopify)
@@ -705,7 +706,7 @@ class TestDisabledShopifyLink:
         result = await service.bulk_push_products(user_id)
 
         assert counts(result) == {"pushed": 0, "relinked": 0, "skipped": 0, "failed": 1}, result
-        assert result["details"][0]["error_code"] == "STORE_CHECK_FAILED"
+        assert result["details"][0]["error_code"] == "CREDENTIALS_INVALID_RECONNECT_REQUIRED"
         assert network.requests == []
         [link] = await links_of(product)
         assert stale_link_untouched(link, "42", "7")
@@ -1475,7 +1476,7 @@ class TestSyncStatus:
 
         body = await sync_status_of(api, product)
 
-        # Every key the answer always had, and has_active_links.
+        # Every key the answer always had, has_active_links and unlinked_items (test_unlinked_items.py).
         assert body == {
             "product_id": str(product.id),
             "product_name": "Widget",
@@ -1483,6 +1484,7 @@ class TestSyncStatus:
             "has_active_links": True,
             "links": [listed_link(link, shopify, SHOP, "shopify", status="active")],
             "available_integrations": [],
+            "unlinked_items": [],
         }
         assert network.requests == []  # the status asks no store
 

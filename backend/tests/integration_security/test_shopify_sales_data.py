@@ -10,10 +10,17 @@ product's sales before and after a price change.
 Now it reads every page of the orders created in the range (250 a page, oldest first) and
 every line item of each order (an order with more than 100 is read on with order(id:)
 { lineItems(after:) }), or returns None with a warning that says why: a request that
-failed, an answer it cannot read, more than MAX_ORDER_PAGES pages of orders or
-MAX_LINE_ITEM_PAGES further pages of line items, or TIME_BUDGET_SECONDS spent. Never the
-total of part of the range. The range is parsed, and the search query written from what was
-parsed (UTC, whole seconds): no text of the caller's reaches Shopify's search syntax.
+failed for good, an answer it cannot read, more than MAX_ORDER_PAGES pages of orders or
+MAX_LINE_ITEM_PAGES further pages of line items. Never the total of part of the range. The
+range is parsed, and the search query written from what was parsed (UTC, whole seconds): no
+text of the caller's reaches Shopify's search syntax.
+
+A failure that may pass (a 5xx, THROTTLED, a connection that failed, the store's circuit
+breaker open, MAX_SALES_FETCH_SECONDS spent after a delayed request) raises
+SalesDataUnavailableError since R7-A (BUG-484 follow-up), and so does an HTTP 401 since R8-H
+(the store refused the app's credentials: its token expires and is refreshed since BUG-496);
+a range one fetch cannot read in that time without a delay gives None:
+test_shopify_sales_data_unavailable.py.
 
 The real service and RetryableClient (conftest.py imports the application from disk); the
 shop is a stand-in behind the `network` fixture that answers by query and variables.
@@ -253,20 +260,18 @@ def json_text(text: str) -> httpx.Response:
     return httpx.Response(200, content=text.encode(), headers={"content-type": "application/json"})
 
 
+# Requests that fail for good. A 503 after the retries and THROTTLED gave None here too; they
+# may pass, and raise SalesDataUnavailableError since R7-A (test_shopify_sales_data_unavailable.py).
+# So does a 401 since R8-H: the 401 case here is a 403 now (the GraphQL Admin API's 403: the
+# store was marked fraudulent).
+# Shopify's text is no longer logged: what its errors say, the codes it documents.
 FAILED_REQUESTS = [
-    pytest.param(http_status(503), 4, "Shopify answered HTTP 503", id="http-503-after-the-retries"),
-    pytest.param(http_status(401), 1, "Shopify answered HTTP 401", id="http-401"),
+    pytest.param(http_status(403), 1, "Shopify answered HTTP 403", id="http-403"),
     pytest.param(
         httpx.Response(200, json={"errors": [{"message": "Access denied for orders field."}]}),
         1,
-        "GraphQL error: Access denied for orders field.",
+        "Shopify answered with GraphQL errors: an error without a code",
         id="graphql-error",
-    ),
-    pytest.param(
-        httpx.Response(200, json={"errors": [{"message": "Throttled", "extensions": {"code": "THROTTLED"}}]}),
-        1,
-        "ShopifyThrottledError: GraphQL error: Throttled",
-        id="throttled",
     ),
     pytest.param(json_text('{"data": null}'), 1, "it has no data and no errors", id="data-null"),
     pytest.param(
@@ -328,6 +333,8 @@ class TestNeverAPartialTotal:
 
         assert await sales(svc) is None
         assert len(fake.requests) == 3  # the bound is not read past
+        # "pages of 250 orders": a page asked again for 50 counts as a fifth of one (R8-H; it
+        # counted as a whole page, and the text said "pages of orders": R7-A).
         assert logged(caplog) == [
             f"fetch_product_sales_data for shop={SHOP} product=42: the range has more than 3 pages of 250 orders; "
             "no total is returned"
@@ -340,11 +347,11 @@ class TestNeverAPartialTotal:
         assert await sales(svc) == {"revenue": Decimal("3.00"), "units": 3}
 
     def test_the_bounds(self, svc, orders_module):
-        """10,000 orders in the range; a fetch stops well inside the Celery run's 270 s."""
+        """10,000 orders in the range; two fetches end inside the Celery run's 270 s (MAX_SALES_FETCH_SECONDS, R7-A)."""
         mixin = orders_module.ShopifyOrdersMixin
         assert (svc.MAX_ORDER_PAGES, svc.MAX_LINE_ITEM_PAGES) == (mixin.MAX_ORDER_PAGES, mixin.MAX_LINE_ITEM_PAGES)
         assert mixin.MAX_ORDER_PAGES * 250 == 10_000
-        assert 2 * mixin.TIME_BUDGET_SECONDS <= 270 / 2
+        assert 2 * orders_module.MAX_SALES_FETCH_SECONDS < 270
 
     async def test_more_further_line_item_pages_than_the_bound_give_none(self, svc, shop, caplog, monkeypatch):
         caplog.set_level(logging.WARNING, logger=LOGGER)
@@ -359,28 +366,40 @@ class TestNeverAPartialTotal:
         assert len(fake.requests) == 2
         assert "more than 1 further pages of line items; no total is returned" in logged(caplog)[0]
 
-    async def test_the_time_budget_gives_none(self, svc, shop, caplog, monkeypatch, orders_module):
-        """The clock reads 0 when the fetch starts and before its first request, 61 s before the second."""
+    async def test_the_time_bound_raises(self, svc, shop, caplog, monkeypatch, orders_module):
+        """
+        The clock reads 0 when the fetch starts and before its first request, 51 s once that
+        request is answered and before the second: the second may take 35 s and its answer 5 s,
+        past MAX_SALES_FETCH_SECONDS (90 s). It returned None once 60 s had passed
+        (TIME_BUDGET_SECONDS). The first request took 51 s, more than the 10 s Shopify gives a
+        request: delayed, so the time may not run out next time, and it raises since R7-A
+        (test_shopify_sales_data_unavailable.py, which has a range read without a delay: None).
+        """
         caplog.set_level(logging.WARNING, logger=LOGGER)
-        readings = [0.0, 0.0, 61.0]
+        readings = [0.0, 0.0, 51.0]
         monkeypatch.setattr(orders_module, "monotonic", lambda: readings.pop(0) if len(readings) > 1 else readings[0])
         fake = shop(one_order_pages(2))
 
-        assert await sales(svc) is None
+        with pytest.raises(orders_module.SalesDataUnavailableError) as raised:
+            await sales(svc)
+
+        assert raised.value.reason == orders_module.SalesDataUnavailableError.OUT_OF_TIME
         assert len(fake.requests) == 1
         assert logged(caplog) == [
-            f"fetch_product_sales_data for shop={SHOP} product=42: the time budget of 60 s was spent after "
-            "1 request; no total is returned"
+            f"fetch_product_sales_data for shop={SHOP} product=42 failed on request 2: the time left of the 90 s "
+            "a fetch may take does not cover it, and an earlier request was delayed; it was not sent; "
+            "the sales may be read later"
         ]
 
-    async def test_the_time_budget_also_bounds_the_line_item_requests(self, svc, shop, monkeypatch, orders_module):
-        readings = [0.0, 0.0, 60.0]
+    async def test_the_time_bound_also_bounds_the_line_item_requests(self, svc, shop, monkeypatch, orders_module):
+        readings = [0.0, 0.0, 51.0]
         monkeypatch.setattr(orders_module, "monotonic", lambda: readings.pop(0) if len(readings) > 1 else readings[0])
         fake = shop(
             {None: orders_page(order(1, item(), more_after="a"))}, {("gid://shopify/Order/1", "a"): further_items()}
         )
 
-        assert await sales(svc) is None
+        with pytest.raises(orders_module.SalesDataUnavailableError):
+            await sales(svc)
         assert [kind for kind, _ in fake.requests] == ["orders"]
 
     @pytest.mark.parametrize(("answer", "attempts", "detail"), FAILED_REQUESTS)
@@ -439,7 +458,8 @@ class TestNeverAPartialTotal:
 
         assert await sales(svc) is None
 
-    async def test_an_open_circuit_breaker_sends_nothing(self, svc, shop, network, caplog):
+    async def test_an_open_circuit_breaker_sends_nothing(self, svc, shop, network, caplog, orders_module):
+        """It returned None; a breaker closes again (30 s), so it raises since R7-A."""
         caplog.set_level(logging.WARNING, logger=LOGGER)
         shop(one_order_pages(1))
         registry = importlib.import_module("services.integration.circuit_breaker").circuit_breaker_registry
@@ -447,7 +467,8 @@ class TestNeverAPartialTotal:
         for _ in range(breaker.config.failure_threshold):
             await breaker.record_failure()
 
-        assert await sales(svc) is None
+        with pytest.raises(orders_module.SalesDataUnavailableError):
+            await sales(svc)
         assert network.sent == []
         assert "the store's circuit breaker is open; nothing was sent" in logged(caplog)[0]
 
@@ -564,10 +585,14 @@ class TestTheRange:
 
 class TestTheLog:
     async def test_the_token_is_never_logged(self, svc, shop, caplog):
-        """Even when the text of a GraphQL error repeats it."""
+        """
+        Even when the text of a GraphQL error repeats it. That text was logged, the token
+        replaced; since R7-A none of Shopify's text is: the codes it documents, if any.
+        """
         caplog.set_level(logging.DEBUG)
         shop({None: httpx.Response(200, json={"errors": [{"message": f"Invalid API key or access token {TOKEN}"}]})})
 
         assert await sales(svc) is None
         assert TOKEN not in caplog.text
-        assert "Invalid API key or access token [redacted]" in logged(caplog)[0]
+        assert "Invalid API key" not in caplog.text
+        assert "Shopify answered with GraphQL errors: an error without a code" in logged(caplog)[0]

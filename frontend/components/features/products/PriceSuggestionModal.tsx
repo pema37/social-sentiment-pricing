@@ -11,10 +11,13 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
+import { ConfidenceIndicator } from '@/components/features/pricing/ConfidenceIndicator';
 import {
   usePriceSuggestion,
   useApplyPriceSuggestion,
 } from '@/lib/hooks/use-products';
+import { confidenceLevel } from '@/lib/domain/confidence';
+import { STORE_PRICE_NOTICE, priceComesFromStore } from '@/lib/domain/product-store-link';
 import type { Product } from '@/types';
 import Image from 'next/image';
 
@@ -148,36 +151,6 @@ function PriceComparison({ currentPrice, suggestedPrice, changePercent }: PriceC
   );
 }
 
-interface ConfidenceBarProps {
-  confidence: number;
-}
-
-function ConfidenceBar({ confidence }: ConfidenceBarProps) {
-  const safeConfidence = safeNumber(confidence);
-  const percent = safeConfidence * 100;
-  const isLow = safeConfidence < 0.3;
-
-  return (
-    <div>
-      <div className="flex items-center justify-between mb-2">
-        <span className="text-sm text-gray-600">Confidence</span>
-        <span className={`text-sm font-medium ${isLow ? 'text-amber-600' : ''}`}>
-          {percent.toFixed(0)}%
-          {isLow && ' (Limited data)'}
-        </span>
-      </div>
-      <div className="h-2 bg-gray-200 rounded-full overflow-hidden">
-        <div
-          className={`h-full rounded-full ${
-            safeConfidence >= 0.5 ? 'bg-blue-600' : safeConfidence >= 0.3 ? 'bg-amber-400' : 'bg-gray-400'
-          }`}
-          style={{ width: `${Math.max(percent, 5)}%` }}
-        />
-      </div>
-    </div>
-  );
-}
-
 interface FactorsGridProps {
   sentimentScore: number | string | null;
   mentionVolume: number;
@@ -222,8 +195,13 @@ function LowDataWarning() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export function PriceSuggestionModal({ product, onClose }: PriceSuggestionModalProps) {
+  // Without the AI explanation (the hook's default since review B3 / C7).
   const { data: suggestion, isLoading, error } = usePriceSuggestion(product.id);
   const applyPrice = useApplyPriceSuggestion();
+  // BUG-527: the products list sends each product's store links (platforms_linked). With a link
+  // that has sync on to a store that is not disconnected, the store owns the price and
+  // PATCH /products/{id} refuses a new one (409), so Apply is not offered. A 409 that still arrives shows the server's text (the hook's toast).
+  const priceFromStore = priceComesFromStore(product.platforms_linked);
 
   const handleApply = () => {
     if (suggestion) {
@@ -243,14 +221,13 @@ export function PriceSuggestionModal({ product, onClose }: PriceSuggestionModalP
   };
 
   // Calculate if we have meaningful data
-  const confidence = suggestion ? safeNumber(suggestion.confidence) : 0;
   const changePercent = suggestion ? safeNumber(suggestion.change_percent) : 0;
-  const isLowConfidence = confidence < 0.3;
+  const isLowConfidence = confidenceLevel(suggestion?.confidence) === 'low';
   const noChangeRecommended = Math.abs(changePercent) < 0.01;
 
   return (
     <div
-      className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50"
+      className="fixed inset-0 bg-black/50 flex items-center justify-center z-50"
       onClick={handleBackdropClick}
     >
       <div className="bg-white rounded-xl shadow-xl max-w-lg w-full mx-4">
@@ -260,7 +237,8 @@ export function PriceSuggestionModal({ product, onClose }: PriceSuggestionModalP
             <div className="p-2 bg-blue-100 rounded-lg">
               <Sparkles className="w-5 h-5 text-blue-600" />
             </div>
-            <h2 className="text-lg font-semibold">AI Price Suggestion</h2>
+            {/* Not "AI": the price and the reasoning come from the pricing engine (review C7). */}
+            <h2 className="text-lg font-semibold">Price Suggestion</h2>
           </div>
           <button
             onClick={onClose}
@@ -288,7 +266,10 @@ export function PriceSuggestionModal({ product, onClose }: PriceSuggestionModalP
                 changePercent={safeNumber(suggestion.change_percent)}
               />
 
-              <ConfidenceBar confidence={confidence} />
+              <div className="flex items-center justify-between">
+                <span className="text-sm text-gray-600">Confidence</span>
+                <ConfidenceIndicator score={suggestion.confidence} />
+              </div>
 
               {/* Show warning for low confidence */}
               {isLowConfidence && <LowDataWarning />}
@@ -315,14 +296,20 @@ export function PriceSuggestionModal({ product, onClose }: PriceSuggestionModalP
           <Button variant="secondary" onClick={onClose} className="flex-1">
             Cancel
           </Button>
-          <Button
-            onClick={handleApply}
-            disabled={!suggestion || applyPrice.isPending || noChangeRecommended}
-            isLoading={applyPrice.isPending}
-            className="flex-1"
-          >
-            {noChangeRecommended ? 'No Change Needed' : 'Apply Suggestion'}
-          </Button>
+          {priceFromStore ? (
+            suggestion && !noChangeRecommended && (
+              <p className="flex-1 self-center text-sm text-gray-600">{STORE_PRICE_NOTICE}</p>
+            )
+          ) : (
+            <Button
+              onClick={handleApply}
+              disabled={!suggestion || applyPrice.isPending || noChangeRecommended}
+              isLoading={applyPrice.isPending}
+              className="flex-1"
+            >
+              {noChangeRecommended ? 'No Change Needed' : 'Apply Suggestion'}
+            </Button>
+          )}
         </div>
       </div>
     </div>

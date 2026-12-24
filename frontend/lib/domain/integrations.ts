@@ -25,7 +25,7 @@ const requiredUrl = z.string()
   .min(1, 'Store URL is required')
   .refine((val) => {
     try {
-      new URL(val.startsWith('http') ? val : `https://${val}`);
+      new URL(/^https?:\/\//i.test(val) ? val : `https://${val}`);
       return true;
     } catch {
       return false;
@@ -337,5 +337,47 @@ export function getPlatformConfig(platform: unknown): PlatformConfig | null {
   return hasPlatformConfig(platform) ? PLATFORM_CONFIGS[platform] : null;
 }
 
+/**
+ * The platforms the integrations page offers to connect: those without an active store.
+ *
+ * Inside the Shopify admin (`embedded`) Shopify is never offered (2026-12-23): its card asks the
+ * merchant to type a myshopify.com address, which Shopify's requirements for apps opened from the
+ * admin forbid (2.3.1), and the admin's own store is connected already or has its Reconnect.
+ */
+export function platformsToConnect(
+  integrations: ReadonlyArray<Pick<Integration, 'platform' | 'status'>> | undefined,
+  { embedded }: { embedded: boolean }
+): EcommercePlatform[] {
+  const connected = new Set(
+    (integrations ?? []).filter((integration) => integration.status === 'active').map(({ platform }) => platform)
+  );
+  return (Object.keys(PLATFORM_CONFIGS) as EcommercePlatform[]).filter(
+    (platform) => !connected.has(platform) && !(embedded && platform === 'shopify')
+  );
+}
 
+/** A store of GET /integrations/sync/status/all, as far as the end of its sync goes. */
+interface SyncedStore {
+  platform: string;
+  store_name: string | null;
+  sync_status: string;
+  status: string;
+}
 
+/**
+ * What the integrations page says once no store is syncing any more, of the stores that were. The
+ * reason of a failed sync is on the store's card. Until 2026-12-24 the page said "Sync complete!"
+ * after a failed sync as well.
+ *
+ * Null when there is nothing to say: the merchant paused or disconnected the store meanwhile.
+ */
+export function syncEndNotice(stores: readonly SyncedStore[]): { type: 'success' | 'error'; message: string } | null {
+  // A store whose credentials were refused ends its sync "idle", with the store in error.
+  const failed = stores.filter((store) => store.sync_status === 'error' || store.status === 'error');
+  if (failed.length > 0) {
+    const names = failed.map((store) => store.store_name || store.platform).join(', ');
+    return { type: 'error', message: `Sync failed for ${names}. The reason is on the store's card below.` };
+  }
+  if (!stores.some((store) => store.status === 'active')) return null;
+  return { type: 'success', message: 'Sync complete! Your products are up to date.' };
+}

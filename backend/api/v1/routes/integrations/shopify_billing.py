@@ -14,8 +14,8 @@ Flow:
   2. POST /subscribe     → create subscription → returns confirmationUrl
   3. [Merchant approves on Shopify → Shopify sends the browser to GET /callback (the
      returnUrl) with charge_id; no login needed: it activates the plan when the returnUrl's
-     signed state holds and Shopify reports the charge ACTIVE, then forwards the browser
-     to the frontend's billing page with charge_id]
+     signed state holds and Shopify reports the charge ACTIVE, then sends the browser back
+     into the shop's Shopify admin, to the app (BUG-601)]
   4. POST /verify        → frontend calls this with charge_id to confirm activation
   5. GET  /status        → check active billing status
   6. POST /change-plan   → upgrade/downgrade between Free, Starter, Professional
@@ -48,6 +48,7 @@ from schemas.shopify_billing import (
     ShopifySubscribeRequest,
     ShopifySubscribeResponse,
 )
+from services.integration.exceptions import CredentialsInvalidError, IntegrationError
 from services.integration.shopify_auth import is_shop_host
 from services.integration.shopify_billing import ShopifyBillingService
 
@@ -59,6 +60,10 @@ router = APIRouter(prefix="/shopify/billing", tags=["shopify-billing"])
 # only, matched whole (fullmatch): "\d" also took other scripts' digits, and "$" a trailing
 # newline.
 _CHARGE_ID_RE = re.compile(r"(?:gid://shopify/AppSubscription/)?[0-9]{1,20}")
+
+# POST /verify's answer when Shopify could not be asked whether the charge is active, or its
+# answer could not be read (BUG-507): nothing is known, so the charge is not "declined".
+_VERIFY_FAILED_MESSAGE = "Could not verify your subscription with Shopify right now. Please try again."
 
 
 # =============================================================================
@@ -175,13 +180,34 @@ async def verify_shopify_charge(
     query param (Shopify redirects back to the app URL after approval).
     Confirms the subscription is ACTIVE via GraphQL and updates
     the local Subscription record.
+
+    status "declined" only for a charge Shopify reported not active. A charge that could not
+    be verified is status "error" with a fixed text (BUG-507; it was "declined", which the
+    billing page shows as "Subscription Not Approved"): reconnect the store when its stored
+    access token cannot be used or its integration is in ERROR, name the store when the account
+    has several (BUG-825), try again when Shopify could not be asked or its answer could not be
+    read.
     """
     shop_domain = data.shop_domain
     service = ShopifyBillingService(db)
 
     # If no shop_domain provided, find it from the user's integration
     if not shop_domain:
-        integration = await service._get_shopify_integration(user_id=current_user.id)
+        # A charge belongs to one store: any other one answers that it knows no such charge.
+        if await service._leaves_the_store_open(user_id=current_user.id, shop_domain=None):
+            return ShopifyBillingCallbackResponse(
+                success=False,
+                status="error",
+                message=ShopifyBillingService.NAME_THE_STORE_MESSAGE,
+            )
+        try:
+            integration = await service._get_shopify_integration(user_id=current_user.id)
+        except CredentialsInvalidError:  # BillingReconnectRequiredError: their integration is in ERROR
+            return ShopifyBillingCallbackResponse(
+                success=False,
+                status="error",
+                message=ShopifyBillingService.RECONNECT_REQUIRED_MESSAGE,
+            )
         if integration:
             shop_domain = integration.store_url
 
@@ -193,11 +219,20 @@ async def verify_shopify_charge(
         )
 
     # user_id: the charge is only ever verified on an integration the caller owns.
-    is_active, tier, _gid = await service.verify_subscription(
-        charge_id=data.charge_id,
-        shop_domain=shop_domain,
-        user_id=current_user.id,
-    )
+    try:
+        is_active, tier, _gid = await service.verify_subscription(
+            charge_id=data.charge_id,
+            shop_domain=shop_domain,
+            user_id=current_user.id,
+        )
+    except CredentialsInvalidError:  # BillingReconnectRequiredError: nothing was asked
+        return ShopifyBillingCallbackResponse(
+            success=False,
+            status="error",
+            message=ShopifyBillingService.RECONNECT_REQUIRED_MESSAGE,
+        )
+    except IntegrationError:  # BillingCallFailedError: what Shopify would say is not known
+        return ShopifyBillingCallbackResponse(success=False, status="error", message=_VERIFY_FAILED_MESSAGE)
 
     if is_active:
         return ShopifyBillingCallbackResponse(
@@ -242,10 +277,12 @@ async def shopify_billing_callback(
         made longer than Shopify's 255 characters), or one that does not hold (altered,
         expired, another shop's): nothing is looked up or sent.
 
-    Either way the browser is then sent to the frontend's billing page with charge_id and
-    shop, as before, where a signed-in billing page verifies the charge too (POST /verify):
-    that is still how a state that does not hold, or an approval that took longer than an
-    hour, completes. The redirect goes to FRONTEND_URL only, with validated values.
+    Either way the browser is then sent back into the shop's Shopify admin, to the app
+    (BUG-601, the return half; _billing_return_target). Without a shop or without
+    SHOPIFY_CLIENT_ID it goes to the frontend's billing page with charge_id only. A charge
+    this route does not activate is recorded by the app_subscriptions/update webhook or
+    GET /status (R9-G), or by POST /verify from a billing page that has charge_id.
+    The redirect goes to the admin or to FRONTEND_URL only, with validated values.
 
     So does a return whose verification failed for another reason (BUG-361 follow-up): a
     stored token that cannot be decrypted (another ENCRYPTION_KEY, Bug 313.01) or a database
@@ -274,23 +311,59 @@ async def shopify_billing_callback(
             )
         except Exception as exc:
             # The merchant approved a charge on Shopify: whatever failed here (the database,
-            # say), they still land on the billing page, which verifies the charge itself
-            # (POST /verify), not on a 500 (BUG-361 follow-up). The exception's type only:
-            # neither its text nor a traceback, whose frames hold the signed state.
+            # say), they are still sent on as for any return (into the admin, BUG-601), not
+            # to a 500 (BUG-361 follow-up); the webhook or GET /status records the charge.
+            # The exception's type only: neither its text nor a traceback, whose frames hold
+            # the signed state.
             logger.error(
-                "Shopify billing return for charge %s failed (%s); forwarding to the billing page",
+                "Shopify billing return for charge %s failed (%s); sending the browser on",
                 charge_id,
                 type(exc).__name__,
             )
         else:
             logger.info("Shopify billing return for charge %s: %s", charge_id, outcome)
 
-    query = {"charge_id": charge_id}
-    if shop:
-        query["shop"] = shop
-    redirect_url = f"{settings.FRONTEND_URL}/settings/billing?{urlencode(query, quote_via=quote)}"
+    return RedirectResponse(url=_billing_return_target(charge_id, shop), status_code=status.HTTP_302_FOUND)
 
-    return RedirectResponse(url=redirect_url, status_code=status.HTTP_302_FOUND)
+
+def _billing_return_target(charge_id: str, shop: str | None) -> str:
+    """
+    Where the browser goes after a billing return (BUG-601, the return half).
+
+    With a shop: the app inside that shop's Shopify admin,
+    https://admin.shopify.com/store/<store name>/apps/<SHOPIFY_CLIENT_ID>, as the OAuth
+    callback does for a flow Shopify started (oauth.py, _back_into_the_admin). The return used
+    to go to FRONTEND_URL/settings/billing at top level, outside the admin, where the
+    standalone billing view ignores charge_id. A fixed host and two values the server
+    controls: the store name of `shop`, which the caller validated as a lower-case shop host,
+    and the app's client ID, escaped as one path segment. Nothing of the request's query.
+
+    No page path and no query are added. The app's address in the admin is the
+    application_url of shopify.app.toml, today the backend's install route: whether the admin
+    appends a path to it, and whether it passes a query on to the frame, is not documented
+    (design 3.9 item 3), and a parameter Shopify did not sign would fail the signature check
+    of the install route. Activation does not depend on the landing page: this route, the
+    app_subscriptions/update webhook and GET /status record the charge.
+
+    Without a shop (no store name) or without SHOPIFY_CLIENT_ID: the billing page of the
+    frontend with charge_id. Not with the shop, which it had until 2026-12-23: App Bridge, which
+    every page of the frontend loads, moves a top-level page whose address names a shop into the
+    Shopify admin, where charge_id is not known to arrive in the app's frame. Nothing on that
+    page reads the shop from its address: the billing view inside the admin has it from the
+    verified session, the standalone one does not use it, and POST /verify without a shop takes
+    the signed-in user's integration.
+    """
+    client_id = (settings.SHOPIFY_CLIENT_ID or "").strip()
+    if shop and client_id:
+        store_name = shop.removesuffix(".myshopify.com")
+        return f"https://admin.shopify.com/store/{store_name}/apps/{quote(client_id, safe='')}"
+    if shop:
+        logger.warning(
+            "Shopify billing return: SHOPIFY_CLIENT_ID is not set, so the browser is sent to the "
+            "frontend's billing page instead of back into the Shopify admin"
+        )
+    query = urlencode({"charge_id": charge_id}, quote_via=quote)
+    return f"{settings.FRONTEND_URL}/settings/billing?{query}"
 
 
 @router.get("/status", response_model=ShopifyBillingStatusResponse)
@@ -306,12 +379,27 @@ async def get_shopify_billing_status(
 
     Queries Shopify's activeSubscriptions for the authoritative
     subscription state (not our local DB copy).
+
+    400 with a fixed text asking to reconnect the store when its stored access token cannot
+    be used (BUG-507; it was a 500), or its integration is in ERROR (it was "no active
+    subscription").
+
+    From the same answer, it records the charge the caller's store started and Shopify lists
+    as active when nothing recorded it yet (R9-G: an approval whose browser never came back to
+    POST /verify and that the app_subscriptions/update webhook could not confirm). The answer
+    is the same either way.
     """
     service = ShopifyBillingService(db)
-    return await service.get_subscription_status(
-        user_id=current_user.id,
-        shop_domain=shop_domain,
-    )
+    try:
+        return await service.get_subscription_status(
+            user_id=current_user.id,
+            shop_domain=shop_domain,
+        )
+    except CredentialsInvalidError:  # BillingReconnectRequiredError: nothing was asked
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ShopifyBillingService.RECONNECT_REQUIRED_MESSAGE,
+        ) from None
 
 
 @router.post("/change-plan", response_model=ShopifySubscribeResponse)
@@ -362,7 +450,10 @@ async def cancel_shopify_subscription(
     Cancel the active Shopify subscription.
 
     Calls Shopify's appSubscriptionCancel mutation and downgrades
-    the local subscription to free tier.
+    the local subscription to free tier, unless another of the caller's Shopify stores pays
+    for the plan (BUG-825: then only this store's subscription ends, and the message says so).
+
+    400, as for /subscribe and /change-plan, when the caller has several stores and names none.
     """
     service = ShopifyBillingService(db)
     result = await service.cancel_subscription(

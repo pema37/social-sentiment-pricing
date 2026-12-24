@@ -163,6 +163,23 @@ class TestFindByExternalId:
         assert f"{LINKS}.external_variant_id IS NULL" in _executed_sql(db)
 
 
+class TestFindByExternalProduct:
+    @pytest.mark.asyncio
+    async def test_returns_every_link_of_the_product_by_its_variant(self):
+        repo, db = _make_repo()
+        links = {
+            variant: _make_link(external_product_id="ext-1", external_variant_id=variant, sync_enabled=on)
+            for variant, on in (("var-1", True), ("var-2", False), (None, True))
+        }
+        db.execute.return_value = _result(rows=links.values())
+        int_id = uuid4()
+
+        assert await repo.find_by_external_product(int_id, "ext-1") == links
+
+        # One query for all of them, those that are off included
+        assert _where_clause(db) == f"{LINKS}.integration_id = '{int_id}' AND {LINKS}.external_product_id = 'ext-1'"
+
+
 class TestFindAnyByExternalProduct:
     @pytest.mark.asyncio
     async def test_returns_link_of_any_variant(self):

@@ -367,6 +367,7 @@ class TestLegitimateStores:
                 vendor="",
                 image_url=f"https://woo.example/wp-content/uploads/mug-{i}.jpg",
                 url=f"https://woo.example/product/mug-{i}/",
+                currency="USD",
             )
             for i in (1, 2)
         ]
@@ -1025,6 +1026,26 @@ class TestStoreAnswers:
 
         assert result.error == ""
         assert [p.title for p in result.products] == ["Mug 1"]
+
+    @pytest.mark.parametrize(
+        ("prices", "read"),
+        [
+            ({"currency_code": "CAD", "currency_minor_unit": 2}, (20.0, 25.0, "CAD")),
+            ({"currency_code": "JPY", "currency_minor_unit": 0}, (2000.0, 2500.0, "JPY")),  # was read as 20 yen
+            ({"currency_code": "KWD", "currency_minor_unit": 3}, (2.0, 2.5, "KWD")),
+            ({}, (20.0, 25.0, "")),
+            ({"currency_code": "$", "currency_minor_unit": "0"}, (20.0, 25.0, "")),
+            ({"currency_code": None, "currency_minor_unit": 10**9}, (20.0, 25.0, "")),
+        ],
+    )
+    async def test_a_woocommerce_price_is_in_the_unit_and_currency_the_store_says(self, internet, prices, read):
+        internet.resolve("woo.example", [PUBLIC])
+        row = woo_product(1, prices={"price": "2000", "regular_price": "2500", **prices})
+        internet.page(f"https://woo.example{WOO}", json_page([row]))
+
+        [found] = (await scanner.scan_store("woo.example")).products
+
+        assert (found.price, found.compare_at_price, found.currency) == read
 
     async def test_woocommerce_categories_are_taken_only_as_text(self, internet):
         internet.resolve("woo.example", [PUBLIC])

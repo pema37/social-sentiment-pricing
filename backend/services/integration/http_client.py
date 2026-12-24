@@ -244,10 +244,11 @@ async def ensure_request_allowed(platform: str, url: str) -> None:
     """
     Raise StoreUrlNotAllowedError unless `url` may be saved as a `platform` store URL.
 
-    For the routes that save a store URL, before they save it (POST /woocommerce/connect,
-    POST /oauth/init): the form (ensure_request_shape) and, for every platform but
-    Shopify, a host that is a public address now (store_url_problem). Nothing is saved
-    that no request could be sent to, and the route answers with its fixed text.
+    For the route that saves a store URL (POST /woocommerce/connect), before it saves it:
+    the form (ensure_request_shape) and, for every platform but Shopify, a host that is a
+    public address now (store_url_problem). Nothing is saved that no request could be sent
+    to, and the route answers with its fixed text. (POST /oauth/init takes Shopify shops
+    only, whose names its request schema checks.)
 
     Requests do not use this. Their transport looks the host up and judges its addresses
     on the very lookup whose answer the connection uses; a check here as well would be a
@@ -352,6 +353,10 @@ class _RefusalsAreNotFailures:
     success of the store, as when every refusal came before the breaker. Otherwise five
     refused requests would open the breaker, and the store's next calls would end in
     CircuitOpenError instead of their usual result for a URL that is not allowed.
+
+    "Not found" (404, 410) counts as a success: the store has answered, and only what was asked
+    for is gone, such as a product deleted there. Five of those in a row opened the breaker of a
+    healthy store, and for 30 s every other call to it failed unsent (BUG-831).
     """
 
     def __init__(self, breaker: CircuitBreaker) -> None:
@@ -364,6 +369,8 @@ class _RefusalsAreNotFailures:
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         if exc_type is not None and issubclass(exc_type, StoreUrlNotAllowedError):
             return False
+        if isinstance(exc_val, httpx.HTTPStatusError) and exc_val.response.status_code in (404, 410):
+            exc_type = exc_val = exc_tb = None
         return await self._breaker.__aexit__(exc_type, exc_val, exc_tb)
 
 

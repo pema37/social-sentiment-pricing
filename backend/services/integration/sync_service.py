@@ -32,6 +32,18 @@ A task the queue does not take is recorded as a failed sync (SyncNotQueuedError)
 2026-12-14: start_integration_sync(adopt_by_sku=True) for that route only, the merchant's
 relink of the store's products: a routine sync never links an existing product by SKU, so
 the sync it started linked none of the products without a link.
+
+FIXED (2026-12-23): sync_single_product, what a product webhook runs, stores the product through
+ProductSyncHandler, as the full sync does. It had a copy of that code from before 2026-02-21:
+- BUG-912: every variant's link got the first variant's price, so the guard that refuses to push
+  one price over variants with different ones saw equal prices.
+- BUG-642: the link of a variant deleted in the store stayed active until a full sync. A price push
+  goes to every active link and fails when one of them does.
+- A product whose SKU the merchant already had ended in a 500, and the merchant's SKU was
+  overwritten.
+- A Shopify product that could not be fetched counted as one that is gone: the webhook was
+  answered 200 and the change was lost. A failure that may pass is SyncTemporarilyUnavailable now
+  (503: Shopify sends the event again).
 """
 
 import asyncio
@@ -51,14 +63,14 @@ from models.integration import (
     IntegrationSyncLog,
     ProductIntegrationLink,
 )
-from models.product import Product
-from services.integration.token_manager import get_access_token
+from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 
 from .base import EcommerceService
 from .circuit_breaker import CircuitOpenError
-from .exceptions import CredentialsInvalidError
+from .exceptions import CredentialsInvalidError, ProductFetchError
 from .schemas import ExternalProduct
 from .shopify_service import ShopifyService
+from .stored_credentials import credential_reader, record_reconnect_required
 from .woocommerce_service import WooCommerceService
 
 logger = logging.getLogger(__name__)
@@ -93,6 +105,30 @@ class SyncAlreadyRunningError(SyncError):
 
 class SyncNotQueuedError(SyncError):
     """The queue did not take the sync's task: no sync runs (start_integration_sync recorded it as failed)."""
+
+
+# What run_sync stores and raises for a failure that is not the sync's own (R8-G, 2026-12-16):
+# integration.error_message is shown on the integration card, the log's error_details in the
+# sync history. It used to be str(e), whose text can carry SQL, hosts, URLs or a store's answer;
+# the same text as the worker's (workers/tasks/sync_tasks.py SYNC_FAILED_MESSAGE).
+SYNC_FAILED_MESSAGE = (
+    "The sync stopped because of an unexpected error. Try again; if it keeps failing, contact support."
+)
+CREDENTIALS_UNREADABLE_MESSAGE = "The store's saved credentials could not be read. Reconnect the store."
+SERVICE_UNAVAILABLE_MESSAGE = "Service temporarily unavailable"
+
+
+def _database_refused_the_data(error: Exception) -> bool:
+    """
+    True for a database error that the same data meets again: a constraint it breaks or a value the
+    column cannot hold (SQLSTATE classes 23 and 22). The code is looked at too: SQLAlchemy 2.0.50
+    still raised a plain DBAPIError for the second kind from asyncpg, and 2.0.59 a DataError.
+    """
+    from sqlalchemy.exc import DataError, DBAPIError, IntegrityError  # see start_integration_sync
+
+    if isinstance(error, IntegrityError | DataError):
+        return True
+    return isinstance(error, DBAPIError) and str(getattr(error.orig, "sqlstate", None))[:2] in ("22", "23")
 
 
 class SyncService:
@@ -271,19 +307,31 @@ class SyncService:
         integration_id: UUID,
         external_product_id: str,
         action: str = "update",
+        product: ExternalProduct | None = None,
     ) -> ProductIntegrationLink | None:
         """Sync a single product triggered by a webhook event.
+
+        Stored by the full sync's rules (ProductSyncHandler), but for one: base_price stays as it
+        is. The store sends this event after each price push of the app's own too, and following
+        it would make every pushed price the base price within seconds.
 
         Args:
             integration_id: The integration that received the webhook
             external_product_id: External platform product ID
             action: "create", "update", or "delete"
+            product: the product, when the event carried it; without it the store is asked
+
+        An integration in ERROR is processed as an active one, and stays in ERROR: whether its
+        store answers again is for the health poll, a full sync or a new connection to say.
 
         Returns:
-            The upserted ProductIntegrationLink, or None
+            One of the product's active links (for "delete", one of those turned off), or None:
+            the store does not have the product, or it was skipped as a full sync skips it
+
+        Raises:
+            SyncTemporarilyUnavailable: the store could not be asked; the same event later may work
         """
-        integration = await self._get_integration(integration_id, user_id=None)
-        access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
+        integration = await self._get_integration(integration_id, user_id=None, reactivate=False)
 
         if action == "delete":
             stmt = select(ProductIntegrationLink).where(
@@ -301,28 +349,93 @@ class SyncService:
                 await self.db.commit()
             return links[0] if links else None
 
-        service = self.get_service(integration.platform)
-        product = await service.fetch_single_product(
-            store_url=integration.store_url,
-            access_token=access_token,
-            external_product_id=external_product_id,
-        )
-
-        if not product:
-            logger.warning(
-                f"Product {external_product_id} not found on {integration.platform} for integration {integration_id}"
-            )
+        if product is None:
+            product = await self._fetch_single_product(integration, external_product_id)
+        if product is None or not await self._store_single_product(integration, product):
             return None
-
-        await self._upsert_product(integration, product)
         await self.db.commit()
 
         stmt = select(ProductIntegrationLink).where(
             ProductIntegrationLink.integration_id == integration.id,
-            ProductIntegrationLink.external_product_id == external_product_id,
+            ProductIntegrationLink.external_product_id == product.id,
+            ProductIntegrationLink.sync_enabled,
         )
         result = await self.db.execute(stmt)
         return result.scalars().first()
+
+    async def _fetch_single_product(self, integration: Integration, external_product_id: str) -> ExternalProduct | None:
+        """
+        The product as the store has it now. None when the store does not have it (or has it in its
+        trash), or cannot be asked for a reason that the same event would meet again (credentials
+        it refuses, an answer that cannot be read): Shopify deletes a subscription after eight
+        failed deliveries in a row, so only what may pass (SyncTemporarilyUnavailable) is an error
+        to it. Saved credentials that cannot be read set the store to ERROR, as one to reconnect.
+        """
+        try:
+            product = await self.get_service(integration.platform).fetch_single_product(
+                store_url=integration.store_url,
+                access_token=await get_access_token(
+                    self.db, integration, decrypt=credential_reader(integration, decrypt_token)
+                ),
+                external_product_id=external_product_id,
+                raise_on_failure=True,
+            )
+        except (ProductFetchError, TokenRefreshUnavailableError, CredentialsInvalidError, ValueError) as exc:
+            if isinstance(exc, TokenRefreshUnavailableError) or getattr(exc, "temporary", False):
+                raise SyncTemporarilyUnavailable(SERVICE_UNAVAILABLE_MESSAGE) from exc
+            logger.error(
+                "Product %s of integration %s could not be fetched (%s)",
+                external_product_id,
+                integration.id,
+                exc if isinstance(exc, ProductFetchError) else type(exc).__name__,
+            )
+            if isinstance(exc, CredentialsInvalidError):
+                await record_reconnect_required(self.db, integration)
+                await self.db.commit()
+            return None
+        if product is None:
+            logger.warning(
+                f"Product {external_product_id} not found on {integration.platform} for integration {integration.id}"
+            )
+        return product
+
+    async def _store_single_product(self, integration: Integration, product: ExternalProduct) -> bool:
+        """
+        Store the product and its links (not committed). False when nothing is stored for it: it is
+        one that a full sync skips (its SKU belongs to another product, see
+        ProductSyncHandler._refuse_adoption), or the database refuses it as it is. Neither is an
+        error to the webhook: the same delivery again would end the same way.
+        """
+        from .handlers.product_sync_handler import ProductSkippedError, ProductSyncHandler
+        from .repositories.link_repo import LinkRepository
+        from .repositories.product_repo import ProductRepository
+
+        link_repo = LinkRepository(self.db)
+        handler = ProductSyncHandler(self.db, ProductRepository(self.db), link_repo, updates_base_price=False)
+        for last_try in (False, True):
+            try:
+                async with self.db.begin_nested():
+                    await handler.upsert_product(integration, product)
+                    link_repo.turn_off(await handler.links_of_missing_variants(integration, [product]))
+                return True
+            except ProductSkippedError as skipped:
+                logger.warning(
+                    "Store product %s of integration %s skipped (%s)", product.id, integration.id, skipped.reason
+                )
+                return False
+            except Exception as exc:
+                if not _database_refused_the_data(exc):
+                    raise
+                # The first time it may be a race: a store sends "created" and "updated" together for
+                # a new product, and the other delivery stored it meanwhile. Now it is found.
+                if last_try:
+                    logger.error(
+                        "Store product %s of integration %s could not be saved (%s)",
+                        product.id,
+                        integration.id,
+                        type(exc).__name__,
+                    )
+        return False
 
     # ─── Main sync orchestration ─────────────────────────────────
 
@@ -340,8 +453,9 @@ class SyncService:
         try:
             access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
         except Exception as e:
-            logger.error(f"Token decryption failed for integration {integration_id}: {e}")
-            raise SyncError(f"Failed to decrypt store credentials: {e}") from e
+            # The type only, and a fixed text (R8-G): the exception's text is not the merchant's.
+            logger.error("Token decryption failed for integration %s (%s)", integration_id, type(e).__name__)
+            raise SyncError(CREDENTIALS_UNREADABLE_MESSAGE) from e
 
         # Step 2 (AP-002): Validate the token is still accepted by Shopify BEFORE
         # setting sync_status = "syncing". A revoked token decrypts fine but
@@ -381,18 +495,23 @@ class SyncService:
 
         except CircuitOpenError as e:
             logger.warning(f"Sync blocked by circuit breaker: {integration.store_url}")
-            await self._finalize_failure(integration, sync_log, "Service temporarily unavailable")
-            raise SyncTemporarilyUnavailable(str(e)) from e
+            await self._finalize_failure(integration, sync_log, SERVICE_UNAVAILABLE_MESSAGE)
+            raise SyncTemporarilyUnavailable(SERVICE_UNAVAILABLE_MESSAGE) from e
 
         except Exception as e:
-            logger.exception(f"Sync failed for integration {integration_id}")
-            await self._finalize_failure(integration, sync_log, str(e))
-            raise SyncError(str(e)) from e
+            # Stored and raised: the sync's own SyncError text (written for the merchant), else a
+            # fixed one; logged by type only (R8-G). It was str(e) of any exception.
+            message = str(e) if isinstance(e, SyncError) and str(e) else SYNC_FAILED_MESSAGE
+            logger.error("Sync failed for integration %s (%s)", integration_id, type(e).__name__)
+            await self._finalize_failure(integration, sync_log, message)
+            raise SyncError(message) from e
 
         return sync_log
 
-    async def _get_integration(self, integration_id: UUID, user_id: UUID | None) -> Integration:
-        """Fetch and validate integration."""
+    async def _get_integration(
+        self, integration_id: UUID, user_id: UUID | None, *, reactivate: bool = True
+    ) -> Integration:
+        """Fetch and validate integration. reactivate=False leaves one in ERROR as it is."""
         query = select(Integration).where(Integration.id == integration_id)
         if user_id:
             query = query.where(Integration.user_id == user_id)
@@ -406,7 +525,7 @@ class SyncService:
             raise ValueError("Integration is not active")
         # Reset error status so sync can proceed — validate_token_or_raise()
         # in run_sync() will flip back to ERROR if the token is actually revoked.
-        if integration.status == IntegrationStatus.ERROR:
+        if reactivate and integration.status == IntegrationStatus.ERROR:
             integration.status = IntegrationStatus.ACTIVE
             self.db.add(integration)
             await self.db.commit()
@@ -507,6 +626,8 @@ class SyncService:
             )
 
             if not result.success:
+                # result.error is one of the store client's fixed texts (shopify_products,
+                # woocommerce_service; R8-G): the merchant reads it.
                 raise SyncError(f"Failed to fetch products: {result.error}")
 
             for external_product in result.products:
@@ -545,165 +666,14 @@ class SyncService:
         return created, updated, deleted
 
     async def _upsert_product(self, integration: Integration, external_product: ExternalProduct) -> tuple[int, int]:
-        """Create or update product + variant links from external data."""
-        created, updated = 0, 0
+        """Store one product by ProductSyncHandler's rules; (0, 0) for one it skips (it logs why)."""
+        from .handlers.product_sync_handler import ProductSyncHandler
+        from .repositories.link_repo import LinkRepository
+        from .repositories.product_repo import ProductRepository
 
-        variants = external_product.variants or []
-        if not variants:
-            c, u = await self._upsert_single_link(
-                integration,
-                external_product,
-                variant_id=None,
-                variant_sku=external_product.sku,
-                variant_price=external_product.price,
-                variant_compare_at_price=external_product.compare_at_price,
-            )
-            return c, u
-
-        for variant in variants:
-            c, u = await self._upsert_single_link(
-                integration,
-                external_product,
-                variant_id=variant.id,
-                variant_sku=variant.sku,
-                variant_price=variant.price,
-                variant_compare_at_price=getattr(variant, "compare_at_price", None),
-            )
-            created += c
-            updated += u
-
+        handler = ProductSyncHandler(self.db, ProductRepository(self.db), LinkRepository(self.db))
+        created, updated, _ = await handler.upsert_products(integration, [external_product])
         return created, updated
-
-    async def _upsert_single_link(
-        self,
-        integration: Integration,
-        external_product: ExternalProduct,
-        variant_id: str | None,
-        variant_sku: str | None,
-        variant_price: float | None,
-        variant_compare_at_price: float | None,
-    ) -> tuple[int, int]:
-        """Upsert a single product-variant link."""
-        stmt = select(ProductIntegrationLink).where(
-            ProductIntegrationLink.integration_id == integration.id,
-            ProductIntegrationLink.external_product_id == external_product.id,
-        )
-        if variant_id:
-            stmt = stmt.where(ProductIntegrationLink.external_variant_id == variant_id)
-        else:
-            stmt = stmt.where(ProductIntegrationLink.external_variant_id.is_(None))
-
-        result = await self.db.execute(stmt)
-        existing_link = result.scalars().first()
-
-        if existing_link:
-            return await self._update_existing(existing_link, external_product)
-
-        return await self._create_new(
-            integration,
-            external_product,
-            variant_id=variant_id,
-            variant_sku=variant_sku,
-            variant_price=variant_price,
-            variant_compare_at_price=variant_compare_at_price,
-        )
-
-    async def _update_existing(
-        self, link: ProductIntegrationLink, external_product: ExternalProduct
-    ) -> tuple[int, int]:
-        """Update existing product link with latest platform data."""
-        stmt = select(Product).where(Product.id == link.product_id)
-        result = await self.db.execute(stmt)
-        product = result.scalars().first()
-
-        if not product:
-            return 0, 0
-
-        now = utc_now()
-        changed = False
-
-        if external_product.title and external_product.title != product.name:
-            product.name = external_product.title
-            changed = True
-
-        if external_product.sku and external_product.sku != product.sku:
-            product.sku = external_product.sku
-            changed = True
-
-        # NEVER overwrite current_price — owned by pricing engine.
-        if changed:
-            product.updated_at = now
-            self.db.add(product)
-
-        link.external_price = external_product.price
-        link.external_compare_at_price = external_product.compare_at_price
-        link.last_price_pull_at = now
-        link.updated_at = now
-        self.db.add(link)
-
-        return 0, 1
-
-    async def _create_new(
-        self,
-        integration: Integration,
-        external_product: ExternalProduct,
-        variant_id: str | None,
-        variant_sku: str | None,
-        variant_price: float | None,
-        variant_compare_at_price: float | None,
-    ) -> tuple[int, int]:
-        """Create new product and link."""
-        sku = variant_sku or f"{integration.platform.value.upper()}-{external_product.id}"
-        if variant_id and not variant_sku:
-            sku = f"{integration.platform.value.upper()}-{variant_id}"
-
-        sibling_stmt = (
-            select(ProductIntegrationLink)
-            .where(
-                ProductIntegrationLink.integration_id == integration.id,
-                ProductIntegrationLink.external_product_id == external_product.id,
-            )
-            .limit(1)
-        )
-        result = await self.db.execute(sibling_stmt)
-        sibling_link = result.scalars().first()
-
-        if sibling_link:
-            link = ProductIntegrationLink(
-                product_id=sibling_link.product_id,
-                integration_id=integration.id,
-                external_product_id=external_product.id,
-                external_variant_id=variant_id,
-                external_price=variant_price,
-                external_compare_at_price=variant_compare_at_price,
-                last_price_pull_at=utc_now(),
-            )
-            self.db.add(link)
-            return 0, 1
-
-        product = Product(
-            user_id=integration.user_id,
-            name=external_product.title,
-            sku=sku,
-            base_price=variant_price or 0.0,
-            current_price=variant_price or 0.0,
-            cost=None,
-        )
-        self.db.add(product)
-        await self.db.flush()
-
-        link = ProductIntegrationLink(
-            product_id=product.id,
-            integration_id=integration.id,
-            external_product_id=external_product.id,
-            external_variant_id=variant_id,
-            external_price=variant_price,
-            external_compare_at_price=variant_compare_at_price,
-            last_price_pull_at=utc_now(),
-        )
-        self.db.add(link)
-
-        return 1, 0
 
     async def _handle_deletions(self, integration: Integration, seen_link_keys: set) -> int:
         """Handle products/variants deleted from external platform."""
@@ -752,6 +722,7 @@ async def start_integration_sync(
     user_id: UUID | str,
     *,
     adopt_by_sku: bool = False,
+    confirm_missing: int | None = None,
 ) -> str:
     """
     Start a full product sync of `integration` in the sync worker, and return the id of its
@@ -770,10 +741,14 @@ async def start_integration_sync(
     adopt_by_sku (2026-12-14): only for a sync the merchant started to relink the store's
     products (POST /product-sync/sync/bulk). The task then links each item of the store to the
     merchant's existing product with the same SKU (ProductSyncHandler._refuse_adoption: never
-    through a SKU made from the store's id, nor a product actively linked to another store),
-    products the merchant unlinked included. A routine sync never does, by the owner's decision
+    through a SKU made from a WooCommerce store's id, nor a product actively linked to another
+    store; one made from a Shopify id may, BUG-573), products the merchant unlinked included. A
+    routine sync never does, by the owner's decision
     (round 2b), and skips such items. The key is sent only when True: a routine start sends
     the task exactly as trigger_sync does.
+
+    confirm_missing (BUG-574): how many linked products the merchant has said are gone from the
+    store (ProductSyncHandler.sync_all_products). Sent only when given, too.
 
     The caller checks first that the integration is the user's and may be synced (ACTIVE or
     ERROR), and passes the user's id for the task. A refused start writes nothing; its session
@@ -782,9 +757,10 @@ async def start_integration_sync(
     When the queue does not take the task (apply_async raises, e.g. the broker is down), no
     sync runs, and the integration is not left "syncing" until recover_stuck_syncs (15
     minutes). The attempt is recorded as a failed sync instead: sync_status "error",
-    error_message and the log's error_details SYNC_NOT_QUEUED_MESSAGE, the log closed; then
-    SyncNotQueuedError is raised. The next start can go ahead at once. Only the exception's
-    type is logged: a broker error can carry its URL. If apply_async raised although the
+    error_message (kept for a store in ERROR: its reconnect text) and the log's error_details
+    SYNC_NOT_QUEUED_MESSAGE, the log closed; then SyncNotQueuedError is raised, chaining
+    nothing. The next start can go ahead at once. Only the exception's type is logged, and no
+    exception chains it: a broker error can carry its URL. If apply_async raised although the
     message did reach the broker, the sync still runs and records its real outcome on this
     log (its handlers close it by id); meanwhile the integration does not read "syncing".
     """
@@ -813,15 +789,25 @@ async def start_integration_sync(
     # The caller's object says what the row says, without a second UPDATE.
     set_committed_value(integration, "sync_status", "syncing")
 
-    task_kwargs: dict[str, str | bool] = {"sync_log_id": sync_log_id}
+    task_kwargs: dict[str, str | bool | int] = {"sync_log_id": sync_log_id}
     if adopt_by_sku:
         task_kwargs["adopt_by_sku"] = True
+    if confirm_missing is not None:
+        task_kwargs["confirm_missing"] = confirm_missing
+    queued = False
     try:
-        sync_integration_products.apply_async(
+        # apply_async waits for Redis: 30 s when Redis takes the connection and never answers. In a
+        # thread, the API answers its other requests meanwhile. ignore_result: Celery would first
+        # subscribe to the task's result, which nothing reads (the sync's log says how it ended),
+        # and that alone took 20 s with Redis down and 11 minutes with a silent one (BUG-946).
+        await asyncio.to_thread(
+            sync_integration_products.apply_async,
             args=[str(integration.id), str(user_id)],
             kwargs=task_kwargs,
             queue="sync",
+            ignore_result=True,
         )
+        queued = True
     except Exception as exc:
         logger.error(
             "Product sync of integration %s could not be queued (%s): recording it as failed",
@@ -837,7 +823,11 @@ async def start_integration_sync(
                 integration.id,
                 type(record_exc).__name__,
             )
-        raise SyncNotQueuedError(SYNC_NOT_QUEUED_MESSAGE) from exc
+    if not queued:
+        # Raised here, after the except block, and from None: no __cause__ or __context__ leads
+        # to the broker's exception, whose text can carry the broker URL with its credentials.
+        # Sentry captures the route's 5xx HTTPException with its chain (R4-C review, R8-G).
+        raise SyncNotQueuedError(SYNC_NOT_QUEUED_MESSAGE) from None
 
     logger.info("Product sync of integration %s queued (sync log %s)", integration.id, sync_log_id)
     return sync_log_id
@@ -849,15 +839,40 @@ async def _record_unqueued_sync(db: AsyncSession, integration: Integration, sync
     sync_status "error" and SYNC_NOT_QUEUED_MESSAGE, only while it is still "syncing" (nothing
     but recover_stuck_syncs changes it meanwhile), and the sync's log is closed as failed with
     the same text.
+
+    A store in ERROR (its credentials refused) keeps its error_message (2026-12-16, R8-G): that
+    text tells the merchant to reconnect the store, and the store's card offers the reconnect
+    with it. Nothing was synced, so it still holds; the log says why this start failed.
+    Only a text is kept: a store in ERROR whose error_message is empty gets
+    SYNC_NOT_QUEUED_MESSAGE, so sync_status "error" never stands without a message, and the
+    card, which shows its reconnect button beside the message only, still offers it. (A sync that
+    succeeds clears the text, and since 2026-12-23 sets the store ACTIVE again when it has a
+    real token: workers/tasks/sync_tasks.py _reactivate_after_success.)
     """
-    from sqlalchemy import update  # see start_integration_sync
+    from sqlalchemy import and_, case, update  # see start_integration_sync
     from sqlalchemy.orm.attributes import set_committed_value
 
     now = utc_now()
+    # The caller's object, read before the commit.
+    keeps_its_text = integration.status == IntegrationStatus.ERROR and bool(integration.error_message)
     await db.execute(
         update(Integration)
         .where(Integration.id == integration.id, Integration.sync_status == "syncing")
-        .values(sync_status="error", error_message=SYNC_NOT_QUEUED_MESSAGE, updated_at=now)
+        .values(
+            sync_status="error",
+            error_message=case(
+                (
+                    and_(
+                        Integration.status == IntegrationStatus.ERROR,
+                        Integration.error_message.is_not(None),
+                        Integration.error_message != "",
+                    ),
+                    Integration.error_message,
+                ),
+                else_=SYNC_NOT_QUEUED_MESSAGE,
+            ),
+            updated_at=now,
+        )
         .execution_options(synchronize_session=False)
     )
     sync_log.success = False
@@ -867,7 +882,8 @@ async def _record_unqueued_sync(db: AsyncSession, integration: Integration, sync
     db.add(sync_log)
     await db.commit()
     set_committed_value(integration, "sync_status", "error")
-    set_committed_value(integration, "error_message", SYNC_NOT_QUEUED_MESSAGE)
+    if not keeps_its_text:
+        set_committed_value(integration, "error_message", SYNC_NOT_QUEUED_MESSAGE)
 
 
 # ─── Background task functions ───────────────────────────────

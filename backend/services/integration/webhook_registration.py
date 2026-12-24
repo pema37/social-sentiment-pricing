@@ -5,24 +5,44 @@ Webhook Registration Service
 
 Manages webhook registration/unregistration for integrations.
 Called when integrations are connected or disconnected.
+
+FIXED (2026-12-23): BUG-640. A WooCommerce store signs its deliveries with a secret of the
+webhook's own, and nothing here ever chose or stored one, so the webhook route refused every
+delivery. The service makes one random secret per WooCommerce integration and stores it
+encrypted (integrations.webhook_secret_encrypted) before the store hears of it.
+
+CHANGED (2026-12-23): BUG-645. Every active store's webhooks are registered again once a day
+(workers/tasks/webhook_tasks.py). So a run in which a topic failed keeps the ids stored
+before, and one that ends after its merchant disconnected the store takes its webhooks back.
+
+CHANGED (2026-12-24): BUG-012. A store whose token cannot be read, or whose renewal Shopify
+refused, is set to ERROR here: its merchant can reconnect a store in ERROR, not an ACTIVE one.
 """
 
 import logging
+import secrets
 from uuid import UUID
 
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from core.config import settings
-from core.encryption import decrypt_token
+from core.encryption import decrypt_token, encrypt_token
 from models.integration import EcommercePlatform, Integration, IntegrationStatus
+from services.integration.exceptions import CredentialsInvalidError
 from services.integration.token_manager import get_access_token
 
 from .schemas import WebhookRegistration
 from .shopify_service import ShopifyService
+from .stored_credentials import credential_reader, record_reconnect_required
 from .woocommerce_service import WooCommerceService
 
 logger = logging.getLogger(__name__)
+
+
+class IntegrationNotActiveError(ValueError):
+    """Webhooks were asked for an integration that gets none: it is gone, or it is not ACTIVE."""
 
 
 class WebhookRegistrationService:
@@ -46,7 +66,8 @@ class WebhookRegistrationService:
         For Shopify it receives the product topics only. The app topics (app/uninstalled,
         app_subscriptions/update) are registered at the billing webhook routes, whatever
         URL is passed (shopify_webhooks.webhook_callback_url); until 2026-12-01 they were
-        sent here too, where nothing handles them.
+        sent here too, where nothing handled them. An app/uninstalled of such a registration
+        is recorded there since 2026-12-23 (BUG-815).
         """
         base_url = settings.BACKEND_URL.rstrip("/")
 
@@ -64,13 +85,22 @@ class WebhookRegistrationService:
         """
         Register webhooks for an integration.
 
-        Called after successful OAuth/connection.
+        Called after successful OAuth/connection, and once a day. The store keeps one webhook per
+        topic however often it is asked.
 
         Args:
             integration_id: The integration to register webhooks for
 
         Returns:
             List of WebhookRegistration results
+
+        Raises:
+            IntegrationNotActiveError: the integration is gone or not active, or its merchant
+                disconnected it while the store was being asked
+            CredentialsInvalidError: the stored token cannot be read, or Shopify refused to
+                renew it: the merchant has to reconnect the store, which is not asked and is
+                now in ERROR
+            TokenRefreshUnavailableError: an expired Shopify token could not be renewed just now
         """
         # Get integration
         stmt = select(Integration).where(Integration.id == integration_id)
@@ -78,15 +108,36 @@ class WebhookRegistrationService:
         integration = result.scalars().first()
 
         if not integration:
-            raise ValueError("Integration not found")
+            raise IntegrationNotActiveError("Integration not found")
 
         if integration.status != IntegrationStatus.ACTIVE:
-            raise ValueError("Integration is not active")
+            raise IntegrationNotActiveError("Integration is not active")
 
         # Get service and decrypt token
         service = self._get_service(integration.platform)
-        access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
+        try:
+            access_token = await get_access_token(
+                self.db, integration, decrypt=credential_reader(integration, decrypt_token)
+            )
+        except CredentialsInvalidError:
+            await record_reconnect_required(self.db, integration)
+            await self.db.commit()
+            raise
+        except ValueError as exc:
+            # Not the token: the stored address of a Shopify store is none, met while renewing it.
+            raise CredentialsInvalidError(
+                store_url=integration.store_url,
+                integration_id=str(integration.id),
+                detail="the token cannot be renewed at the stored address",
+            ) from exc
         callback_url = self._get_callback_url(integration.platform, integration_id)
+
+        # WooCommerce signs with the secret each webhook is given. Shopify signs with the app's
+        # client secret and must have none stored: its webhook route would verify with the
+        # stored one instead and refuse every delivery.
+        signing = {}
+        if integration.platform == EcommercePlatform.WOOCOMMERCE:
+            signing["secret"] = await self._webhook_secret(integration)
 
         logger.info(f"Registering webhooks for {integration.store_url}")
 
@@ -95,11 +146,35 @@ class WebhookRegistrationService:
             store_url=integration.store_url,
             access_token=access_token,
             callback_url=callback_url,
+            **signing,
         )
 
-        # Store webhook IDs on the integration
-        webhook_ids = [r.webhook_id for r in results if r.success and r.webhook_id]
-        if webhook_ids:
+        # Store webhook IDs on the integration. A failure that names a webhook is one the store
+        # has and did not let be updated (WooCommerce): disconnecting deletes it too.
+        webhook_ids = [r.webhook_id for r in results if r.webhook_id]
+
+        # Disconnecting deletes the webhooks whose ids are stored. When it was done while the store
+        # was being asked, the ones registered since would stay there for good.
+        now = await self.db.execute(select(Integration.status).where(Integration.id == integration_id))
+        if now.scalar_one_or_none() in (None, IntegrationStatus.DISCONNECTED):
+            await service.unregister_webhooks(
+                store_url=integration.store_url, access_token=access_token, webhook_ids=webhook_ids
+            )
+            raise IntegrationNotActiveError("Integration was disconnected")
+
+        # The ids stored before are replaced, except those that can still be a webhook's, which
+        # disconnecting has to delete: every one of them when a topic failed (which one is that
+        # topic's is not known), and that of an app topic Shopify still has (shared_id, see
+        # shopify_webhooks.SharedSubscription). One that was not stored is never added from there:
+        # it can be the subscription of another integration of the shop.
+        a_topic_failed = any(not r.success and not r.webhook_id for r in results)
+        shared_ids = {getattr(r, "shared_id", None) for r in results}
+        webhook_ids += [
+            stored
+            for stored in integration.webhook_ids or []
+            if stored not in webhook_ids and (a_topic_failed or stored in shared_ids)
+        ]
+        if webhook_ids and webhook_ids != integration.webhook_ids:
             integration.webhook_ids = webhook_ids
             self.db.add(integration)
             await self.db.commit()
@@ -113,6 +188,49 @@ class WebhookRegistrationService:
                 logger.warning(f"Failed to register webhook {r.topic}: {r.error}")
 
         return results
+
+    async def register_if_active(self, integration: Integration) -> None:
+        """
+        Register the webhooks of an integration that was just connected, claimed, resumed or
+        given new keys, best effort: what the request did before stands whatever happens here.
+
+        Only an ACTIVE integration gets webhooks. One nobody owns is DISCONNECTED until it is
+        claimed, and a PAUSED one gets them when its merchant ends the pause.
+        """
+        if integration.status != IntegrationStatus.ACTIVE:
+            return
+        try:
+            await self.register_webhooks(integration.id)
+        except Exception as e:
+            # The type only (R10-F): a store client's error can quote the store's addresses and answers.
+            logger.warning("Auto webhook registration failed: %s", type(e).__name__)
+
+    async def _webhook_secret(self, integration: Integration) -> str:
+        """
+        The secret a WooCommerce store signs this integration's deliveries with: the stored
+        one, else a new random one, stored before the store hears of it. A webhook the store
+        took while the registration was cut off can be verified all the same.
+
+        Of two registrations at once the first to store a secret wins, and both use it. A
+        secret saved under another ENCRYPTION_KEY cannot be read any more: it is replaced, and
+        the registration gives the store's webhooks the new one.
+        """
+        stored = integration.webhook_secret_encrypted
+        if stored:
+            try:
+                return decrypt_token(stored)
+            except ValueError:
+                logger.warning("The webhook secret of integration %s cannot be read: replacing it", integration.id)
+
+        await self.db.execute(
+            update(Integration)
+            .where(Integration.id == integration.id, Integration.webhook_secret_encrypted == stored)
+            .values(webhook_secret_encrypted=encrypt_token(secrets.token_urlsafe(32)))
+            .execution_options(synchronize_session=False)
+        )
+        await self.db.commit()
+        await self.db.refresh(integration, attribute_names=["webhook_secret_encrypted"])
+        return decrypt_token(integration.webhook_secret_encrypted)
 
     async def unregister_webhooks(
         self,
