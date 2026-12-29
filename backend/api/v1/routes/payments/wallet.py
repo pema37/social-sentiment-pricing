@@ -8,6 +8,8 @@ Handles BSV wallet address management for MNEE payments.
 FIX (2026-12-11, auth-rv-2): a failed balance lookup answered 502 with the exception's text
 (the MNEE API's or the HTTP client's message), which the frontend shows. It is logged, and
 the answer is a fixed text.
+
+FIX (2026-12-24, BUG-726): no database connection is kept while the MNEE API is asked for a balance.
 """
 
 import logging
@@ -16,7 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.deps import get_current_user
+from core.deps import get_current_user, get_user_and_release_connection
 from db.session import get_session
 from models.user import User
 from services.payment import MneeValidationError, get_mnee_service
@@ -83,8 +85,7 @@ class BalanceInfo(BaseModel):
 
 @router.get("/wallet", response_model=WalletInfo)
 async def get_wallet(
-    current_user: User = Depends(get_current_user),
-    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_user_and_release_connection),
 ):
     """
     Get current user's wallet address and balance.
@@ -134,6 +135,7 @@ async def update_wallet(
     session.add(current_user)
     await session.commit()
     await session.refresh(current_user)
+    await session.commit()
 
     # Fetch balance for the new address
     balance = None
@@ -168,7 +170,7 @@ async def remove_wallet(
 @router.get("/balance/{address}", response_model=BalanceInfo)
 async def check_balance(
     address: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_user_and_release_connection),
 ):
     """
     Check balance for any BSV address.

@@ -124,6 +124,7 @@ from models.pricing_rule import PricingRule
 from models.pricing_settings import PricingSettings
 from models.product import Product
 from models.recommendation_outcome import MerchantDecision
+from services.integration.store_turns import store_turn
 from services.pricing.confidence_calculator import ConfidenceCalculator
 from services.pricing.price_events import emit_price_changed, price_change_percent
 from services.pricing.settings_service import SettingsService
@@ -499,6 +500,11 @@ class ApprovalService:
         stuck-recommendation task tried it again every run); and a failed automatic apply of
         a merchant's APPROVED recommendation no longer takes its approval away.
         """
+        async with store_turn(self.db):
+            return await self._apply_in_turn(recommendation_id, user_id, automatic=automatic)
+
+    async def _apply_in_turn(self, recommendation_id: UUID, user_id: UUID, *, automatic: bool) -> PriceRecommendation:
+        """apply_price's work. Its locks keep a connection while the stores answer."""
         recommendation = await self._get_recommendation(recommendation_id, user_id)
 
         if recommendation.status not in _APPROVED_STATUSES:
@@ -600,6 +606,13 @@ class ApprovalService:
           - recommendation_service.py (post-generation auto-apply)
           - competitor_fallback.py (fallback pricing auto-apply)
         """
+        async with store_turn(self.db):
+            return await self._approve_and_apply_in_turn(recommendation_id, user_id, automatic=automatic)
+
+    async def _approve_and_apply_in_turn(
+        self, recommendation_id: UUID, user_id: UUID, *, automatic: bool
+    ) -> PriceRecommendation:
+        """auto_approve_and_apply's work. Its locks keep a connection while the stores answer."""
         try:
             # Step 0: the daily limit of automatic price changes, first (never the merchant's Approve)
             if automatic:

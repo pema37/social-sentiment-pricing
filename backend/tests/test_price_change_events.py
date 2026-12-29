@@ -205,7 +205,8 @@ def push(mock_core_config, monkeypatch):
     """push_price_to_platform(new_price, product, result) -> (outcome, session, events in order with the commits).
 
     The store accepts the price (result "success") or refuses it; the session hands out the
-    variant link and `product` (None: no product row) and logs its commits.
+    variant link and `product` (None: no product row) and logs its commits, from the moment
+    the store was asked: the one before gives the connection back while it answers (BUG-726).
 
     The service is a copy imported for the test, and the cached one is put back afterwards:
     a test file collected earlier may hold one bound to its stand-ins in sys.modules
@@ -222,7 +223,7 @@ def push(mock_core_config, monkeypatch):
     async def call(new_price, product, result="success"):
         session = AsyncMock()
         session.add = MagicMock()
-        session.commit = AsyncMock(side_effect=lambda: log.append("commit"))
+        session.commit = AsyncMock(side_effect=lambda: log.append("commit") if store.update_price.called else None)
         link = MagicMock(external_product_id="ext-1", external_variant_id="var-1")
         session.execute = AsyncMock(
             side_effect=[
@@ -284,10 +285,9 @@ async def test_a_pushed_price_that_is_the_products_price_already_sends_nothing(p
 async def test_a_price_the_store_refused_sends_nothing(push):
     product = MagicMock(id=uuid4(), user_id=uuid4(), current_price=Decimal("19.99"))
 
-    outcome, session, log = await push(17.99, product, result="failed")
+    outcome, _session, log = await push(17.99, product, result="failed")
 
     assert outcome["success"] is False
-    session.commit.assert_not_awaited()
     assert log == []
 
 

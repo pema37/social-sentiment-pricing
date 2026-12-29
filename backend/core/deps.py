@@ -207,8 +207,8 @@ async def get_user_and_release_connection(
     db: AsyncSession = Depends(get_session),
 ) -> User:
     """
-    get_current_user, for a route that then waits for an AI model and reads nothing else: the
-    database connection that read the user goes back to the pool first.
+    get_current_user, for a route that then waits for an AI model, a store or another website
+    before it reads anything else: the connection that read the user goes back to the pool first.
 
     FIX (2026-12-23, BUG-722): a request's session is closed when the request is over, for a
     stream after its last event, and until then it kept that connection. The pool has 15

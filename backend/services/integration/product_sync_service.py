@@ -83,6 +83,7 @@ from models.product import Product
 from services.integration.exceptions import CredentialsInvalidError
 from services.integration.schemas import ExternalProduct
 from services.integration.shopify_auth import InvalidShopDomainError
+from services.integration.store_turns import store_turn
 from services.integration.stored_credentials import credential_reader, record_reconnect_required
 from services.integration.token_manager import get_access_token
 
@@ -403,14 +404,21 @@ class ProductSyncService:
             reconnect (record_reconnect_required), and nothing is sent. One that was
             reconnected since `integration` was read is asked again, with the new token.
         """
-        try:
-            await self._wait_for_other_pushes(product.id, integration.id)
-            result = await self._push_or_ask_for_a_reconnect(product, integration)
-        except Exception as e:
-            logger.error(f"Failed to push product {product.id} to store: {e}")
-            # A fixed text: the exception can carry SQL or a remote answer.
-            result = {"success": False, "error": "Could not push the product to the store", "error_code": "PUSH_FAILED"}
-        await self._end_push_transaction(product.id, integration.id)
+        async with store_turn(self.db):  # the lock keeps a connection while the store answers
+            try:
+                await self._wait_for_other_pushes(product.id, integration.id)
+                result = await self._gone_meanwhile(product, integration)
+                if result is None:
+                    result = await self._push_or_ask_for_a_reconnect(product, integration)
+            except Exception as e:
+                logger.error(f"Failed to push product {product.id} to store: {e}")
+                # A fixed text: the exception can carry SQL or a remote answer.
+                result = {
+                    "success": False,
+                    "error": "Could not push the product to the store",
+                    "error_code": "PUSH_FAILED",
+                }
+            await self._end_push_transaction(product.id, integration.id)
         return result
 
     async def _push_or_ask_for_a_reconnect(
@@ -487,6 +495,21 @@ class ProductSyncService:
             text("SELECT pg_advisory_xact_lock(:key)"),
             {"key": _push_lock_key(product_id, integration_id)},
         )
+
+    async def _gone_meanwhile(self, product: Product, integration: Integration) -> dict[str, Any] | None:
+        """
+        Read both again, as they are stored now: the caller may have read them minutes ago, before
+        this push had its turn or, in a bulk run, before all the pushes ahead of it (BUG-726).
+        Answers why nothing is pushed any more: the product or the store is gone, or the store was
+        disconnected. None when the push goes on, with what is stored now.
+        """
+        if await self.db.get(Product, product.id, populate_existing=True) is None:
+            return {"success": False, "error": "Product not found", "error_code": "PRODUCT_NOT_FOUND"}
+        if await self.db.get(Integration, integration.id, populate_existing=True) is None:
+            return {"success": False, "error": "Integration not found", "error_code": "INTEGRATION_NOT_FOUND"}
+        if integration.status not in (IntegrationStatus.ACTIVE, IntegrationStatus.ERROR):
+            return {"success": False, "error": "Integration is not active", "error_code": "INTEGRATION_NOT_ACTIVE"}
+        return None
 
     async def _end_push_transaction(self, product_id: UUID, integration_id: UUID) -> None:
         """

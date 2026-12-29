@@ -114,6 +114,8 @@ async def email_audit_pdf(
     if audit.summary.total_products_analyzed == 0:
         raise HTTPException(status_code=422, detail="No products with competitor data to audit.")
 
+    await session.commit()  # the connection goes back to the pool while the mail is made and sent (BUG-726)
+
     # Build PDF (CPU-bound: on a worker thread, not on the event loop)
     pdf_bytes = await run_in_threadpool(generate_audit_pdf, audit)
 

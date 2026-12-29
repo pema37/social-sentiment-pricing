@@ -164,9 +164,17 @@ del _m
 
 
 def _make_session():
+    """A session that counts in `saves` the commits with something added; the others end a read (BUG-726)."""
     s = AsyncMock()
     s.add = MagicMock()
-    s.commit = AsyncMock()
+    s.saves = saved = 0
+
+    async def commit():
+        nonlocal saved
+        s.saves += s.add.call_count > saved
+        saved = s.add.call_count
+
+    s.commit = AsyncMock(side_effect=commit)
     s.execute = AsyncMock()
     return s
 
@@ -314,7 +322,7 @@ class TestRegisterWebhooks:
         # The topic that failed may still have its webhook from before (BUG-645): those ids stay.
         assert integration.webhook_ids == ["wh_new_1", "wh_new_2", "wh_1", "wh_2"]
         session.add.assert_called_with(integration)
-        session.commit.assert_awaited_once()
+        assert session.saves == 1
 
     @pytest.mark.asyncio
     async def test_no_successful_webhooks_skips_commit(self):
@@ -335,8 +343,9 @@ class TestRegisterWebhooks:
                     results = await svc.register_webhooks(integration.id)
 
         assert len(results) == 1
-        # No webhook IDs to store, so no commit
-        session.commit.assert_not_awaited()
+        # No webhook IDs to store, so nothing is saved
+        session.add.assert_not_called()
+        assert session.saves == 0
 
 
 class TestUnregisterWebhooks:
@@ -379,7 +388,7 @@ class TestUnregisterWebhooks:
         assert result is True
         assert integration.webhook_ids == []
         session.add.assert_called_with(integration)
-        session.commit.assert_awaited_once()
+        assert session.saves == 1
         mock_service.unregister_webhooks.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -400,7 +409,7 @@ class TestUnregisterWebhooks:
         assert result is False
         # Should still clear webhook IDs and commit
         assert integration.webhook_ids == []
-        session.commit.assert_awaited_once()
+        assert session.saves == 1
 
     @pytest.mark.asyncio
     async def test_decrypt_failure_returns_false(self):

@@ -73,6 +73,7 @@ from services.integration import (
 from services.integration.connection_health import record_connection_status, record_unreadable_credentials
 from services.integration.exceptions import CredentialsInvalidError
 from services.integration.schemas import ConnectionStatus
+from services.integration.store_turns import store_turn
 from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 from services.pricing.ecommerce_push_service import (
     INTEGRATION_NOT_ACTIVE,
@@ -141,6 +142,14 @@ async def push_price(
     A failed push changes nothing in ActualPrice and answers success false with a fixed text,
     which names the stores that already took the new price (they keep it; AP-003).
     """
+    async with store_turn(db):
+        return await _push_price_in_turn(integration_id, price_request, db, current_user)
+
+
+async def _push_price_in_turn(
+    integration_id: UUID, price_request: PricePushRequest, db: AsyncSession, current_user: User
+) -> PricePushResponse:
+    """push_price's work. Its lock on the product keeps a connection while the stores answer."""
     user_id = current_user.id  # read now: a rollback below expires the instance
     stmt = select(Integration).where(
         Integration.id == integration_id,
@@ -332,6 +341,7 @@ async def check_integration_health(
     # ── Decrypt token ──────────────────────────────────────────────────────
     # Guard: if the stored blob is corrupt / placeholder, fail fast and
     # write ERROR immediately so the frontend shows the reconnect CTA.
+    await db.commit()  # the connection goes back to the pool while the store is asked (BUG-726)
     try:
         access_token = await get_access_token(db, integration, decrypt=decrypt_token)
     except TokenRefreshUnavailableError:

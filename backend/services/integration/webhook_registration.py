@@ -115,6 +115,7 @@ class WebhookRegistrationService:
 
         # Get service and decrypt token
         service = self._get_service(integration.platform)
+        await self.db.commit()  # no connection is kept while the store answers, here and below (BUG-726)
         try:
             access_token = await get_access_token(
                 self.db, integration, decrypt=credential_reader(integration, decrypt_token)
@@ -142,6 +143,7 @@ class WebhookRegistrationService:
         logger.info(f"Registering webhooks for {integration.store_url}")
 
         # Register webhooks
+        await self.db.commit()
         results = await service.register_webhooks(
             store_url=integration.store_url,
             access_token=access_token,
@@ -157,6 +159,7 @@ class WebhookRegistrationService:
         # was being asked, the ones registered since would stay there for good.
         now = await self.db.execute(select(Integration.status).where(Integration.id == integration_id))
         if now.scalar_one_or_none() in (None, IntegrationStatus.DISCONNECTED):
+            await self.db.commit()
             await service.unregister_webhooks(
                 store_url=integration.store_url, access_token=access_token, webhook_ids=webhook_ids
             )
@@ -266,6 +269,7 @@ class WebhookRegistrationService:
         service = self._get_service(integration.platform)
 
         # Token might be invalid if disconnecting due to auth failure
+        await self.db.commit()  # no connection is kept while the store answers (BUG-726)
         try:
             access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
         except Exception:

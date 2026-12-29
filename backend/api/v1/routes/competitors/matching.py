@@ -20,6 +20,8 @@ FIX (2026-12-24, BUG-715): search, product and bulk had no limit of their own, a
 asks every provider that is set up, the paid ones too. Each one counts against the caller's
 budget now (core.rate_limit.charge_competitor_search: 429 when it is spent), an answer from the
 cache does not. A bulk match answers what the budget covers and says which products it left out.
+
+FIX (2026-12-24, BUG-726): the three kept a connection of the API's pool while they searched.
 """
 
 import logging
@@ -30,7 +32,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from core.deps import get_current_user
+from core.deps import get_current_user, get_user_and_release_connection
 from core.rate_limit import charge_competitor_search
 from db.session import get_session as get_db  # Fixed: use get_session from db.session
 from models.competitor import Competitor
@@ -223,7 +225,7 @@ class LinkResultResponse(BaseModel):
 )
 async def search_competitors(
     request: CompetitorSearchRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_user_and_release_connection),
     db: AsyncSession = Depends(get_db),
 ) -> CompetitorSearchResponse:
     """
@@ -291,6 +293,7 @@ async def match_product(
     if product.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not your product")
 
+    await db.commit()  # the connection goes back to the pool while the providers search (BUG-726)
     logger.info(f"Finding competitors for product {product.id}: {product.name}")
 
     # Build keywords from product data
@@ -368,6 +371,7 @@ async def bulk_match_products(
     if not products:
         raise HTTPException(status_code=404, detail="No products found")
 
+    await db.commit()  # the connection goes back to the pool while the providers search (BUG-726)
     logger.info(f"Bulk matching {len(products)} products for user {current_user.id}")
 
     # Match each product

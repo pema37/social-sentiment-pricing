@@ -790,8 +790,10 @@ class ShopifyBillingService:
         and answered "not active", which the billing page showed as a declined charge.
         BUG-012: a store whose token cannot be read is also set to ERROR; left ACTIVE, the
         merchant told to reconnect it could not.
+        BUG-726: the transaction ends here, so that no connection is kept while Shopify answers.
         """
         try:
+            await self.session.commit()
             return await self._get_access_token(integration)
         except CredentialsInvalidError as exc:
             _log_failure(what, shop, exc)
@@ -1609,6 +1611,7 @@ class ShopifyBillingService:
             return ShopifyCancelResponse(success=False, message=_CANCEL_FAILED_MESSAGE)
 
         try:
+            await self.session.commit()  # _paid_by_another_shop read again (BUG-726)
             async with RetryableClient(shop, "shopify", RetryConfig(max_retries=2), 15.0) as rc:
                 data = await self.shopify._graphql(
                     rc,

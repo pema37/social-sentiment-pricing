@@ -178,7 +178,7 @@ NOT_SEARCHED = "Not searched: too many searches for now. Please try again later.
 
 
 class Catalog:
-    """The session of a merchant with these products: db.get, and the bulk route's one SELECT."""
+    """The session of a merchant with these products: db.get, the bulk route's one SELECT, and the end of the read."""
 
     def __init__(self, user_id, *names):
         self.products = {
@@ -199,6 +199,9 @@ class Catalog:
 
     async def execute(self, _statement):
         return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: list(self.products.values())))
+
+    async def commit(self):
+        pass
 
 
 @pytest.fixture

@@ -100,6 +100,7 @@ async def check_integration_health(
     int_result = await db.execute(int_stmt)
     integrations = list(int_result.scalars().all())
     # Before anything is reported: the report below says "reconnect" for a store in ERROR.
+    await db.commit()  # the connection goes back to the pool while a token is renewed (BUG-726)
     for integration in integrations:
         if integration.status == IntegrationStatus.ACTIVE:
             await _check_saved_credentials(db, integration)
@@ -142,6 +143,7 @@ async def check_integration_health(
         links = list(link_result.scalars().all())
     else:
         links = []
+    await db.commit()  # the connection goes back to the pool while the stores are asked (BUG-726)
 
     # Build product-to-platform mapping
     product_platform_map = {}

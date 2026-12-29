@@ -184,6 +184,7 @@ async def update_integration(
         credentials = f"{data.consumer_key}:{data.consumer_secret}"
         service = WooCommerceService()
 
+        await db.commit()  # the connection goes back to the pool while the store answers (BUG-726)
         is_valid = await service.verify_credentials(
             store_url=integration.store_url,
             access_token=credentials,

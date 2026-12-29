@@ -371,6 +371,7 @@ class SyncService:
         failed deliveries in a row, so only what may pass (SyncTemporarilyUnavailable) is an error
         to it. Saved credentials that cannot be read set the store to ERROR, as one to reconnect.
         """
+        await self.db.commit()  # the connection goes back to the pool while the store answers (BUG-726)
         try:
             product = await self.get_service(integration.platform).fetch_single_product(
                 store_url=integration.store_url,

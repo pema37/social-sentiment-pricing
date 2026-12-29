@@ -177,7 +177,11 @@ def redirect(location: str) -> httpx.Response:
 
 
 class Rows:
-    """Stands in for the request's AsyncSession: the route's two SELECTs get the product link, then the competitor."""
+    """
+    Stands in for the request's AsyncSession: the route's two SELECTs get the product link, then the
+    competitor. Of its two commits the first gives the connection back before the page is read
+    (BUG-726), the second saves what came of it.
+    """
 
     def __init__(self, *rows):
         self._rows = list(rows)
@@ -267,7 +271,7 @@ async def test_an_internal_url_is_never_requested_and_a_fixed_error_is_stored(ro
     assert response.json() == {"detail": f"Scrape failed: {route.scraper.URL_REFUSED}"}
     assert stored.competitor.last_error == route.scraper.URL_REFUSED
     assert stored.competitor.consecutive_failures == 1
-    assert rows.commits == 1
+    assert rows.commits == 2
     assert net.requests == []
 
 
@@ -305,7 +309,7 @@ async def test_a_redirect_to_a_location_httpx_cannot_complete_is_refused_once(ro
     assert response.status_code == 502
     assert response.json() == {"detail": f"Scrape failed: {route.scraper.RESPONSE_REFUSED}"}
     assert stored.competitor.last_error == route.scraper.RESPONSE_REFUSED
-    assert rows.commits == 1
+    assert rows.commits == 2
     assert net.addresses == [PUBLIC]
 
 
@@ -324,7 +328,7 @@ async def test_a_name_whose_second_answer_is_internal_is_contacted_only_at_the_a
     assert net.addresses == [PUBLIC]
     assert stored.competitor.last_error is None
     assert stored.link.current_price == Decimal("45.00")
-    assert rows.commits == 1
+    assert rows.commits == 2
 
 
 @pytest.mark.asyncio
@@ -389,7 +393,7 @@ async def test_an_ordinary_competitor_page_is_scraped_and_its_price_recorded(rou
     assert len(history) == 1
     assert history[0].new_price == Decimal("45.00")
     assert history[0].scraped_url == "https://shop.example/products/widget"
-    assert rows.commits == 1
+    assert rows.commits == 2
 
 
 @pytest.mark.asyncio

@@ -192,6 +192,7 @@ class PricePushService:
 
         service = SyncService.get_service(integration.platform)
 
+        await self.db.commit()  # the connection goes back to the pool while the store answers (BUG-726)
         try:
             access_token = await get_access_token(
                 self.db, integration, decrypt=credential_reader(integration, decrypt_token)

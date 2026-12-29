@@ -49,6 +49,7 @@ async def scrape_competitor_price(
     comp_result = await db.execute(select(Competitor).where(Competitor.id == cp.competitor_id))
     competitor = comp_result.scalars().first()
 
+    await db.commit()  # the connection goes back to the pool while the page is read (BUG-726)
     scrape_result = await competitor_scraper.scrape_price(cp, competitor)
 
     if not scrape_result.success:

@@ -43,7 +43,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -251,7 +251,7 @@ def client(routes, audits, sent, user):
     app.include_router(routes.email.router, prefix="/api/v1")
     app.include_router(routes.pdf.router, prefix="/api/v1")
     app.dependency_overrides[routes.deps.get_current_user] = lambda: user
-    app.dependency_overrides[routes.email.get_session] = lambda: object()
+    app.dependency_overrides[routes.email.get_session] = lambda: SimpleNamespace(commit=AsyncMock())
 
     routes.rate_limit.limiter.reset()  # every test starts with a full budget
     yield TestClient(app)

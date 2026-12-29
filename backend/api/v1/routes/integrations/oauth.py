@@ -181,7 +181,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from core.config import settings
-from core.deps import get_current_user, oauth2_scheme
+from core.deps import get_current_user, get_user_and_release_connection, oauth2_scheme
 from core.encryption import encrypt_token
 from core.rate_limit import WRITE_RATE_LIMIT, limiter
 from db.session import get_session
@@ -1233,7 +1233,7 @@ async def connect_woocommerce(
     request: Request,
     data: WooCommerceConnectRequest,
     db: AsyncSession = Depends(get_session),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_user_and_release_connection),  # the store's address is looked up first
 ):
     """
     Connect a WooCommerce store using API keys.
@@ -1253,6 +1253,7 @@ async def connect_woocommerce(
     service = WooCommerceService()
     credentials = f"{data.consumer_key}:{data.consumer_secret}"
 
+    await db.commit()  # the connection goes back to the pool while the store answers (BUG-726)
     is_valid = await service.verify_credentials(
         store_url=data.store_url,
         access_token=credentials,

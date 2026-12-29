@@ -20,6 +20,9 @@ FIX (2026-12-23, BUG-012): a store whose saved credentials cannot be read is set
 one to reconnect; recommendations silently kept starting from the last known price.
 FIX (2026-12-23, BUG-824): when the store of a product's link is in ERROR, there is no live price.
 It was read from the product's next store, and stored as the product's price.
+FIX (2026-12-24, BUG-726): get_live_price ends the transaction before it asks the store. The request
+kept one of the API's database connections until the store had answered, generate-all for each of its
+products.
 """
 
 import logging
@@ -47,6 +50,9 @@ class PriceSyncService:
         """
         Fetch current live price from the connected e-commerce store.
 
+        Commits the caller's transaction before the store is asked, so that no database connection is
+        kept while it answers: not for a caller that holds a lock or has changes it may still undo.
+
         Returns:
             Live price as Decimal, or None if unable to fetch. When the store's saved
             credentials cannot be read, the store is set to ERROR (committed), as one to
@@ -60,6 +66,7 @@ class PriceSyncService:
             if not link:
                 return None
 
+            await self.db.commit()  # the connection goes back to the pool while the store answers (BUG-726)
             try:
                 live_price = await self._fetch_from_platform(link, integration)
             except CredentialsInvalidError:

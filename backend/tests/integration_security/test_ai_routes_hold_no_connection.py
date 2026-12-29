@@ -23,24 +23,17 @@ Nothing is sent over the network.
 import asyncio
 import importlib
 import inspect
-import logging
 import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import patch
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import httpx
 import pytest
 import pytest_asyncio
-import structlog
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlmodel import SQLModel
-
-from .conftest import BACKEND_URL, SQLITE_TYPES
 
 # The class itself, kept before any test replaces httpx.AsyncClient (see conftest.network).
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -105,70 +98,6 @@ _ASKS_A_MODEL = re.compile(r"\b(charge_ai_\w+|grant_ai_calls|ai_pipeline_allowed
 # ---------------------------------------------------------------------------
 # The application, its database and the model
 # ---------------------------------------------------------------------------
-
-
-@pytest.fixture(scope="module")
-def production(real_application_modules):
-    """main.py's application. Its import sets up logging (put back) and Sentry (not started): see test_error_contract.py."""
-    root_logger = logging.getLogger()
-    handlers, level = list(root_logger.handlers), root_logger.level
-    structlog_config = structlog.get_config() if structlog.is_configured() else None
-    try:
-        try:
-            with patch("sentry_sdk.init"):
-                main = importlib.import_module("main")
-        finally:
-            root_logger.handlers[:] = handlers
-            root_logger.setLevel(level)
-        yield main.app
-    finally:
-        if structlog_config is None:
-            structlog.reset_defaults()
-        else:
-            structlog.configure(**structlog_config)
-
-
-@pytest_asyncio.fixture
-async def engine(production, tmp_path, monkeypatch):
-    """
-    The database behind the application's own get_session: a SQLite file, with a pool of
-    db/session.py's class and size. A request waits 2 seconds for a connection, not 30.
-    """
-    pytest.importorskip("aiosqlite", reason="needs the async SQLite driver aiosqlite (requirements-dev.txt)")
-    session_module = importlib.import_module("db.session")
-    pool = session_module.engine.pool
-    test_engine = create_async_engine(
-        f"sqlite+aiosqlite:///{tmp_path / 'test.db'}",
-        poolclass=type(pool),
-        pool_size=pool.size(),
-        max_overflow=pool._max_overflow,
-        pool_timeout=2,
-    )
-    test_engine.dialect.colspecs = {**test_engine.dialect.colspecs, **SQLITE_TYPES}
-    async with test_engine.begin() as connection:
-        await connection.run_sync(SQLModel.metadata.create_all)
-    sessions = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
-    monkeypatch.setattr(session_module, "async_session", sessions)
-    yield test_engine
-    await test_engine.dispose()
-
-
-@pytest.fixture
-def account(engine, tables):
-    """account() -> a new account, with an AI budget of its own: its id, and the headers that sign it in."""
-    sessions = importlib.import_module("db.session").async_session
-    create_access_token = importlib.import_module("core.security").create_access_token
-
-    async def create():
-        user = tables.User(email=f"{uuid4()}@example.com", hashed_password="x", is_active=True)
-        async with sessions() as db:
-            db.add(user)
-            await db.commit()
-        return SimpleNamespace(
-            id=user.id, headers={"Authorization": f"Bearer {create_access_token({'sub': str(user.id)})}"}
-        )
-
-    return create
 
 
 @pytest_asyncio.fixture
@@ -267,17 +196,6 @@ async def model(engine, settings, monkeypatch):
     # The autonomous health route keeps its last answer for a minute.
     monkeypatch.setattr(importlib.import_module("api.v1.routes.autonomous_pipeline"), "_health_probe", None)
     return stand_in
-
-
-@pytest_asyncio.fixture
-async def api(production, engine, network):
-    """A client of the application, with an empty rate limit."""
-    limiter = importlib.import_module("core.rate_limit").limiter
-    limiter.reset()
-    transport = httpx.ASGITransport(app=production, raise_app_exceptions=False)
-    async with _REAL_ASYNC_CLIENT(transport=transport, base_url=BACKEND_URL) as client:
-        yield client
-    limiter.reset()
 
 
 # ---------------------------------------------------------------------------

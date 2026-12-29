@@ -546,6 +546,7 @@ async def unregister_webhooks(
     else:
         return {"status": "error", "message": "Unsupported platform"}
 
+    await db.commit()  # the connection goes back to the pool while the store answers (BUG-726)
     try:
         access_token = await get_access_token(db, integration, decrypt=credential_reader(integration, decrypt_token))
         success = await service.unregister_webhooks(
