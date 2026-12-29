@@ -64,7 +64,7 @@ class TrendAnalysisRequest(BaseModel):
 
     days: int = Field(default=30, ge=7, le=90, description="Number of days to analyze (7-90)")
     product_ids: list[str] | None = Field(
-        default=None, description="Specific product IDs to analyze (None = all products)"
+        default=None, fail_fast=True, description="Specific product IDs to analyze (None = all products)"
     )
     use_model: str = Field(
         default="gemini", pattern="^(openai|gemini)$", description="AI model to use: 'gemini' or 'openai'"

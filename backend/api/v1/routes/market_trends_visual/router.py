@@ -29,7 +29,7 @@ from fastapi.responses import StreamingResponse
 from core.deps import get_current_user, get_user_and_release_connection
 from core.logging import get_logger
 from core.rate_limit import charge_ai_call, charge_ai_pipeline
-from core.uploads import read_image_upload
+from core.uploads import read_image_upload, takes_an_image
 from models.user import User
 from services.ai_generator import AI_UNAVAILABLE, no_ai_answer
 
@@ -132,6 +132,7 @@ async def analyze_trends_stream(data: MarketDataInput, current_user: User = Depe
 
 
 @router.post("/analyze/with-image")
+@takes_an_image
 async def analyze_trends_with_image(
     product: str = Form(..., max_length=NAME_MAX_LENGTH, description="Product name"),
     category: str = Form(..., max_length=NAME_MAX_LENGTH, description="Product category"),
@@ -207,6 +208,7 @@ async def analyze_trends_with_image(
 
 
 @router.post("/analyze/image-only")
+@takes_an_image
 async def analyze_image_only(
     product: str = Form(..., max_length=NAME_MAX_LENGTH),
     category: str = Form(..., max_length=NAME_MAX_LENGTH),

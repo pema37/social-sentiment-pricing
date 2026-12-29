@@ -50,6 +50,7 @@ from core.rate_limit import (
     grant_ai_calls,
     limiter,
 )
+from core.request_body import MIB, body_limit
 from db.session import get_session
 from models.integration import Integration, ProductIntegrationLink
 from models.price_history import PriceHistory
@@ -347,6 +348,13 @@ class ImportProductsRequest(BaseModel):
     products: list[ImportProductRow] = Field(..., min_length=1, max_length=1000)
 
 
+# A thousand rows with 5 KB of description each. Not more: the JSON is read before the sign-in is checked.
+MAX_IMPORT_BODY_BYTES = 5 * MIB
+IMPORT_TOO_LARGE = (
+    "These products are too large to import at once: 5 MB is the most. Split the file and import it in parts."
+)
+
+
 class ImportProductsResponse(BaseModel):
     """Response for bulk product import."""
 
@@ -358,6 +366,7 @@ class ImportProductsResponse(BaseModel):
 
 
 @router.post("/import", response_model=ImportProductsResponse, status_code=status.HTTP_201_CREATED)
+@body_limit(MAX_IMPORT_BODY_BYTES, IMPORT_TOO_LARGE)
 @limiter.limit(BULK_RATE_LIMIT)
 async def import_products(
     request: Request,

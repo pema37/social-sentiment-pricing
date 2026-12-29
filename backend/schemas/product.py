@@ -38,7 +38,7 @@ class ProductCreate(BaseModel):
     max_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
     sentiment_multiplier: Decimal = Field(default=Decimal("0.2"), ge=0, le=1)
     auto_pricing_enabled: bool = False
-    keywords: list[str] = []
+    keywords: list[str] = Field(default=[], fail_fast=True)
 
 
 class ProductUpdate(BaseModel):
@@ -55,7 +55,7 @@ class ProductUpdate(BaseModel):
     max_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
     sentiment_multiplier: Decimal | None = Field(default=None, ge=0, le=1)
     auto_pricing_enabled: bool | None = None
-    keywords: list[str] | None = None
+    keywords: list[str] | None = Field(default=None, fail_fast=True)
 
 
 # ============== Response Schemas ==============

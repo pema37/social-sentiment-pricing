@@ -485,12 +485,18 @@ backend/api/v1/routes/
   "detail": [
     {
       "loc": ["body", "field_name"],
-      "msg": "field required",
-      "type": "value_error.missing"
+      "msg": "Field required",
+      "type": "missing"
     }
   ]
 }
 ```
+At most 25 errors are listed. The rejected input is not sent back.
+
+### Request Too Large (413)
+A request body can be 1 MB at most. Routes that take more say so with `@body_limit` (`backend/core/request_body.py`):
+the public audit 4 MB, product import and the trust routes that take many texts 5 MB, store webhooks 10 MB, requests
+with an image 11 MB. The answer has the shape of any other error.
 
 ### Paginated Response
 ```json

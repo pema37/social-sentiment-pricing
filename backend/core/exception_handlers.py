@@ -8,7 +8,10 @@ application's. They had str(exc) of every exception and a traceback that ends wi
 library's text holds what the library was given: a statement's parameters, a URL with its key.
 """
 
+from typing import Any
+
 from fastapi import HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from core.alerting import alert_critical, alert_error
@@ -17,6 +20,36 @@ from core.logging import get_correlation_id, get_logger
 from core.sentry import capture_exception, describe_exception, describe_traceback
 
 logger = get_logger(__name__)
+
+# What a 422 says at most: a body can have hundreds of thousands of errors.
+MAX_ERRORS_REPORTED = 25
+MAX_ERROR_TEXT = 500
+
+
+def _sendable(value: object) -> str:
+    """Short, and encodable: an error's text or place can hold a few characters of the input."""
+    return str(value)[:MAX_ERROR_TEXT].encode("utf-8", "replace").decode("utf-8")
+
+
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    """
+    Handle a request that fails validation: 422 with FastAPI's list under `detail`, in which each error names
+    its type, its place and the reason, not the input.
+
+    FIX (2026-12-24, BUG-362): FastAPI's own handler sends the rejected input back with every error. 256 KiB of
+    zeros in a list of ids took 9 seconds of computing, during which the process answers nobody else, and
+    became an answer of 16 MiB; and input that JSON cannot carry (NaN, Infinity, half of a character pair) made
+    the refusal a 500.
+    """
+    errors: list[dict[str, Any]] = [
+        {
+            "type": _sendable(error.get("type")),
+            "loc": [part if isinstance(part, int) else _sendable(part) for part in error.get("loc", ())],
+            "msg": _sendable(error.get("msg")),
+        }
+        for error in exc.errors()[:MAX_ERRORS_REPORTED]
+    ]
+    return JSONResponse(status_code=422, content={"detail": errors})
 
 
 async def http_exception_handler(request: Request, exc: HTTPException):

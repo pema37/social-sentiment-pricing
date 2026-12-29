@@ -3,9 +3,24 @@
 from typing import Generic, TypeVar
 
 from fastapi import Query
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, BeforeValidator, ConfigDict
 
 T = TypeVar("T")
+
+
+def at_most(count: int) -> BeforeValidator:
+    """
+    For a dictionary in a request: more than `count` entries are refused before any of them is looked at.
+    pydantic looks at max_length after all of them, and collects an error for each wrong one (BUG-362). A list
+    needs none of this: it stops at its max_length, or at the first wrong item with fail_fast=True.
+    """
+
+    def check(value: object) -> object:
+        if isinstance(value, dict) and len(value) > count:
+            raise ValueError(f"At most {count} entries, not {len(value)}")
+        return value
+
+    return BeforeValidator(check)
 
 
 class PaginatedResponse(BaseModel, Generic[T]):

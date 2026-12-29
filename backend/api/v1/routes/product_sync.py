@@ -68,6 +68,7 @@ class BulkSyncRequest(BaseModel):
 
     product_ids: list[UUID] | None = Field(
         None,
+        fail_fast=True,
         description="Specific product IDs to sync. If None, syncs all products without an enabled link to the store(s).",
     )
     integration_id: UUID | None = Field(

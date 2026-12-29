@@ -12,9 +12,11 @@ Provides request/response models for:
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from schemas.common import at_most
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Enums
@@ -351,7 +353,7 @@ class WeightedSentimentRequest(BaseModel):
     check_campaign: bool = Field(True, description="Whether to check for campaigns")
 
     # Optional author metadata (for better scoring)
-    author_metadata: dict[str, dict[str, Any]] | None = Field(
+    author_metadata: Annotated[dict[str, dict[str, Any]], at_most(1000)] | None = Field(
         None, description="Map of author_id to metadata (follower_count, account_created_at, etc.)"
     )
 

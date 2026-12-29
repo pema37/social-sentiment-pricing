@@ -10,11 +10,17 @@ whole before looking at its size.
 
 from fastapi import HTTPException, UploadFile
 
+from core.request_body import MIB, body_limit
+
 # The largest image a route takes.
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_IMAGE_BYTES = 10 * MIB
 
 NOT_AN_IMAGE = "File must be an image (PNG, JPEG, WebP, or GIF)"
 IMAGE_TOO_LARGE = "Image too large. Maximum size is 10MB."
+
+# For a route with an image in its form (below its @router line): room for the largest image and the other
+# fields. A larger request is refused while it arrives (413).
+takes_an_image = body_limit(MAX_IMAGE_BYTES + MIB, IMAGE_TOO_LARGE)
 
 
 def image_type_of(data: bytes) -> str | None:
@@ -42,9 +48,9 @@ async def read_image_upload(upload: UploadFile) -> tuple[bytes, str]:
     knows, or is larger than MAX_IMAGE_BYTES. At most MAX_IMAGE_BYTES + 1 bytes are read into memory, whatever the
     upload's size.
 
-    This bounds the memory a request takes and what is sent on to an AI provider, not what a
-    client can send: the framework has received the whole upload by the time a route runs,
-    and holds it in a temporary file.
+    This bounds the memory a request takes and what is sent on to an AI provider. What a client can send is
+    bounded by takes_an_image: the framework has received the whole upload by the time a route runs, and holds
+    it in a temporary file.
     """
     content_type = upload.content_type or ""
     if not content_type.lower().startswith("image/"):

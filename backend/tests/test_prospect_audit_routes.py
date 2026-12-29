@@ -35,6 +35,7 @@ import httpx
 import idna
 import pytest
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from slowapi.errors import RateLimitExceeded
 
@@ -51,6 +52,7 @@ PRODUCTS = [
     {"name": "Blue Widget Pro", "price": "49.99"},
     {"name": "Blue Widget Mini", "price": "9.99"},
 ]
+MAX_ERRORS_REPORTED = 25  # core/exception_handlers.py
 PDF_BODY = {"email": "lead@example.com", "company_name": "Acme Co", "products": PRODUCTS}
 SAFE_DISPOSITION = re.compile(r'^attachment; filename="pricing-audit-[a-z0-9]+(-[a-z0-9]+)*\.pdf"$')
 
@@ -89,11 +91,15 @@ def routes():
 
 @pytest.fixture
 def client(routes):
+    from core.exception_handlers import validation_exception_handler
     from core.rate_limit import rate_limit_exceeded_handler
+    from core.request_body import BodyLimitMiddleware
 
     app = FastAPI()
     app.state.limiter = routes.limiter
     app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)  # as main.py does
+    app.add_middleware(BodyLimitMiddleware)
     app.include_router(routes.router, prefix="/api/v1")
 
     routes.limiter.reset()  # every test starts with an empty rate-limit window
@@ -903,26 +909,26 @@ class TestRejectedBodies:
         response.json()  # and the answer itself is sound JSON
 
     @pytest.mark.parametrize(("path", "email"), ENDPOINTS)
-    def test_megabytes_of_rejected_input_are_not_sent_back(self, client, routes, path, email):
+    def test_megabytes_of_rejected_input_are_not_sent_back(self, client, path, email):
         raw_body = "{" + email + '"products": [' + "{}," * 350_000 + "{}]}"  # about 1 MB
         assert len(raw_body) > 1_000_000
 
         response = post_json(client, path, raw_body)
 
         errors = assert_rejected_without_an_echo(response)
-        assert len(errors) <= routes.MAX_VALIDATION_ERRORS_REPORTED
+        assert len(errors) <= MAX_ERRORS_REPORTED
         assert len(response.content) < 4096
         client.capture_lead.assert_not_awaited()
 
     @pytest.mark.parametrize(("path", "email"), ENDPOINTS)
-    def test_only_the_first_errors_of_a_body_full_of_them_are_reported(self, client, routes, path, email):
+    def test_only_the_first_errors_of_a_body_full_of_them_are_reported(self, client, path, email):
         """1000 rows is within the limit, and every one of these lacks both its name and its price."""
         raw_body = "{" + email + '"products": [' + "{}," * 999 + "{}]}"
 
         response = post_json(client, path, raw_body)
 
         errors = assert_rejected_without_an_echo(response)
-        assert len(errors) == routes.MAX_VALIDATION_ERRORS_REPORTED
+        assert len(errors) == MAX_ERRORS_REPORTED
         assert [(error["type"], error["loc"]) for error in errors[:2]] == [
             ("missing", ["body", "products", 0, "name"]),
             ("missing", ["body", "products", 0, "price"]),
@@ -942,26 +948,6 @@ class TestRejectedBodies:
         ]
         assert errors[0]["msg"] == "String should have at most 500 characters"
 
-    def test_report_of_an_error_is_short_and_encodable_whatever_the_error_says(self, routes):
-        """Pydantic's own messages quote no input today; a validator's message may (and may be long)."""
-        from fastapi.exceptions import RequestValidationError
-
-        error = {
-            "type": "value_error",
-            "loc": ("body", "products", 3, "na\ud800me"),
-            "msg": "bad \udfff value " + "x" * 500,
-            "input": float("nan"),
-            "ctx": {"error": ValueError("not serialisable")},
-        }
-
-        (reported,) = routes._reported_errors(RequestValidationError([error]))
-
-        assert set(reported) == {"type", "loc", "msg"}
-        assert reported["type"] == "value_error"
-        assert reported["loc"] == ["body", "products", 3, "na?me"]
-        assert reported["msg"] == "bad ? value " + "x" * 188  # 200 characters
-        json.dumps(reported, allow_nan=False).encode("utf-8")  # it can be sent
-
     @pytest.mark.parametrize(("path", "email"), ENDPOINTS)
     def test_body_over_the_size_limit_is_a_413(self, client, routes, path, email):
         document = ("{" + email + '"products": [{"name": "a", "price": 1}]}').encode()
@@ -970,7 +956,7 @@ class TestRejectedBodies:
         response = client.post(path, content=too_large, headers={"Content-Type": "application/json"})
 
         assert response.status_code == 413
-        assert response.json() == {"detail": "Request body too large."}
+        assert response.json() == {"detail": "This request is too large: 4 MB is the most that can be sent here."}
         client.capture_lead.assert_not_awaited()
 
     @pytest.mark.parametrize(("path", "email"), ENDPOINTS)

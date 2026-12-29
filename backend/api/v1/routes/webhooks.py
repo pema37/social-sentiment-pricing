@@ -73,6 +73,7 @@ from core.config import settings
 from core.deps import get_current_user
 from core.encryption import decrypt_token
 from core.rate_limit import WEBHOOK_RATE_LIMIT, WRITE_RATE_LIMIT, limiter
+from core.request_body import MIB, body_limit
 from db.session import get_session
 from models.integration import EcommercePlatform, Integration, IntegrationStatus
 from models.user import User
@@ -94,6 +95,10 @@ from services.integration.woocommerce_service import is_in_trash
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
+
+# A Shopify product with all the 2,048 variants it can have makes 1.3 MB without its description. Generous,
+# because a store stops sending when its deliveries are refused.
+MAX_WEBHOOK_BODY_BYTES = 10 * MIB
 
 
 def _refuse_a_disconnected(integration: Integration) -> None:
@@ -141,6 +146,7 @@ _SHOPIFY_PRODUCT_TOPICS = {
 
 
 @router.post("/shopify/{integration_id}")
+@body_limit(MAX_WEBHOOK_BODY_BYTES)
 @limiter.limit(WEBHOOK_RATE_LIMIT)
 async def shopify_webhook(
     request: Request,
@@ -290,6 +296,7 @@ _WOOCOMMERCE_PRODUCT_TOPICS = {
 
 
 @router.post("/woocommerce/{integration_id}")
+@body_limit(MAX_WEBHOOK_BODY_BYTES)
 @limiter.limit(WEBHOOK_RATE_LIMIT)
 async def woocommerce_webhook(
     request: Request,

@@ -47,7 +47,14 @@ from api.v1.routes.websockets import authenticate_websocket
 from core.deps import get_user_and_release_connection
 from core.logging import get_logger
 from core.rate_limit import RATE_LIMITED_MESSAGE, ai_pipeline_allowed, charge_ai_pipeline
-from core.uploads import IMAGE_TOO_LARGE, MAX_IMAGE_BYTES, NOT_AN_IMAGE, image_type_of, read_image_upload
+from core.uploads import (
+    IMAGE_TOO_LARGE,
+    MAX_IMAGE_BYTES,
+    NOT_AN_IMAGE,
+    image_type_of,
+    read_image_upload,
+    takes_an_image,
+)
 from models.user import User
 from services.ai_answer import MAX_PRICE, MIN_PRICE
 from services.ai_trend_analysis import (
@@ -207,6 +214,7 @@ async def demo_health_check():
 
 
 @router.post("/analyze")
+@takes_an_image
 async def analyze_competitor_streaming(
     screenshot: UploadFile = File(..., description="Competitor product screenshot"),
     product_name: str = Form(..., max_length=NAME_MAX_LENGTH, description="Your product name"),
@@ -257,6 +265,7 @@ async def analyze_competitor_streaming(
 
 
 @router.post("/analyze-sync", response_model=AnalyzeResponse)
+@takes_an_image
 async def analyze_competitor_sync(
     screenshot: UploadFile = File(..., description="Competitor product screenshot"),
     product_name: str = Form(..., max_length=NAME_MAX_LENGTH, description="Your product name"),

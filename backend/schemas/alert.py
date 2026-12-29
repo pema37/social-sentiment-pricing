@@ -81,9 +81,9 @@ class AlertConfigurationCreate(BaseModel):
     description: str | None = None
     alert_type: AlertType
     is_active: bool = True
-    product_ids: list[UUID] | None = None
+    product_ids: list[UUID] | None = Field(default=None, fail_fast=True)
     conditions: dict[str, Any] = Field(default_factory=dict)
-    channels: list[AlertChannel] = Field(default=[AlertChannel.IN_APP])
+    channels: list[AlertChannel] = Field(default=[AlertChannel.IN_APP], fail_fast=True)
     channel_settings: dict[str, Any] = Field(default_factory=dict)
     cooldown_minutes: int = Field(default=60, ge=1, le=MAX_COOLDOWN_MINUTES)
     max_per_day: int = Field(default=10, ge=1, le=MAX_ALERTS_PER_DAY)
@@ -99,9 +99,9 @@ class AlertConfigurationUpdate(BaseModel):
     name: str | None = Field(None, max_length=255)
     description: str | None = None
     is_active: bool | None = None
-    product_ids: list[UUID] | None = None
+    product_ids: list[UUID] | None = Field(default=None, fail_fast=True)
     conditions: dict[str, Any] | None = None
-    channels: list[AlertChannel] | None = None
+    channels: list[AlertChannel] | None = Field(default=None, fail_fast=True)
     channel_settings: dict[str, Any] | None = None
     cooldown_minutes: int | None = Field(None, ge=1, le=MAX_COOLDOWN_MINUTES)
     max_per_day: int | None = Field(None, ge=1, le=MAX_ALERTS_PER_DAY)

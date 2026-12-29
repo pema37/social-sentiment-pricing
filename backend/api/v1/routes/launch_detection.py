@@ -26,7 +26,7 @@ from fastapi.responses import StreamingResponse
 from core.deps import get_user_and_release_connection
 from core.logging import get_logger
 from core.rate_limit import charge_ai_pipeline
-from core.uploads import read_image_upload
+from core.uploads import read_image_upload, takes_an_image
 from models.user import User
 from services.ai_trend_analysis.ai_clients import ThoughtType
 from services.ai_trend_analysis.launch_detector import LaunchAgent, LaunchMessage, launch_detector
@@ -139,6 +139,7 @@ def _stream_analysis(
 
 
 @router.post("/analyze/stream")
+@takes_an_image
 async def stream_launch_analysis(
     competitor: str = Form(..., min_length=1, max_length=NAME_MAX_LENGTH, description="Competitor name"),
     your_product: str = Form(..., min_length=1, max_length=NAME_MAX_LENGTH, description="Your product name"),

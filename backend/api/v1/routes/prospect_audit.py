@@ -14,19 +14,16 @@ Endpoints:
 import re
 import unicodedata
 import uuid
-from collections.abc import Callable, Coroutine
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
-from fastapi.routing import APIRoute
+from fastapi.responses import Response
 
 from core.logging import get_logger
 from core.rate_limit import limiter
+from core.request_body import MIB, body_limit
 from schemas.prospect_audit import (
     ProspectAuditRequest,
     ProspectAuditTeaser,
@@ -43,70 +40,12 @@ from services.prospect_lead_capture import capture_lead
 
 logger = get_logger(__name__)
 
-# These endpoints are public, and FastAPI reads and validates the body before the rate
-# limiter is reached. Its stock 422 also sends every rejected value back: megabytes of
-# it, built on the event loop, and a 500 instead whenever the body held something JSON
-# cannot carry (NaN, Infinity, a lone surrogate, bytes that are not UTF-8).
-# The largest body the schemas describe (1000 rows with 500-character names and
-# 100-character SKUs) is about 2.5 MB as UTF-8.
-MAX_PROSPECT_BODY_BYTES = 4 * 1024 * 1024
-MAX_VALIDATION_ERRORS_REPORTED = 25
-BODY_TOO_LARGE = "Request body too large."
+# The largest body the schemas describe (1000 rows with 500-character names and 100-character SKUs) is about
+# 2.5 MB as UTF-8. Until 2026-12-24 these two routes had a route class of their own that bounded the body and kept
+# the rejected input out of the 422; the application does both for every route now (BUG-362).
+MAX_PROSPECT_BODY_BYTES = 4 * MIB
 
-
-class _BoundedBodyRequest(Request):
-    """A request whose body is read up to MAX_PROSPECT_BODY_BYTES and no further."""
-
-    async def body(self) -> bytes:
-        if not hasattr(self, "_body"):
-            received = bytearray()
-            async for chunk in self.stream():
-                received += chunk
-                if len(received) > MAX_PROSPECT_BODY_BYTES:
-                    raise HTTPException(status_code=413, detail=BODY_TOO_LARGE)
-            self._body = bytes(received)
-        return self._body
-
-
-def _plain_text(value: object) -> str:
-    """Short and encodable: an error message can quote a few characters of the input."""
-    return str(value)[:200].encode("utf-8", "replace").decode("utf-8")
-
-
-def _reported_errors(exc: RequestValidationError) -> list[dict[str, Any]]:
-    """What a 422 says about a rejected body: where and why, never the rejected input."""
-    return [
-        {
-            "type": _plain_text(error.get("type")),
-            "loc": [part if isinstance(part, int) else _plain_text(part) for part in error.get("loc", ())],
-            "msg": _plain_text(error.get("msg")),
-        }
-        for error in exc.errors()[:MAX_VALIDATION_ERRORS_REPORTED]
-    ]
-
-
-class _PublicBodyRoute(APIRoute):
-    """Bounds the request body and keeps rejected input out of the response."""
-
-    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        handler = super().get_route_handler()
-
-        async def bounded_handler(request: Request) -> Response:
-            try:
-                declared = int(request.headers.get("content-length", "0"))
-            except ValueError:
-                declared = 0  # not a number: the cap on what is actually read still applies
-            if declared > MAX_PROSPECT_BODY_BYTES:
-                raise HTTPException(status_code=413, detail=BODY_TOO_LARGE)
-            try:
-                return await handler(_BoundedBodyRequest(request.scope, request.receive))
-            except RequestValidationError as exc:
-                return JSONResponse(status_code=422, content={"detail": _reported_errors(exc)})
-
-        return bounded_handler
-
-
-router = APIRouter(prefix="/prospect", tags=["Prospect Audit (Public)"], route_class=_PublicBodyRoute)
+router = APIRouter(prefix="/prospect", tags=["Prospect Audit (Public)"])
 
 
 def _filename_slug(value: str | None, fallback: str = "store", max_length: int = 30) -> str:
@@ -124,6 +63,7 @@ def _filename_slug(value: str | None, fallback: str = "store", max_length: int =
 
 
 @router.post("/audit", response_model=ProspectAuditTeaser)
+@body_limit(MAX_PROSPECT_BODY_BYTES)
 @limiter.limit("10/minute")
 async def generate_prospect_audit(payload: ProspectAuditRequest, request: Request):
     """
@@ -147,6 +87,7 @@ async def generate_prospect_audit(payload: ProspectAuditRequest, request: Reques
 
 
 @router.post("/audit/pdf")
+@body_limit(MAX_PROSPECT_BODY_BYTES)
 @limiter.limit("5/minute")
 async def generate_prospect_pdf(payload: ProspectPDFRequest, request: Request):
     """

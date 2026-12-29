@@ -31,6 +31,7 @@ import contextlib
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
@@ -41,10 +42,12 @@ from core.logging import configure_logging, get_logger
 from core.sentry import configure_sentry
 from core.rate_limit import limiter, rate_limit_exceeded_handler
 from core.middleware import RequestLoggingMiddleware
+from core.request_body import BodyLimitMiddleware
 from core.exception_handlers import (
     http_exception_handler,
     unhandled_exception_handler,
     database_exception_handler,
+    validation_exception_handler,
 )
 
 # Configure logging first
@@ -162,13 +165,17 @@ app = FastAPI(
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
 app.add_exception_handler(HTTPException, http_exception_handler)
+app.add_exception_handler(RequestValidationError, validation_exception_handler)
 app.add_exception_handler(SQLAlchemyError, database_exception_handler)
 app.add_exception_handler(Exception, unhandled_exception_handler)
 
 # ───────────────────── Middleware ───────────────────── #
+# BUG-362: a body larger than its route takes is refused (413). Added first: it has to run inside
+# all the others (core/request_body.py), and its refusal is counted and logged as any answer.
+app.add_middleware(BodyLimitMiddleware)
 # BUG-708: applies the limiter's default limit (core/rate_limit.py) to every HTTP route without a
 # limit of its own; @limiter.exempt leaves out the routes whose timing Shopify or the platform
-# decides, and the sync status the app polls. Added first, so it runs inside the two below: a
+# decides, and the sync status the app polls. Added before the two below, so it runs inside them: a
 # 429 is logged and keeps its CORS headers. Not SlowAPIASGIMiddleware: slowapi 0.1.9's sends
 # the start of the response again before every chunk, which breaks the event streams.
 app.add_middleware(SlowAPIMiddleware)

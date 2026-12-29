@@ -26,7 +26,9 @@ class AuditRequest(BaseModel):
 
     lookback_days: int = Field(default=90, ge=7, le=365, description="Days to analyze")
     product_ids: list[uuid.UUID] | None = Field(
-        default=None, description="Specific products to audit. None = all products with competitor data."
+        default=None,
+        fail_fast=True,
+        description="Specific products to audit. None = all products with competitor data.",
     )
     estimated_daily_units: int | None = Field(
         default=None,

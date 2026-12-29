@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_vali
 from models.price_recommendation import RecommendationStatus
 from models.pricing_rule import RuleAction, RuleType
 from models.recommendation_outcome import OutcomeLabel
+from schemas.common import at_most
 from schemas.product import MAX_PRICE
 
 # ═══════════════════════════════════════════════════════════════
@@ -45,8 +46,8 @@ class _RuleValues(BaseModel):
 
     # Which products: one, chosen ones, categories, or all (applies_to_all_products)
     product_id: UUID | None = None
-    applies_to_products: list[str] | None = None  # List of UUID strings
-    applies_to_categories: list[Category] | None = None
+    applies_to_products: list[str] | None = Field(default=None, fail_fast=True)  # List of UUID strings
+    applies_to_categories: list[Category] | None = Field(default=None, fail_fast=True)
 
     description: str | None = Field(default=None, max_length=500)
 
@@ -344,7 +345,7 @@ class MockSignals(BaseModel):
     viral_reach: int | None = None
     viral_engagement: int | None = None
     viral_sentiment: Decimal | None = None
-    competitor_prices: dict[str, Decimal] | None = None
+    competitor_prices: Annotated[dict[str, Decimal], at_most(1000)] | None = None
 
 
 class RuleTestRequest(BaseModel):

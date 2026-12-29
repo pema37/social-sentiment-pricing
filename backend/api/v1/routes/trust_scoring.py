@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from core.deps import get_current_user
 from core.logging import get_logger
+from core.request_body import MIB, body_limit
 from models.user import User
 from schemas.trust_scoring import (
     AdjustedSentimentStats,
@@ -65,6 +66,9 @@ from services.trust_scoring import (
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/trust", tags=["Trust Scoring"])
+
+# A hundred texts of 10,000 characters, the most BatchContentAnalysisRequest takes, of up to 4 bytes each.
+MAX_TEXTS_BODY_BYTES = 5 * MIB
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -245,6 +249,7 @@ async def analyze_content(
     summary="Analyze multiple content pieces",
     description="Analyze multiple content pieces for spam and quality.",
 )
+@body_limit(MAX_TEXTS_BODY_BYTES)
 async def analyze_content_batch(
     request: BatchContentAnalysisRequest,
     current_user: User = Depends(get_current_user),
@@ -313,6 +318,7 @@ async def analyze_content_batch(
     summary="Detect coordinated campaigns",
     description="Analyze mentions for coordinated manipulation campaigns.",
 )
+@body_limit(MAX_TEXTS_BODY_BYTES)
 async def detect_campaign(
     request: CampaignDetectionRequest,
     current_user: User = Depends(get_current_user),
@@ -378,6 +384,7 @@ async def detect_campaign(
     summary="Calculate trust-adjusted sentiment",
     description="Calculate sentiment with bot/manipulation filtering applied.",
 )
+@body_limit(MAX_TEXTS_BODY_BYTES)
 async def calculate_weighted_sentiment(
     request: WeightedSentimentRequest,
     current_user: User = Depends(get_current_user),

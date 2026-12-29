@@ -58,13 +58,13 @@ class CompetitorSearchRequest(BaseModel):
     """Request schema for competitor search."""
 
     product_name: str = Field(..., min_length=2, max_length=500, description="Product name to search")
-    keywords: list[str] | None = Field(default=None, description="Additional keywords")
+    keywords: list[str] | None = Field(default=None, fail_fast=True, description="Additional keywords")
     our_price: Decimal | None = Field(default=None, ge=0, description="Our product price for comparison")
     max_results: int = Field(default=10, ge=1, le=50, description="Maximum results to return")
     exclude_domains: list[str] | None = Field(
-        default=None, description="Whole domains to exclude (their subdomains included)"
+        default=None, fail_fast=True, description="Whole domains to exclude (their subdomains included)"
     )
-    preferred_merchants: list[str] | None = Field(default=None, description="Preferred merchants")
+    preferred_merchants: list[str] | None = Field(default=None, fail_fast=True, description="Preferred merchants")
     product_id: UUID | None = Field(
         default=None, description="Your product that the search is for: the answer has its currency in `our_currency`"
     )
@@ -90,9 +90,9 @@ class ProductMatchRequest(BaseModel):
     product_id: UUID = Field(..., description="Product ID to find competitors for")
     max_results: int = Field(default=10, ge=1, le=50)
     exclude_domains: list[str] | None = Field(
-        default=None, description="Whole domains to exclude (their subdomains included)"
+        default=None, fail_fast=True, description="Whole domains to exclude (their subdomains included)"
     )
-    preferred_merchants: list[str] | None = Field(default=None)
+    preferred_merchants: list[str] | None = Field(default=None, fail_fast=True)
     auto_link: bool = Field(default=False, description="Automatically link high-confidence matches")
     auto_link_threshold: float = Field(default=0.8, ge=0.5, le=1, description="Confidence threshold for auto-linking")
 
