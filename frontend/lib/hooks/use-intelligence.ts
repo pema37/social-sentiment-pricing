@@ -89,10 +89,7 @@ export function useDriftAlerts(severity?: DriftSeverity) {
   });
 }
 
-export function useCategoryPerformance(params?: {
-  min_recommendations?: number;
-  sort_by?: string;
-}) {
+export function useCategoryPerformance(params?: { min_recommendations?: number }) {
   return useQuery({
     queryKey: intelligenceKeys.categories(params),
     queryFn: () => intelligenceApi.categories(params),

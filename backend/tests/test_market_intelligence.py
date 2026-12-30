@@ -826,12 +826,13 @@ def genai(monkeypatch):
     return genai
 
 
-def _gemini_streaming(*texts, error=None):
+def _gemini_streaming(*texts, error=None, finish_reason="STOP"):
     """A google-genai client stand-in whose aio.models.generate_content_stream yields `texts`, then `error`."""
 
     async def chunks():
         for text in texts:
             yield types.SimpleNamespace(text=text)
+        yield types.SimpleNamespace(text=None, candidates=[types.SimpleNamespace(finish_reason=finish_reason)])
         if error is not None:
             raise error
 
@@ -894,7 +895,8 @@ class TestGeminiRequests:
         gemini.aio.models.generate_content_stream.assert_awaited_once_with(
             model=GEMINI_MODEL,
             contents=AnalystAgent()._build_prompt("live web data", request),
-            config=genai.types.GenerateContentConfig.return_value,
+            # The copy that ai_generator gives its time limit (BUG-1110).
+            config=genai.types.GenerateContentConfig.return_value.model_copy.return_value,
         )
         _assert_gemini3_config(genai, AnalystAgent.SYSTEM_PROMPT)
         assert events[-1].metadata == {"analyst_summary": "Competitors sell it for $90-$110."}
@@ -948,6 +950,22 @@ class TestGeminiRequests:
         assert [(event.content, event.is_final) for event in events[1:]] == [(mi.ANALYSIS_FAILED, False), ("", True)]
 
     @pytest.mark.asyncio
+    async def test_an_analysis_cut_off_at_its_limit_is_a_failed_one(self, genai, ai):
+        """BUG-710: its first half was announced as complete, and the Strategist worked with it."""
+        ai(_gemini_streaming("Competitors sell it for $9", finish_reason="MAX_TOKENS"))
+
+        events = [
+            event async for event in AnalystAgent().analyze("live web data", IntelligenceRequest(product_name="Widget"))
+        ]
+
+        assert [(event.content, event.is_final) for event in events[1:]] == [
+            ("Competitors sell it for $9", False),
+            (mi.ANALYSIS_FAILED, False),
+            ("", True),
+        ]
+        assert events[-1].metadata == {"analyst_summary": mi.ANALYSIS_FAILED}
+
+    @pytest.mark.asyncio
     async def test_strategist_asks_gemini_model(self, genai, ai):
         gemini = _gemini_answering(text=STRATEGIST_JSON)
         ai(gemini)
@@ -958,7 +976,8 @@ class TestGeminiRequests:
         gemini.aio.models.generate_content.assert_awaited_once_with(
             model=GEMINI_MODEL,
             contents=StrategistAgent()._build_prompt("live web data", "analyst summary", request),
-            config=genai.types.GenerateContentConfig.return_value,
+            # The copy that ai_generator gives its time limit (BUG-1110).
+            config=genai.types.GenerateContentConfig.return_value.model_copy.return_value,
         )
         _assert_gemini3_config(genai, StrategistAgent.SYSTEM_PROMPT)
         assert events[-1].content == "✓ Pricing recommendation ready"
@@ -1462,8 +1481,9 @@ class TestIntelligenceRouterAuth:
             ("test-youcom-key", "test-gemini-key", "healthy"),
             ("test-youcom-key", None, "degraded"),
             (None, "test-gemini-key", "degraded"),
+            (" \n", "test-gemini-key", "degraded"),
         ],
-        ids=["both", "no-gemini", "no-search"],
+        ids=["both", "no-gemini", "no-search", "a-search-key-of-blanks"],
     )
     def test_health_is_public_and_needs_both_services(self, anonymous_client, mock_core_config, youcom, gemini, status):
         """Without Gemini there is no analysis and no recommendation; it said "healthy" and "ready"."""
@@ -1476,9 +1496,10 @@ class TestIntelligenceRouterAuth:
         data = response.json()
         assert data["status"] == status
         assert data["demo_ready"] is (status == "healthy")
-        assert data["youcom_configured"] is (youcom is not None)
+        assert data["youcom_configured"] is (youcom == "test-youcom-key")
         assert data["gemini_configured"] is (gemini is not None)
         assert "fallback" not in data["message"]
+        assert "YOUCOM" not in response.text  # nobody has to sign in to read this
 
     @pytest.fixture
     def signed_in(self, anonymous_client, router_module, mock_core_config, monkeypatch):
@@ -1592,13 +1613,17 @@ class TestIntelligenceRouterAuth:
         log.exception.assert_not_called()
 
     @pytest.mark.parametrize("method", ["POST", "GET"])
+    @pytest.mark.parametrize("key", [None, " \n"], ids=["none", "blanks"])
     def test_without_the_search_key_the_merchant_reads_no_setting_name(
-        self, anonymous_client, pipeline_cls, mock_core_config, method
+        self, anonymous_client, pipeline_cls, mock_core_config, router_module, monkeypatch, method, key
     ):
+        """A key of blanks is none (2026-12-29): the run was counted, and then the analysis failed."""
         from core.deps import get_current_user
 
-        mock_core_config.settings.YOUCOM_API_KEY = None
+        mock_core_config.settings.YOUCOM_API_KEY = key
         anonymous_client.app.dependency_overrides[get_current_user] = lambda: MagicMock(id="u1")
+        charge = MagicMock()
+        monkeypatch.setattr(router_module, "charge_ai_pipeline", charge)
         kwargs = (
             {"json": {"product_name": "Nike Air Max 90"}}
             if method == "POST"
@@ -1610,4 +1635,5 @@ class TestIntelligenceRouterAuth:
         assert response.status_code == 503
         assert "Market Intelligence is not available right now." in response.text
         assert "YOUCOM" not in response.text
+        charge.assert_not_called()
         pipeline_cls.assert_not_called()

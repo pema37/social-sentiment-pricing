@@ -58,7 +58,7 @@ CURRENCY_DESCRIPTION = "ISO 4217 code of your price and of the recommendation"
 
 # What the client is told when an analysis fails; the exception goes to the log.
 ANALYSIS_FAILED = "Market analysis failed."
-# The 503 when web search is not configured; the health check says which setting is missing.
+# The 503 when web search is not configured; the health check says that this is why.
 NOT_AVAILABLE = "Market Intelligence is not available right now."
 
 
@@ -97,6 +97,11 @@ class IntelligenceHealthResponse(BaseModel):
 # =============================================================================
 
 
+def _web_search_is_configured() -> bool:
+    """Whether there is a You.com key. One of blanks is none: the client strips it, and the analysis fails."""
+    return bool((getattr(settings, "YOUCOM_API_KEY", None) or "").strip())
+
+
 async def generate_sse_stream(request: IntelligenceRequest):
     """Generate Server-Sent Events from the multi-agent pipeline."""
     pipeline: MarketIntelligencePipeline | None = None
@@ -132,7 +137,7 @@ async def intelligence_health_check():
 
     Verifies that You.com and Gemini APIs are configured. Public — no auth.
     """
-    youcom_ok = bool(getattr(settings, "YOUCOM_API_KEY", None))
+    youcom_ok = _web_search_is_configured()
     gemini_ok = bool(settings.GEMINI_API_KEY)
     demo_ready = youcom_ok and gemini_ok
 
@@ -141,7 +146,7 @@ async def intelligence_health_check():
     elif youcom_ok:
         msg = "Gemini not configured: the web search runs, but there is no analysis and no recommendation."
     else:
-        msg = "You.com API key not configured. Set YOUCOM_API_KEY in .env"
+        msg = "Web search is not configured: Market Intelligence cannot run."
 
     return IntelligenceHealthResponse(
         status="healthy" if demo_ready else "degraded",
@@ -167,8 +172,7 @@ async def analyze_market_streaming(
 
     Returns Server-Sent Events (SSE) stream. Requires authentication.
     """
-    youcom_key = getattr(settings, "YOUCOM_API_KEY", None)
-    if not youcom_key:
+    if not _web_search_is_configured():
         raise HTTPException(
             status_code=503,
             detail=NOT_AVAILABLE,
@@ -224,8 +228,7 @@ async def analyze_market_streaming_get(
         curl -N -H "Authorization: Bearer <jwt>" \\
             "http://localhost:8000/api/v1/market-intelligence/analyze?product_name=Nike+Air+Max+90&current_price=130"
     """
-    youcom_key = getattr(settings, "YOUCOM_API_KEY", None)
-    if not youcom_key:
+    if not _web_search_is_configured():
         raise HTTPException(
             status_code=503,
             detail=NOT_AVAILABLE,

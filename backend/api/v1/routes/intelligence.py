@@ -425,8 +425,9 @@ async def get_drift_alerts(
 async def get_category_performance(
     db: AsyncSession = Depends(get_session),
     current_user: Any = Depends(get_current_user),
-    min_recommendations: int = Query(default=5, ge=1, description="Minimum recommendations to include"),
-    sort_by: str = Query(default="total_recommendations", description="Sort field"),
+    min_recommendations: int = Query(
+        default=5, ge=1, le=1_000_000, description="Only categories with at least this many outcomes"
+    ),
 ):
     """
     Get performance metrics for all product categories.

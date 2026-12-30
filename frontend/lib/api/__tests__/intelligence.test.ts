@@ -123,11 +123,6 @@ describe('intelligenceApi', () => {
       await intelligenceApi.categories({ min_recommendations: 10 });
       expect(mockGet).toHaveBeenCalledWith('/api/v1/intelligence/categories', { min_recommendations: 10 });
     });
-
-    it('passes sort_by', async () => {
-      await intelligenceApi.categories({ sort_by: 'acceptance_rate' });
-      expect(mockGet).toHaveBeenCalledWith('/api/v1/intelligence/categories', { sort_by: 'acceptance_rate' });
-    });
   });
 
   // ── category (single) ──

@@ -51,7 +51,7 @@ export const intelligenceApi = {
     }),
 
   /** Category performance metrics. */
-  categories: (params?: { min_recommendations?: number; sort_by?: string }) =>
+  categories: (params?: { min_recommendations?: number }) =>
     api.get<CategoryPerformance[]>(`${BASE}/categories`, {
       ...params,
     }),
