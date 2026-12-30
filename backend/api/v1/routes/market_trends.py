@@ -7,7 +7,7 @@ provider's or the data source's message), which the frontend shows. It is logged
 answer is a fixed text.
 
 FIX (2026-12-15): both analysis routes ask the model once per request and had no limit, and
-GET /trends took any `limit` (the prompt asks for that many products, and Gemini's answer has
+GET /trends took any `limit` (the prompt asks for that many products, and Gemini's answer had
 no length cap) and filters of any length (they are written into the prompt). Each request
 takes one call from the signed-in user's AI budget (core.rate_limit.charge_ai_call), and the
 GET parameters have the bounds of the POST body.

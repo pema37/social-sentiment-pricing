@@ -352,7 +352,8 @@ def _generate_basic_analysis(name: str, strategy: str, avg_change: float, data_p
 
 async def _generate_ai_analysis(ai_generator, name: str, strategy: str, changes: list, avg_change: float) -> dict:
     """Generate AI-powered analysis: services/ai_generator.py's generate_text, Gemini first and
-    OpenAI when Gemini fails (BUG-076). Raises when no provider answers."""
+    OpenAI when Gemini fails (BUG-076). Raises when no provider answers, and logs that for Sentry
+    (BUG-1042): the route answers without the model."""
     import json
 
     prompt = f"""Analyze this competitor's pricing behavior:
@@ -374,6 +375,7 @@ Return JSON: {{"analysis": "...", "recommendation": "..."}}"""
         prompt,
         temperature=0.5,
         max_tokens=300,
+        purpose="competitors.analysis",
     )
 
     return ai_generator.parse_json_response(result_text)

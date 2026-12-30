@@ -678,6 +678,12 @@ SCOUT_TIMEOUT_MS = 120_000
 ANALYST_TIMEOUT_MS = 120_000
 STRATEGIST_TIMEOUT_MS = 180_000
 
+# What one model request may write, in tokens, per agent (BUG-710): its answer (some hundred tokens, the
+# Strategist's up to 2,000) and its thinking, which counts too and grows with the agent's level.
+SCOUT_MAX_TOKENS = 8_192
+ANALYST_MAX_TOKENS = 16_384
+STRATEGIST_MAX_TOKENS = 32_768
+
 # While an agent call is pending, the stream sends this SSE comment line every
 # SSE_HEARTBEAT_SECONDS, so that a proxy does not close a quiet stream during a long model
 # call. EventSource and the app's parser (frontend/lib/api/event-stream.ts) skip comment lines.
@@ -1233,6 +1239,7 @@ MarketSignal with your findings. Be precise with numbers. Speed matters."""
             # turn. No function calling mode is set: the API refuses AUTO here and defaults to
             # VALIDATED. The field needs google-genai 1.68.0 or newer.
             tool_config=types.ToolConfig(include_server_side_tool_invocations=True),
+            max_output_tokens=SCOUT_MAX_TOKENS,
             thinking_config=types.ThinkingConfig(thinking_level="minimal"),
             response_mime_type="application/json",
             response_schema=_response_schema(MarketSignal, leave_out=frozenset({"raw_data"})),
@@ -1270,6 +1277,7 @@ Every assessment must include risk factors and a maximum safe price change."""
         config = types.GenerateContentConfig(
             system_instruction=system_prompt,
             tools=[ANALYST_FUNCTION_TOOLS],
+            max_output_tokens=ANALYST_MAX_TOKENS,
             thinking_config=types.ThinkingConfig(thinking_level="medium"),
             response_mime_type="application/json",
             response_schema=_response_schema(MarketAssessment),
@@ -1333,6 +1341,7 @@ Rules:
         config = types.GenerateContentConfig(
             system_instruction=system_prompt,
             tools=[STRATEGIST_FUNCTION_TOOLS],
+            max_output_tokens=STRATEGIST_MAX_TOKENS,
             thinking_config=types.ThinkingConfig(thinking_level="high"),
             http_options=types.HttpOptions(timeout=STRATEGIST_TIMEOUT_MS),
         )

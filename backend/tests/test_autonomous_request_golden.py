@@ -241,6 +241,8 @@ GOLDEN = {
                 # Added on purpose (2026-12-23): the Gemini API answers 400 INVALID_ARGUMENT to a built-in
                 # tool next to functions of ours without this flag. The other agents have functions only.
                 "tool_config": {"ToolConfig": {"include_server_side_tool_invocations": True}},
+                # Added on purpose, for each agent: what an answer may write, its thinking included (BUG-710).
+                "max_output_tokens": 8_192,
                 # Changed on purpose: back to "minimal", the Scout's original level (fast data gathering).
                 # gemini-3.6-flash documents minimal, low, medium and high.
                 "thinking_config": {"ThinkingConfig": {"thinking_level": "minimal"}},
@@ -257,6 +259,7 @@ GOLDEN = {
             "GenerateContentConfig": {
                 "system_instruction": ANALYST_SYSTEM,
                 "tools": ["ANALYST_FUNCTION_TOOLS"],
+                "max_output_tokens": 16_384,
                 "thinking_config": {"ThinkingConfig": {"thinking_level": "medium"}},
                 "response_mime_type": "application/json",
                 "response_schema": ANALYST_SCHEMA,
@@ -271,6 +274,7 @@ GOLDEN = {
             "GenerateContentConfig": {
                 "system_instruction": STRATEGIST_SYSTEM,
                 "tools": ["STRATEGIST_FUNCTION_TOOLS"],
+                "max_output_tokens": 32_768,
                 "thinking_config": {"ThinkingConfig": {"thinking_level": "high"}},
                 # Added on purpose: a per-request timeout (milliseconds), so a stuck call cannot hold the run.
                 "http_options": {"HttpOptions": {"timeout": 180_000}},

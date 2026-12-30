@@ -158,6 +158,15 @@ class TestFormatSentimentDrops:
             "- Gadget: from +0.10 to -0.25",
         ]
 
+    def test_lists_the_first_twenty_and_counts_the_rest(self):
+        """An account can have any number of them (BUG-710); the collector gives the largest first."""
+        drops = [{"product_name": f"P{n}", "previous_avg": 0.5, "current_avg": 0.1} for n in range(23)]
+
+        lines = DataFormatter.format_sentiment_drops(drops).split("\n")
+
+        assert lines == [f"- P{n}: from +0.50 to +0.10" for n in range(20)] + ["(and 3 more)"]
+        assert DataFormatter.format_sentiment_drops(drops[:20]).split("\n") == lines[:20]
+
 
 # ==================================================================
 # format_mentions_summary
@@ -328,6 +337,15 @@ class TestFormatCompetitorActivities:
         assert DataFormatter.format_competitor_activities([unknown]) == (
             "- 2026-02-01: Widget at Amazon, from 10.00 to 8.50 (currency not known)"
         )
+
+    def test_lists_the_first_twenty_and_counts_the_rest(self):
+        """An account can have any number of them (BUG-710); the collector gives the newest first."""
+        changes = [{**self.change(old=None, percent=None), "product_name": f"P{n}"} for n in range(23)]
+
+        lines = DataFormatter.format_competitor_activities(changes).split("\n")
+
+        assert lines == [f"- 2026-02-01: P{n} at Amazon, to 8.50 USD" for n in range(20)] + ["(and 3 more)"]
+        assert DataFormatter.format_competitor_activities(changes[:20]).split("\n") == lines[:20]
 
 
 # ==================================================================

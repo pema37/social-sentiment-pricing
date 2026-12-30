@@ -12,6 +12,7 @@ Covers:
   - _assess_severity
   - _parse_response_json
 - CrisisDetector.analyze orchestration (insufficient data, no anomaly, full pipeline)
+- an agent whose answer is not whole (BUG-710)
 """
 
 import json
@@ -26,6 +27,7 @@ for mod in ["db.session", "google.genai"]:
     if mod not in sys.modules:
         sys.modules[mod] = MagicMock()
 
+from services.ai_trend_analysis.ai_clients import StreamChunk
 from services.ai_trend_analysis.crisis_detector import (
     CrisisAgentMessage,
     CrisisAgentRole,
@@ -638,3 +640,69 @@ class TestAnalyze:
 
         # Should NOT have insufficient data error
         assert not any("Insufficient data" in m.content for m in messages)
+
+
+# ==================================================================
+# An answer that is not whole (BUG-710)
+# ==================================================================
+
+
+def _ai_answering(text, broken=False):
+    """ai_clients with one answer. When the answer broke off, also at its output limit, or never came,
+    the last chunk has a text of its own."""
+
+    async def stream(*_args, **_kwargs):
+        if text:
+            yield StreamChunk(text=text)
+        yield StreamChunk(text="The AI request failed." if broken else "", is_final=True)
+
+    return patch("services.ai_trend_analysis.crisis_detector.ai_clients", stream_gemini3=stream)
+
+
+PLAN = 'Act now.\n```json\n{"crisis_title": "Handles break", "immediate_actions": ["Stop the batch"]}\n```'
+STEADY = [_make_data_point(hours_ago=hours) for hours in range(12)]
+
+
+class TestAnAnswerThatIsNotWhole:
+    """Each agent ended with "complete", whatever the model had written of its answer."""
+
+    AGENTS = {
+        "monitor": (
+            lambda detector: detector.run_monitor_agent(STEADY, "Mug", 0.5),
+            "✅ No crisis indicators. Sentiment change: 0.0%, Volume change: 0.0%",
+            "✅ No crisis indicators. Sentiment change: 0.0%, Volume change: 0.0%. "
+            "The AI did not finish: this rests on the figures alone",
+        ),
+        "investigator": (
+            lambda detector: detector.run_investigator_agent(STEADY, "Mug", {"sentiment_change": -0.5}),
+            "✅ Investigation complete. Assessed severity: HIGH",
+            "⚠️ Investigation not complete: the AI did not finish. Severity from the figures alone: HIGH",
+        ),
+        "response": (
+            lambda detector: detector.run_response_agent("Mug", {}, {"severity": "high"}),
+            "✅ Response strategy complete: Handles break",
+            "⚠️ Response strategy not complete: the AI did not finish. Please try again later.",
+        ),
+    }
+
+    @staticmethod
+    async def _last_words(run, answer):
+        with answer:
+            return [message async for message in run(CrisisDetector())][-1].content.strip()
+
+    @pytest.mark.parametrize(("run", "complete", "_not_complete"), AGENTS.values(), ids=AGENTS)
+    async def test_a_whole_answer_is_announced_as_complete(self, run, complete, _not_complete):
+        assert await self._last_words(run, _ai_answering(PLAN)) == complete
+
+    @pytest.mark.parametrize(
+        ("text", "broken"), [(PLAN[:40], True), ("", True), (" ", False)], ids=["broke off", "never came", "no text"]
+    )
+    @pytest.mark.parametrize(("run", "_complete", "not_complete"), AGENTS.values(), ids=AGENTS)
+    async def test_another_one_is_not(self, run, _complete, not_complete, text, broken):
+        assert await self._last_words(run, _ai_answering(text, broken)) == not_complete
+
+    async def test_half_a_plan_is_no_plan(self):
+        with _ai_answering(PLAN[:60], broken=True):
+            messages = [m async for m in CrisisDetector().run_response_agent("Mug", {}, {"severity": "high"})]
+
+        assert messages[-1].metadata["response_plan"]["immediate_actions"] == []

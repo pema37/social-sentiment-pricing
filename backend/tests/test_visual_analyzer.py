@@ -146,8 +146,13 @@ class Broken(str):
     """An answer whose stream breaks off: ai_clients then ends with a text of its own."""
 
 
+DESCRIPTION_NOT_COMPLETE = "\n\n⚠ The description above is not complete."
+
+
 class FakeClients:
     """ai_clients: what the screenshot shows, then the answers of the Analyst and the Strategist."""
+
+    description = "A product page."
 
     def __init__(self, reading: ImageAnalysisResult, *answers: str):
         self.reading = reading
@@ -155,8 +160,8 @@ class FakeClients:
         self.prompts: list[str] = []
 
     async def analyze_image_stream(self, **_kwargs):
-        yield StreamChunk(text="A product page.", thought_type=ThoughtType.OBSERVATION)
-        yield StreamChunk(text="", is_final=True)
+        yield StreamChunk(text=str(self.description), thought_type=ThoughtType.OBSERVATION)
+        yield StreamChunk(text="It failed." if isinstance(self.description, Broken) else "", is_final=True)
 
     async def analyze_image(self, **_kwargs):
         return self.reading
@@ -209,6 +214,16 @@ class TestAnAnalysis:
         assert (recommendation["strategy"], recommendation["risk_level"]) == ("decrease", "low")
         assert recommendation["reasoning"] == "Go a little lower."
         assert said(messages).count("✅") == 3
+        assert DESCRIPTION_NOT_COMPLETE not in said(messages)
+
+    async def test_a_description_that_broke_off_says_so(self, run, monkeypatch):
+        """BUG-710. The run goes on: the price is read by a request of its own."""
+        monkeypatch.setattr(FakeClients, "description", Broken("A product pa"))
+
+        messages, _clients = await run(shows(), ANALYSIS, ANSWER)
+
+        assert [message.content for message in messages[1:3]] == ["A product pa", DESCRIPTION_NOT_COMPLETE]
+        assert messages[-1].metadata["recommendation"]["recommended_price"] == 26.99
 
     @pytest.mark.parametrize(
         "reading",

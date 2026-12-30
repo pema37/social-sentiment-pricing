@@ -348,7 +348,7 @@ async def _probe_ai_provider() -> _HealthProbe:
         provider = None
         try:
             # 0.7 and 10 tokens: what the probe always asked for (generate_text's defaults are
-            # 0.3 and 1024). They apply to the OpenAI fallback; Gemini gets no request config.
+            # 0.3 and 1024). They apply to the OpenAI fallback; Gemini has generate_text's own limit.
             response_text, provider = await ai_generator.generate_text(
                 "You are a health check responder.",
                 "Return 'OK' if you can read this.",

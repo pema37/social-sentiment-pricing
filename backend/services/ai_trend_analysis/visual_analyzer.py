@@ -119,6 +119,7 @@ SCREENSHOT_NOT_READ = (
     "⚠ No price could be read from the screenshot, so there is nothing to compare your price with. "
     "Please try again, or upload a clearer screenshot that shows the competitor's product and its price."
 )
+DESCRIPTION_NOT_COMPLETE = "\n\n⚠ The description above is not complete."
 COMPARISON_NOT_DONE = "⚠ The comparison could not be completed."
 RECOMMENDATION_FAILED = "⚠ No price recommendation: the AI request failed. Please try again."
 RECOMMENDATION_UNREADABLE = "⚠ No price recommendation: the AI's answer could not be used. Please try again."
@@ -290,17 +291,24 @@ class VisualPricingAnalyzer:
         )
 
         # Use the streaming image analysis
-        full_response = ""
+        full_response, broken = "", False
         async for chunk in ai_clients.analyze_image_stream(
             image_data=image_data, image_type=image_type, model=self.model
         ):
-            if chunk.text and not chunk.is_final:
+            if chunk.is_final:
+                broken = bool(chunk.text)  # as in run_analyst_agent
+            elif chunk.text:
                 full_response += chunk.text
                 yield AgentMessage(
                     agent=AgentRole.SCOUT,
                     thought_type=chunk.thought_type or ThoughtType.OBSERVATION,
                     content=chunk.text,
                 )
+
+        if broken and full_response:
+            yield AgentMessage(
+                agent=AgentRole.SCOUT, thought_type=ThoughtType.OBSERVATION, content=DESCRIPTION_NOT_COMPLETE
+            )
 
         # Also get structured data
         structured_result = await ai_clients.analyze_image(
