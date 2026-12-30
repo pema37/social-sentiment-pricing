@@ -130,13 +130,12 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: frontend/package-lock.json
 
-      # The lockfile is written by npm 11 on developer machines, but Node 20 ships
-      # npm 10, whose `npm ci` rejects it ("Missing: zod@3.25.76 from lock file").
-      # Read the lockfile with the same npm major that writes it.
+      # The lockfile is written by this npm 11 on developer machines. npm 10's `npm ci` rejects it
+      # ("Missing: zod@3.25.76 from lock file"), so read it with the npm that writes it.
       - name: Use npm 11
         run: npm install -g npm@11.16.0
 
