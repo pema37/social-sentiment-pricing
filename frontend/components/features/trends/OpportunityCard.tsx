@@ -17,11 +17,11 @@ import { getConfidenceDisplayInfo, getOpportunityTypeLabel } from '@/types/trend
 
 interface OpportunityCardProps {
   opportunity: PricingOpportunity;
-  onApply?: (opportunity: PricingOpportunity) => void;
+  onOpenProduct?: (opportunity: PricingOpportunity) => void;
   onDismiss?: (opportunity: PricingOpportunity) => void;
 }
 
-export function OpportunityCard({ opportunity, onApply, onDismiss }: OpportunityCardProps) {
+export function OpportunityCard({ opportunity, onOpenProduct, onDismiss }: OpportunityCardProps) {
   const confidenceInfo = getConfidenceDisplayInfo(opportunity.confidence);
   
   const getIcon = () => {
@@ -143,16 +143,16 @@ export function OpportunityCard({ opportunity, onApply, onDismiss }: Opportunity
       </div>
 
       {/* Actions */}
-      {(onApply || onDismiss) && (
+      {(onOpenProduct || onDismiss) && (
         <div className="flex gap-2 mt-4 pt-3 border-t border-gray-200">
-          {onApply && (
+          {onOpenProduct && (
             <Button
               size="sm"
               variant="primary"
-              onClick={() => onApply(opportunity)}
+              onClick={() => onOpenProduct(opportunity)}
               className="flex-1"
             >
-              Apply Price
+              Open Product
             </Button>
           )}
           {onDismiss && (

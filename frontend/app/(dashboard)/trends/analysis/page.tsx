@@ -1,9 +1,9 @@
 'use client';
 
-import { useState, useCallback } from 'react';
+import { useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { RefreshCw, Download, Settings, ArrowLeft, Sparkles } from 'lucide-react';
+import { RefreshCw, ArrowLeft, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 
 import {
@@ -17,17 +17,18 @@ import {
 } from '@/components/features/trends';
 
 import {
+  useLastTrendAnalysis,
   useQuickStats,
   useRunTrendAnalysis,
   useGenerateInsight,
 } from '@/lib/hooks/use-trend-analysis';
 import { hasLooked } from '@/lib/domain/trend-analysis';
 
-import type { TrendAnalysisResponse, PricingOpportunity, RiskAlert } from '@/types/trend-analysis';
+import type { PricingOpportunity, RiskAlert } from '@/types/trend-analysis';
 
 export default function TrendAnalysisPage() {
   const router = useRouter();
-  const [analysisResult, setAnalysisResult] = useState<TrendAnalysisResponse | null>(null);
+  const [analysisResult, setAnalysisResult] = useLastTrendAnalysis();
 
   const { data: quickStats, isLoading: statsLoading, refetch: refetchStats } = useQuickStats();
   const runAnalysis = useRunTrendAnalysis();
@@ -43,8 +44,7 @@ export default function TrendAnalysisPage() {
     setAnalysisResult(result);
   };
 
-  const handleApplyOpportunity = useCallback((opportunity: PricingOpportunity) => {
-    toast.success(`Navigating to pricing for ${opportunity.product_name}`);
+  const handleOpenProduct = useCallback((opportunity: PricingOpportunity) => {
     router.push(`/products/${opportunity.product_id}`);
   }, [router]);
 
@@ -57,7 +57,7 @@ export default function TrendAnalysisPage() {
       ),
     });
     toast.info(`Dismissed opportunity for ${opportunity.product_name}`);
-  }, [analysisResult]);
+  }, [analysisResult, setAnalysisResult]);
 
   const handleAcknowledgeRisk = useCallback((risk: RiskAlert) => {
     if (!analysisResult) return;
@@ -68,7 +68,7 @@ export default function TrendAnalysisPage() {
       ),
     });
     toast.info(`Acknowledged risk: ${risk.title}`);
-  }, [analysisResult]);
+  }, [analysisResult, setAnalysisResult]);
 
   const handleRefreshAll = () => {
     refetchStats();
@@ -109,14 +109,6 @@ export default function TrendAnalysisPage() {
           >
             <RefreshCw className={`h-4 w-4 ${runAnalysis.isPending ? 'animate-spin' : ''}`} />
             Refresh
-          </button>
-          <button className="flex items-center gap-2 px-4 py-2 border border-gray-300 rounded-lg hover:bg-gray-50">
-            <Download className="h-4 w-4" />
-            Export
-          </button>
-          <button className="flex items-center gap-2 px-4 py-2 border border-gray-300 rounded-lg hover:bg-gray-50">
-            <Settings className="h-4 w-4" />
-            Configure
           </button>
         </div>
       </div>
@@ -172,7 +164,7 @@ export default function TrendAnalysisPage() {
                   <OpportunityCard
                     key={i}
                     opportunity={opportunity}
-                    onApply={handleApplyOpportunity}
+                    onOpenProduct={handleOpenProduct}
                     onDismiss={handleDismissOpportunity}
                   />
                 ))

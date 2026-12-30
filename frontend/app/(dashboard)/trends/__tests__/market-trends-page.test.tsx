@@ -81,6 +81,14 @@ function analyze() {
   fireEvent.click(screen.getByRole('button', { name: 'Analyze Trends' }));
 }
 
+describe('MarketTrendsPage: the way to the AI analysis', () => {
+  it("links to the analysis of the merchant's own products, which nothing in the app did", () => {
+    render(<MarketTrendsPage />);
+
+    expect(screen.getByRole('link', { name: 'Analyze your own products' }).getAttribute('href')).toBe('/trends/analysis');
+  });
+});
+
 describe('MarketTrendsPage analysis stream', () => {
   let fetchMock: ReturnType<typeof vi.fn>;
   const calls = () => fetchMock.mock.calls as FetchCall[];

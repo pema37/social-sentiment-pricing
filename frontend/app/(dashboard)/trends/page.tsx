@@ -2,6 +2,7 @@
 
 import { useState, useRef } from "react";
 import Image from "next/image";
+import Link from "next/link";
 import { TrendingUp } from "lucide-react";
 import {
   TREND_AGENTS,
@@ -62,6 +63,9 @@ export default function MarketTrendsPage() {
             AI-powered market trend analysis with multimodal support
           </p>
         </div>
+        <Link href="/trends/analysis" className="ml-auto text-sm font-medium text-primary hover:underline">
+          Analyze your own products
+        </Link>
       </div>
 
       {/* Controls */}

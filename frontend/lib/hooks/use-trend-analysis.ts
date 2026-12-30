@@ -1,6 +1,7 @@
 'use client';
 
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useCallback } from 'react';
+import { skipToken, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   runTrendAnalysis,
   analyzeProductOpportunity,
@@ -11,7 +12,8 @@ import {
 import { getErrorMessage } from '@/lib/api/errors';
 import { trendAnalysisKeys } from '@/lib/api/query-keys';
 import { useToast } from '@/lib/hooks/use-toast';
-import type { TrendAnalysisRequest } from '@/types/trend-analysis';
+import { useAuthStore } from '@/lib/stores/auth-store';
+import type { TrendAnalysisRequest, TrendAnalysisResponse } from '@/types/trend-analysis';
 
 /**
  * The toast of a failed analysis: what failed, and the API's reason. The four analyses count
@@ -39,6 +41,29 @@ export function useTrendAnalysis(params?: TrendAnalysisRequest) {
     staleTime: 5 * 60_000,
     enabled: false,
   });
+}
+
+/**
+ * The analysis on the page and its setter, as from useState. It is kept for an hour after the merchant
+ * leaves the page: "Open Product" leads away from it, and a new run counts against the AI call limit.
+ * It is kept under the account's id: a run can end after another account has signed in on the tab.
+ */
+export function useLastTrendAnalysis() {
+  const queryClient = useQueryClient();
+  const userId = useAuthStore((state) => state.user?.id) ?? '';
+  const { data = null } = useQuery<TrendAnalysisResponse>({
+    queryKey: trendAnalysisKeys.lastAnalysis(userId),
+    queryFn: skipToken, // only ever set
+    staleTime: Infinity,
+    gcTime: 60 * 60_000,
+  });
+  const setAnalysis = useCallback(
+    (analysis: TrendAnalysisResponse) => {
+      queryClient.setQueryData(trendAnalysisKeys.lastAnalysis(userId), analysis);
+    },
+    [queryClient, userId]
+  );
+  return [data, setAnalysis] as const;
 }
 
 export function useRunTrendAnalysis() {

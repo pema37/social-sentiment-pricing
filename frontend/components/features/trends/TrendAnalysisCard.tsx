@@ -27,7 +27,9 @@ export function TrendAnalysisCard({
   isLoading,
   onRunAnalysis,
 }: TrendAnalysisCardProps) {
-  const [days, setDays] = useState(30);
+  // The period chosen here, else the one of the analysis: it can be from before the merchant left the page
+  const [chosenDays, setChosenDays] = useState<number | null>(null);
+  const days = chosenDays ?? (analysis?.time_range_days || 30);
 
   if (isLoading) {
     return (
@@ -50,6 +52,21 @@ export function TrendAnalysisCard({
     );
   }
 
+  const periodSelect = (size: string) => (
+    <select
+      aria-label="Analysis Period"
+      value={days}
+      onChange={(e) => setChosenDays(Number(e.target.value))}
+      className={`${size} border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500`}
+    >
+      <option value={7}>Last 7 days</option>
+      <option value={14}>Last 14 days</option>
+      <option value={30}>Last 30 days</option>
+      <option value={60}>Last 60 days</option>
+      <option value={90}>Last 90 days</option>
+    </select>
+  );
+
   // Show analysis trigger if no analysis
   if (!analysis) {
     return (
@@ -71,17 +88,7 @@ export function TrendAnalysisCard({
             <label className="text-sm font-medium text-gray-700 mb-1 block">
               Analysis Period
             </label>
-            <select
-              value={days}
-              onChange={(e) => setDays(Number(e.target.value))}
-              className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-            >
-              <option value={7}>Last 7 days</option>
-              <option value={14}>Last 14 days</option>
-              <option value={30}>Last 30 days</option>
-              <option value={60}>Last 60 days</option>
-              <option value={90}>Last 90 days</option>
-            </select>
+            {periodSelect('w-full px-3 py-2')}
           </div>
         </div>
 
@@ -113,20 +120,23 @@ export function TrendAnalysisCard({
   return (
     <Card className="p-6">
       {/* Header */}
-      <div className="flex items-center justify-between mb-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
         <div className="flex items-center gap-2">
           <Sparkles className="h-5 w-5 text-purple-500" />
           <h3 className="text-lg font-semibold">AI Analysis Results</h3>
         </div>
-        <Button
-          variant="secondary"
-          size="sm"
-          onClick={() => onRunAnalysis?.({ days, useModel: 'gemini' })}
-          className="flex items-center gap-1"
-        >
-          <RefreshCw className="h-3 w-3" />
-          Refresh
-        </Button>
+        <div className="flex items-center gap-2">
+          {periodSelect('px-2 py-1 text-sm')}
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => onRunAnalysis?.({ days, useModel: 'gemini' })}
+            className="flex items-center gap-1"
+          >
+            <RefreshCw className="h-3 w-3" />
+            Refresh
+          </Button>
+        </div>
       </div>
 
       {/* Summary Stats */}
