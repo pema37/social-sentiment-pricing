@@ -601,14 +601,14 @@ async def _auto_link_competitors(
                     )
 
             except Exception as e:
-                logger.error(f"Failed to auto-link {match.url}: {e}")
+                logger.error(f"Failed to auto-link {match.url}: {type(e).__name__}")
                 await db.rollback()
                 return []
 
         try:
             await db.commit()
         except Exception as e:
-            logger.error(f"Failed to commit auto-linked competitors: {e}")
+            logger.error(f"Failed to commit auto-linked competitors: {type(e).__name__}")
             await db.rollback()
             return []
 

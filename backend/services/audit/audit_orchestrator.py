@@ -14,7 +14,8 @@ is down) degrades gracefully instead of killing the whole scan.
 
 SECURITY (2026-12-01): the caller is anonymous, so the stream carries fixed messages
 only, never exception text; and text that came from the caller or from the scanned
-store (titles, the store name, exceptions) is logged quoted (%r), never raw.
+store (titles, the store name) is logged quoted (%r), never raw, and an exception by its
+type (BUG-711).
 
 FIXED (2026-12-10): BUG-322. The Scout step awaited CompetitorMatchingService.search(),
 which does not exist: the AttributeError was swallowed and every Price Check ran without a
@@ -478,7 +479,7 @@ async def _find_competitor_prices(
                 )
                 break
             # Any other failure, a timeout of the search's own included: this product is skipped.
-            logger.warning("Scout: match failed for %r: %r", product.title, e)
+            logger.warning("Scout: match failed for %r: %s", product.title, type(e).__name__)
             continue
         found.points.extend(_price_points(product, response.products)[:RESULTS_PER_PRODUCT])
         if not response.success and _duckduckgo_refuses():
@@ -620,7 +621,7 @@ async def _analyse_mentions(mentions: list[CollectedMention], sentiment_data: Se
             logger.warning("Analyst: SentimentAnalyzer not available")
             break
         except Exception as e:
-            logger.warning("Analyst: a mention could not be analysed: %r", e)
+            logger.warning("Analyst: a mention could not be analysed: %s", type(e).__name__)
             continue
         scored.append((_published(mention), score))
         if len(sentiment_data.top_mentions) < 5:
@@ -701,7 +702,7 @@ async def run_price_check(
             f"Found {len(products)} products on {scan_result.platform.title()} store",
         )
     except Exception as e:
-        logger.error("Scout: store scan failed: %r", e)
+        logger.error("Scout: store scan failed: %s", type(e).__name__)
         yield _sse("error", "error", SCAN_FAILED)  # a fixed text: the exception's may come from the store
         return
 
@@ -722,7 +723,7 @@ async def run_price_check(
         logger.warning("Scout: CompetitorMatchingService not available, skipping")
         yield _sse("scout", "progress", "Competitor matching unavailable — skipping")
     except Exception as e:
-        logger.warning("Scout: competitor discovery failed: %r", e)
+        logger.warning("Scout: competitor discovery failed: %s", type(e).__name__)
         yield _sse("scout", "progress", "Competitor discovery encountered an issue — continuing")
 
     # Step 3: Scrape competitor prices (for matches without prices)
@@ -751,7 +752,7 @@ async def run_price_check(
     except ImportError:
         logger.warning("Scout: competitor_scraper not available")
     except Exception as e:
-        logger.warning("Scout: price scraping failed: %r", e)
+        logger.warning("Scout: price scraping failed: %s", type(e).__name__)
 
     competitor_data.matches = [m for m in competitor_data.matches if m.competitor_price > 0]
 
@@ -779,10 +780,10 @@ async def run_price_check(
             _set_trend(scores, sentiment_data)
 
     except ImportError as e:  # the collector, or PRAW
-        logger.warning("Analyst: the Reddit collector is not available, skipping sentiment: %r", e)
+        logger.warning("Analyst: the Reddit collector is not available, skipping sentiment: %s", type(e).__name__)
         yield _sse("analyst", "progress", SOCIAL_ANALYSIS_UNAVAILABLE)
     except Exception as e:
-        logger.warning("Analyst: social scan failed: %r", e)
+        logger.warning("Analyst: social scan failed: %s", type(e).__name__)
         yield _sse("analyst", "progress", SOCIAL_SCAN_ISSUE)
 
     pos_pct = round((sentiment_data.positive_count / max(sentiment_data.total_mentions, 1)) * 100)
@@ -850,7 +851,7 @@ async def run_price_check(
             recommendation_data.overall_confidence = 30.0
 
     except Exception as e:
-        logger.warning("Strategist: recommendation generation failed: %r", e)
+        logger.warning("Strategist: recommendation generation failed: %s", type(e).__name__)
         yield _sse("strategist", "progress", "Recommendation engine encountered an issue — continuing")
 
     try:

@@ -174,6 +174,7 @@ class GoogleCustomSearchProvider(BaseSearchProvider):
                     provider=self.provider_name,
                     success=False,
                     error=error_msg,
+                    logged_as="the answer holds an error",
                 )
 
             # Parse results

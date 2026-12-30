@@ -428,7 +428,8 @@ class TestTheBlockingCalls:
         assert ISSUE in analyst_messages(events)
         assert "SECRET" not in json.dumps(events)
         lines = [record.getMessage() for record in caplog.records if record.name == orchestrator.__name__]
-        assert f"Analyst: social scan failed: {RuntimeError(SECRET)!r}" in lines
+        assert "Analyst: social scan failed: RuntimeError" in lines
+        assert "SECRET" not in "\n".join(lines)
         assert all(line.isprintable() for line in lines), lines
         assert_the_scan_completed(events)
 
@@ -459,7 +460,7 @@ class TestTheBlockingCalls:
         assert all(line.isprintable() for line in lines), lines
         failed_searches = [line for line in lines if line.startswith("Reddit search")]
         assert len(failed_searches) == 1 and all("Refused" in line and "401" in line for line in failed_searches)
-        assert any(line.startswith("Analyst: social scan failed: RedditSearchError(") for line in lines), lines
+        assert "Analyst: social scan failed: RedditSearchError" in lines, lines
         assert capsys.readouterr().out == ""
         assert_the_scan_completed(events)
 

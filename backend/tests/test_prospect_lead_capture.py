@@ -103,11 +103,18 @@ class TestTheAddressIsLoggedOnlyWhenHubSpotDoesNotHaveIt:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "answer", [httpx.Response(500), httpx.ConnectError("no route")], ids=["refused", "not reached"]
+        ("answer", "why"),
+        [
+            (httpx.Response(500), {"error_type": "HTTPStatusError", "status_code": 500}),
+            (httpx.ConnectError("no route"), {"error_type": "ConnectError", "status_code": None}),
+        ],
+        ids=["refused", "not reached"],
     )
-    async def test_a_lead_hubspot_did_not_take_is_kept_in_the_log_once(self, answer):
+    async def test_a_lead_hubspot_did_not_take_is_kept_in_the_log_once(self, answer, why):
+        """The exception's text is in no line (BUG-711)."""
         done, lines = await self.lines(answer)
 
         assert done is False
         (line,) = [line for line in lines if "lead@example.com" in line]
         assert "Lead not in HubSpot" in line and "Acme" in line and "shop.example" in line
+        assert [line for line in lines if "HubSpot CRM push failed" in line] == [f"('HubSpot CRM push failed',) {why}"]

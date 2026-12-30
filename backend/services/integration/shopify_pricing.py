@@ -66,6 +66,7 @@ FIXED (2026-12-24): BUG-911 — a product that could not be read was taken for o
 
 import asyncio
 import logging
+import re
 from decimal import Decimal, InvalidOperation
 
 import httpx
@@ -78,6 +79,7 @@ from .schemas import (
     PriceUpdateResponse,
     PriceUpdateResult,
 )
+from .shopify_orders import documented_error_codes
 
 logger = logging.getLogger(__name__)
 
@@ -86,12 +88,22 @@ logger = logging.getLogger(__name__)
 _VERIFICATION_DELAY_SECONDS = 1.5
 
 # PriceUpdateResponse.error for these failures (push-a, 2026-12-16): fixed texts, never an
-# exception's own. The callers log the error and put it in their push results.
+# exception's own. The callers put the error in their push results and log it, or `logged_as`
+# where a response has one: Shopify's messages are in `error` then, and in no log line (BUG-711).
 _THROTTLED_TEXT = "Shopify refused the update for its rate limit; nothing was changed. Try again later."
 _UNREACHABLE_TEXT = "Could not reach the store"
 # _verify_price_update's error when the check itself failed (the response says "Price
 # verification failed: " before it).
 _CHECK_FAILED_TEXT = "Could not read the store's price after the update"
+
+# A name of Shopify's schema, as a userError's code is one.
+_ERROR_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,99}")
+
+
+def _user_error_codes(user_errors: list[dict]) -> str:
+    """The codes of a mutation's userErrors for the log, each once: not their messages, nor a code that is no name."""
+    codes = [e.get("code") or "" for e in user_errors]
+    return ", ".join(dict.fromkeys(code if _ERROR_CODE.fullmatch(code) else "no code" for code in codes))
 
 
 def _variant_price(product, variant_id: str) -> float | None:
@@ -110,7 +122,7 @@ class ShopifyPricingMixin:
         request: PriceUpdateRequest,
     ) -> PriceUpdateResponse:
         # Imported here: shopify_service imports this module.
-        from .shopify_service import ShopifyThrottledError
+        from .shopify_service import ShopifyGraphQLError, ShopifyThrottledError
 
         shop_domain = self._get_shop_domain(store_url)
 
@@ -192,23 +204,26 @@ class ShopifyPricingMixin:
                     for e in user_errors
                 )
                 msg = "; ".join(e.get("message") or "" for e in user_errors)
+                logged_as = f"Shopify rejected update ({_user_error_codes(user_errors)})"
 
                 if is_auth_error:
                     logger.warning(
                         f"Shopify price update rejected — scope/permission error "
-                        f"for product {request.external_product_id}: {msg}. "
+                        f"for product {request.external_product_id}: {logged_as}. "
                         "Merchant may need to reconnect to grant write_products scope."
                     )
                     return PriceUpdateResponse(
                         result=PriceUpdateResult.UNAUTHORIZED,
                         external_product_id=request.external_product_id,
                         error=f"Missing write_products scope — reconnect required: {msg}",
+                        logged_as=logged_as,
                     )
 
                 return PriceUpdateResponse(
                     result=PriceUpdateResult.FAILED,
                     external_product_id=request.external_product_id,
                     error=f"Shopify rejected update: {msg}",
+                    logged_as=logged_as,
                 )
 
             # AP-003 BUG 2: Wait for Shopify propagation before re-fetching.
@@ -301,21 +316,26 @@ class ShopifyPricingMixin:
             # ValueError("GraphQL error: ..."). Until 2026-12-11 it was reported as a
             # plain FAILED push, so the merchant was never asked to reconnect.
             message = str(e)
+            logged_as = type(e).__name__
+            if isinstance(e, ShopifyGraphQLError):
+                logged_as += f" ({documented_error_codes(e)})"
             if "access denied" in message.lower():
                 logger.warning(
                     f"Shopify price update refused — access denied for product "
-                    f"{request.external_product_id}: {message}. "
+                    f"{request.external_product_id}: {logged_as}. "
                     "Merchant may need to reconnect to grant write_products scope."
                 )
                 return PriceUpdateResponse(
                     result=PriceUpdateResult.UNAUTHORIZED,
                     external_product_id=request.external_product_id,
                     error=f"Missing write_products scope — reconnect required: {message}",
+                    logged_as=logged_as,
                 )
             return PriceUpdateResponse(
                 result=PriceUpdateResult.FAILED,
                 external_product_id=request.external_product_id,
                 error=message,
+                logged_as=logged_as,
             )
 
     def _took_the_price(self, mutation_result: dict, variant_id: str, expected_price: Decimal) -> bool:

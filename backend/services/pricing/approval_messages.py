@@ -15,8 +15,7 @@ limit's count, "Cannot approve recommendation with status: ..."). It is shown fo
 only (SERVICE_MESSAGE_CODES), which ApprovalService writes from fixed text and the
 recommendation's own figures (the price, the bounds), and for a push that some stores took
 (BUG-913, 2026-12-24): ApprovalService puts those stores' addresses after the code's text. What
-a store answered is in neither: a failed push's own error is only logged
-(ApprovalService._push_claimed_price, round 2b).
+a store answered is in neither (approval_service._push_failure_message, round 2b).
 
 A code with no text here is answered with GENERIC_MESSAGE. Every code
 EcommercePushService.push_price() returns has one. REQUIRES_REVIEW has none: a recommendation

@@ -113,6 +113,7 @@ class _FakeWebhookRegistration:
         self.webhook_id = kw.get("webhook_id", None)
         self.topic = kw.get("topic", "products/update")
         self.error = kw.get("error", None)
+        self.logged_as = kw.get("logged_as", "")
 
 
 _schemas_stub.WebhookRegistration = _FakeWebhookRegistration

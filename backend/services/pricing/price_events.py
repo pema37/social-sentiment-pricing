@@ -96,4 +96,4 @@ async def emit_price_changed(
         async with asyncio.timeout(_BROADCAST_TIMEOUT_SECONDS):
             await broadcast_price_update(str(product_id), data, str(user_id))
     except Exception as e:
-        logger.warning(f"price_update event not sent for product {product_id}: {e!r}")
+        logger.warning(f"price_update event not sent for product {product_id}: {type(e).__name__}")

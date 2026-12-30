@@ -79,7 +79,7 @@ async def get_sentiment_trend(
     except Exception as e:
         import logging
 
-        logging.error(f"Sentiment trend error for user {current_user.id}: {e}", exc_info=True)
+        logging.error(f"Sentiment trend error for user {current_user.id}: {type(e).__name__}", exc_info=True)
         # Return empty response instead of crashing
         return SentimentAnalytics(
             product_id=product_id,

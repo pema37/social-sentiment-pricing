@@ -128,11 +128,11 @@ class MneeClient:
 
             # Handle errors
             if response.status_code >= 400:
-                error_detail = self._parse_error(response)
+                # The provider's own words stay out of the message: it ends up in the log.
                 raise MneeApiError(
-                    message=f"MNEE API error: {error_detail}",
+                    message=f"MNEE answered HTTP {response.status_code}",
                     status_code=response.status_code,
-                    response=error_detail,
+                    response=self._parse_error(response),
                 )
 
             # Parse response
@@ -146,7 +146,7 @@ class MneeClient:
             logger.error(f"MNEE request timeout: {endpoint}")
             raise MneeNetworkError("Request to MNEE timed out", original_error=e) from e
         except httpx.RequestError as e:
-            logger.error(f"MNEE network error: {e}")
+            logger.error(f"MNEE network error: {endpoint} ({type(e).__name__})")
             raise MneeNetworkError(f"Network error: {e}", original_error=e) from e
 
     def _parse_error(self, response: httpx.Response) -> dict[str, Any]:

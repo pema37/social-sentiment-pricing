@@ -141,14 +141,14 @@ class BSVPaymentService(PaymentVerificationService):
             )
 
         except httpx.HTTPStatusError as e:
-            logger.error(f"HTTP error getting BSV transaction: {e}")
+            logger.error(f"HTTP error getting BSV transaction {transaction_hash}: {e.response.status_code}")
             return self._create_verification_result(
                 verified=False,
                 transaction_hash=transaction_hash,
                 error=f"API error: {e.response.status_code}",
             )
         except Exception as e:
-            logger.error(f"Error getting BSV transaction {transaction_hash}: {e}")
+            logger.error(f"Error getting BSV transaction {transaction_hash}: {type(e).__name__}")
             return self._create_verification_result(
                 verified=False,
                 transaction_hash=transaction_hash,

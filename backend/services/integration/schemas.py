@@ -113,6 +113,7 @@ class PriceUpdateResponse:
     new_price: float | None = None
     error: str | None = None
     retries_used: int = 0
+    logged_as: str = ""  # What the log says instead of `error`, when that holds the store's own text (BUG-711)
 
 
 @dataclass
@@ -123,3 +124,4 @@ class WebhookRegistration:
     webhook_id: str | None = None
     topic: str | None = None
     error: str | None = None
+    logged_as: str = ""  # What the log says instead of `error`, when that holds the store's own text (BUG-711)

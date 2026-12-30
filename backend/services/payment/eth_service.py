@@ -90,9 +90,6 @@ ETH_NOT_CONFIGURED = "Ethereum payments are not configured: no Etherscan API key
 _TX_HASH = re.compile(r"0x[0-9a-f]{64}")
 _ADDRESS = re.compile(r"0x[0-9a-f]{40}")
 
-# How much of what Etherscan answers in place of a receipt is logged
-_LOGGED_REASON_LENGTH = 200
-
 
 def normalize_transaction_hash(value: object) -> str | None:
     """`value` as an Ethereum transaction hash (lower case, 0x and 64 hex digits), or None if it is not one."""
@@ -314,21 +311,19 @@ class EthereumPaymentService(PaymentVerificationService):
 
     def _log_no_receipt(self, tx_hash: str, reason: object) -> None:
         """
-        Log what Etherscan answered in place of a receipt: cut short, without the API key, and at
-        ERROR when it is about the key (until that is fixed no payment can be checked; before
-        2026-12-14 only "NOTOK" was logged, so a refused key looked like a rate limit).
+        Log what kind of answer Etherscan gave in place of a receipt, not its words (BUG-711). At
+        ERROR when it is about the API key: until that is fixed no payment can be checked.
         """
-        text = str(reason)
-        if self.api_key:
-            text = text.replace(self.api_key, "[API key]")
-        text = text[:_LOGGED_REASON_LENGTH]
-        about_the_key = "api key" in text.lower() or "apikey" in text.lower()
-        logger.log(
-            logging.ERROR if about_the_key else logging.WARNING,
-            "Etherscan answered %r instead of the receipt of %s",
-            text,
-            tx_hash,
-        )
+        text = str(reason).lower()
+        code = reason.get("code") if isinstance(reason, dict) else None
+        level, kind = logging.WARNING, "an answer of another kind"
+        if "api key" in text or "apikey" in text:
+            level, kind = logging.ERROR, "its answer is about the API key"
+        elif "rate limit" in text:
+            kind = "a rate limit"
+        elif isinstance(code, int):
+            kind = f"JSON-RPC error {code}"
+        logger.log(level, "Etherscan did not give the receipt of %s: %s", tx_hash, kind)
 
     def _mnee_transfers(self, logs: object) -> list[dict]:
         """

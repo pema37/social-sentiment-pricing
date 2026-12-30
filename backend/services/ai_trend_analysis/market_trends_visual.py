@@ -575,7 +575,7 @@ Be specific about values, percentages, and dates where visible."""
             return {**default, **parsed}
 
         except Exception as e:
-            logger.warning(f"Failed to parse analyst JSON: {e}")
+            logger.warning(f"Failed to parse analyst JSON: {type(e).__name__}")
             return default
 
     def _parse_forecaster_json(self, response: str) -> dict:
@@ -610,7 +610,7 @@ Be specific about values, percentages, and dates where visible."""
             return {**default, **parsed}
 
         except Exception as e:
-            logger.warning(f"Failed to parse forecaster JSON: {e}")
+            logger.warning(f"Failed to parse forecaster JSON: {type(e).__name__}")
             return default
 
     # =========================================================================

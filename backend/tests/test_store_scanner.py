@@ -1202,8 +1202,8 @@ class TestMessages:
 
         assert result.error == scanner.SCAN_FAILED
         assert [record.getMessage() for record in caplog.records if record.name == scanner.__name__] == [
-            "Unexpected error scanning 'shop.example': RuntimeError('SECRET \\x1b[2J internal detail')"
-        ]  # for the operator: what failed, quoted
+            "Unexpected error scanning 'shop.example': RuntimeError"
+        ]  # its type, not its text (BUG-711)
 
     async def test_nothing_from_the_caller_or_the_store_reaches_a_log_line_raw(self, internet, caplog):
         def refuse(request):
@@ -1245,8 +1245,7 @@ class TestLogLines:
     async def test_a_body_that_is_not_utf8_is_never_written_out_for_a_log_line(self):
         """
         safe_fetch refuses such a body with the UnicodeDecodeError as the cause, and that
-        error's repr holds the whole body: 10 MiB written as 40 MB of text, for a line that
-        keeps 300 characters. Its type and its text (one byte and its position) are logged.
+        error's repr holds the whole body: 10 MiB written as 40 MB of text. Its type is logged.
         """
         with pytest.raises(scanner.safe_fetch.ResponseRefusedError) as refused:
             await scanner.safe_fetch.parse_json(
@@ -1257,30 +1256,23 @@ class TestLogLines:
         described, allocated = allocated_by(scanner._what_failed, refused.value)
 
         assert allocated < 1024 * 1024, allocated
-        assert described.startswith("ResponseRefusedError(")
-        assert " from UnicodeDecodeError(\"'utf-8' codec can't decode byte 0xff in position 0: " in described
-        assert "b'\\x" not in described and "\\xff" not in described
-        assert len(described) <= 300 and described.isprintable()
+        assert described == "ResponseRefusedError('the response is not valid JSON') from UnicodeDecodeError"
 
-    def test_a_long_cause_is_cut_and_costs_next_to_nothing(self):
-        """The cause's text may be the store's, of any length: its start only, quoted, and the line cut at 300."""
+    def test_a_cause_is_its_type_and_costs_next_to_nothing(self):
+        """The cause's text may be the store's, of any length."""
         error = scanner.safe_fetch.FetchFailedError("the request to the remote host failed")
         error.__cause__ = httpx.ConnectError("\x1b[2J" * 2_500_000)  # 10 million characters
 
         described, allocated = allocated_by(scanner._what_failed, error)
 
         assert allocated < 1024 * 1024, allocated
-        assert len(described) == 300
-        assert described.startswith(
-            "FetchFailedError('the request to the remote host failed') from ConnectError('\\x1b[2J\\x1b[2J"
-        )
-        assert described.isprintable()
+        assert described == "FetchFailedError('the request to the remote host failed') from ConnectError"
 
-    def test_an_error_without_a_cause_is_its_type_and_text(self):
+    def test_only_an_error_of_safe_fetch_is_told_with_its_text(self):
         assert scanner._what_failed(scanner.safe_fetch.UnsafeUrlError("the URL is malformed")) == (
             "UnsafeUrlError('the URL is malformed')"
         )
-        assert scanner._what_failed(RuntimeError("boom\x1b[2J")) == "RuntimeError('boom\\x1b[2J')"
+        assert scanner._what_failed(RuntimeError("boom\x1b[2J")) == "RuntimeError"
 
     async def test_an_unusable_url_is_logged_quoted_and_cut(self, internet, caplog):
         typed = "ftp://" + "\x1b[2J" * 500
@@ -1292,7 +1284,7 @@ class TestLogLines:
             f"Price check store URL refused: unsupported URL {typed[:100]!r}"
         ]
 
-    async def test_a_failed_fetch_is_logged_quoted_and_cut(self, internet, caplog):
+    async def test_a_failed_fetch_is_logged_without_the_text_of_its_cause(self, internet, caplog):
         def refuse(request):
             raise httpx.ConnectError("\x1b[2J" * 5_000)
 
@@ -1302,14 +1294,11 @@ class TestLogLines:
             result = await scanner.scan_store(SHOP)
 
         assert result.error == scanner.DETECTION_FAILED
-        lines = [record.getMessage() for record in caplog.records if record.name == scanner.__name__]
-        assert len(lines) == 2
-        for platform, line in zip(("shopify", "woocommerce"), lines):
-            prefix = f"Price check: {platform} catalogue of 'shop.example' not read: "
-            assert line.startswith(f"{prefix}FetchFailedError(")
-            assert " from ConnectError('\\x1b[2J\\x1b[2J" in line
-            assert len(line) == len(prefix) + 300
-            assert line.isprintable()
+        assert [record.getMessage() for record in caplog.records if record.name == scanner.__name__] == [
+            f"Price check: {platform} catalogue of 'shop.example' not read: "
+            "FetchFailedError('the request to the remote host failed') from ConnectError"
+            for platform in ("shopify", "woocommerce")
+        ]
 
     async def test_the_timeout_and_status_lines_quote_a_host_holding_a_joiner(self, internet, caplog):
         """

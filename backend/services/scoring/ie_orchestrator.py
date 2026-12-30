@@ -381,7 +381,7 @@ class IEOrchestrator:
             )
         except Exception as exc:
             duration = (time.monotonic() - t0) * 1000
-            logger.warning("ExperimentManager.get_experiment_config failed: %s", exc)
+            logger.warning("ExperimentManager.get_experiment_config failed: %s", type(exc).__name__)
             return None, ComponentTiming(
                 component="experiment_manager",
                 duration_ms=round(duration, 2),
@@ -402,7 +402,7 @@ class IEOrchestrator:
             )
         except Exception as exc:
             duration = (time.monotonic() - t0) * 1000
-            logger.warning("ContextInjector.get_scoring_context failed: %s", exc)
+            logger.warning("ContextInjector.get_scoring_context failed: %s", type(exc).__name__)
             return None, ComponentTiming(
                 component="context_injector",
                 duration_ms=round(duration, 2),
@@ -423,7 +423,7 @@ class IEOrchestrator:
             )
         except Exception as exc:
             duration = (time.monotonic() - t0) * 1000
-            logger.error("ScoringEngine.score failed: %s", exc, exc_info=True)
+            logger.error("ScoringEngine.score failed: %s", type(exc).__name__, exc_info=True)
             return None, ComponentTiming(
                 component="scoring_engine",
                 duration_ms=round(duration, 2),
@@ -453,7 +453,7 @@ class IEOrchestrator:
             )
         except Exception as exc:
             duration = (time.monotonic() - t0) * 1000
-            logger.warning("Calibrator.calibrate failed: %s", exc)
+            logger.warning("Calibrator.calibrate failed: %s", type(exc).__name__)
             return None, ComponentTiming(
                 component="calibrator",
                 duration_ms=round(duration, 2),
@@ -476,7 +476,7 @@ class IEOrchestrator:
             )
         except Exception as exc:
             duration = (time.monotonic() - t0) * 1000
-            logger.warning("ExperimentManager.record_assignment failed: %s", exc)
+            logger.warning("ExperimentManager.record_assignment failed: %s", type(exc).__name__)
             return ComponentTiming(
                 component="experiment_recording",
                 duration_ms=round(duration, 2),

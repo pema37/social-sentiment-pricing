@@ -104,7 +104,8 @@ async def capture_lead(
             return True
 
     except Exception as e:
-        logger.error(f"HubSpot CRM push failed: {e}")
+        status = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else None
+        logger.error("HubSpot CRM push failed", error_type=type(e).__name__, status_code=status)
         # Don't block the PDF generation — log and move on. The log is all that has this lead now.
         logger.info("Lead not in HubSpot", email=email, **lead)
         return False

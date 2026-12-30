@@ -445,7 +445,7 @@ class TestWhatTheSearchIsGiven:
 
 
 class TestFailures:
-    async def test_a_failed_search_is_skipped_and_its_text_reaches_neither_the_stream_nor_a_log_line_raw(
+    async def test_a_failed_search_is_skipped_and_its_text_reaches_neither_the_stream_nor_a_log_line(
         self, catalogue, searches, caplog
     ):
         catalogue.extend([product("Blue Widget", 50.0), product("Red Widget", 20.0)])
@@ -459,7 +459,8 @@ class TestFailures:
         assert [match["product_name"] for match in report(events)["competitor_matches"]] == ["Red Widget"]
         assert "SECRET" not in json.dumps(events)
         lines = [record.getMessage() for record in caplog.records if record.name == orchestrator.__name__]
-        assert f"Scout: match failed for 'Blue Widget': {RuntimeError(SECRET)!r}" in lines
+        assert "Scout: match failed for 'Blue Widget': RuntimeError" in lines
+        assert "SECRET" not in "\n".join(lines)
         assert all(line.isprintable() for line in lines), lines
 
     async def test_a_timeout_raised_by_the_search_itself_skips_only_that_product(self, catalogue, searches):

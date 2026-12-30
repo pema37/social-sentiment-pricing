@@ -197,7 +197,7 @@ class WebhookService:
                 logger.warning(f"Webhook timeout, attempt {attempt + 1}")
             except safe_fetch.FetchFailedError as e:
                 last_error = CONNECTION_FAILED
-                logger.warning("Webhook connection error, attempt %d: %r", attempt + 1, e.__cause__)
+                logger.warning("Webhook connection error, attempt %d: %s", attempt + 1, type(e.__cause__).__name__)
             except Exception:
                 last_error = UNEXPECTED
                 logger.exception(f"Webhook send error, attempt {attempt + 1}")

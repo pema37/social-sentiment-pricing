@@ -188,7 +188,7 @@ class WebhookRegistrationService:
 
         for r in results:
             if not r.success:
-                logger.warning(f"Failed to register webhook {r.topic}: {r.error}")
+                logger.warning(f"Failed to register webhook {r.topic}: {r.logged_as or r.error}")
 
         return results
 

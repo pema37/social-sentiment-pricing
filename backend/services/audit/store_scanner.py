@@ -28,8 +28,8 @@ and exception text and the store's HTTP status went back into the stream. Now:
   * what a store answers is hostile until checked: a row that is not a usable product is
     skipped, never raised on; text is taken only as text, numbers only as short numbers,
     and URLs handed on to a browser (a product page, an image) only as http(s);
-  * the caller gets fixed messages only; the details go to the log, quoted and cut (an
-    error and its cause as type and text, never as a repr that could hold a whole body).
+  * the caller gets fixed messages only; what failed goes to the log: the type of an error
+    and of its cause, and the text only of core.safe_fetch's own errors (BUG-711).
 """
 
 from __future__ import annotations
@@ -175,23 +175,18 @@ def _extract_store_name(url: str) -> str:
     return name.strip().title() or "Unknown Store"
 
 
-def _named(error: BaseException) -> str:
-    """The type of `error` and the start of its text, quoted ("ValueError('...')"): bounded, however long the text."""
-    return f"{type(error).__name__}({str(error)[:200]!r})"
-
-
 def _what_failed(error: BaseException) -> str:
     """
-    A failure for a log line: the error and its cause, each as its type and the start of
-    its text, quoted (a cause's text may come from the store). Never a repr of the cause:
-    the UnicodeDecodeError behind a body that is not UTF-8 holds the whole body (up to
-    MAX_STORE_RESPONSE_BYTES), and its repr writes all of it out, four characters a byte,
-    on the event loop, for a line that keeps 300; its text names one byte and its position.
+    A failure for a log line: the type of the error, with its sentence when it is one of
+    safe_fetch's, and the type of its cause. No other text: it may come from the store, and
+    the UnicodeDecodeError behind a body that is not UTF-8 holds the whole body.
     """
-    described = _named(error)
+    described = type(error).__name__
+    if isinstance(error, safe_fetch.SafeFetchError):
+        described += f"({str(error)!r})"
     if error.__cause__ is not None:
-        described += f" from {_named(error.__cause__)}"
-    return described[:300]
+        described += f" from {type(error.__cause__).__name__}"
+    return described
 
 
 # ── What is taken from a store's answer ───────────────────────────────
@@ -378,7 +373,7 @@ async def scan_store(raw_url: str) -> ScanResult:
     scheme, host = origin
     base_url = f"{scheme}://[{host}]" if ":" in host else f"{scheme}://{host}"
     result = ScanResult(store_name=_extract_store_name(base_url), store_url=base_url)
-    # The host and every reason are logged quoted (!r): both come from the caller or the store.
+    # The host is logged quoted (!r): it is what the caller typed.
     deadline_at = asyncio.get_running_loop().time() + SCAN_DEADLINE_SECONDS
     timed_out = False
 

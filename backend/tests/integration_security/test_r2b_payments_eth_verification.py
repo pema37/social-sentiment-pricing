@@ -354,42 +354,49 @@ class TestNotCheckedYet:
         assert outcome(result) == (False, UNCHECKED, True)
 
     @pytest.mark.parametrize(
-        ("reason", "level"),
+        ("answer", "level", "kind"),
         [
-            ("Max calls per sec rate limit reached (5/sec)", logging.WARNING),
-            ("Missing/Invalid API Key", logging.ERROR),
+            (
+                {"status": "0", "message": "NOTOK", "result": "Max calls per sec rate limit reached (5/sec)"},
+                logging.WARNING,
+                "a rate limit",
+            ),
+            (
+                {"status": "0", "message": "NOTOK", "result": f"Missing/Invalid API Key {KEY}"},
+                logging.ERROR,
+                "its answer is about the API key",
+            ),
+            (
+                {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "header not found"}},
+                logging.WARNING,
+                "JSON-RPC error -32000",
+            ),
+            (
+                {"jsonrpc": "2.0", "id": 1, "error": {"code": "header not found"}},
+                logging.WARNING,
+                "an answer of another kind",
+            ),
+            ({"status": "0", "message": "NOTOK"}, logging.WARNING, "an answer of another kind"),
+            (["not", "an", "object"], logging.WARNING, "an answer of another kind"),
         ],
-        ids=["rate-limited", "key-refused"],
+        ids=["rate-limited", "key-refused", "json-rpc-error", "no-code", "no-result", "unexpected-json"],
     )
-    async def test_etherscans_reason_is_logged(self, eth, network, caplog, reason, level):
+    async def test_the_kind_of_etherscans_answer_is_logged_not_its_words(
+        self, eth, network, caplog, answer, level, kind
+    ):
         """
         Until 2026-12-14 only "NOTOK" was logged: a refused API key (after which no payment is
-        checked) looked like a rate limit.
+        checked) looked like a rate limit. Until 2026-12-24 the line had Etherscan's own words (BUG-711).
+        (httpx's own request log, which shows the key in the URL, is at WARNING in the app: core/logging.py.)
         """
         caplog.set_level(logging.INFO, logger="services.payment.eth_service")
-        answer_receipt(network, httpx.Response(200, json={"status": "0", "message": "NOTOK", "result": reason}))
+        answer_receipt(network, httpx.Response(200, json=answer))
 
         await verify(eth)
 
         [record] = [record for record in service_logs(caplog) if record.levelno >= logging.WARNING]
-        assert (record.levelno, reason in record.getMessage(), TX in record.getMessage()) == (level, True, True)
-
-    async def test_the_api_key_is_never_logged(self, eth, network, caplog):
-        """(httpx's own request log, which shows the key in the URL, is at WARNING in the app: core/logging.py.)"""
-        caplog.set_level(logging.INFO, logger="services.payment.eth_service")
-        answer_receipt(
-            network,
-            httpx.Response(
-                200, json={"status": "0", "message": "NOTOK", "result": f"Invalid API Key {KEY} " + "x" * 500}
-            ),
-        )
-
-        await verify(eth)
-
-        text = "\n".join(record.getMessage() for record in service_logs(caplog))
-        assert "Invalid API Key" in text
-        assert KEY not in text
-        assert len(text) < 400
+        assert (record.levelno, record.getMessage()) == (level, f"Etherscan did not give the receipt of {TX}: {kind}")
+        assert KEY not in "\n".join(record.getMessage() for record in service_logs(caplog))
 
     @pytest.mark.parametrize(
         "response",

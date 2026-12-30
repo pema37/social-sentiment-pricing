@@ -490,21 +490,19 @@ class TestShopifyScraper:
 
     @pytest.mark.asyncio
     async def test_nothing_the_caller_or_the_remote_supplied_reaches_a_log_line_raw(self, fake_dns):
-        """A host name or an error text can carry an escape sequence: a console log would act on it."""
+        """
+        A host name can carry an escape sequence: a console log would act on it. An error's text
+        can too, and is the remote's: the line has safe_fetch's sentence and the cause's type.
+        """
 
         def refuse(request):
             raise httpx.ConnectError("refused \x1b[31m by\r\nthe remote", request=request)
-
-        def refuse_at_length(request):
-            raise httpx.ConnectError("x" * 1000, request=request)
 
         with patch.object(prospect_service, "logger", MagicMock()) as logger:
             with internet(refuse):
                 await fetch("ftp://sho\x1bp.example")  # not an http(s) URL: the "unsupported URL" line
                 await fetch("https://sho\x1bp.example")  # turned down before anything is requested
                 await fetch("https://shop.example")  # the remote refuses the connection
-            with internet(refuse_at_length):
-                await fetch("https://shop.example")
             with internet(lambda request: httpx.Response(404)):
                 await fetch("https://shop.example")
             with internet(lambda request: ok()):
@@ -514,15 +512,12 @@ class TestShopifyScraper:
         infos = [call.args[0] for call in logger.info.call_args_list]
         for message in warnings + infos:
             assert message.isprintable(), message
-        unsupported, rejected, refused, refused_at_length, not_found = warnings
+        unsupported, rejected, refused, not_found = warnings
         assert unsupported == "Prospect audit store URL rejected: unsupported URL 'ftp://sho\\x1bp.example'"
         assert rejected == "Prospect audit store URL rejected for 'sho\\x1bp.example': 'unsupported host name'"
-        failed = "Failed to fetch products from 'shop.example': "
-        assert refused.startswith(failed + "'the request to the remote host failed' (")
-        assert "refused" in refused and "the remote" in refused
-        # The reason and its cause, cut to 300 characters: the cause's text is the remote's.
-        reason = "'the request to the remote host failed' (ConnectError('" + "x" * 1000 + "'))"
-        assert refused_at_length == failed + reason[:300]
+        assert refused == (
+            "Failed to fetch products from 'shop.example': 'the request to the remote host failed' (ConnectError)"
+        )
         assert not_found == "Shopify products.json returned 404 for 'shop.example'"
         assert infos == ["Fetched 1 products from 'shop.example'"]
 
@@ -530,7 +525,7 @@ class TestShopifyScraper:
     async def test_a_failure_the_fetch_does_not_name_is_a_store_without_products(self, fake_dns):
         """
         safe_fetch maps what it knows to fail with to a SafeFetchError; anything else still
-        must not turn the public endpoints into a 500, and is logged quoted like the rest.
+        must not turn the public endpoints into a 500, and is logged by its type.
         """
 
         def fail(request):
@@ -543,9 +538,7 @@ class TestShopifyScraper:
         assert result == ("Shop", [])
         assert len(net.requests) == 1
         (warning,) = [call.args[0] for call in logger.warning.call_args_list]
-        assert warning.isprintable(), warning
-        assert warning.startswith("Failed to fetch products from 'shop.example': ")
-        assert warning == "Failed to fetch products from 'shop.example': 'boom \\x1b[2J'"
+        assert warning == "Failed to fetch products from 'shop.example': RuntimeError"
 
 
 # ── Store URL safety (SSRF) ───────────────────────────────────

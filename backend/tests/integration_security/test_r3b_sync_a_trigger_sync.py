@@ -320,6 +320,36 @@ class TestStartingASync:
         assert len(await stored.logs(shop)) == 2
         assert (await stored.store(shop)).sync_status == "syncing"
 
+    @pytest.mark.parametrize(
+        ("status", "text"), [("DISCONNECTED", "App was uninstalled by the merchant."), ("PAUSED", None)]
+    )
+    async def test_a_store_that_is_no_longer_synced_by_then_keeps_its_text(
+        self, api, merchant, stored, sync_queue, session_factory, tables, monkeypatch, status, text
+    ):
+        """BUG-1128: the queue can take half a minute to refuse, and its text took the place of the store's."""
+        shop = await merchant.store()
+        loop = asyncio.get_running_loop()
+
+        async def change():
+            async with session_factory() as session:
+                store = await session.get(tables.Integration, shop.id)
+                store.status, store.error_message = tables.IntegrationStatus[status], text
+                await session.commit()
+
+        def refuses_late(*_args, **_kwargs):
+            asyncio.run_coroutine_threadsafe(change(), loop).result(timeout=30)
+            raise ConnectionError("no broker")
+
+        monkeypatch.setattr(sync_queue, "apply_async", refuses_late)
+
+        response = await start(api, shop)
+
+        assert (response.status_code, response.json()) == (503, {"detail": NOT_QUEUED})
+        store = await stored.store(shop)
+        assert (store.status.name, store.error_message, store.sync_status) == (status, text, "error")
+        [log] = await stored.logs(shop)
+        assert (log.success, log.error_details) == (False, NOT_QUEUED)
+
     async def test_other_requests_are_answered_while_the_queue_is_asked(self, api, merchant, sync_queue):
         """
         BUG-946 (2026-12-23): apply_async waits for Redis, 20 s when it is down and minutes when it

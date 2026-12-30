@@ -358,8 +358,9 @@ async def price_check_stream(
                 yield f"data: {json.dumps(event)}\n\n"
 
         except Exception as e:
-            # A fixed message: the exception's text may come from the store or the caller.
-            logger.error("Price check stream error: %r", e)
+            # A fixed message, and the type in the log: the exception's text may come from the
+            # store or the caller.
+            logger.error("Price check stream error: %s", type(e).__name__)
             yield _error_event(UNEXPECTED_ERROR)
 
     return StreamingResponse(

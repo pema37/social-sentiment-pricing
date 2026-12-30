@@ -738,7 +738,8 @@ async def test_the_platform_is_stored_within_its_column(sessions, caller):
 # What the merchant is shown of a failed push (round 2b fix pass)
 # ---------------------------------------------------------------------------
 
-# A store's own answer: logged, never shown (the failure note, the failures list, the error).
+# A store's own answer: never shown (the failure note, the failures list, the error), nor logged
+# here (BUG-711): the push services log what stands in for it.
 STORE_TEXT = "HTTP 500 from test-store.myshopify.com (request id 7f3a)"
 
 
@@ -798,7 +799,8 @@ async def test_a_failed_push_is_reported_with_a_fixed_text_not_the_stores(sessio
     assert (refused_apply.value.error_code, refused_apply.value.message) == (code, text)
     after = await stored(sessions, shop, recommendation_id)
     assert (after.status, after.applied_at, after.note) == (PENDING, None, f"Auto-approval failed: {text}")
-    assert STORE_TEXT in caplog.text  # kept for the diagnosis
+    assert STORE_TEXT not in caplog.text
+    assert f"Price push failed for recommendation {recommendation_id}: [{code}]" in caplog.messages
 
 
 # ---------------------------------------------------------------------------

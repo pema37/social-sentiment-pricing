@@ -1040,7 +1040,7 @@ class TestProspectAnalyticsEvent:
         structlog = pytest.importorskip("structlog")
 
         store_url = "sho\x1bp.example/" + "a" * 300
-        input_mode = "u\x1b" + "x" * 50
+        input_mode = "u\x1b" + "x" * 8  # 10 characters, as many as the field takes
 
         with structlog.testing.capture_logs() as logged:
             analytics.post(
@@ -1049,7 +1049,7 @@ class TestProspectAnalyticsEvent:
 
         [entry] = [entry for entry in logged if entry["event"].startswith("Prospect event tracked")]
         assert entry["store_url"] == repr(store_url[:200])  # quoted, and cut
-        assert entry["input_mode"] == repr(input_mode[:20])
+        assert entry["input_mode"] == repr(input_mode)
         assert all(str(value).isprintable() for value in entry.values())
 
 

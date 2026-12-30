@@ -180,7 +180,7 @@ class BaseSearchProvider(ABC):
                     f"[{self.provider_name.value}] Found {result.product_count} products in {result.response_time_ms}ms"
                 )
             else:
-                logger.warning(f"[{self.provider_name.value}] Search failed: {result.error}")
+                logger.warning(f"[{self.provider_name.value}] Search failed: {result.logged_as or result.error}")
 
             return result
 

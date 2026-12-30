@@ -456,7 +456,7 @@ class ExperimentTaskRunner:
 
         except Exception as e:
             result.error = f"{type(e).__name__}: {e!s}"
-            logger.exception("State persistence %s failed: %s", task_id, result.error)
+            logger.exception("State persistence %s failed: %s", task_id, type(e).__name__)
 
         return result
 

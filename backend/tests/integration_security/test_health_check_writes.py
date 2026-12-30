@@ -264,6 +264,22 @@ class TestTheScheduledCheck:
         assert [await state(store) for store in (before, deleted, after)] == [("active", None), None, ("active", None)]
         assert (report["checked"], report["recovered"]) == (3, 2)
 
+    async def test_an_error_of_ours_is_told_by_its_type(self, tasks, add_store, state, monkeypatch):
+        """Its text can hold a statement's values (BUG-711)."""
+        store = await add_store()
+
+        async def health_check(self, **_):
+            raise RuntimeError("[parameters: ('merchant@shop.example',)]")
+
+        monkeypatch.setattr(tasks.ShopifyService, "health_check", health_check)
+
+        report = await tasks._check_all_integration_health()
+
+        assert [(told["result"], told["error"]) for told in report["details"]] == [("exception", "RuntimeError")]
+        [line] = [call.args[0] for call in tasks.logger.error.call_args_list]
+        assert line.endswith("RuntimeError")
+        assert await state(store) == ("active", None)
+
     async def test_a_store_disconnected_before_its_turn_stays_disconnected(
         self, tasks, network, add_store, change, meanwhile, state
     ):

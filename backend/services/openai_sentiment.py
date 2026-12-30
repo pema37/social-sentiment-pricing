@@ -103,11 +103,13 @@ The three scores (positive, negative, neutral) should roughly sum to 1.0."""
             }
 
         except json.JSONDecodeError as e:
-            logger.error(f"Failed to parse AI response: {e}")
+            logger.error(f"Failed to parse AI response: {type(e).__name__}")
             # Return neutral fallback
             return self._fallback_response()
         except Exception as e:
-            logger.error(f"AI API error: {e}")
+            from services.ai_generator import error_summary
+
+            logger.error(f"AI API error: {error_summary(e)}")
             return self._fallback_response()
 
     async def analyze_batch(self, texts: list[str], max_concurrent: int = 10) -> list[dict]:

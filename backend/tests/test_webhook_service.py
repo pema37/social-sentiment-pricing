@@ -518,7 +518,7 @@ class TestSendAlert:
         assert len(net.requests) == 2
 
     @pytest.mark.asyncio
-    async def test_connect_error_retries(self, net):
+    async def test_connect_error_retries(self, net, caplog):
         svc = WebhookService()
         svc.max_retries = 1
         net.handler = raising(httpx.ConnectError("refused"))
@@ -534,6 +534,10 @@ class TestSendAlert:
         assert "Connection failed" in result.error
         assert "refused" not in result.error  # nor the exception's text
         assert len(net.requests) == 2
+        assert [message for message in caplog.messages if "connection error" in message] == [
+            "Webhook connection error, attempt 1: ConnectError",
+            "Webhook connection error, attempt 2: ConnectError",
+        ]
 
     @pytest.mark.asyncio
     async def test_generic_exception_retries(self, net):

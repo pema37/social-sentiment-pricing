@@ -144,9 +144,9 @@ WEBHOOK_GRAPHQL_ERROR = "Shopify answered the request with an error"
 WEBHOOK_THROTTLED = "GraphQL error: Throttled"
 WEBHOOK_ANSWER_UNREADABLE = "Shopify's answer cannot be read"
 
-# The most characters of what went wrong (Shopify's userErrors messages, or a WEBHOOK_* text)
-# that register_webhooks and unregister_webhooks log.
-_LOGGED_MESSAGE_LIMIT = 200
+# What register_webhooks and unregister_webhooks log for userErrors, whose messages are
+# Shopify's text (BUG-711).
+_USER_ERRORS = "Shopify refused it (userErrors)"
 
 # BUG-506: what is asked after Shopify refused a webhookSubscriptionCreate with userErrors,
 # or did not confirm a webhookSubscriptionDelete (admin-graphql/2026-01, and 2025-10 alike):
@@ -184,6 +184,12 @@ def _user_error_text(payload: dict) -> str | None:
     entries = errors if isinstance(errors, list) else []
     messages = [e["message"] for e in entries if isinstance(e, dict) and isinstance(e.get("message"), str)]
     return "; ".join(message for message in messages if message) or WEBHOOK_USER_ERRORS_UNREADABLE
+
+
+def _for_the_log(problem: str) -> str:
+    """What went wrong with a subscription, for the log: one of the WEBHOOK_* texts, or _USER_ERRORS."""
+    fixed = (WEBHOOK_NOT_CREATED, WEBHOOK_NOT_DELETED, WEBHOOK_USER_ERRORS_UNREADABLE)
+    return problem if problem in fixed else _USER_ERRORS
 
 
 def _created_subscription_id(subscription: object) -> str | None:
@@ -398,14 +404,13 @@ class ShopifyWebhooksMixin:
                             continue
                         webhook_id, problem = existing_id, None
                 if problem is not None:
+                    logged_as = _for_the_log(problem)
                     logger.warning(
-                        "Shopify did not register webhook topic %s for shop %s: %.*r",
-                        gql_topic,
-                        shop_domain,
-                        _LOGGED_MESSAGE_LIMIT,
-                        problem,
+                        "Shopify did not register webhook topic %s for shop %s: %s", gql_topic, shop_domain, logged_as
                     )
-                    results.append(WebhookRegistration(success=False, topic=rest_topic, error=problem))
+                    results.append(
+                        WebhookRegistration(success=False, topic=rest_topic, error=problem, logged_as=logged_as)
+                    )
                 else:
                     results.append(WebhookRegistration(success=True, webhook_id=webhook_id, topic=rest_topic))
 
@@ -464,11 +469,10 @@ class ShopifyWebhooksMixin:
                     problem = None
                 if problem is not None:
                     logger.warning(
-                        "Shopify webhook subscription %s of shop %s was not deleted: %.*r",
+                        "Shopify webhook subscription %s of shop %s was not deleted: %s",
                         wid,
                         shop_domain,
-                        _LOGGED_MESSAGE_LIMIT,
-                        problem,
+                        _for_the_log(problem),
                     )
                     success = False
 

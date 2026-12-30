@@ -21,6 +21,7 @@ push-a (round 3b, 2026-12-16): a price update Shopify throttles, and the texts o
      now. Shopify's own userErrors messages are still passed on.
   Also: a userError whose code is null (Shopify's code field is nullable) raised
      AttributeError out of update_price; it is a FAILED push with Shopify's message now.
+     2026-12-24 (BUG-711): Shopify's messages are in no log line any more, only its codes.
 
 The real ShopifyService, whose _graphql reads the answers. The store client (RetryableClient)
 is a stand-in that answers each request from a list and records it; the product reads
@@ -742,6 +743,54 @@ async def test_a_manual_push_shopify_throttles_records_nothing_and_says_wait(ses
     after = await stored(sessions, shop)
     assert (after.price, after.history, after.store_prices, after.pushed_at) == (Decimal("49.99"), [], [49.99], [None])
     pushes.events.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (
+            refused_answer({"field": ["variants"], "message": REMOTE_TEXT, "code": "INVALID"}),
+            "Shopify rejected update (INVALID)",
+        ),
+        (
+            refused_answer({"field": None, "message": f"Access denied: {REMOTE_TEXT}", "code": "ACCESS_DENIED"}),
+            "Shopify rejected update (ACCESS_DENIED)",
+        ),
+        (
+            {"errors": [{"message": REMOTE_TEXT, "extensions": {"code": "INTERNAL_SERVER_ERROR"}}]},
+            "ShopifyGraphQLError (INTERNAL_SERVER_ERROR)",
+        ),
+    ],
+    ids=["refused", "unauthorized", "a GraphQL error"],
+)
+async def test_what_shopify_says_of_a_price_it_does_not_take_is_in_no_log_line(
+    sessions, shopify, pushes, caplog, monkeypatch, answer, reason
+):
+    """The merchant's Approve and a push by hand: both logged Shopify's message until 2026-12-24 (BUG-711)."""
+    for module in (pushes.ecommerce, pushes.price_push, pushes.approval):
+        module_logger = logging.getLogger(module.__name__)
+        monkeypatch.setattr(module_logger, "disabled", False)
+        monkeypatch.setattr(module_logger, "propagate", True)
+    shop = await a_shop(sessions)
+    recommendation_id = await a_recommendation(sessions, shop, PENDING)
+    shopify.store.answers = [answer, answer]
+
+    with caplog.at_level(logging.DEBUG):
+        async with sessions() as db:
+            with pytest.raises(pushes.approval.ApprovalError) as raised:
+                await pushes.approval.ApprovalService(db).auto_approve_and_apply(
+                    recommendation_id, shop.user_id, automatic=False
+                )
+        async with sessions() as db:
+            await pushes.price_push.PricePushService(db).push_price_to_platform(
+                shop.integration_id, shop.product_id, 59.99, user_id=shop.user_id
+            )
+
+    assert_nothing_secret_logged(caplog)
+    pushed, applied, by_hand = [m for m in caplog.messages if m.startswith("Price push")]
+    assert str(shop.integration_id) in pushed and reason in pushed
+    assert applied == f"Price push failed for recommendation {recommendation_id}: [{raised.value.error_code}]"
+    assert str(shop.product_id) in by_hand and reason in by_hand
 
 
 # ---------------------------------------------------------------------------

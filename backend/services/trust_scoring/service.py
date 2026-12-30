@@ -177,7 +177,7 @@ class TrustScoringService:
                 )
                 results.append(weighted)
             except Exception as e:
-                logger.error(f"Error analyzing mention {m.get('mention_id')}: {e}")
+                logger.error(f"Error analyzing mention {m.get('mention_id')}: {type(e).__name__}")
                 continue
 
         return results

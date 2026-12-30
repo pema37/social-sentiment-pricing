@@ -66,10 +66,13 @@ _lookups = safe_fetch.LookupPool(STORE_LOOKUP_THREADS, "prospect-store-dns")
 
 
 def _what_failed(error: Exception) -> str:
-    """A fetch failure for a log line: the fixed reason, and the cause quoted (its text may come from the remote)."""
+    """
+    A fetch failure for a log line: safe_fetch's own sentence, or the type of any other error,
+    and the type of its cause. The text of either may come from the remote.
+    """
+    described = repr(str(error)) if isinstance(error, safe_fetch.SafeFetchError) else type(error).__name__
     cause = error.__cause__
-    described = repr(str(error)) if cause is None else f"{str(error)!r} ({cause!r})"
-    return described[:300]
+    return described if cause is None else f"{described} ({type(cause).__name__})"
 
 
 def _short_integer(value: object) -> bool:
@@ -218,8 +221,7 @@ class ProspectAuditService:
 
         products_url = f"{parsed.scheme}://{hostname}/products.json?limit={SHOPIFY_PRODUCTS_LIMIT}"
 
-        # The host name and the reason are logged quoted (!r): both come from the caller or
-        # from a redirect and may hold control characters.
+        # The host name is logged quoted (!r): the caller typed it, and it may hold control characters.
         try:
             data = await self._get_public_json(products_url)
 

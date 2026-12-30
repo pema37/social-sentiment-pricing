@@ -311,6 +311,9 @@ class TestRequest:
         with pytest.raises(_FakeMneeApiError) as exc_info:
             await c._request("POST", "/v2/balance", json_data=["addr1"])
         assert exc_info.value.status_code == 400
+        # Its text ends up in the log (BUG-711), so MNEE's own words stay out of it.
+        assert exc_info.value.message == "MNEE answered HTTP 400"
+        assert exc_info.value.response == {"error": "bad request"}
 
     @pytest.mark.asyncio
     async def test_api_error_5xx(self):

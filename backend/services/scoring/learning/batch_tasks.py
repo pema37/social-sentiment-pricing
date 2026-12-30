@@ -267,7 +267,7 @@ class LearningCycleOrchestrator:
 
         except Exception as e:
             result.error = f"{type(e).__name__}: {e!s}"
-            logger.exception("Learning cycle %s failed: %s", cycle_id, result.error)
+            logger.exception("Learning cycle %s failed: %s", cycle_id, type(e).__name__)
 
         result.completed_at = datetime.now(UTC)
         result.total_time_ms = (time.monotonic() - total_start) * 1000

@@ -323,6 +323,7 @@ class TestPriceUpdateResponse:
         assert r.old_price is None
         assert r.new_price is None
         assert r.error is None
+        assert r.logged_as == ""
         assert r.retries_used == 0
 
     def test_full_construction(self):
@@ -356,7 +357,7 @@ class TestPriceUpdateResponse:
         assert r.result == PriceUpdateResult.RATE_LIMITED
 
     def test_field_count(self):
-        assert len(fields(PriceUpdateResponse)) == 6
+        assert len(fields(PriceUpdateResponse)) == 7
 
     def test_result_is_enum(self):
         r = PriceUpdateResponse(
@@ -379,6 +380,7 @@ class TestWebhookRegistration:
         assert w.webhook_id is None
         assert w.topic is None
         assert w.error is None
+        assert w.logged_as == ""
 
     def test_full_construction(self):
         w = WebhookRegistration(
@@ -399,7 +401,7 @@ class TestWebhookRegistration:
         assert w.error == "Permission denied"
 
     def test_field_count(self):
-        assert len(fields(WebhookRegistration)) == 4
+        assert len(fields(WebhookRegistration)) == 5
 
 
 # ──────────────────────────────────────────────
