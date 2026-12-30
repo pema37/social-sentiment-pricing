@@ -74,6 +74,7 @@ from services.integration.connection_health import record_connection_status, rec
 from services.integration.exceptions import CredentialsInvalidError
 from services.integration.schemas import ConnectionStatus
 from services.integration.store_turns import store_turn
+from services.integration.stored_credentials import credential_reader, record_reconnect_required
 from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 from services.pricing.ecommerce_push_service import (
     INTEGRATION_NOT_ACTIVE,
@@ -87,6 +88,7 @@ from services.pricing.ecommerce_push_service import (
     EcommercePushService,
     name_stores_that_took_the_price,
     record_links_after_commit,
+    record_stores_to_reconnect,
 )
 from services.pricing.price_audit import record_price_change
 from services.pricing.price_events import emit_price_changed
@@ -211,10 +213,12 @@ async def _push_price_in_turn(
 
     # No store is called when this store's credentials cannot be read.
     try:
-        decrypt_token(integration.access_token_encrypted)
-    except Exception as exc:
-        # The exception's type only: never a token, nor text that could hold one.
-        logger.warning(f"Failed to decrypt token for integration {integration_id}: {type(exc).__name__}")
+        credential_reader(integration, decrypt_token)(integration.access_token_encrypted)
+    except CredentialsInvalidError as exc:
+        # Neither a token, nor text that could hold one.
+        logger.warning(f"Failed to decrypt token for integration {integration_id}: reconnect required")
+        await record_reconnect_required(db, integration)  # only a store in ERROR can be reconnected (BUG-012)
+        await db.commit()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Stored credentials are invalid. Please reconnect your integration.",
@@ -234,6 +238,7 @@ async def _push_price_in_turn(
         # connection lost meanwhile the rollback raises: the database has undone it by itself.)
         with contextlib.suppress(Exception):
             await db.rollback()
+        await record_stores_to_reconnect(db, push)
         logger.warning(
             f"Price push failed for product link {link_id} (product {product_id}): {error_code}; "
             f"{push.get('platforms_pushed') or 0} store link(s) took the new price"

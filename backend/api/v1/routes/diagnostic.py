@@ -8,7 +8,7 @@ Endpoints:
 """
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import Any
 from uuid import UUID
 
@@ -27,6 +27,7 @@ from services.integration.shopify_service import ShopifyService
 from services.integration.stored_credentials import credential_reader, record_reconnect_required
 from services.integration.token_manager import get_access_token
 from services.integration.woocommerce_service import WooCommerceService
+from services.pricing.ecommerce_push_service import variant_prices_differ
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,24 @@ STORE_IN_ERROR_SUGGESTION = (
     "The connection to a store this product is linked to has a problem, so a new price goes to none of its "
     "stores. Reconnect the store on the Integrations page, or disconnect it if you no longer use it."
 )
+NO_TOKEN_NOW_SUGGESTION = (
+    "The access to a store this product is linked to cannot be renewed just now, so a new price goes to none "
+    "of its stores. Try again in a few minutes."
+)
+PRICES_DIFFER_SUGGESTION = (
+    "The stores or variants this product is linked to have different prices, so a new price goes to none of "
+    "them: it would overwrite the others. Change these prices in your store."
+)
+
+# What keeps a price from every store of a product (_what_stops_a_push), and the advice for each.
+_STORE_IN_ERROR = "STORE_IN_ERROR"
+_NO_TOKEN_NOW = "NO_TOKEN_NOW"
+_PRICES_DIFFER = "PRICES_DIFFER"
+_SUGGESTIONS = {
+    _STORE_IN_ERROR: STORE_IN_ERROR_SUGGESTION,
+    _NO_TOKEN_NOW: NO_TOKEN_NOW_SUGGESTION,
+    _PRICES_DIFFER: PRICES_DIFFER_SUGGESTION,
+}
 
 
 @router.get("/integration-health")
@@ -101,9 +120,10 @@ async def check_integration_health(
     integrations = list(int_result.scalars().all())
     # Before anything is reported: the report below says "reconnect" for a store in ERROR.
     await db.commit()  # the connection goes back to the pool while a token is renewed (BUG-726)
+    without_token: set[UUID] = set()
     for integration in integrations:
-        if integration.status == IntegrationStatus.ACTIVE:
-            await _check_saved_credentials(db, integration)
+        if integration.status == IntegrationStatus.ACTIVE and not await _check_saved_credentials(db, integration):
+            without_token.add(integration.id)
 
     integration_summary = []
     integration_map = {i.id: i for i in integrations}
@@ -147,10 +167,10 @@ async def check_integration_health(
 
     # Build product-to-platform mapping
     product_platform_map = {}
-    waiting_for_a_store: set[str] = set()
+    stopped_by: dict[str, str] = {}
     for product in products:
         product_links = [link for link in links if link.product_id == product.id]
-        store_in_error = _has_a_store_in_error(product_links, integrations)
+        obstacle = _what_stops_a_push(product_links, integrations, without_token)
 
         platforms_linked = []
         for link in product_links:
@@ -185,7 +205,7 @@ async def check_integration_health(
                         "last_price_push_at": link.last_price_push_at.isoformat() if link.last_price_push_at else None,
                         "would_push": link.sync_enabled
                         and integration.status == IntegrationStatus.ACTIVE
-                        and not store_in_error,
+                        and obstacle is None,
                     }
                 )
 
@@ -197,8 +217,8 @@ async def check_integration_health(
             "total_platforms": len(platforms_linked),
             "active_push_targets": sum(1 for p in platforms_linked if p["would_push"]),
         }
-        if store_in_error:
-            waiting_for_a_store.add(str(product.id))
+        if obstacle:
+            stopped_by[str(product.id)] = obstacle
 
     # 4. Identify issues
     issues = []
@@ -230,8 +250,8 @@ async def check_integration_health(
                     "severity": "HIGH",
                     "message": f"Product '{data['product_name']}' is linked but has no active push targets",
                     "product_id": product_id,
-                    "suggestion": STORE_IN_ERROR_SUGGESTION
-                    if product_id in waiting_for_a_store
+                    "suggestion": _SUGGESTIONS[stopped_by[product_id]]
+                    if product_id in stopped_by
                     else "Check sync_enabled and integration status",
                 }
             )
@@ -342,8 +362,7 @@ async def check_product_push_status(
     - Which platforms it WOULD push to
     - Which platforms are SKIPPED and why
 
-    A price goes to every linked store or to none: while the connection of one is in error, all
-    are skipped (BUG-824).
+    A price goes to every linked store or to none: _what_stops_a_push says when to none.
     """
 
     # Get the product
@@ -351,19 +370,7 @@ async def check_product_push_status(
     if not product or product.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Product not found")
 
-    # The links of active stores: push_price() sends the price to these, unless a linked store is in
-    # error (store_in_error, below).
-    stmt = (
-        select(ProductIntegrationLink)
-        .join(Integration, ProductIntegrationLink.integration_id == Integration.id)
-        .where(ProductIntegrationLink.product_id == product_id)
-        .where(ProductIntegrationLink.sync_enabled)
-        .where(Integration.status == IntegrationStatus.ACTIVE)
-    )
-    result = await db.execute(stmt)
-    active_links = list(result.scalars().all())
-
-    # Also get ALL links (including inactive/disabled) for comparison
+    # ALL links, including those of inactive stores and those whose sync is off
     all_links_stmt = select(ProductIntegrationLink).where(ProductIntegrationLink.product_id == product_id)
     all_links_result = await db.execute(all_links_stmt)
     all_links = list(all_links_result.scalars().all())
@@ -376,7 +383,23 @@ async def check_product_push_status(
     else:
         integrations = {}
 
-    store_in_error = _has_a_store_in_error(all_links, integrations.values())
+    obstacle = _what_stops_a_push(all_links, integrations.values())
+    synced = {link.integration_id for link in all_links if link.sync_enabled}
+    active = [
+        store for store in integrations.values() if store.id in synced and store.status == IntegrationStatus.ACTIVE
+    ]
+    without_token: set[UUID] = set()
+    if obstacle != _STORE_IN_ERROR:
+        # As push_price(): the access token of every store is asked for before one is called. A store
+        # whose saved credentials cannot be used is in ERROR after this.
+        await db.commit()  # the connection goes back to the pool while a token is renewed (BUG-726)
+        without_token = {store.id for store in active if not await _check_saved_credentials(db, store)}
+        obstacle = _what_stops_a_push(all_links, integrations.values(), without_token)
+
+    # The links of active stores: push_price() sends the price to these, unless one of the stores
+    # above stands in the way.
+    still_active = {store.id for store in active if store.status == IntegrationStatus.ACTIVE}
+    active_links = [link for link in all_links if link.sync_enabled and link.integration_id in still_active]
 
     # Build detailed status for each link
     link_details = []
@@ -384,7 +407,7 @@ async def check_product_push_status(
         integration = integrations.get(str(link.integration_id))
 
         will_push = (
-            link.sync_enabled and integration and integration.status == IntegrationStatus.ACTIVE and not store_in_error
+            link.sync_enabled and integration and integration.status == IntegrationStatus.ACTIVE and obstacle is None
         )
 
         # Determine skip reason
@@ -396,10 +419,17 @@ async def check_product_push_status(
             skip_reason = f"Integration status is {status_val}"
         elif not link.sync_enabled:
             skip_reason = "sync_enabled is False for this product-integration link"
-        elif store_in_error:
+        elif obstacle == _STORE_IN_ERROR:
             skip_reason = (
                 "The connection of another linked store is in error, and a price goes to every store or to none"
             )
+        elif obstacle == _NO_TOKEN_NOW:
+            whose = "this store" if link.integration_id in without_token else "another linked store"
+            skip_reason = (
+                f"The access token of {whose} cannot be renewed just now, and a price goes to every store or to none"
+            )
+        elif obstacle == _PRICES_DIFFER:
+            skip_reason = "The linked stores or variants have different prices, and one price would overwrite them"
 
         platform_name = "unknown"
         int_status = "unknown"
@@ -433,7 +463,7 @@ async def check_product_push_status(
         "current_price": float(product.current_price) if product.current_price else None,
         "total_links": len(all_links),
         "active_links_count": len(active_links),
-        "would_succeed": len(active_links) > 0 and not store_in_error,
+        "would_succeed": len(active_links) > 0 and obstacle is None,
         "push_targets": push_targets,
         "skipped_targets": skipped_targets,
         "all_link_details": link_details,
@@ -476,20 +506,36 @@ def _diagnose_push_status(push_targets, skipped_targets, all_links):
     }
 
 
-def _has_a_store_in_error(links: Iterable[ProductIntegrationLink], integrations: Iterable[Integration]) -> bool:
+def _what_stops_a_push(
+    links: Iterable[ProductIntegrationLink], integrations: Iterable[Integration], without_token: Collection[UUID] = ()
+) -> str | None:
     """
-    Whether a product with these links gets a new price in no store, because the connection of one
-    of them is in error: push_price() sends a price to every linked store or to none (BUG-824). A
-    link whose sync is off does not count, as in a push.
+    What keeps a new price from every store of a product with these links, although one is active;
+    None when nothing does. push_price() sends a price to every linked store or to none: to none
+    while the connection of one is in error (BUG-824), when the access token of one cannot be had now
+    (the stores `without_token`; BUG-012), or when the prices in them differ (BUG-1137), in this
+    order. A link whose sync is off does not count, as in a push.
     """
-    in_error = {store.id for store in integrations if store.status == IntegrationStatus.ERROR}
-    return any(link.sync_enabled and link.integration_id in in_error for link in links)
+    status = {store.id: store.status for store in integrations}
+    synced = [link for link in links if link.sync_enabled]
+    if any(status.get(link.integration_id) == IntegrationStatus.ERROR for link in synced):
+        return _STORE_IN_ERROR
+    active = [link for link in synced if status.get(link.integration_id) == IntegrationStatus.ACTIVE]
+    if any(link.integration_id in without_token for link in active):
+        return _NO_TOKEN_NOW
+    if variant_prices_differ(link.external_price for link in active):
+        return _PRICES_DIFFER
+    return None
 
 
-async def _check_saved_credentials(db: AsyncSession, integration: Integration) -> None:
-    """Set a store whose saved credentials cannot be read to ERROR, as one to reconnect (BUG-012)."""
+async def _check_saved_credentials(db: AsyncSession, integration: Integration) -> bool:
+    """
+    Whether the store's access token can be had now. A store whose saved credentials cannot be read
+    is set to ERROR, as one to reconnect (BUG-012).
+    """
     try:
         await get_access_token(db, integration, decrypt=credential_reader(integration, decrypt_token))
+        return True
     except CredentialsInvalidError:
         logger.error("Diagnostic: the saved credentials of integration %s cannot be used", integration.id)
         await record_reconnect_required(db, integration)
@@ -497,6 +543,7 @@ async def _check_saved_credentials(db: AsyncSession, integration: Integration) -
     except Exception as exc:
         # A token that cannot be refreshed just now, for example: not a reason to reconnect.
         logger.warning("Diagnostic: no access token now for integration %s (%s)", integration.id, type(exc).__name__)
+    return False
 
 
 async def _get_live_external_price_for_link(

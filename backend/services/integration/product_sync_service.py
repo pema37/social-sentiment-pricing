@@ -85,7 +85,7 @@ from services.integration.schemas import ExternalProduct
 from services.integration.shopify_auth import InvalidShopDomainError
 from services.integration.store_turns import store_turn
 from services.integration.stored_credentials import credential_reader, record_reconnect_required
-from services.integration.token_manager import get_access_token
+from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 
 if TYPE_CHECKING:
     from services.integration.base import EcommerceService
@@ -97,6 +97,12 @@ logger = logging.getLogger(__name__)
 # The error of a push to a store whose saved credentials cannot be read (BUG-012): the pages
 # show it as it is. Its error_code is CredentialsInvalidError.DEFAULT_MESSAGE.
 CREDENTIALS_UNREADABLE = "The store's saved credentials could not be read. Reconnect the store."
+
+# The error of a push while Shopify cannot renew an expired access token (BUG-1127). That may pass:
+# the credentials are kept, and no reconnect is asked for.
+ACCESS_NOT_RENEWED = (
+    "The store's access could not be renewed just now. Nothing was created: try again in a few minutes."
+)
 
 # What a store says about a product a disabled link points to (_store_product_state).
 STORE_HAS_PRODUCT = "present"
@@ -411,7 +417,7 @@ class ProductSyncService:
                 if result is None:
                     result = await self._push_or_ask_for_a_reconnect(product, integration)
             except Exception as e:
-                logger.error(f"Failed to push product {product.id} to store: {e}")
+                logger.error(f"Failed to push product {product.id} to store: {type(e).__name__}")
                 # A fixed text: the exception can carry SQL or a remote answer.
                 result = {
                     "success": False,
@@ -737,6 +743,9 @@ class ProductSyncService:
             )
         except CredentialsInvalidError:
             raise  # push_product_to_store's to handle
+        except TokenRefreshUnavailableError:
+            logger.warning("Shopify push for integration %s: its access token cannot be renewed now", integration.id)
+            return {"success": False, "error": ACCESS_NOT_RENEWED, "error_code": "TOKEN_REFRESH_UNAVAILABLE"}
         except Exception as e:
             logger.error("Shopify push for integration %s: no access token now (%s)", integration.id, type(e).__name__)
             return self._shopify_push_failed()

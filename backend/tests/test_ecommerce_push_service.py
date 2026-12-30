@@ -49,6 +49,11 @@ PATCHED (2026-12-11):
 PATCHED (2026-12-24, BUG-930): the tests of the links' push data (METADATA_FLUSH_FAILED included)
   ran on a mocked session, and passed on code that could not work. They run on a real one now:
   tests/test_price_kept_once_the_stores_have_it.py.
+
+PATCHED (2026-12-29, BUG-012): push_price() asks for the access token of every linked store before
+  it calls one (tests/integration_security/test_push_without_an_access_token.py). A saved token that
+  cannot be decrypted is a ValueError here, as decrypt_token raises it: another error of the way to
+  a token asks for no reconnect any more.
 """
 
 import sys
@@ -223,6 +228,11 @@ class TestEcommercePushServiceInit:
 
 
 class TestPushPrice:
+    @pytest.fixture(autouse=True)
+    def access_tokens(self, monkeypatch):
+        """Every linked store's token can be had: push_price() asks for them before it calls a store."""
+        monkeypatch.setattr(EcommercePushService, "_access_token", AsyncMock(return_value="decrypted_token"))
+
     @pytest.mark.asyncio
     async def test_queries_only_enabled_links_of_active_and_failed_integrations(self):
         """
@@ -623,7 +633,7 @@ class TestPushToPlatform:
         """pricing-r3-10 (2026-12-11): a token that cannot be decrypted (Bug 313.01) is a
         credentials failure, INVALID_CREDENTIALS like a token the store rejects, so that
         push_price() asks the merchant to reconnect. It was TOKEN_DECRYPT_FAILED."""
-        mock_decrypt.side_effect = Exception("decryption failed")
+        mock_decrypt.side_effect = ValueError("decryption failed")
 
         db = make_mock_db()
         db.get.return_value = make_integration(platform="shopify")
@@ -634,6 +644,18 @@ class TestPushToPlatform:
         assert result["success"] is False
         assert result["error_code"] == "INVALID_CREDENTIALS"
         mock_decrypt.assert_called_once_with("encrypted_token")
+
+    @pytest.mark.asyncio
+    async def test_another_error_on_the_way_to_a_token_is_not_a_credentials_failure(self):
+        """BUG-012 (2026-12-29): only a reconnect was offered for it, which would not have helped."""
+        db = make_mock_db()
+        db.get.return_value = make_integration(platform="shopify")
+
+        with patch.object(push_module, "get_access_token", AsyncMock(side_effect=TimeoutError("db.internal:5432"))):
+            result = await EcommercePushService(db)._push_to_platform(make_product(), make_link())
+
+        assert result["error_code"] == "CREDENTIAL_ERROR"
+        assert result["error"] == "Could not use the store's credentials just now"
 
     @pytest.mark.asyncio
     async def test_a_token_refresh_that_failed_for_now_is_not_a_credentials_failure(self):
@@ -790,7 +812,7 @@ class TestPushToPlatform:
     @pytest.mark.asyncio
     @patch.object(push_module, "decrypt_token")
     async def test_token_decrypt_failure_does_not_return_its_text(self, mock_decrypt):
-        mock_decrypt.side_effect = Exception("InvalidToken: key b'...' rejected")
+        mock_decrypt.side_effect = ValueError("InvalidToken: key b'...' rejected")
 
         db = make_mock_db()
         db.get.return_value = make_integration(platform="shopify")

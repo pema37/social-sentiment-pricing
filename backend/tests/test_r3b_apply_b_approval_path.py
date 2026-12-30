@@ -26,7 +26,7 @@ text, OUT_OF_BOUNDS's own message, else one generic text), and the log line name
 
 On a real AsyncSession (in-memory SQLite through aiosqlite) with the real ApprovalService and
 EcommercePushService; the store is a stand-in patched onto EcommercePushService._push_to_platform
-(or push_price, for a given push result), and the volatility check (the confidence
+and ._access_token (or push_price, for a given push result), and the volatility check (the confidence
 calculator's) is stubbed to "steady": these products have no price history. Nothing leaves
 the process.
 """
@@ -210,7 +210,11 @@ def store():
             "old_price": None,
         }
 
-    with patch.object(push_module().EcommercePushService, "_push_to_platform", push_to_platform):
+    service = push_module().EcommercePushService
+    with (
+        patch.object(service, "_push_to_platform", push_to_platform),
+        patch.object(service, "_access_token", AsyncMock(return_value="shpua_fake_token")),
+    ):
         yield record
 
 
@@ -423,25 +427,30 @@ async def test_an_apply_stores_whether_the_merchant_made_it(sessions, store):
     """What the count tells the applies apart by: reviewed_by, the merchant's id for their own
     applies (Approve, and now Apply), none for an automatic one. Nor does an automatic one have
     a reviewed_at (2026-12-23): the versions before stored that for both and no reviewer for
-    either, so the pricing screens could not tell a new automatic apply from an old approval."""
+    either, so the pricing screens could not tell a new automatic apply from an old approval.
+    The merchant's own always have one: the time of the approval (2026-12-29: an Apply of a
+    recommendation nobody had reviewed had none)."""
     owner = await an_owner(sessions)
-    approved_by_merchant, applied_by_merchant = await recommendations(sessions, owner, 2)
+    approved_by_merchant, applied_by_merchant, approved_before = await recommendations(sessions, owner, 3)
+    an_hour_ago = datetime.now(UTC) - timedelta(hours=1)
     async with sessions() as db:  # approved earlier, applied by the merchant now
-        recommendation = await db.get(PriceRecommendation, applied_by_merchant)
-        recommendation.status = APPROVED
+        for ident, reviewed_at in ((applied_by_merchant, None), (approved_before, an_hour_ago)):
+            recommendation = await db.get(PriceRecommendation, ident)
+            recommendation.status, recommendation.reviewed_at = APPROVED, reviewed_at
         await db.commit()
     [automatic] = await recommendations(sessions, owner, 1)
 
     await approve(sessions, owner, approved_by_merchant)
     await apply(sessions, owner, applied_by_merchant)
+    await apply(sessions, owner, approved_before)
     applied, failures = await process_auto_approvals(sessions, owner)
 
     assert (applied, failures) == ([automatic], [])
-    assert [(await stored(sessions, ident)).reviewed_by for ident in (approved_by_merchant, applied_by_merchant)] == [
-        owner.user_id,
-        owner.user_id,
-    ]
-    assert (await stored(sessions, approved_by_merchant)).reviewed_at is not None
+    merchants = [await stored(sessions, i) for i in (approved_by_merchant, applied_by_merchant, approved_before)]
+    assert [after.reviewed_by for after in merchants] == [owner.user_id] * 3
+    assert merchants[0].reviewed_at is not None
+    assert merchants[1].reviewed_at is not None
+    assert merchants[2].reviewed_at.replace(tzinfo=None) == an_hour_ago.replace(tzinfo=None)
     after = await stored(sessions, automatic)
     assert (after.reviewed_by, after.reviewed_at) == (None, None)
 
