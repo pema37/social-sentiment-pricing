@@ -261,7 +261,7 @@ def test_every_request_is_logged_once_at_one_level_and_only_an_active_account_by
     logged = {}
     for number, address in enumerate((UNKNOWN, INACTIVE, ACTIVE), start=1):
         caplog.clear()
-        response = client.post(URL, json={"email": address}, headers={"X-Forwarded-For": f"203.0.113.{number}"})
+        response = client.post(URL, json={"email": address}, headers={"X-Real-IP": f"203.0.113.{number}"})
         assert response.status_code == 200
         logged[address] = [
             (record.levelname, record.getMessage())
@@ -293,7 +293,7 @@ def test_answer_is_the_same_for_unknown_inactive_and_active(client, users, signe
     answers = {}
     for number, address in enumerate((UNKNOWN, INACTIVE, ACTIVE), start=1):
         # one caller each, so that the three requests do not share a rate-limit budget
-        response = client.post(URL, json={"email": address}, headers={"X-Forwarded-For": f"203.0.113.{number}"})
+        response = client.post(URL, json={"email": address}, headers={"X-Real-IP": f"203.0.113.{number}"})
         answers[address] = (response.status_code, response.json(), sorted(response.headers.items()))
 
     assert answers[ACTIVE][:2] == (200, {"message": "If that email exists, a reset link has been sent"})

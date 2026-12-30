@@ -273,7 +273,7 @@ def send(production):
         production.recorder.envelopes.clear()
         client = TestClient(production.app, raise_server_exceptions=False)
         # a caller of its own each time: the tightest limit is 3 requests a minute per caller
-        headers = {"X-Forwarded-For": f"203.0.113.{next(callers)}"}
+        headers = {"X-Real-IP": f"203.0.113.{next(callers)}"}
         response = client.request(method, url, headers=headers, follow_redirects=False, **request)
         sentry_sdk.flush()
         return response

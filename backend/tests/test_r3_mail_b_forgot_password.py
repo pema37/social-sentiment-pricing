@@ -226,7 +226,7 @@ def signed(auth_routes, monkeypatch):
 
 def _ask(client, address: str, number: int = 1):
     """One request, from a caller of its own (the IP limit is 3 a minute per caller)."""
-    return client.post(URL, json={"email": address}, headers={"X-Forwarded-For": f"203.0.113.{number}"})
+    return client.post(URL, json={"email": address}, headers={"X-Real-IP": f"203.0.113.{number}"})
 
 
 def _link_in(payload: dict) -> str:

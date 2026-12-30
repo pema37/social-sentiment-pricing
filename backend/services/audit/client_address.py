@@ -2,9 +2,8 @@
 Who sent a public request, in the forms the public price-check and prospect-analytics
 routes keep of it: a keyed hash, never the address.
 
-The address is the one core.rate_limit.get_client_ip() finds (the rightmost
-X-Forwarded-For entry, which the proxy in front of the API appends, else the peer), the
-same that keys the rest of the API's rate limits.
+The address is the one core.rate_limit.get_client_ip() finds, the same that keys the rest
+of the API's rate limits.
 
 FIXED (2026-12-01): the price-check route stored the raw address in
 audit_requests.ip_hash, and prospect analytics stored the first 16 hex characters of a
@@ -15,9 +14,9 @@ hash (HMAC-SHA256) cannot be computed, nor reversed, without the server's key.
 
 import hashlib
 import hmac
-import ipaddress
 
 from core.config import settings
+from core.rate_limit import client_network, parse_address
 
 # The hash key is derived from an existing server secret (core/config.py is protected: no
 # new setting), JWT_SECRET_KEY, with this fixed label, so the hash is never keyed with the
@@ -25,9 +24,6 @@ from core.config import settings
 # so it can never be the signing input of a JWT (base64url "." base64url): no token the
 # API signs can disclose the hash key. Changing JWT_SECRET_KEY changes every hash.
 KEY_LABEL = b"ActualPrice: client address hash key, v1"
-# An IPv6 subscriber is given a /64 at least and may use any address in it; counting
-# such a client per address would let it pick a new one for every request.
-IPV6_CLIENT_PREFIX = 64
 
 
 def _hash_key() -> bytes:
@@ -36,14 +32,8 @@ def _hash_key() -> bytes:
 
 def _canonical(address: str) -> str:
     """One spelling per address ("::FFFF:1.2.3.4" is "1.2.3.4"); anything else as it is, without surrounding spaces."""
-    text = address.strip()
-    try:
-        parsed = ipaddress.ip_address(text)
-    except ValueError:
-        return text  # not an address: get_remote_address's "127.0.0.1" fallback is, a test client's name is not
-    if parsed.version == 6 and parsed.ipv4_mapped is not None:
-        parsed = parsed.ipv4_mapped
-    return str(parsed)
+    parsed = parse_address(address)
+    return address.strip() if parsed is None else str(parsed)  # None: a test client's name, for example
 
 
 def address_hash(address: str) -> str:
@@ -61,13 +51,4 @@ def client_key(address: str) -> str:
     What a rate limit counts as one client, hashed like address_hash(): an IPv4 address,
     or the /64 an IPv6 address belongs to.
     """
-    canonical = _canonical(address)
-    try:
-        parsed = ipaddress.ip_address(canonical)
-    except ValueError:
-        return address_hash(canonical)
-    if parsed.version == 6:
-        host_bits = 128 - IPV6_CLIENT_PREFIX
-        network = ipaddress.IPv6Address(int(parsed) >> host_bits << host_bits)
-        canonical = f"{network}/{IPV6_CLIENT_PREFIX}"
-    return address_hash(canonical)
+    return address_hash(client_network(address))

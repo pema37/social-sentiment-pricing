@@ -224,7 +224,8 @@ def seconds_later(module, seconds: float, monkeypatch) -> None:
 
 @pytest_asyncio.fixture
 async def sign_in(rate_limit, limiter):
-    """`await sign_in(n)`: the status codes of n requests to a route with sign-in's limit, five a minute."""
+    """`await sign_in(n)`: the status codes of n requests to a route with sign-in's limit, five a minute.
+    With `visitor`, as they come from that address through Railway."""
     app = FastAPI()
     app.state.limiter = limiter
     app.add_exception_handler(RateLimitExceeded, rate_limit.rate_limit_exceeded_handler)
@@ -238,8 +239,9 @@ async def sign_in(rate_limit, limiter):
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="https://api.actualprice.test") as client:
 
-        async def send(times: int) -> list[int]:
-            answers = [await client.post("/login") for _ in range(times)]
+        async def send(times: int, visitor: str | None = None) -> list[int]:
+            headers = {"X-Real-IP": visitor} if visitor else {}
+            answers = [await client.post("/login", headers=headers) for _ in range(times)]
             assert all(answer.json() == RATE_LIMITED for answer in answers if answer.status_code == 429)
             return [answer.status_code for answer in answers]
 
@@ -251,6 +253,14 @@ class TestARouteWithALimit:
         assert await sign_in(6) == [200] * 5 + [429]
         assert list(redis.counts.values()) == [6]
         assert waits_of(limiter.limiter.storage._redis.storage) == (PATIENCE_SECONDS, PATIENCE_SECONDS, 0)
+
+    async def test_its_keys_in_redis_name_the_visitor(self, sign_in, redis):
+        """What docs/pre-deploy-checklist.md looks for after a deploy (BUG-1109)."""
+        await sign_in(1, visitor="203.0.113.7")
+        await sign_in(1, visitor="2001:db8:1:2::7")
+
+        keys = [key.partition("//login/")[0] for key in redis.counts]
+        assert keys == ["LIMITS:LIMITER/203.0.113.7", "LIMITS:LIMITER/2001:db8:1:2::/64"]
 
     @pytest.mark.parametrize("failure", FAILURES)
     async def test_it_keeps_its_limit_in_memory_when_redis_fails(self, sign_in, redis, logger, failure):

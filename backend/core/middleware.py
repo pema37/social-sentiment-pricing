@@ -55,7 +55,7 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
                 method=method,
                 path=path,
                 duration_ms=round(duration_ms, 2),
-                error=str(e),
+                error_type=type(e).__name__,
             )
             raise
 
@@ -65,8 +65,8 @@ class RequestLoggingMiddleware(BaseHTTPMiddleware):
         # Add correlation ID to response headers
         response.headers["X-Correlation-ID"] = correlation_id
 
-        # Log response (skip health checks to reduce noise)
-        if not any(p in path for p in ["/health", "/ready", "/live"]):
+        # Log response (skip health checks to reduce noise, but show every request over a limit)
+        if response.status_code == 429 or not any(p in path for p in ["/health", "/ready", "/live"]):
             log_level = "info" if response.status_code < 400 else "warning"
             getattr(logger, log_level)(
                 "Request completed",

@@ -29,10 +29,15 @@ API process.
 FIX (2026-12-24, BUG-708): the limiter's default, 100 requests a minute per client address and URL
 path, applies to every HTTP route without a limit of its own: main.py installs SlowAPIMiddleware,
 without which slowapi ignores default_limits. @limiter.exempt leaves a route out.
+
+FIX (2026-12-29, BUG-1109): the limits count the visitor's address, which Railway's edge writes in
+X-Real-IP (get_client_ip). They counted the last entry of X-Forwarded-For, on Railway a proxy in
+front of the app, so all visitors shared every limit.
 """
 
 import hashlib
 import hmac
+import ipaddress
 import logging
 import math
 import time
@@ -65,24 +70,59 @@ REDIS_TIMEOUT_SECONDS: float = 0.25
 REDIS_RETRY_SECONDS: float = 30.0
 
 
+# An IPv6 subscriber is given a /64 at least and may use any address in it: counted per address,
+# such a visitor could have a new count for every request.
+IPV6_CLIENT_PREFIX = 64
+# What stands for the address of a Cloudflare Worker, whichever it is (see get_client_ip).
+CLOUDFLARE_WORKERS = "cloudflare-workers"
+
+
+def parse_address(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """The IP address that `text` is, an IPv4-mapped IPv6 address as IPv4; None when it is none."""
+    try:
+        address = ipaddress.ip_address(text.strip())
+    except ValueError:
+        return None
+    return getattr(address, "ipv4_mapped", None) or address
+
+
 def get_client_ip(request: Request) -> str:
     """
-    Get client IP address, handling proxies securely.
+    The visitor's address.
 
-    Uses the rightmost IP in X-Forwarded-For (appended by the nearest
-    trusted proxy, e.g. Railway) rather than the leftmost (which the
-    client can spoof). Falls back to the direct connection IP.
+    Railway's edge, in front of the API, writes it in X-Real-IP, in place of whatever the visitor
+    sent under that name. X-Forwarded-For also names proxies of Railway's, and Forwarded arrives
+    as the visitor wrote it: neither is read. Nor does the peer's address say anything: Railway
+    promises no range for the one its edge connects from. It is counted when the header does not
+    hold exactly one address, as on a developer's machine.
 
-    FIXED (2026-12-01): every X-Forwarded-For field is read, in order, as one list (RFC
-    9110: fields of the same name are one comma-separated list). Only the first field was
-    read: a client that sent its own field ahead of the one the proxy adds chose the key
-    of every rate limit.
+    A Cloudflare Worker is no visitor with an address: from Cloudflare's network the edge takes the
+    address in CF-Connecting-IP, and a Worker writes there what it likes. CF-Worker, which
+    Cloudflare adds to a Worker's requests, tells them apart: all Workers are counted as one.
+
+    So every limit rests on that edge. Where a request can reach the API around it (a TCP proxy
+    on the service, another host), its sender can write any address there (BUG-083).
     """
-    entries = [ip.strip() for field in request.headers.getlist("X-Forwarded-For") for ip in field.split(",")]
-    entries = [ip for ip in entries if ip]
-    if entries:
-        return entries[-1]
-    return get_remote_address(request)
+    if "CF-Worker" in request.headers:
+        return CLOUDFLARE_WORKERS
+    fields = request.headers.getlist("X-Real-IP")
+    visitor = parse_address(fields[0]) if len(fields) == 1 else None
+    return get_remote_address(request) if visitor is None else str(visitor)
+
+
+def client_network(address: str) -> str:
+    """What a limit counts as one visitor: an IPv4 address, or the /64 an IPv6 address belongs to."""
+    parsed = parse_address(address)
+    if parsed is None:
+        return address
+    if parsed.version == 6:
+        return str(ipaddress.IPv6Network((int(parsed), IPV6_CLIENT_PREFIX), strict=False))
+    return str(parsed)
+
+
+def get_client_key(request: Request) -> str:
+    """The limiter's key: the visitor, whatever address of its network it uses."""
+    return client_network(get_client_ip(request))
 
 
 class RedisOrMemoryStorage(Storage, MovingWindowSupport):
@@ -181,7 +221,7 @@ def _create_limiter() -> Limiter:
 
             logger.info("Rate limiter initialized with Redis backend")
             return Limiter(
-                key_func=get_client_ip,
+                key_func=get_client_key,
                 storage_uri="redis-or-memory://",
                 storage_options={"redis_url": redis_url},
                 strategy="fixed-window",
@@ -197,7 +237,7 @@ def _create_limiter() -> Limiter:
 
     logger.warning("Rate limiter initialized with in-memory backend — rate limits are per-worker and reset on restart")
     return Limiter(
-        key_func=get_client_ip,
+        key_func=get_client_key,
         storage_uri="memory://",
         strategy="fixed-window",
         default_limits=["100/minute"],

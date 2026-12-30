@@ -6,7 +6,7 @@ for the ip_hash of the public prospect-analytics event route
 GET /api/v1/audit/price-check/stream is unauthenticated and scans whatever store URL it
 is given. What is pinned here: an internal store URL is never requested, a redirect to an
 internal address is not followed, a name whose next DNS answer is internal is contacted at
-exactly the address that was checked; the rate limit counts per forwarded client (an IPv6
+exactly the address that was checked; the rate limit counts per visitor (an IPv6
 client per /64), and its in-memory fallback stays bounded (idle clients forgotten first,
 then the oldest); audit_requests.ip_hash holds a keyed hash, never the address; store_url
 and email are bounded by their columns, the store name made from the host cut to its own;
@@ -341,8 +341,8 @@ def limit_store(request, api, price_check, monkeypatch):
 
 
 def stream(api, store_url: str = SHOP, email: str = EMAIL, client: str | None = None, **params) -> list[dict]:
-    """GET the stream and return its events."""
-    headers = {"X-Forwarded-For": client} if client is not None else {}
+    """GET the stream and return its events. `client`: the visitor's address, as Railway passes it on."""
+    headers = {} if client is None else {"X-Real-IP": client, "X-Forwarded-For": f"{client}, 152.233.40.1"}
     response = api.get(STREAM, params={"store_url": store_url, "email": email, **params}, headers=headers)
     return events_of(response)
 
@@ -565,17 +565,15 @@ def refused(events: list[dict]) -> bool:
 
 
 class TestRateLimit:
-    def test_the_limit_counts_per_forwarded_client(self, api, internet, limit_store):
+    def test_the_limit_counts_per_visitor(self, api, internet, limit_store):
         """Behind the proxy every request came from the proxy's address: all visitors shared 10 an hour."""
         first = [refused(stream(api, "http://127.0.0.1", client="203.0.113.7")) for _ in range(10)]
 
         assert first == [False] * 10
         assert refused(stream(api, "http://127.0.0.1", client="203.0.113.7"))
-        assert refused(stream(api, "http://127.0.0.1", client="10.1.1.1, 203.0.113.7"))  # what the proxy appended
         assert not refused(stream(api, "http://127.0.0.1", client="198.51.100.9"))
-        assert not refused(stream(api, "http://127.0.0.1", client="203.0.113.7, 198.51.100.10"))
 
-    def test_without_a_forwarded_address_the_peer_counts(self, api, internet, limit_store):
+    def test_without_an_address_from_the_proxy_the_peer_counts(self, api, internet, limit_store):
         outcomes = [refused(stream(api, "http://127.0.0.1")) for _ in range(11)]
 
         assert outcomes == [False] * 10 + [True]
@@ -674,8 +672,8 @@ class TestRateLimit:
 
 
 class TestWhatIsStored:
-    def test_the_stored_ip_hash_is_a_keyed_hash_of_the_forwarded_client(self, api, internet, leads):
-        stream(api, "http://127.0.0.1", client="10.1.1.1, 203.0.113.7")
+    def test_the_stored_ip_hash_is_a_keyed_hash_of_the_visitors_address(self, api, internet, leads):
+        stream(api, "http://127.0.0.1", client="203.0.113.7")
 
         stored = leads.inserts[0]["ip_hash"]
         assert stored == keyed_hash("203.0.113.7")
@@ -804,7 +802,7 @@ class TestWhatTheCallerIsTold:
         assert errors(events) == ["Could not scan the store. Please try again."]
         assert "SECRET" not in json.dumps(events)
         messages = logged(caplog)
-        assert any(message.startswith("Scout: store scan failed: ") for message in messages)  # logged, quoted
+        assert "Scout: store scan failed: RuntimeError" in messages  # its type, not its text (BUG-711)
         assert all(message.isprintable() for message in messages), [m for m in messages if not m.isprintable()]
 
     def test_no_exception_text_of_a_failed_pipeline_reaches_the_stream(
@@ -827,7 +825,7 @@ class TestWhatTheCallerIsTold:
         }
         assert "SECRET" not in json.dumps(events)
         messages = logged(caplog)
-        assert f"Price check stream error: {RuntimeError(SECRET)!r}" in messages  # logged, quoted
+        assert "Price check stream error: RuntimeError" in messages  # its type, not its text (BUG-711)
         assert all(message.isprintable() for message in messages), [m for m in messages if not m.isprintable()]
 
     def test_a_completed_scan_logs_the_typed_url_quoted_and_cut(self, api, internet, leads, caplog):
@@ -968,7 +966,7 @@ class TestTheHeadersOfEveryStream:
         response = api.get(
             STREAM,
             params={"store_url": SHOP, "email": EMAIL},
-            headers={"Origin": ORIGIN, "X-Forwarded-For": "203.0.113.7"},
+            headers={"Origin": ORIGIN, "X-Real-IP": "203.0.113.7"},
         )
 
         assert events_of(response) == [{"agent": "error", "status": "error", "message": RATE_LIMITED, "data": None}]
@@ -1010,24 +1008,22 @@ def analytics(prospect_analytics):
 
 
 class TestProspectAnalyticsEvent:
-    def test_the_stored_ip_hash_is_the_keyed_hash_of_the_forwarded_client(self, analytics):
+    def test_the_stored_ip_hash_is_the_keyed_hash_of_the_visitors_address(self, analytics):
         response = analytics.post(
             EVENT,
             json={"event_type": "audit_started", "store_url": "shop.example"},
-            headers={"X-Forwarded-For": "10.1.1.1, 203.0.113.7"},
+            headers={"X-Real-IP": "203.0.113.7", "X-Forwarded-For": "203.0.113.7, 152.233.40.1"},  # on Railway
         )
 
         assert response.json() == {"ok": True}
         [event] = analytics.session.added
         assert event.ip_hash == keyed_hash("203.0.113.7")
         assert event.ip_hash != hashlib.sha256(b"203.0.113.7").hexdigest()[:16]  # what it was: reversible
-        assert event.ip_hash != keyed_hash("testclient")  # not the peer (the proxy, in production)
+        assert event.ip_hash not in (keyed_hash("testclient"), keyed_hash("152.233.40.1"))  # no proxy's
 
     def test_an_ipv6_clients_ip_hash_is_the_keyed_hash_of_its_whole_address(self, analytics):
         """As in the price-check route: the hash of the address, not of the /64 a rate limit would count."""
-        response = analytics.post(
-            EVENT, json={"event_type": "page_view"}, headers={"X-Forwarded-For": "2001:db8:1:2::7"}
-        )
+        response = analytics.post(EVENT, json={"event_type": "page_view"}, headers={"X-Real-IP": "2001:db8:1:2::7"})
 
         assert response.json() == {"ok": True}
         [event] = analytics.session.added
@@ -1035,7 +1031,7 @@ class TestProspectAnalyticsEvent:
         assert event.ip_hash != keyed_hash("2001:db8:1:2::/64")
 
     def test_the_same_helper_as_the_price_check_route(self, analytics, api, internet, leads):
-        analytics.post(EVENT, json={"event_type": "page_view"}, headers={"X-Forwarded-For": "198.51.100.4"})
+        analytics.post(EVENT, json={"event_type": "page_view"}, headers={"X-Real-IP": "198.51.100.4"})
         stream(api, "http://127.0.0.1", client="198.51.100.4")
 
         assert analytics.session.added[0].ip_hash == leads.inserts[0]["ip_hash"]

@@ -183,7 +183,7 @@ async def site(auth_routes, store, session_factory, settings, monkeypatch):
     addresses = iter(range(1, 255))
 
     def browser(origin: str | None = FRONTEND, **headers) -> httpx.AsyncClient:
-        headers = {"X-Forwarded-For": f"203.0.113.{next(addresses)}", **headers}
+        headers = {"X-Real-IP": f"203.0.113.{next(addresses)}", **headers}
         if origin:
             headers["Origin"] = origin
         client = _REAL_ASYNC_CLIENT(

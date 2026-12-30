@@ -103,7 +103,7 @@ async def client(production, session_factory, rate_limit):
     api = _REAL_ASYNC_CLIENT(
         transport=httpx.ASGITransport(app=production, raise_app_exceptions=False),
         base_url=BACKEND,
-        headers={"X-Forwarded-For": "198.51.100.23"},
+        headers={"X-Real-IP": "198.51.100.23"},
     )
     try:
         yield api
@@ -127,11 +127,81 @@ async def signed_in(client, sqlite, tables, db):
     return {"Authorization": f"Bearer {token}"}
 
 
+@pytest_asyncio.fixture
+async def visit(client, production):
+    """
+    A visitor's request to a route with the default limit, as Railway passes it on (seen on
+    2026-12-29): the edge connects from an inner address and writes the visitor's own in X-Real-IP;
+    X-Forwarded-For ends with one of its proxies. Returns the answer's status.
+    """
+
+    async def send(
+        visitor: str,
+        *,
+        route: tuple[str, str] = ("POST", "/api/v1/auth/logout"),
+        edge: str = "100.64.0.3",
+        proxy: str = "152.233.40.1",
+        **sent: str,
+    ) -> int:
+        async with _REAL_ASYNC_CLIENT(
+            transport=httpx.ASGITransport(app=production, raise_app_exceptions=False, client=(edge, 40000)),
+            base_url=BACKEND,
+        ) as railway:
+            headers = {**sent, "X-Real-IP": visitor, "X-Forwarded-For": f"{visitor}, {proxy}"}
+            return (await railway.request(*route, headers=headers)).status_code
+
+    return send
+
+
 @pytest.fixture
 def three_a_minute(rate_limit, monkeypatch):
     """The default limit at 3 a minute, to keep the test short."""
-    small = Limiter(key_func=rate_limit.get_client_ip, default_limits=["3/minute"])
+    small = Limiter(key_func=rate_limit.limiter._key_func, default_limits=["3/minute"])
     monkeypatch.setattr(rate_limit.limiter, "_default_limits", small._default_limits)
+
+
+class TestWhomTheLimitsCount:
+    """The visitor, not the proxy it comes through (BUG-1109)."""
+
+    async def test_visitors_who_come_through_one_proxy_have_their_own_counts(self, visit, three_a_minute):
+        assert [await visit("203.0.113.7") for _ in range(4)] == [200, 200, 200, 429]
+        assert await visit("203.0.113.8") == 200
+
+    async def test_a_visitor_has_one_count_through_every_proxy(self, visit, three_a_minute):
+        ways = [("100.64.0.3", "152.233.40.1"), ("100.64.0.9", "152.233.41.7"), ("10.213.4.5", "152.233.40.1")]
+        codes = [await visit("203.0.113.7", edge=edge, proxy=proxy) for edge, proxy in [*ways, ways[0]]]
+        assert codes == [200, 200, 200, 429]
+
+    async def test_the_headers_that_railway_leaves_as_sent_give_no_new_count(self, visit, three_a_minute):
+        sent = [
+            {"Forwarded": "for=198.51.100.1"},
+            {"X_Real_IP": "198.51.100.2"},
+            {"CF-Connecting-IP": "198.51.100.3"},
+            {"X-Client-IP": "198.51.100.4"},
+        ]
+        codes = [await visit("203.0.113.7", **header) for header in sent]
+        assert codes == [200, 200, 200, 429]
+
+    async def test_a_new_address_of_an_ipv6_network_gives_no_new_count(self, visit, three_a_minute):
+        codes = [await visit(f"2001:db8:1:2::{number}") for number in range(1, 5)]
+        assert codes == [200, 200, 200, 429]
+
+    async def test_a_cloudflare_worker_gets_no_count_by_the_address_it_names(self, visit, three_a_minute):
+        """Neither a new count with a new address, nor the count of the visitor whose address it names."""
+        named = ["203.0.113.7", "203.0.113.7", "203.0.113.7", "203.0.113.8"]
+        codes = [await visit(one, **{"CF-Connecting-IP": one, "CF-Worker": "worker.example"}) for one in named]
+        assert codes == [200, 200, 200, 429]
+        assert await visit("203.0.113.7") == 200
+
+    @pytest.mark.parametrize("route", [("POST", "/api/v1/auth/logout"), ("GET", "/api/v1/market-trends/health")])
+    async def test_the_log_shows_a_refused_request_and_no_address(self, visit, three_a_minute, caplog, route):
+        """slowapi logs its key, the visitor's address, with every refusal (BUG-166): its line is off."""
+        caplog.set_level(logging.INFO)
+        assert [await visit("203.0.113.7", route=route) for _ in range(4)] == [200, 200, 200, 429]
+
+        lines = [record.getMessage() for record in caplog.records]
+        assert [line for line in lines if "429" in line and route[1] in line]
+        assert not [line for line in lines if "203.0.113" in line]
 
 
 class TestTheDefaultLimit:
@@ -159,7 +229,7 @@ class TestTheDefaultLimit:
             last = await client.post("/api/v1/auth/logout")
         assert last.status_code == 429
 
-        other_address = await client.post("/api/v1/auth/logout", headers={"X-Forwarded-For": "198.51.100.24"})
+        other_address = await client.post("/api/v1/auth/logout", headers={"X-Real-IP": "198.51.100.24"})
         assert other_address.status_code == 200
         assert (await client.get("/api/v1/products")).status_code == 401
 

@@ -294,7 +294,7 @@ async def api(app_modules, database, provider, session_store):
 
     async def post(path: str, body: dict) -> httpx.Response:
         # One caller per request: these tests are about the routes, not about the IP limits.
-        headers = {"X-Forwarded-For": f"198.51.100.{next(callers)}"}
+        headers = {"X-Real-IP": f"198.51.100.{next(callers)}"}
         return await client.post(path, json=body, headers=headers)
 
     async with httpx.AsyncClient(
@@ -379,7 +379,7 @@ async def test_the_database_session_is_closed_before_the_email_goes_out(
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=_application(auth, session)), base_url="https://api.actualprice.test"
         ) as client:
-            response = await client.post(FORGOT, json={"email": EMAIL}, headers={"X-Forwarded-For": "198.51.100.250"})
+            response = await client.post(FORGOT, json={"email": EMAIL}, headers={"X-Real-IP": "198.51.100.250"})
     finally:
         auth.limiter.reset()
 

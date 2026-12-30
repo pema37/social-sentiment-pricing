@@ -319,7 +319,7 @@ def session_of(user_id: str) -> str:
 def ask(site, *, cookie: str | None = None, bearer: str | None = None, origins=(FRONTEND,), client: str = "1"):
     """POST /api/v1/ws/ticket from a page of `origins` (none: a client that is not a browser)."""
     headers = [("Origin", origin) for origin in origins]
-    headers.append(("X-Forwarded-For", f"203.0.113.{client}"))
+    headers.append(("X-Real-IP", f"203.0.113.{client}"))
     if cookie is not None:
         headers.append(("Cookie", f"ssp_access_token={cookie}"))
     if bearer is not None:

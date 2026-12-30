@@ -222,6 +222,9 @@ def configure_logging() -> None:
     # Their successors: google-genai 3 and openai 3 send every request with httpx2
     logging.getLogger("httpx2").setLevel(logging.WARNING)
     logging.getLogger("httpcore2").setLevel(logging.WARNING)
+    # Its warning for every request over a limit names the visitor's address (BUG-166); the
+    # request's own line (core/middleware.py) has the 429
+    logging.getLogger("slowapi").setLevel(logging.ERROR)
 
     # No tokens from request paths in the logs (uvicorn has configured its loggers by now)
     install_token_redaction()

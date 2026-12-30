@@ -171,7 +171,7 @@ async def site(auth_routes, users_routes, session_factory, session_store, settin
         client = _REAL_ASYNC_CLIENT(
             transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
             base_url=BACKEND,
-            headers={"X-Forwarded-For": f"203.0.113.{next(addresses)}", **headers},
+            headers={"X-Real-IP": f"203.0.113.{next(addresses)}", **headers},
         )
         clients.append(client)
         return client

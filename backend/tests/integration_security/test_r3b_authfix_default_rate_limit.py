@@ -67,7 +67,7 @@ def production(real_application_modules):
 
 @pytest_asyncio.fixture
 async def client(production, session_factory):
-    """One client address (X-Forwarded-For) on main.py's application, a fresh database, empty limits."""
+    """One client address (X-Real-IP) on main.py's application, a fresh database, empty limits."""
     get_session = importlib.import_module("db.session").get_session
 
     async def _get_session():
@@ -80,7 +80,7 @@ async def client(production, session_factory):
     api = _REAL_ASYNC_CLIENT(
         transport=httpx.ASGITransport(app=production, raise_app_exceptions=False),
         base_url=BACKEND,
-        headers={"X-Forwarded-For": "198.51.100.23"},
+        headers={"X-Real-IP": "198.51.100.23"},
     )
     try:
         yield api
