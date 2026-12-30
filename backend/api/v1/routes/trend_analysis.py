@@ -28,6 +28,9 @@ not fit, not their content (_result_does_not_fit).
 
 FIX (2026-12-23, BUG-659): /quick-stats answered 500 to every merchant with a product: it asked for
 columns the tables do not have. It is services/ai_trend_analysis/quick_stats.py now.
+
+FIX (2026-12-29, BUG-1110): when no AI provider answered (in time), /opportunity and /risks answered
+500, as for an error of ours. They answer 503 with AI_UNAVAILABLE, as the other AI routes do.
 """
 
 import logging
@@ -51,6 +54,7 @@ from schemas.trend_analysis import (
     TrendAnalysisRequest,
     TrendAnalysisResponse,
 )
+from services.ai_generator import AI_UNAVAILABLE, no_ai_answer
 from services.ai_trend_analysis import AITrendAnalyzer
 from services.ai_trend_analysis.analyzer import ProductNotFoundError
 from services.ai_trend_analysis.quick_stats import QuickStats
@@ -171,6 +175,8 @@ async def analyze_product_opportunity(
         raise _result_does_not_fit(what, e, "Failed to analyze the product's pricing opportunity.") from None
     except Exception as e:
         logger.exception("Opportunity analysis failed for product %s", product_id)
+        if no_ai_answer(e):
+            raise HTTPException(status_code=503, detail=AI_UNAVAILABLE) from None
         raise HTTPException(status_code=500, detail="Failed to analyze the product's pricing opportunity.") from e
 
 
@@ -244,6 +250,8 @@ async def detect_risks(
         raise _result_does_not_fit(what, e, "Failed to detect risks.") from None
     except Exception as e:
         logger.exception("Risk detection failed for user %s", current_user.id)
+        if no_ai_answer(e):
+            raise HTTPException(status_code=503, detail=AI_UNAVAILABLE) from None
         raise HTTPException(status_code=500, detail="Failed to detect risks.") from e
 
 

@@ -10,6 +10,8 @@ import json
 import logging
 from datetime import UTC, datetime
 
+from services.ai_generator import GEMINI_LONG_TEXT_TOKENS
+
 logger = logging.getLogger(__name__)
 
 
@@ -106,7 +108,9 @@ class MarketTrendsService:
         prompt += ". Focus on products that are actually trending right now in late 2024/2025."
 
         try:
-            content, provider = await ai.generate_text(SYSTEM_PROMPT, prompt, temperature=0.7, max_tokens=1500)
+            content, provider = await ai.generate_text(
+                SYSTEM_PROMPT, prompt, temperature=0.7, max_tokens=1500, gemini_max_tokens=GEMINI_LONG_TEXT_TOKENS
+            )
         except ValueError as e:
             # Every configured provider failed. Logged by type and short status only (R10-F):
             # ai_generator already logged each provider's error that way.

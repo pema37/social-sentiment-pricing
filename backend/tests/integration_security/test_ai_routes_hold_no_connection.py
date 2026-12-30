@@ -16,6 +16,12 @@ file behind a pool of db/session.py's class and size. Only the AI providers' cli
   * The WebSocket that asks a model takes no session at all.
   * With as many runs open as the pool has connections, another request is answered.
   * A bulk sentiment request still saves all of its texts or none.
+  * On the same routes a model that does not answer in time is no error of ours: the merchant is told
+    that there is no AI answer, by a 503 or in the words of the page (BUG-1110, 2026-12-29).
+
+BUG-710 (2026-12-29), checked on the same routes: a route that counts each model call takes one unit
+of the user's budget for one billed call. OpenAI's, after an answer of Gemini's that was billed and is
+of no use, is a second unit, and it is not made when the user has none left.
 
 Nothing is sent over the network.
 """
@@ -89,6 +95,36 @@ ASKS = [
     ("GET", "/api/v1/autonomous/health", {}),
 ]
 
+# What each of them answers when no model answers in time: 503, or 200 with this in it.
+WITHOUT_AN_ANSWER = {
+    "/api/v1/crisis/analyze/stream": "Sentiment change",  # its verdict comes from numbers
+    "/api/v1/launch/analyze/stream": "the AI did not answer",
+    "/api/v1/trends-visual/analyze": 503,
+    "/api/v1/trends-visual/analyze/stream": "Failed to analyze market trends.",
+    "/api/v1/trends-visual/analyze/with-image": "Failed to analyze market trends.",
+    "/api/v1/trends-visual/analyze/image-only": 503,
+    "/api/v1/visual-pricing/analyze": "No price could be read from the screenshot",
+    "/api/v1/visual-pricing/analyze-sync": "No price could be read from the screenshot",
+    "/api/v1/trend-analysis/analyze": "Unable to generate AI analysis at this time",
+    "/api/v1/trend-analysis/opportunity/{product_id}": 503,
+    "/api/v1/trend-analysis/risks": 503,
+    "/api/v1/trend-analysis/insight": "AI service temporarily unavailable",
+    "/api/v1/support/chat": "I'm having trouble right now",
+    "/api/v1/market-trends/analyze": "unavailable right now",
+    "/api/v1/market-trends/trends": "unavailable right now",
+    "/api/v1/market-intelligence/analyze": "the AI request failed",
+    "/api/v1/sentiment/analyze": '"ai_powered":false',
+    "/api/v1/sentiment/analyze/{product_id}": '"ai_powered":false',
+    "/api/v1/sentiment/analyze/{product_id}/bulk": '"ai_powered":false',
+    "/api/v1/competitors/{competitor_id}/ai-analysis": '"ai_powered":false',
+    "/api/v1/alerts/crisis-detection": '"ai_powered":false',
+    "/api/v1/products/{product_id}/price-suggestion": '"ai_powered":false',
+    "/api/v1/products/{product_id}/generate-description": 503,
+    "/api/v1/autonomous/trigger": 503,
+    "/api/v1/autonomous/stream/{product_id}": "The pipeline failed before completing",
+    "/api/v1/autonomous/health": '"status":"degraded"',
+}
+
 # What the source of a handler that asks a model names: a call that takes from an AI budget
 # (core/rate_limit.py, and sentiment/analysis.py's own), or the autonomous health probe, which
 # asks the model without one.
@@ -146,7 +182,7 @@ async def merchant(engine, tables, account):
 class Model:
     """
     The AI providers' clients. A call notes how many connections are out of the pool, waits until
-    `answers` is set, and fails: what a route makes of that is checked in other files.
+    `answers` is set, and fails with `error`.
     """
 
     def __init__(self, pool):
@@ -154,27 +190,34 @@ class Model:
         self.held: list[int] = []  # at each call, in order
         self.answers = asyncio.Event()
         self.answers.set()
+        self.error = RuntimeError("no model in this test")
         self.gemini = SimpleNamespace(
-            models=SimpleNamespace(generate_content=self._ask_from_a_thread),
-            aio=SimpleNamespace(models=SimpleNamespace(generate_content=self._ask, generate_content_stream=self._ask)),
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content=self._ask, generate_content_stream=self._ask))
         )
-        self.openai = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=self._ask)))
+        self.openai = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=self._ask)),
+            with_options=lambda **_options: self.openai,
+        )
 
     def note(self) -> None:
         self.held.append(self._pool.checkedout())
 
-    def _ask_from_a_thread(self, **_request):
-        self.note()
-        raise RuntimeError("no model in this test")
-
     async def _ask(self, **_request):
         self.note()
         await self.answers.wait()
-        raise RuntimeError("no model in this test")
+        raise self.error
+
+
+@pytest.fixture
+def nobody_paused(engine, monkeypatch):
+    """The sentiment routes share one analyzer, and a test before this one may have left a provider paused."""
+    analyzer = importlib.import_module("services.hybrid_sentiment_analyzer").hybrid_sentiment_analyzer
+    monkeypatch.setattr(analyzer, "pauses", {})
+    monkeypatch.setattr(analyzer, "_late", {})
 
 
 @pytest_asyncio.fixture
-async def model(engine, settings, monkeypatch):
+async def model(engine, settings, nobody_paused, monkeypatch):
     stand_in = Model(engine.pool)
     ai_generator = importlib.import_module("services.ai_generator").ai_generator
     monkeypatch.setattr(ai_generator, "gemini_client", stand_in.gemini)
@@ -203,7 +246,12 @@ async def model(engine, settings, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(("method", "path", "sent"), ASKS, ids=[f"{method} {path[8:]}" for method, path, _ in ASKS])
+asks = pytest.mark.parametrize(
+    ("method", "path", "sent"), ASKS, ids=[f"{method} {path[8:]}" for method, path, _ in ASKS]
+)
+
+
+@asks
 async def test_no_connection_is_held_while_a_model_is_asked(method, path, sent, api, engine, merchant, model):
     url = path.format(product_id=PRODUCT, competitor_id=COMPETITOR)
 
@@ -212,6 +260,23 @@ async def test_no_connection_is_held_while_a_model_is_asked(method, path, sent, 
     assert model.held, f"the model was not asked: {response.status_code} {response.text}"
     assert set(model.held) == {0}
     assert engine.pool.checkedout() == 0
+
+
+@asks
+async def test_a_model_that_does_not_answer_in_time_is_no_error_of_ours(method, path, sent, api, merchant, model):
+    model.error = TimeoutError()
+    url = path.format(product_id=PRODUCT, competitor_id=COMPETITOR)
+
+    response = await api.request(method, url, headers=merchant.headers, **sent)
+
+    assert model.held, "the model was not asked"
+    expected = WITHOUT_AN_ANSWER[path]
+    if expected == 503:
+        detail = "AI service is temporarily unavailable. Please try again later."
+        assert (response.status_code, response.json()["detail"]) == (503, detail)
+    else:
+        assert response.status_code == 200, response.text
+        assert expected in response.text
 
 
 def test_every_route_that_asks_a_model_is_in_the_list(production):
@@ -295,3 +360,101 @@ async def test_a_bulk_request_saves_all_of_its_texts_or_none(
     assert len(stored) == saved
     if saved:
         assert stored == {row["sentiment_id"]: row["text"] for row in response.json()["results"]}
+
+
+# ---------------------------------------------------------------------------
+# One unit of the AI budget is one billed call (BUG-710)
+# ---------------------------------------------------------------------------
+
+# The routes that count each model call (AI_CALL_RATE_LIMIT). The others count a run of several agents
+# as one unit of a budget of its own, and only Gemini works on those.
+COUNTED_BY_THE_CALL = (
+    "/api/v1/trend-analysis/",
+    "/api/v1/support/",
+    "/api/v1/market-trends/",
+    "/api/v1/sentiment/",
+    "/api/v1/competitors/",
+    "/api/v1/alerts/",
+    "/api/v1/products/",
+    "/api/v1/trends-visual/analyze/image-only",
+)
+ONE_BY_ONE = [ask for ask in ASKS if ask[1].startswith(COUNTED_BY_THE_CALL)]
+MODEL_CALLS = 30  # a minute
+
+
+class NoText:
+    """An answer of Gemini's that is billed and of no use, whole or as a stream: it reached its limit
+    while the model was still thinking."""
+
+    text = None
+    candidates = (SimpleNamespace(finish_reason="MAX_TOKENS"),)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        raise StopAsyncIteration
+
+
+class Providers:
+    """The clients of Gemini and OpenAI; `asked` names them in the order they were asked. OpenAI gives no
+    answer, and neither does Gemini, unless it `answers` with NoText."""
+
+    def __init__(self):
+        self.asked: list[str] = []
+        self.answers = False
+        models = SimpleNamespace(generate_content=self._gemini, generate_content_stream=self._gemini)
+        self.gemini = SimpleNamespace(aio=SimpleNamespace(models=models))
+        self.openai = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=self._openai)),
+            with_options=lambda **_options: self.openai,
+        )
+
+    async def _gemini(self, **_request):
+        self.asked.append("gemini")
+        if self.answers:
+            return NoText()
+        raise ConnectionError("no model in this test")
+
+    async def _openai(self, **_request):
+        self.asked.append("openai")
+        raise ConnectionError("no model in this test")
+
+
+@pytest.fixture
+def providers(engine, nobody_paused, monkeypatch):
+    stand_in = Providers()
+    ai_generator = importlib.import_module("services.ai_generator").ai_generator
+    monkeypatch.setattr(ai_generator, "gemini_client", stand_in.gemini)
+    monkeypatch.setattr(ai_generator, "_using_new_api", True)
+    monkeypatch.setattr(ai_generator, "openai_client", stand_in.openai)
+    return stand_in
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "sent"), ONE_BY_ONE, ids=[f"{method} {path[8:]}" for method, path, _ in ONE_BY_ONE]
+)
+async def test_one_unit_pays_for_one_billed_call(method, path, sent, api, merchant, providers):
+    budget = importlib.import_module("core.rate_limit")
+    url = path.format(product_id=PRODUCT, competitor_id=COMPETITOR)
+
+    async def ask(units_left=MODEL_CALLS):
+        """Who was asked, what it cost, and the route's status, for a user with so many units left."""
+        budget.limiter.reset()
+        budget.grant_ai_calls(merchant.id, MODEL_CALLS - units_left)
+        providers.asked.clear()
+        response = await api.request(method, url, headers=merchant.headers, **sent)
+        cost = units_left - budget.grant_ai_calls(merchant.id, MODEL_CALLS)
+        return list(providers.asked), cost, response.status_code
+
+    # Gemini gives no answer: it bills none, and OpenAI's call is the unit's.
+    asked, cost, _status = await ask()
+    assert cost == asked.count("gemini") >= 1
+
+    # Gemini's answer is billed: OpenAI's call is another unit.
+    providers.answers = True
+    asked, cost, status = await ask()
+    assert cost == len(asked) >= 1
+
+    # The last unit: Gemini's answer took it, and the route gives its answer without a model.
+    assert await ask(units_left=1) == (["gemini"], 1, status)

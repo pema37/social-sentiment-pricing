@@ -17,6 +17,9 @@ FIX (2026-12-23, BUG-944): that text was still taken for an analysis: the stream
 analysis complete", and the image-only route answered 200 with it. analyze_image raises
 ChartNotReadError now, also when the model answers nothing. The stream says that the chart could
 not be read and goes on with the numbers; the image-only route answers its 500.
+
+FIX (2026-12-29, BUG-1110): that error also says whether a model answered at all: when none did (in
+time), the image-only route answers 503, as the analysis without a chart does.
 """
 
 import json
@@ -27,6 +30,7 @@ from services.ai_generator import (
     GEMINI_MODEL,  # the app's one Gemini model name
     GeminiUnavailableError,
     ai_generator,
+    no_ai_answer,
 )
 from services.ai_trend_analysis.ai_clients import ThoughtType
 
@@ -43,10 +47,12 @@ CHART_NOT_READ = "⚠️ The chart could not be read. The analysis goes on with 
 
 
 class ChartNotReadError(RuntimeError):
-    """A chart image could not be read. Its text is fixed, never the text of what went wrong."""
+    """A chart image could not be read. Its text is fixed, never the text of what went wrong.
+    `no_answer`: no model answered at all (read by services.ai_generator.no_ai_answer)."""
 
-    def __init__(self) -> None:
+    def __init__(self, no_answer: bool) -> None:
         super().__init__(IMAGE_ANALYSIS_FAILED)
+        self.no_answer = no_answer
 
 
 class MarketTrendsAnalyzer:
@@ -201,10 +207,10 @@ class MarketTrendsAnalyzer:
                     response += text
         except Exception as e:
             logger.error("Image analysis failed", error_type=type(e).__name__)
-            raise ChartNotReadError from None
+            raise ChartNotReadError(no_ai_answer(e)) from None
         if not response.strip():
             logger.error("Image analysis failed", error_type="no answer")
-            raise ChartNotReadError
+            raise ChartNotReadError(not ai_generator.supports_gemini_config())
         return response
 
     # =========================================================================
@@ -525,7 +531,7 @@ Be specific about values, percentages, and dates where visible."""
             return {**default, **parsed}
 
         except Exception as e:
-            logger.warning(f"Failed to parse JSON: {e}")
+            logger.warning(f"Failed to parse JSON: {type(e).__name__}")
             return default
 
 

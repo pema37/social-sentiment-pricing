@@ -64,9 +64,14 @@ class ProductNotFoundError(ValueError):
 class AnalysisUnavailableError(RuntimeError):
     """
     The model gave no usable answer (ai_clients.call answers its fallback then). The route answers
-    500: an empty list of risks read "No significant risks detected", and an opportunity without a
-    recommendation read "hold", with 50% confidence.
+    503 when no provider answered at all (`no_answer`), else 500: an empty list of risks read "No
+    significant risks detected", and an opportunity without a recommendation read "hold", with 50%
+    confidence.
     """
+
+    def __init__(self, message: str, fallback: dict):
+        super().__init__(message)
+        self.no_answer = fallback.get("no_answer", False)  # read by services.ai_generator.no_ai_answer
 
 
 class AITrendAnalyzer:
@@ -262,7 +267,7 @@ class AITrendAnalyzer:
         await self._before_the_model(before_model_call)
         ai_response, model_used = await ai_clients.call(SYSTEM_PROMPT, prompt, use_model)
         if model_used == "fallback":
-            raise AnalysisUnavailableError("the opportunity analysis got no answer from the model")
+            raise AnalysisUnavailableError("the opportunity analysis got no answer from the model", ai_response)
 
         # Parse response
         return self.parser.parse_opportunity_response(product, ai_response)
@@ -312,9 +317,9 @@ class AITrendAnalyzer:
             ai_response, model_used = await ai_clients.call(SYSTEM_PROMPT, prompt, use_model)
         except Exception as e:
             logger.error("AI call failed for risk detection", error_type=type(e).__name__)
-            model_used = "fallback"
+            ai_response, model_used = {}, "fallback"
         if model_used == "fallback":
-            raise AnalysisUnavailableError("the risk detection got no answer from the model")
+            raise AnalysisUnavailableError("the risk detection got no answer from the model", ai_response)
 
         # Parse response
         return self.parser.parse_risk_response(ai_response)

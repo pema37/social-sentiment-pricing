@@ -9,7 +9,7 @@ Covers:
   - no client of its own (BUG-358), and none handed out: gemini3_client, which returned
     services.ai_generator's google-genai client, was removed on 2026-12-14; the Gemini 3 calls
     ask ai_generator.supports_gemini_config() whether they can run
-  - _build_thinking_config (default level "low", no thinking_budget)
+  - _build_thinking_config (default level "low", no thinking_budget; an output limit, BUG-710)
   - _extract_thought_from_chunk
   - _detect_thought_type
   - _get_fallback_response
@@ -45,7 +45,7 @@ for mod in _MOCKED_MODULES:
     if _originals[mod] is None:
         sys.modules[mod] = MagicMock()
 
-from services.ai_generator import GEMINI_MODEL, OPENAI_MODEL
+from services.ai_generator import GEMINI_MODEL, OPENAI_MODEL, AINoAnswerError
 from services.ai_trend_analysis.ai_clients import (
     DEFAULT_MODEL,
     GEMINI3_FLASH,
@@ -520,7 +520,9 @@ class TestBuildThinkingConfig:
         config = AIClients._build_thinking_config()
 
         sdk_types.ThinkingConfig.assert_called_once_with(thinking_level="low")
-        sdk_types.GenerateContentConfig.assert_called_once_with(thinking_config=sdk_types.ThinkingConfig.return_value)
+        sdk_types.GenerateContentConfig.assert_called_once_with(
+            max_output_tokens=8192, thinking_config=sdk_types.ThinkingConfig.return_value
+        )
         assert config is sdk_types.GenerateContentConfig.return_value
 
     def test_import_error_returns_empty_dict(self):
@@ -683,9 +685,13 @@ def ai_generator(monkeypatch, mock_core_config):
     return generator
 
 
+LIMITS = {"temperature": 0.7, "max_tokens": 800, "gemini_max_tokens": 16384}
+
+
 class TestCall:
     """BUG-220: call() goes through services/ai_generator.py, not straight to a provider;
-    BUG-076/BUG-358: through its public generate_text, with _generate's former defaults."""
+    BUG-076/BUG-358: through its public generate_text, with _generate's former defaults, and with
+    room for Gemini's analysis of 20 products (BUG-710)."""
 
     @pytest.mark.asyncio
     async def test_routes_through_ai_generator_by_default(self, ai_generator):
@@ -695,7 +701,7 @@ class TestCall:
 
         assert result == {"result": "ok"}
         assert model == "gemini"
-        ai_generator.generate_text.assert_awaited_once_with("system", "user", temperature=0.7, max_tokens=800)
+        ai_generator.generate_text.assert_awaited_once_with("system", "user", **LIMITS)
         ai_generator._generate.assert_not_called()
 
     @pytest.mark.asyncio
@@ -707,7 +713,7 @@ class TestCall:
 
         # The provider is ai_generator's choice (Gemini first), whatever the caller asked for.
         assert model == "gemini"
-        ai_generator.generate_text.assert_awaited_once_with("system", "user", temperature=0.7, max_tokens=800)
+        ai_generator.generate_text.assert_awaited_once_with("system", "user", **LIMITS)
 
     @pytest.mark.asyncio
     async def test_reports_openai_when_ai_generator_falls_back(self, ai_generator):
@@ -755,6 +761,17 @@ class TestCall:
         assert result == client._get_fallback_response()
         assert model == "fallback"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [TimeoutError(), AINoAnswerError("All AI services failed")], ids=repr)
+    async def test_the_fallback_says_that_no_provider_answered(self, ai_generator, error):
+        """The routes answer 503 then, not 500 (BUG-1110, 2026-12-29)."""
+        ai_generator.generate_text.side_effect = error
+        client = AIClients()
+
+        result, model = await client.call("system", "user")
+
+        assert (result, model) == (client._get_fallback_response() | {"no_answer": True}, "fallback")
+
 
 # ==================================================================
 # stream_gemini3
@@ -795,7 +812,10 @@ class TestStreamGemini3:
 
         sdk_types.ThinkingConfig.assert_called_once_with(thinking_level="high")
         gemini.aio.models.generate_content_stream.assert_awaited_once_with(
-            model=GEMINI_MODEL, contents="test prompt", config=sdk_types.GenerateContentConfig.return_value
+            model=GEMINI_MODEL,
+            contents="test prompt",
+            # The copy that ai_generator gives its time limit (BUG-1110).
+            config=sdk_types.GenerateContentConfig.return_value.model_copy.return_value,
         )
 
     @pytest.mark.asyncio
@@ -838,6 +858,17 @@ class TestStreamGemini3:
 
         assert [c.text for c in chunks] == ["Observing", STREAM_FAILED]
         assert chunks[-1].is_final is True
+
+    @pytest.mark.asyncio
+    async def test_an_answer_cut_off_at_its_limit_ends_like_a_broken_stream(self, real_ai):
+        """BUG-710: the agents take a last chunk with a text as "not complete"."""
+        cut_off = _chunk("Observing a pri")
+        cut_off.candidates = [MagicMock(finish_reason="MAX_TOKENS")]
+        real_ai(_streaming(cut_off))
+
+        chunks = [c async for c in AIClients().stream_gemini3("test")]
+
+        assert [(c.text, c.is_final) for c in chunks] == [("Observing a pri", False), (STREAM_FAILED, True)]
 
     @pytest.mark.asyncio
     async def test_empty_text_chunks_skipped(self, real_ai):

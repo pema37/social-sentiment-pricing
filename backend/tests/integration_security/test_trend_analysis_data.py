@@ -569,6 +569,18 @@ async def test_a_model_without_an_answer_is_no_all_clear(shop, client_of, model)
     assert (insight.status_code, insight.json()["title"]) == (200, "Analysis Unavailable")
 
 
+async def test_no_answer_from_any_provider_is_no_error_of_ours(shop, client_of, model):
+    """ai_clients.call says so in its fallback: 503, as on the other AI routes (BUG-1110)."""
+    model.answer, model.used = {"risks": [], "opportunities": [], "no_answer": True}, "fallback"
+    client = client_of(shop.user)
+
+    for path in ("risks", f"opportunity/{shop.serum.id}"):
+        response = await client.post(f"{URL}/{path}")
+
+        detail = "AI service is temporarily unavailable. Please try again later."
+        assert (response.status_code, response.json()) == (503, {"detail": detail})
+
+
 async def test_an_analysis_that_no_model_answered_is_marked(shop, client_of, model):
     """The page asks for the mark before it says that there are no risks (frontend/lib/domain/trend-analysis.ts)."""
     clients = importlib.import_module("services.ai_trend_analysis.ai_clients").ai_clients

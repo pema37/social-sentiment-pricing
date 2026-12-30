@@ -5,6 +5,7 @@ import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from google.genai import types
 
 from services.ai_generator import GEMINI_MODEL, AIGeneratorService, GeminiUnavailableError
 
@@ -38,7 +39,12 @@ async def test_passes_the_request_through_and_returns_the_sdk_response_unchanged
     out = await _service(client).generate_content_with_config(["hi"], config=config, purpose="unit")
 
     assert out is response
-    client.aio.models.generate_content.assert_awaited_once_with(model=GEMINI_MODEL, contents=["hi"], config=config)
+    # The config and a time limit (BUG-1110): tests/test_ai_time_limits.py.
+    client.aio.models.generate_content.assert_awaited_once_with(
+        model=GEMINI_MODEL,
+        contents=["hi"],
+        config=types.GenerateContentConfig(**config, http_options=types.HttpOptions(timeout=120_000)),
+    )
 
 
 async def test_model_defaults_to_the_app_model_and_can_be_overridden():

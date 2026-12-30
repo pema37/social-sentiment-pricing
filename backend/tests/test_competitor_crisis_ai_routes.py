@@ -13,12 +13,14 @@ private `_generate`.
 
 Checked here, through the real AIGeneratorService with stand-in SDK clients: the request each
 provider receives, the answer each endpoint builds from it, and the non-AI answer when no
-provider answers. The route modules are loaded from their files; nothing leaves the process.
+provider answers (with one error line for Sentry when there is no OpenAI to ask, BUG-1042). The
+route modules are loaded from their files; nothing leaves the process.
 """
 
 import importlib
 import importlib.util
 import json
+import logging
 import sys
 import types
 import uuid
@@ -62,13 +64,13 @@ def routes(monkeypatch):
 
 def _gemini_answering(text):
     client = MagicMock(name="genai.Client")
-    client.models.generate_content.return_value.text = text
+    client.aio.models.generate_content = AsyncMock(return_value=MagicMock(text=text))
     return client
 
 
 def _gemini_failing():
     client = MagicMock(name="genai.Client")
-    client.models.generate_content.side_effect = RuntimeError("404 NOT_FOUND")
+    client.aio.models.generate_content = AsyncMock(side_effect=RuntimeError("404 NOT_FOUND"))
     return client
 
 
@@ -104,6 +106,13 @@ def generator(monkeypatch, mock_core_config):
         return svc
 
     return build
+
+
+@pytest.fixture
+def error_lines(monkeypatch, caplog):
+    """The lines of level error so far. None was written before the test, which bounds them (BUG-1042)."""
+    monkeypatch.setitem(vars(importlib.import_module("services.ai_generator")), "_no_provider_left_logged", {})
+    return lambda: [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
 
 
 @pytest.fixture
@@ -188,7 +197,7 @@ class TestCompetitorAIAnalysis:
             "confidence": pytest.approx(0.46),  # min(0.95, 0.3 + 2 * 0.03 + 0.1)
             "ai_powered": True,
         }
-        prompt = gemini.models.generate_content.call_args.kwargs["contents"]
+        prompt = gemini.aio.models.generate_content.await_args.kwargs["contents"]
         assert prompt.startswith("You are a competitive pricing analyst. Be specific and actionable.\n\n---\n\n")
         assert "Competitor: Acme Outlet" in prompt and "Detected Strategy: aggressive" in prompt
         openai.chat.completions.create.assert_not_awaited()
@@ -221,6 +230,17 @@ class TestCompetitorAIAnalysis:
         assert (response.analysis, response.recommended_response) == basic
         assert response.confidence == pytest.approx(0.36)
 
+    async def test_sentry_hears_when_gemini_fails_and_there_is_no_openai(self, routes, generator, error_lines):
+        generator(_gemini_failing())
+
+        for _request in range(2):
+            response = await routes.analysis.get_ai_competitor_analysis(
+                request=None, competitor_id=COMPETITOR_ID, db=_competitor_session(), current_user=USER
+            )
+            assert response.confidence == pytest.approx(0.36)  # the non-AI text
+
+        assert error_lines() == ["No AI provider is left to answer: purpose=competitors.analysis error=RuntimeError"]
+
     async def test_helper_asks_generate_text(self, routes, generator):
         svc = generator(_gemini_answering("unused"))
         svc.generate_text = AsyncMock(return_value=(ANALYSIS_JSON, "gemini"))
@@ -231,7 +251,7 @@ class TestCompetitorAIAnalysis:
         args, kwargs = svc.generate_text.await_args
         assert args[0] == "You are a competitive pricing analyst. Be specific and actionable."
         assert "Competitor: Acme" in args[1]
-        assert kwargs == {"temperature": 0.5, "max_tokens": 300}
+        assert kwargs == {"temperature": 0.5, "max_tokens": 300, "purpose": "competitors.analysis"}
 
     async def test_helper_reads_the_answer_with_the_public_json_helper(self, routes, spec_generator):
         spec_generator.generate_text.return_value = (ANALYSIS_JSON, "gemini")
@@ -264,14 +284,16 @@ class TestCompetitorAIAnalysis:
 PRODUCT_ID = uuid.uuid4()
 
 
-def _crisis_session():
-    product = SimpleNamespace(id=PRODUCT_ID, name="Widget Pro")
-    recent = [
-        SimpleNamespace(product_id=PRODUCT_ID, compound_score=Decimal("-0.700"), raw_text="Broke in a day"),
-        SimpleNamespace(product_id=PRODUCT_ID, compound_score=Decimal("-0.500"), raw_text="Support never replied"),
-    ]
-    previous = [SimpleNamespace(product_id=PRODUCT_ID, compound_score=Decimal("0.400"), raw_text="Love it")]
-    return _Session([product], recent, previous)
+def _crisis_session(products=1):
+    ids = [PRODUCT_ID, *(uuid.uuid4() for _ in range(products - 1))]
+    recent, previous = [], []
+    for product_id in ids:
+        recent += [
+            SimpleNamespace(product_id=product_id, compound_score=Decimal("-0.700"), raw_text="Broke in a day"),
+            SimpleNamespace(product_id=product_id, compound_score=Decimal("-0.500"), raw_text="Support never replied"),
+        ]
+        previous.append(SimpleNamespace(product_id=product_id, compound_score=Decimal("0.400"), raw_text="Love it"))
+    return _Session([SimpleNamespace(id=product_id, name="Widget Pro") for product_id in ids], recent, previous)
 
 
 CRISIS_JSON = json.dumps({"summary": "Reports of breakage.", "actions": ["Reply to reviews", "Check the batch"]})
@@ -294,7 +316,7 @@ class TestCrisisDetection:
             True,
         )
         assert (alert.severity, alert.sentiment_drop, alert.negative_mentions) == ("critical", 100.0, 2)
-        prompt = gemini.models.generate_content.call_args.kwargs["contents"]
+        prompt = gemini.aio.models.generate_content.await_args.kwargs["contents"]
         assert prompt.startswith("You are a PR crisis management expert. Be specific and actionable.\n\n---\n\n")
         assert '- "Broke in a day"' in prompt
 
@@ -322,6 +344,41 @@ class TestCrisisDetection:
         summary, actions = routes.crisis._generate_basic_crisis_summary("Widget Pro", "critical", 1.0, 2)
         assert (alert.ai_summary, alert.recommended_actions, alert.ai_powered) == (summary, actions, False)
 
+    @pytest.mark.parametrize(
+        ("first", "asked"),
+        [
+            pytest.param(TimeoutError(), 1, id="nobody answers"),
+            pytest.param(MagicMock(text="no JSON"), 3, id="one answer that cannot be read"),
+        ],
+    )
+    async def test_a_provider_that_does_not_answer_is_not_asked_for_every_alert(
+        self, routes, generator, monkeypatch, first, asked
+    ):
+        """Each request waits up to a minute, and the page for all of them. The user pays for those that are made."""
+        grant = MagicMock(return_value=1)
+        monkeypatch.setattr(routes.crisis, "grant_ai_calls", grant)
+        gemini = _gemini_answering(CRISIS_JSON)
+        gemini.aio.models.generate_content.side_effect = [first, *[MagicMock(text=CRISIS_JSON)] * 2]
+        generator(gemini)
+
+        response = await routes.crisis.detect_sentiment_crises(
+            request=None, hours=24, threshold=0.2, session=_crisis_session(products=3), current_user=USER
+        )
+
+        assert gemini.aio.models.generate_content.await_count == grant.call_count == asked
+        assert [alert.ai_powered for alert in response.alerts] == [False, asked == 3, asked == 3]
+
+    async def test_sentry_hears_when_gemini_fails_and_there_is_no_openai(self, routes, generator, error_lines):
+        generator(_gemini_failing())
+
+        for _request in range(2):
+            response = await routes.crisis.detect_sentiment_crises(
+                request=None, hours=24, threshold=0.2, session=_crisis_session(), current_user=USER
+            )
+            assert response.alerts[0].ai_powered is False
+
+        assert error_lines() == ["No AI provider is left to answer: purpose=alerts.crisis_summary error=RuntimeError"]
+
     async def test_helper_asks_generate_text(self, routes, generator):
         svc = generator(_gemini_answering("unused"))
         svc.generate_text = AsyncMock(return_value=(CRISIS_JSON, "openai"))
@@ -332,7 +389,7 @@ class TestCrisisDetection:
         args, kwargs = svc.generate_text.await_args
         assert args[0] == "You are a PR crisis management expert. Be specific and actionable."
         assert "Product: Widget" in args[1]
-        assert kwargs == {"temperature": 0.5, "max_tokens": 400}
+        assert kwargs == {"temperature": 0.5, "max_tokens": 400, "purpose": "alerts.crisis_summary"}
 
     async def test_the_posts_reach_the_model_between_markers_they_cannot_close(self, routes, spec_generator):
         """A post is data for the summary, whatever it says (services/prompt_data.py)."""

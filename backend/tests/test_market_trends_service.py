@@ -21,6 +21,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from google.genai import types
 
 # ---------------------------------------------------------------------------
 # 1. sys.modules stub isolation: no Gemini or OpenAI SDK and no keys while the module is
@@ -77,12 +78,9 @@ TRENDS_JSON = json.dumps(
 
 
 def _gemini(text=TRENDS_JSON, error=None):
-    """A google-genai client stand-in: models.generate_content (what generate_text uses) answers `text`."""
+    """A google-genai client stand-in: generate_content (what generate_text uses) answers `text`."""
     client = MagicMock(name="genai.Client")
-    if error is not None:
-        client.models.generate_content.side_effect = error
-    else:
-        client.models.generate_content.return_value.text = text
+    client.aio.models.generate_content = AsyncMock(return_value=MagicMock(text=text), side_effect=error)
     return client
 
 
@@ -134,8 +132,15 @@ class TestRequests:
 
         await MarketTrendsService().get_trends(category="home", source="tiktok", limit=5)
 
-        gemini.models.generate_content.assert_called_once_with(
-            model=GEMINI_MODEL, contents=f"{SYSTEM_PROMPT}\n\n---\n\n{EXPECTED_PROMPT}"
+        gemini.aio.models.generate_content.assert_awaited_once_with(
+            model=GEMINI_MODEL,
+            contents=f"{SYSTEM_PROMPT}\n\n---\n\n{EXPECTED_PROMPT}",
+            # Room for 50 trends, the most the route takes (BUG-710), and a minute (BUG-1110).
+            config=types.GenerateContentConfig(
+                max_output_tokens=16_384,
+                thinking_config=types.ThinkingConfig(thinking_level="low"),
+                http_options=types.HttpOptions(timeout=60_000),
+            ),
         )
 
     @pytest.mark.asyncio

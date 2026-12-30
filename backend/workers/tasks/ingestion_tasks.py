@@ -59,7 +59,7 @@ FIXED (2026-12-21, round 3b):
     analyzer's own test since BUG-474); any other error is scored by VADER for that mention.
   * process_pending_mentions: the analyzer answers a Gemini 429 from OpenAI (its A5 fix), so no
     RateLimitError told the process's Gemini circuit. After each batch the task reads the
-    analyzer's gemini_paused_until and records the rate limit once (see _gemini_pause_left).
+    analyzer's pauses and records the rate limit once.
   * process_pending_mentions: the scores are checked before anything is stored or used
     (review A4 and C3: a post that told the model to "return sentiment_score 9.9" was stored
     at about 6.19, and the merchant's sentiment rule reads the 24-hour average): see
@@ -69,6 +69,20 @@ FIXED (2026-12-21, round 3b):
     used it from a second thread; and when Reddit's last answer said no request was left in
     the window, the next search slept inside PRAW until the window reset (up to 600 s), with
     no refusal to pause the process. See REDDIT TRAFFIC.
+
+FIXED (2026-12-24): nothing is searched or scored any more for a closed or deactivated account.
+
+FIXED (2026-12-29, BUG-1110): with a model that did not answer, process_pending_mentions ran into
+its time limit and was cut off, with no event for what it had scored. It begins no mention after
+_SCORING_BUDGET_SECONDS, and leaves the rest to the next run.
+
+FIXED (2026-12-30, process_pending_mentions):
+  * BUG-1111: the made-up posts of an old version were scored with today's date, and used up the
+    day's AI requests. They are passed over.
+  * BUG-1110: after one mention that no provider answered, VADER scored the rest of the batch, also
+    when only one of the two was over its limit. Whoever is not paused is asked for each mention, and
+    a batch begins with the pauses the process's circuits remember.
+  * The degraded count left out the mentions that VADER alone scored without an error.
 """
 
 import asyncio
@@ -83,6 +97,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID
 
+from sqlalchemy.dialects.postgresql import insert
 from sqlmodel import select
 
 from core.logging import get_logger
@@ -130,7 +145,7 @@ async def _broadcast_new_mentions(product, mentions: list) -> None:
         async with asyncio.timeout(_BROADCAST_TIMEOUT_SECONDS):
             await broadcast_mention_received(str(product.id), data, str(product.user_id))
     except Exception as e:
-        logger.warning(f"new_mention event not sent for product {product.id}: {e!r}")
+        logger.warning(f"new_mention event not sent for product {product.id}: {type(e).__name__}")
 
 
 @dataclass(frozen=True)
@@ -221,19 +236,6 @@ def _checked_scores(result) -> _CheckedScores | None:
     )
 
 
-def _gemini_pause_left(analyzer) -> int:
-    """
-    The whole seconds (rounded up) left of the pause the analyzer put on Gemini after a Gemini
-    429: its gemini_paused_until, an aware UTC datetime (None before any pause, in the past once
-    the pause is over). 0 when there is none, when it is over, and for any other value.
-    """
-    paused_until = getattr(analyzer, "gemini_paused_until", None)
-    if not isinstance(paused_until, datetime) or paused_until.utcoffset() is None:
-        return 0
-    left = (paused_until - datetime.now(UTC)).total_seconds()
-    return math.ceil(left) if left > 0 else 0
-
-
 async def _broadcast_sentiment_updates(scored: list[_ScoredRow]) -> None:
     """sentiment_update for each product scored this run: its newest score, and how many rows.
 
@@ -266,7 +268,7 @@ async def _broadcast_sentiment_updates(scored: list[_ScoredRow]) -> None:
             async with asyncio.timeout(_BROADCAST_TIMEOUT_SECONDS):
                 await broadcast_sentiment_update(str(product_id), data, str(row.user_id))
     except Exception as e:
-        logger.warning(f"sentiment_update events not sent: {e!r}")
+        logger.warning(f"sentiment_update events not sent: {type(e).__name__}")
 
 
 # =============================================================================
@@ -318,7 +320,8 @@ def _failure_details(error: Exception) -> dict:
 # Check's social search (services/audit/audit_orchestrator.py: at most
 # SOCIAL_SEARCHES_PER_MINUTE scans a minute, each up to 4 searches and a token). So
 # (fixed 2026-12-14):
-#   * a run of fetch_all_mentions searches once first, and queues nothing when that fails;
+#   * a run of fetch_all_mentions searches once first, and queues nothing when that fails
+#     (the run has failed then too, unless Reddit limits the requests);
 #     then it spreads its products' fetches with countdowns, at INGESTION_SEARCHES_PER_MINUTE
 #     searches a minute, within INGESTION_RUN_WINDOW_SECONDS: shorter than the 30 minutes
 #     between two of the beat's runs ("fetch-social-mentions", workers/celery_app.py), so
@@ -471,7 +474,7 @@ def _queue_fetches(products: list) -> tuple[int, int]:
         try:
             fetch_for_product.apply_async(args=[str(product.id)], countdown=spent * interval)
         except Exception as e:
-            logger.error(f"Failed to queue fetch for product {product.id}: {e}")
+            logger.error(f"Failed to queue fetch for product {product.id}: {type(e).__name__}")
             continue
         spent += cost
         queued += 1
@@ -500,6 +503,7 @@ def fetch_all_mentions(self):
 
 async def _fetch_all_mentions(task_self):
     from models.product import Product
+    from models.user import User
     from services.ingestion.reddit_service import get_reddit_collector, reddit_configured
 
     # Without Reddit credentials every product's fetch would store nothing: none is queued.
@@ -528,7 +532,11 @@ async def _fetch_all_mentions(task_self):
     async with session_maker() as session:
         task_self.update_state(state="LOADING_PRODUCTS", meta={})
 
-        stmt = select(Product).where(Product.keywords.is_not(None), Product.is_active)
+        stmt = (
+            select(Product)
+            .join(User, User.id == Product.user_id)
+            .where(Product.keywords.is_not(None), Product.is_active, User.is_active.is_(True))
+        )
         result = await session.execute(stmt)
         products = list(result.scalars().all())
 
@@ -560,14 +568,7 @@ async def _fetch_all_mentions(task_self):
             "Social mention fetching skipped this run: the first Reddit search failed "
             f"({details['error_type']}, HTTP status {details['http_status']})"
         )
-        return {
-            "status": "error",
-            "reason": REDDIT_SEARCH_FAILED,
-            "message": _REASON_MESSAGES[REDDIT_SEARCH_FAILED],
-            "products_queued": 0,
-            **details,
-            "timestamp": datetime.now(UTC).isoformat(),
-        }
+        raise  # it did nothing: a failed run, for workers/schedule_watch.py and Sentry (BUG-940)
 
     task_self.update_state(state="QUEUEING", meta={"total_products": len(products)})
 
@@ -601,6 +602,14 @@ def fetch_for_product(self, product_id: str):
     return run_async(_fetch_for_product(self, product_id))
 
 
+def _storable(text: str) -> str:
+    """
+    `text` without what PostgreSQL refuses in one: NUL characters and halves of a surrogate pair. One
+    such post lost all the new ones of its product, at every fetch that found it (BUG-839).
+    """
+    return text.replace("\x00", "").encode("utf-8", "ignore").decode("utf-8")
+
+
 async def _new_mentions(session, product_id, collected: list) -> list:
     """
     What of `collected` to store for the product: never a mention marked made up
@@ -632,9 +641,25 @@ async def _new_mentions(session, product_id, collected: list) -> list:
     return [item for key, item in fresh.items() if key not in stored]
 
 
+async def _store_mentions(session, mentions: list) -> list:
+    """
+    Stores `mentions` and returns those it stored. A post that another fetch of the product stored
+    after _new_mentions had looked is passed over, not an error for them all (BUG-546).
+    """
+    from models.social_mention import SocialMention
+
+    table = SocialMention.__table__
+    # In one order: two fetches with the same posts could otherwise each wait for the other.
+    rows = [mention.model_dump() for mention in sorted(mentions, key=lambda m: (m.source, m.source_id))]
+    result = await session.execute(insert(table).on_conflict_do_nothing().returning(table.c.id), rows)
+    stored = set(result.scalars().all())
+    return [mention for mention in mentions if mention.id in stored]
+
+
 async def _fetch_for_product(task_self, product_id: str):
     from models.product import Product
     from models.social_mention import SocialMention
+    from models.user import User
     from services.ingestion.reddit_service import get_reddit_collector, reddit_configured
 
     session_maker = get_task_session_maker()
@@ -642,12 +667,17 @@ async def _fetch_for_product(task_self, product_id: str):
     async with session_maker() as session:
         task_self.update_state(state="LOADING_PRODUCT", meta={"product_id": product_id})
 
-        stmt = select(Product).where(Product.id == product_id)
+        # Not for an account closed since this was queued
+        stmt = (
+            select(Product)
+            .join(User, User.id == Product.user_id)
+            .where(Product.id == UUID(product_id), User.is_active.is_(True))
+        )
         result = await session.execute(stmt)
         product = result.scalar_one_or_none()
 
         if not product:
-            logger.error(f"Product not found: {product_id}")
+            logger.warning(f"Product {product_id} not found, or its account is closed")
             return {"status": "error", "message": "Product not found"}
 
         keywords = _keywords_of(product)
@@ -705,8 +735,8 @@ async def _fetch_for_product(task_self, product_id: str):
                 product_id=product.id,
                 source=item.source.value,
                 source_id=item.source_id,
-                content=item.content[:2000],
-                author=item.author,
+                content=_storable(item.content)[:2000],
+                author=_storable(item.author),
                 author_followers=item.author_followers,
                 engagement_count=item.engagement_count,
                 url=item.url,
@@ -720,19 +750,13 @@ async def _fetch_for_product(task_self, product_id: str):
 
         task_self.update_state(state="SAVING", meta={"count": len(mentions)})
 
-        saved_count = 0
-        for mention in mentions:
-            try:
-                session.add(mention)
-                saved_count += 1
-            except Exception as e:
-                logger.error(f"Failed to save mention: {e}")
-
         if mentions:
+            mentions = await _store_mentions(session, mentions)
             await session.commit()
+        if mentions:
             await _broadcast_new_mentions(product, mentions)
 
-        logger.info(f"Saved {saved_count} mentions for product '{product.name}'")
+        logger.info(f"Saved {len(mentions)} mentions for product '{product.name}'")
 
         return {
             "status": "success",
@@ -740,8 +764,8 @@ async def _fetch_for_product(task_self, product_id: str):
             "product_name": product.name,
             "keywords_used": keywords,
             "mentions_fetched": len(collected),
-            "mentions_saved": saved_count,
-            "mentions_skipped": len(collected) - saved_count,  # stored already, found twice, or made up
+            "mentions_saved": len(mentions),
+            "mentions_skipped": len(collected) - len(mentions),  # stored already, found twice, or made up
             "timestamp": datetime.now(UTC).isoformat(),
         }
 
@@ -749,6 +773,18 @@ async def _fetch_for_product(task_self, product_id: str):
 # =============================================================================
 # PROCESS PENDING MENTIONS
 # =============================================================================
+
+
+# A run begins no mention after this many seconds. The last one it began may wait for both models
+# (twice ANSWER_SECONDS in services/hybrid_sentiment_analyzer.py) and must be done before the soft
+# time limit below.
+_SCORING_BUDGET_SECONDS = 200.0
+
+# What the circuit is told of a provider that did not keep up; for a 429 it has a text of its own.
+_DOES_NOT_KEEP_UP = "no answer in time, or overloaded"
+
+# The clock of the budget. Tests replace it.
+_clock = time.monotonic
 
 
 @celery_app.task(
@@ -788,9 +824,15 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
     dict: the column is plain JSON, so a dict changed in place and assigned back is not
     seen as a change, and the scores were not saved for a mention whose raw_data was
     already set.
+
+    A run that has used its time (_SCORING_BUDGET_SECONDS) ends as a success all the same: the
+    mentions it did not begin stay unprocessed, and are the first of the next run
+    (left_for_next_run in the result).
     """
+    begun_at = _clock()
     from models.sentiment import Sentiment
     from models.social_mention import SocialMention
+    from models.user import User
     from services.hybrid_sentiment_analyzer import HybridSentimentAnalyzer, RateLimitError
     from services.rate_limit_manager import (
         get_rate_limit_manager,
@@ -805,7 +847,14 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
     async with session_maker() as session:
         task_self.update_state(state="LOADING", meta={"batch_size": batch_size})
 
-        stmt = select(SocialMention).where(SocialMention.processed.is_(False))
+        stmt = (
+            select(SocialMention)
+            .join(User, User.id == SocialMention.user_id)
+            .where(SocialMention.processed.is_(False), User.is_active.is_(True))
+            # Not the made-up posts of an old version (BUG-1111): staging has 9.4 million that wait. Written as
+            # the partial index of the other posts is (models/social_mention.py): PostgreSQL uses it only then.
+            .where(SocialMention.source_id.not_like("mock\\_%", escape="\\"))
+        )
         if user_id:
             stmt = stmt.where(SocialMention.user_id == UUID(user_id))
         stmt = stmt.order_by(SocialMention.collected_at.asc()).limit(batch_size)
@@ -824,25 +873,23 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
         logger.info(f"Processing {len(mentions)} pending mentions")
         task_self.update_state(state="PROCESSING", meta={"total": len(mentions)})
 
-        openai_available = is_api_available("openai")
-        gemini_available = is_api_available("gemini")
-
-        if not gemini_available:
-            logger.warning("Gemini circuit OPEN - will use OpenAI or VADER")
-        if not openai_available:
-            logger.warning("OpenAI circuit OPEN - will use Gemini or VADER")
-        if not gemini_available and not openai_available:
-            logger.warning("Both AI circuits OPEN - using VADER-only for this batch")
-
         analyzer = HybridSentimentAnalyzer()
         available_sources = analyzer.get_available_sources()
         logger.info(f"Sentiment analyzers available: {available_sources}")
 
+        # The analyzer is new for each batch: what this process remembers of the providers is in its circuits.
+        for name in ("gemini", "openai"):
+            if not is_api_available(name):
+                circuit = rate_manager.get_circuit(name)
+                left = circuit.seconds_left()
+                logger.warning(f"Circuit {name} is OPEN for {left} s more: {circuit.last_failure_message}")
+                analyzer.pause(name, left, overloaded=not circuit.rate_limited)
+        remembered = analyzer.pauses
+
         processed_count = 0
         degraded_count = 0
+        left_for_next_run = 0
         errors = []
-        rate_limited_this_batch = False
-        gemini_rate_limit_recorded = False  # by the RateLimitError handler: not again after the batch
         scored: list[_ScoredRow] = []  # one per committed row, for the realtime events
 
         # Plain values, read before the first commit: see the docstring.
@@ -860,6 +907,11 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
         ]
 
         for i, item in enumerate(pending):
+            if _clock() - begun_at >= _SCORING_BUDGET_SECONDS:
+                left_for_next_run = len(pending) - i
+                logger.warning(f"Time for this run is used: {left_for_next_run} mentions are left for the next one")
+                break
+
             try:
                 task_self.update_state(
                     state="PROCESSING",
@@ -868,19 +920,19 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
 
                 # Loaded again by id: after an earlier row's rollback the instance is expired.
                 mention = await session.get(SocialMention, item.id)
+                await session.commit()  # no transaction, and no connection, is held while a model works
                 if mention is None:  # deleted since the batch was read
                     continue
 
-                use_ai = not rate_limited_this_batch and (gemini_available or openai_available)
+                use_ai = analyzer.can_ask_ai()
 
                 sentiment_result = None  # until the analyzer answers
                 try:
                     sentiment_result = await analyzer.analyze(item.content, use_ai=use_ai)
                 except RateLimitError as e:
-                    logger.warning(f"Rate limit hit: {e}")
-                    rate_limited_this_batch = True
-                    record_api_rate_limit(e.api_name, e.retry_after)
-                    gemini_rate_limit_recorded = gemini_rate_limit_recorded or e.api_name == "gemini"
+                    # VADER scores this mention. The next one asks whoever is not paused then, and what is
+                    # paused is told once, after the batch.
+                    logger.debug(f"No provider answered for mention {item.id}: {e.api_name}, {e.retry_after} s")
                 except Exception as e:
                     # Not a rate limit: those arrive only as RateLimitError (the text test that
                     # also took "generate" or "separate" for one is gone, 2026-12-21). VADER
@@ -893,14 +945,11 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
                 if use_ai and sentiment_result is not None and checked is None:
                     logger.warning(f"AI scores of mention {item.id} are not all numbers, using VADER")
                     sentiment_result = None
-                fell_back = sentiment_result is None
-                if fell_back:
+                if sentiment_result is None:
                     sentiment_result = await analyzer.analyze(item.content, use_ai=False)
                     checked = _checked_scores(sentiment_result)
                 if checked is None:
                     raise ValueError("the VADER sentiment scores are not all numbers")
-                if fell_back:
-                    degraded_count += 1
 
                 if "gemini" in sentiment_result.sources_used:
                     record_api_success("gemini")
@@ -943,6 +992,9 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
                     positive_score=scores["positive"],
                     negative_score=scores["negative"],
                     neutral_score=scores["neutral"],
+                    sentiment_label=sentiment_result.label,
+                    confidence=Decimal(str(round(checked.confidence, 3))),
+                    analyzer=next((ai for ai in ("gemini", "openai") if ai in sentiment_result.sources_used), "vader"),
                     author=item.author,
                     url=item.url,
                     analyzed_at=datetime.now(UTC),
@@ -963,6 +1015,8 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
                 # Commit after each mention to survive task timeouts
                 await session.commit()
                 processed_count += 1
+                if is_degraded:
+                    degraded_count += 1
                 scored.append(row)
 
                 logger.debug(
@@ -974,13 +1028,10 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
                 )
 
             except Exception as e:
-                # With its type: str() of many errors is empty (TimeoutError()) or says
-                # nothing on its own (fixed 2026-12-11). Cut to fit the mention's raw_data.
-                error_text = f"{type(e).__name__}: {e}"[:500]
-                logger.error(f"Error processing mention {item.id}: {error_text}")
-                # The type only in the task's result: GET /api/v1/sentiment/tasks/{task_id}
-                # serves it, and no text sent to a client carries an exception's text (fixed
-                # 2026-12-14). The log and the mention's raw_data (served by no route) keep it.
+                # The type only, in the log and in the task's result, which
+                # GET /api/v1/sentiment/tasks/{task_id} serves. The text is kept with the mention
+                # (raw_data, served by no route), with the type: str() of many errors is empty.
+                logger.error(f"Error processing mention {item.id}: {type(e).__name__}")
                 errors.append({"mention_id": str(item.id), "error": type(e).__name__})
 
                 # Roll back first (a failed flush or commit leaves the session unusable until
@@ -991,21 +1042,27 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
                     failed = await session.get(SocialMention, item.id)
                     if failed is not None:
                         failed.processed = True
+                        error_text = f"{type(e).__name__}: {e}"[:500]
                         failed.raw_data = {**(failed.raw_data or {}), "sentiment_error": error_text}
                         await session.commit()
                 except Exception as mark_error:
-                    logger.error(f"Could not mark mention {item.id} as failed: {mark_error}")
+                    logger.error(f"Could not mark mention {item.id} as failed: {type(mark_error).__name__}")
                     with contextlib.suppress(Exception):
                         await session.rollback()
 
-        # Decided 2026-12-16 (done 2026-12-21): the analyzer answers a Gemini 429 from OpenAI
-        # and raises nothing, so the process's Gemini circuit hears of it here, once a batch,
-        # for the pause's time left. Not again when its RateLimitError was recorded above.
-        if not gemini_rate_limit_recorded:
-            pause_left = _gemini_pause_left(analyzer)
-            if pause_left > 0:
-                logger.warning(f"Gemini rate limit: the analyzer paused Gemini for {pause_left} s more")
-                record_api_rate_limit("gemini", pause_left)
+        # The process's circuits hear here, once a batch, of the providers that are paused now, for the
+        # time left: with the other provider answering, no error told of it (decided 2026-12-16). Not of a
+        # pause that came from there. A rate limit opens the circuit, and its log line says why and for how
+        # long. A provider that did not keep up is a failure there, which opens it the second time in a row.
+        for name, pause in analyzer.pauses.items():
+            left = analyzer.pause_left(name)
+            if not left or pause is remembered.get(name):
+                continue
+            if pause.overloaded:
+                logger.warning(f"{name} does not keep up: it gets no request for {left} s more")
+                rate_manager.record_failure(name, _DOES_NOT_KEEP_UP)
+            else:
+                record_api_rate_limit(name, left, pause.used_up)
 
         await _broadcast_sentiment_updates(scored)
 
@@ -1021,6 +1078,7 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
             "status": "success",
             "processed_count": processed_count,
             "degraded_count": degraded_count,
+            "left_for_next_run": left_for_next_run,
             "error_count": len(errors),
             "analyzers_used": available_sources,
             "circuit_breakers": circuit_status,

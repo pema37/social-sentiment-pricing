@@ -21,13 +21,16 @@ A5. analyze() re-raised a Gemini RateLimitError before the OpenAI fallback, so t
 (workers/tasks/ingestion_tasks.py) set rate_limited_this_batch and scored the rest of its batch
 with VADER alone, even with OpenAI healthy. Now a Gemini 429 pauses Gemini for that analyzer (its
 Retry-After) and OpenAI answers; RateLimitError is raised only when no paid provider answered.
+
+BUG-710: OpenAI after an answer of Gemini's that was billed and cannot be used is a second call of the
+user's budget. BUG-1042: one error line for Sentry when no provider is left to score a post.
 """
 
 import importlib
 import json
 import logging
 import math
-from datetime import UTC, datetime, timedelta
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -60,6 +63,7 @@ def _openai(content=None, error=None):
     response.choices = [MagicMock()]
     response.choices[0].message.content = _answer(-0.3) if content is None else content
     client.chat.completions.create = AsyncMock(return_value=response, side_effect=error)
+    client.with_options.return_value = client
     return client
 
 
@@ -431,21 +435,20 @@ class TestGeminiRateLimitFallback:
         assert result.individual_scores == {"vader": 0.1, "openai": -0.3}
 
     async def test_the_pause_is_public_for_the_ingestion_task(self, ai):
-        """OpenAI answered, so the task gets no RateLimitError: gemini_paused_until tells it."""
+        """OpenAI answered, so the task gets no RateLimitError: the analyzer's pauses tell it."""
         gemini, openai = _gemini(error=_gemini_429()), _openai()
         ai(gemini=gemini, openai=openai)
         analyzer = _analyzer()
-        assert analyzer.gemini_paused_until is None
+        assert analyzer.pauses == {}
 
-        before = datetime.now(UTC)
+        before = time.monotonic()
         await analyzer.analyze("a post", use_ai=True)
-        after = datetime.now(UTC)
+        after = time.monotonic()
 
-        paused_until = analyzer.gemini_paused_until
-        assert paused_until.tzinfo is not None
-        assert before + timedelta(seconds=60) <= paused_until <= after + timedelta(seconds=60)
+        assert [*analyzer.pauses] == ["gemini"]
+        assert before + 60 <= analyzer.pauses["gemini"].until <= after + 60
         # Its own analyzer per batch: another one has seen no rate limit.
-        assert _analyzer().gemini_paused_until is None
+        assert _analyzer().pauses == {}
 
     async def test_a_working_gemini_leaves_no_pause(self, ai):
         ai(gemini=_gemini(), openai=_openai())
@@ -453,7 +456,7 @@ class TestGeminiRateLimitFallback:
 
         await analyzer.analyze("a post", use_ai=True)
 
-        assert analyzer.gemini_paused_until is None
+        assert analyzer.pauses == {}
 
     async def test_the_rest_of_a_batch_goes_straight_to_openai(self, ai):
         gemini, openai = _gemini(error=_gemini_429()), _openai()
@@ -546,3 +549,119 @@ class TestGeminiRateLimitFallback:
 
         assert "Gemini rate limited (retry after 60s), trying OpenAI" in caplog.text
         assert secret not in caplog.text
+
+
+# ===========================================================================
+# BUG-710: who pays when OpenAI is asked after Gemini
+# ===========================================================================
+
+
+class TestTheSecondCall:
+    @pytest.fixture
+    def budget(self, monkeypatch):
+        """The AI budget of the user who asks: `left` calls are left, `asked` counts who wanted one more."""
+        state = SimpleNamespace(left=5, asked=0)
+
+        def one_more_ai_call():
+            state.asked += 1
+            state.left -= 1
+            return state.left >= 0
+
+        monkeypatch.setitem(hybrid.error_summary.__globals__, "one_more_ai_call", one_more_ai_call)
+        return state
+
+    @pytest.mark.parametrize("answer", ["", '{"sentiment_score": -0.', _answer(9.9)], ids=["empty", "cut off", "9.9"])
+    async def test_an_answer_of_no_use_makes_openai_a_second_call(self, ai, budget, answer):
+        ai(gemini=_gemini(text=answer), openai=_openai())
+
+        result = await _analyzer(vader=_vader()).analyze("a post", use_ai=True)
+
+        assert result.sources_used == ["vader", "openai"]
+        assert budget.asked == 1
+
+    async def test_a_spent_budget_leaves_vader(self, ai, budget, caplog):
+        budget.left = 0
+        openai = _openai()
+        ai(gemini=_gemini(text=""), openai=openai)
+
+        result = await _analyzer(vader=_vader(0.6)).analyze("a post", use_ai=True)
+
+        assert (result.sources_used, result.compound) == (["vader"], 0.6)
+        openai.chat.completions.create.assert_not_awaited()
+        assert [record for record in caplog.records if record.levelno >= logging.ERROR] == []  # no outage
+
+    @pytest.mark.parametrize(
+        "error", [_gemini_429, ConnectionError, TimeoutError], ids=["429", "no connection", "time limit"]
+    )
+    async def test_a_request_without_an_answer_and_openai_are_one_call(self, ai, budget, error):
+        budget.left = 0
+        ai(gemini=_gemini(error=error()), openai=_openai())
+
+        assert (await _analyzer().analyze("a post", use_ai=True)).sources_used == ["openai"]
+        assert budget.asked == 0
+
+    async def test_a_paused_openai_is_no_second_call(self, ai, budget):
+        openai = _openai()
+        ai(gemini=_gemini(text=""), openai=openai)
+        analyzer = _analyzer()
+        analyzer.pause("openai", 100)
+
+        with pytest.raises(RateLimitError):
+            await analyzer.analyze("a post", use_ai=True)
+
+        openai.chat.completions.create.assert_not_awaited()
+        assert budget.asked == 0
+
+
+# ===========================================================================
+# BUG-1042: no provider is left to score a post
+# ===========================================================================
+
+
+class TestNoProviderIsLeft:
+    @pytest.fixture(autouse=True)
+    def _no_line_yet(self, monkeypatch):
+        monkeypatch.setitem(hybrid.error_summary.__globals__, "_no_provider_left_logged", {})
+
+    @staticmethod
+    async def _error_lines(caplog, posts=3):
+        """The lines of level error after a few posts, one analyzer for each: a batch builds its own."""
+        for _post in range(posts):
+            try:
+                await _analyzer(vader=_vader()).analyze("SECRET-POST-TEXT", use_ai=True)
+            except RateLimitError:
+                pass  # the callers score the post without the model
+        return [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+
+    @pytest.mark.parametrize(
+        "gemini, openai, named",
+        [
+            pytest.param(RuntimeError("SECRET-POST-TEXT"), None, "RuntimeError", id="gemini fails, no OpenAI"),
+            pytest.param(_gemini_429, None, "ClientError", id="gemini 429, no OpenAI"),
+            pytest.param(TimeoutError(), None, "TimeoutError", id="gemini does not keep up, no OpenAI"),
+            pytest.param(_gemini_429, _openai_429, "RateLimitError", id="429 from both"),
+            pytest.param(None, _openai_429, "RateLimitError", id="no gemini, OpenAI 429"),
+        ],
+    )
+    async def test_one_error_line_with_the_type_of_the_error(self, ai, caplog, gemini, openai, named):
+        errors = [error() if callable(error) else error for error in (gemini, openai)]
+        ai(
+            gemini=_gemini(error=errors[0]) if errors[0] else None,
+            openai=_openai(error=errors[1]) if errors[1] else None,
+        )
+
+        assert await self._error_lines(caplog) == [
+            f"No AI provider is left to answer: purpose=sentiment.mention error={named}"
+        ]
+
+    async def test_a_failure_of_openai_that_has_a_line_gets_no_second_one(self, ai, caplog):
+        ai(gemini=_gemini(error=RuntimeError()), openai=_openai(error=RuntimeError()))
+
+        assert await self._error_lines(caplog, posts=1) == ["OpenAI also failed: RuntimeError"]
+
+    async def test_no_line_while_a_provider_answers_or_none_is_asked(self, ai, caplog):
+        ai(gemini=_gemini(error=_gemini_429()), openai=_openai())
+        assert await self._error_lines(caplog) == []
+
+        ai()  # no key at all: no call that could fail
+        assert await self._error_lines(caplog) == []

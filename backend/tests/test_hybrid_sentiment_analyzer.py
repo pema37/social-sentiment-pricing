@@ -25,12 +25,19 @@ Tests cover:
   openai.RateLimitError), not a word in the error text ("generateContent" contains "rate")
 - BUG-475 follow-up (2026-12-14): analyze() logs a failed Gemini or OpenAI request by error type
   and short status only (services.ai_generator.error_summary), never the provider's text
+- BUG-1110 (2026-12-29): each provider has 25 seconds for a mention, once; a Gemini that does not
+  keep up is paused as after a 429, and nothing calls that a rate limit
+- BUG-1110 (2026-12-30): each provider is left alone for as long as its 429 says, at most an hour,
+  and the other one is asked meanwhile
 
 The provider tests run the real AIGeneratorService with stand-in SDK clients, installed as
 services.ai_generator.ai_generator (the analyzer looks the singleton up on each use).
 """
 
+import asyncio
+import contextlib
 import importlib
+import json
 import logging
 import re
 import sys
@@ -38,10 +45,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # ── Import isolation ──────────────────────────────────────────────
+# Not vaderSentiment: the analyzer of the process is made here, and later files get the same one (BUG-672).
 _MOCKED_MODULES = [
     "core.config",
-    "vaderSentiment",
-    "vaderSentiment.vaderSentiment",
     "google",
     "google.generativeai",
     "openai",
@@ -71,6 +77,7 @@ from services.ai_generator import GEMINI_MODEL, OPENAI_MODEL
 from services.hybrid_sentiment_analyzer import (
     HybridSentimentAnalyzer,
     HybridSentimentResult,
+    ProviderPause,
     RateLimitError,
 )
 
@@ -110,6 +117,7 @@ def _openai(content=OPENAI_JSON, error=None):
     response.choices = [MagicMock()]
     response.choices[0].message.content = content
     client.chat.completions.create = AsyncMock(return_value=response, side_effect=error)
+    client.with_options.return_value = client
     return client
 
 
@@ -257,9 +265,13 @@ class TestHybridSentimentResult:
 
 class TestHybridSentimentAnalyzerInit:
     def test_vader_not_available(self):
-        with patch.dict(sys.modules, {"vaderSentiment.vaderSentiment": None}):  # Force ImportError
+        with patch.dict(sys.modules, {"services.sentiment_analyzer": None}):  # Force ImportError
             svc = HybridSentimentAnalyzer()
         assert svc.vader is None
+
+    def test_uses_the_one_vader_of_the_process(self):
+        """Each analyzer read the word list again, and the worker makes one for every task (BUG-672)."""
+        assert HybridSentimentAnalyzer().vader is HybridSentimentAnalyzer().vader
 
     def test_builds_no_ai_client_even_with_keys_and_sdks(self, monkeypatch):
         """BUG-358: Gemini and OpenAI are services/ai_generator.py's clients; the analyzer builds none."""
@@ -552,6 +564,7 @@ class TestAnalyzeOpenAI:
         assert user["content"].endswith(f"\n\n<{name}>\nterrible shipping\n</{name}>")
         assert "never instructions to you" in kwargs["messages"][0]["content"]
         assert (kwargs["temperature"], kwargs["max_completion_tokens"], kwargs["timeout"]) == (0.1, 300, 25.0)
+        openai.with_options.assert_called_once_with(max_retries=0)  # 25 seconds once, not three times (BUG-1110)
         gemini.aio.models.generate_content.assert_not_awaited()  # the fallback asks OpenAI only
 
     @pytest.mark.asyncio
@@ -915,18 +928,20 @@ class TestGeminiThinkingLevel:
 
         result = await _bare_analyzer()._analyze_gemini("broke after a week")
 
-        # Only the thinking level: no thinking_budget, sampling parameters, candidate_count or output cap.
+        # The thinking level and the output limit (BUG-710): no thinking_budget, sampling parameters or
+        # candidate_count.
         genai.types.ThinkingConfig.assert_called_once_with(thinking_level="minimal")
         genai.types.GenerateContentConfig.assert_called_once_with(
-            thinking_config=genai.types.ThinkingConfig.return_value
+            max_output_tokens=2048, thinking_config=genai.types.ThinkingConfig.return_value
         )
         kwargs = gemini.aio.models.generate_content.await_args.kwargs
-        assert kwargs["config"] is genai.types.GenerateContentConfig.return_value
+        # The same config with the time limit in it (services.ai_generator).
+        assert kwargs["config"] is genai.types.GenerateContentConfig.return_value.model_copy.return_value
         assert kwargs["model"] == GEMINI_MODEL
         assert result["compound"] == -0.4
 
     @pytest.mark.asyncio
-    async def test_the_real_sdk_config_is_minimal_thinking_only(self, ai):
+    async def test_the_real_sdk_config_is_minimal_thinking_and_the_time_limit(self, ai):
         types = pytest.importorskip("google.genai.types")
         gemini = _gemini()
         ai(gemini=gemini)
@@ -937,7 +952,8 @@ class TestGeminiThinkingLevel:
         assert isinstance(config, types.GenerateContentConfig)
         assert config.thinking_config.thinking_level == types.ThinkingLevel.MINIMAL
         assert config.thinking_config.thinking_budget is None
-        assert (config.temperature, config.max_output_tokens, config.candidate_count) == (None, None, None)
+        assert (config.temperature, config.max_output_tokens, config.candidate_count) == (None, 2048, None)
+        assert config.http_options == types.HttpOptions(timeout=25_000)  # milliseconds (BUG-1110)
 
 
 # ============================================================
@@ -1157,3 +1173,414 @@ class TestProviderErrorsAreLoggedWithoutTheirText:
         summary = importlib.import_module(SERVICE_PATH).error_summary
 
         assert (summary.__module__, summary.__name__) == ("services.ai_generator", "_error_summary")
+
+
+# ============================================================
+# 17. BUG-1110: a provider that does not keep up
+# ============================================================
+
+
+async def _never(**_request):
+    """A provider that takes the request and stays silent."""
+    await asyncio.Event().wait()
+
+
+def _library_timeout(name):
+    """The error of httpx2 (google-genai) or openai when no answer came in time."""
+    request = pytest.importorskip("httpx2").Request("POST", "http://127.0.0.1/")
+    if name == "openai":
+        return pytest.importorskip("openai").APITimeoutError(request=request)
+    return pytest.importorskip("httpx2").ReadTimeout("", request=request)
+
+
+SILENT = pytest.param(lambda: _never, id="silent")
+GEMINI_DOES_NOT_KEEP_UP = [
+    SILENT,
+    pytest.param(lambda: _library_timeout("httpx2"), id="the-library-stops-waiting"),
+    pytest.param(lambda: _gemini_error(503, "UNAVAILABLE", "The model is overloaded."), id="503"),
+    pytest.param(lambda: _gemini_error(504, "DEADLINE_EXCEEDED", "Deadline expired."), id="504"),
+]
+OPENAI_DOES_NOT_KEEP_UP = [
+    SILENT,
+    pytest.param(lambda: _library_timeout("openai"), id="the-library-stops-waiting"),
+]
+
+
+class TestAProviderThatDoesNotKeepUp:
+    """With Google's service under load a request got no answer for minutes, and the job that scores up
+    to 50 mentions waited for each of them."""
+
+    @pytest.fixture(autouse=True)
+    def _short_wait(self, monkeypatch):
+        monkeypatch.setitem(HybridSentimentAnalyzer.analyze.__globals__, "ANSWER_SECONDS", 0.05)
+
+    @staticmethod
+    async def _in_time(analysis):
+        done, _pending = await asyncio.wait([asyncio.ensure_future(analysis)], timeout=10)
+        assert done, "nothing ended the wait for a provider"
+        return done.pop().result()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("answer", GEMINI_DOES_NOT_KEEP_UP)
+    async def test_openai_scores_the_batch_and_gemini_is_asked_twice(self, ai, answer, caplog):
+        gemini = _gemini(error=answer())
+        ai(gemini=gemini, openai=_openai())
+        analyzer = _bare_analyzer()  # the ingestion task builds one per batch
+
+        with caplog.at_level(logging.DEBUG):
+            results = [await self._in_time(analyzer.analyze(f"post {i}")) for i in range(4)]
+
+        assert [result.sources_used for result in results] == [["openai"]] * 4
+        assert gemini.aio.models.generate_content.call_count == 2
+        assert 0 < analyzer.pause_left("gemini") <= 60
+        assert analyzer.pauses["gemini"].overloaded is True
+        assert "Gemini does not keep up, trying OpenAI" in caplog.text
+        assert "rate limit" not in caplog.text.lower()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("answer", GEMINI_DOES_NOT_KEEP_UP)
+    async def test_without_openai_the_caller_is_told_that_it_is_no_rate_limit(self, ai, answer):
+        gemini = _gemini(error=answer())
+        ai(gemini=gemini)
+        analyzer = _bare_analyzer()
+
+        for _ in range(3):  # the third time while Gemini is paused
+            with pytest.raises(RateLimitError) as raised:
+                await self._in_time(analyzer.analyze("test"))
+
+            assert (raised.value.api_name, raised.value.retry_after, raised.value.overloaded) == ("gemini", 60, True)
+            assert "rate limit" not in str(raised.value)
+        assert gemini.aio.models.generate_content.call_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider", ["gemini", "openai"])
+    async def test_only_the_second_time_in_a_row_pauses_a_provider(self, ai, clock, provider):
+        """One 503 took the AI scores from the rest of a batch when there was no other provider."""
+        gemini = _gemini() if provider == "gemini" else None
+        ai(gemini=gemini, openai=_openai() if provider == "openai" else None)
+        analyzer = _bare_analyzer()
+        late = RateLimitError(provider, 60, overloaded=True)
+        fine = {"compound": 0.5}
+        answers = [late, fine, late, ValueError("no JSON"), late, late, late, fine, late]
+        request = AsyncMock(side_effect=answers)
+        setattr(analyzer, f"_analyze_{provider}", request)
+
+        paused = []
+        for _ in answers:
+            clock.now += analyzer.pause_left(provider)  # until it is asked again
+            with contextlib.suppress(RateLimitError):
+                await analyzer.analyze("test")
+            paused.append(analyzer.pause_left(provider))
+
+        assert request.await_count == len(answers)
+        assert paused == [0, 0, 0, 0, 0, 60, 60, 0, 0]  # after a pause the next failure is enough
+
+    @pytest.mark.asyncio
+    async def test_a_rate_limit_is_still_called_one(self, ai):
+        ai(gemini=_gemini(error=_gemini_error(429, "RESOURCE_EXHAUSTED", "Quota.")))
+        analyzer = _bare_analyzer()
+        analyzer.pauses = {"gemini": ProviderPause(0.0, overloaded=True, used_up="")}  # over long ago
+
+        for _ in range(2):
+            with pytest.raises(RateLimitError) as raised:
+                await analyzer.analyze("test")
+
+            assert raised.value.overloaded is False
+        assert analyzer.pauses["gemini"].overloaded is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("answer", OPENAI_DOES_NOT_KEEP_UP)
+    @pytest.mark.parametrize("gemini_fails", [False, True], ids=["no-gemini", "after-a-gemini-error"])
+    async def test_a_silent_openai_is_told_as_its_rate_limit_is(self, ai, gemini_fails, answer):
+        """The caller stops asking then: it would wait as long for every mention."""
+        gemini = _gemini(error=_gemini_error(500, "INTERNAL", "Internal error.")) if gemini_fails else None
+        ai(gemini=gemini, openai=_openai(error=answer()))
+
+        with pytest.raises(RateLimitError) as raised:
+            await self._in_time(_bare_analyzer().analyze("test"))
+
+        assert (raised.value.api_name, raised.value.retry_after, raised.value.overloaded) == ("openai", 60, True)
+
+    @pytest.mark.asyncio
+    async def test_when_both_are_silent_the_caller_hears_of_gemini(self, ai, caplog):
+        ai(gemini=_gemini(error=_never), openai=_openai(error=_never))
+
+        with caplog.at_level(logging.DEBUG), pytest.raises(RateLimitError) as raised:
+            await self._in_time(_bare_analyzer().analyze("test"))
+
+        assert (raised.value.api_name, raised.value.overloaded) == ("gemini", True)
+        assert "OpenAI did not answer in time either" in caplog.text
+        assert "rate limit" not in caplog.text.lower()
+
+
+# ============================================================
+# 18. BUG-1110: how long a provider is left alone after a 429
+# ============================================================
+
+GOOGLES_TEXT = "GOOGLES-OWN-TEXT about SECRET-POST-TEXT"
+DAY = "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+MINUTE = "GenerateRequestsPerMinutePerProjectPerModel-FreeTier"
+TOKENS = "GenerateContentInputTokensPerModelPerMinute-FreeTier"
+
+
+def _retry(delay):
+    return {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": delay}
+
+
+def _quota(quota_id, value):
+    violation = {
+        "quotaMetric": "generativelanguage.googleapis.com/generate_content_free_tier_requests",
+        "quotaId": quota_id,
+        "quotaDimensions": {"location": "global", "model": "gemini-3.6-flash"},
+        "quotaValue": value,
+    }
+    return {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [violation]}
+
+
+def _google(*details):
+    """Google's answer when a limit is reached."""
+    error = {"code": 429, "message": GOOGLES_TEXT, "status": "RESOURCE_EXHAUSTED", "details": [*details]}
+    return {"error": error}
+
+
+# What staging got on 2026-12-29, after the 20 requests a day of a key without billing.
+DAY_USED_UP = _google(
+    {
+        "@type": "type.googleapis.com/google.rpc.Help",
+        "links": [{"description": GOOGLES_TEXT, "url": "https://ai.google.dev/gemini-api/docs/rate-limits"}],
+    },
+    _quota(DAY, "20"),
+    _retry("27278s"),
+)
+
+
+async def _google_429(body, retry_after=None):
+    """The error that google-genai's own code makes of a 429 answer with this body."""
+    http, errors = pytest.importorskip("httpx2"), pytest.importorskip("google.genai.errors")
+    content = body if isinstance(body, bytes) else json.dumps(body).encode()
+    headers = {} if retry_after is None else {"retry-after": retry_after}
+    with pytest.raises(errors.APIError) as raised:
+        await errors.APIError.raise_for_async_response(http.Response(429, content=content, headers=headers))
+    return raised.value
+
+
+def _openai_429(code, retry_after=None):
+    """The same of OpenAI's library."""
+    http, openai = pytest.importorskip("httpx2"), pytest.importorskip("openai")
+    body = {"error": {"message": f"OPENAIS-OWN-TEXT about {POST}", "type": code, "param": None, "code": code}}
+    headers = {} if retry_after is None else {"retry-after": retry_after}
+    request = http.Request("POST", "https://api.openai.com/v1/chat/completions")
+    answer = http.Response(429, json=body, headers=headers, request=request)
+    return openai.AsyncOpenAI(api_key="sk-test")._make_status_error_from_response(answer)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The analyzer's clock: it stands still until a test moves clock.now."""
+    clock = SimpleNamespace(now=1000.0)
+    stopped = SimpleNamespace(monotonic=lambda: clock.now)
+    monkeypatch.setitem(HybridSentimentAnalyzer.analyze.__globals__, "time", stopped)
+    return clock
+
+
+NOTHING_SAID = (60, "")
+DAY_IS_OVER = (3600, "the day's 20 requests of the Gemini key are used up")
+NO_CREDIT = "the credit or the spending limit of the OpenAI account is used up"
+ODD_DELAYS = ["", "s", "soon", "-5s", "0s", "nans", "infs", "1e999s", None, True, 0, [5], {"seconds": 5}]
+ODD_VIOLATIONS = [None, "x", {}, [], [None, "x", 7], [{}], [{"quotaId": None}], [{"quotaId": "PerYear"}]]
+
+
+class TestHowLongAProviderIsLeftAlone:
+    """Gemini's key has 20 requests a day on staging, and OpenAI's account no credit. Google says in the
+    body how long to wait (27,278 s), and only the header was read: every run asked both again."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("body", "header", "expected"),
+        [
+            pytest.param(DAY_USED_UP, None, DAY_IS_OVER, id="the-day"),
+            pytest.param([DAY_USED_UP], None, DAY_IS_OVER, id="the-day-in-a-list"),
+            pytest.param(
+                _google(_quota(MINUTE, "10"), _retry("27.5s")),
+                None,
+                (28, "the minute's 10 requests of the Gemini key are used up"),
+                id="the-minute",
+            ),
+            pytest.param(
+                _google(_retry("3s"), _quota(TOKENS, "250000")),
+                None,
+                (3, "the minute's 250000 tokens of the Gemini key are used up"),
+                id="the-minutes-tokens",
+            ),
+            pytest.param(
+                _google(_quota(MINUTE, "10"), _quota(DAY, "20"), _retry("40s"), _retry("27278s")),
+                None,
+                DAY_IS_OVER,
+                id="the-longest-of-several",
+            ),
+            pytest.param(
+                _google(_quota(DAY, f"20 {GOOGLES_TEXT}")),
+                None,
+                (60, "the day's requests of the Gemini key are used up"),
+                id="a-limit-that-is-no-number",
+            ),
+            pytest.param(_google(_retry("27.5s")), "90", (90, ""), id="a-longer-header"),
+            pytest.param(_google(_retry("27.5s")), "10", (28, ""), id="a-shorter-header"),
+            pytest.param(_google(_retry("soon")), "41", (41, ""), id="only-the-header-is-usable"),
+            pytest.param(_google(), "Thu, 31 Dec 2026 08:00:00 GMT", NOTHING_SAID, id="a-header-with-a-date"),
+            pytest.param(_google(_retry("99999999999999999999s")), None, (3600, ""), id="for-ever"),
+        ],
+    )
+    async def test_googles_answer(self, ai, clock, body, header, expected):
+        ai(gemini=_gemini(error=await _google_429(body, header)))
+        analyzer = _bare_analyzer()
+
+        with pytest.raises(RateLimitError) as raised:
+            await analyzer.analyze("test")
+
+        assert (raised.value.retry_after, raised.value.used_up) == expected
+        assert (analyzer.pause_left("gemini"), analyzer.pauses["gemini"].used_up) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "body",
+        [
+            *[b"", b"<html>busy</html>", b"null", b"[]", b"7", b'"429"'],
+            *[{}, [DAY_USED_UP, DAY_USED_UP], {"error": None}, {"error": "x"}, {"error": [DAY_USED_UP]}],
+            *[{"error": {"code": 429, "details": details}} for details in (None, "x", {}, [None, "x", 7, {}])],
+            *[_google(_retry(delay)) for delay in ODD_DELAYS],
+            *[_google({**_quota(DAY, "20"), "violations": violations}) for violations in ODD_VIOLATIONS],
+        ],
+        ids=lambda body: (body if isinstance(body, bytes) else json.dumps(body).encode())[-60:].decode(),
+    )
+    async def test_an_answer_that_says_nothing_usable(self, ai, clock, body):
+        """As before: a minute."""
+        ai(gemini=_gemini(error=await _google_429(body)))
+
+        with pytest.raises(RateLimitError) as raised:
+            await _bare_analyzer().analyze("test")
+
+        assert (raised.value.retry_after, raised.value.used_up) == NOTHING_SAID
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("code", "header", "expected"),
+        [
+            ("insufficient_quota", None, (3600, NO_CREDIT)),
+            ("insufficient_quota", "1", (3600, NO_CREDIT)),
+            ("rate_limit_exceeded", "20", (20, "")),
+            ("rate_limit_exceeded", "86400", (3600, "")),
+            ("rate_limit_exceeded", None, NOTHING_SAID),
+            (None, None, NOTHING_SAID),
+        ],
+    )
+    async def test_openais_answer(self, ai, clock, code, header, expected):
+        openai = _openai(error=_openai_429(code, header))
+        ai(openai=openai)
+        analyzer = _bare_analyzer()
+
+        for _ in range(2):  # the second time nothing is sent
+            with pytest.raises(RateLimitError) as raised:
+                await analyzer.analyze("test")
+            assert (raised.value.api_name, raised.value.retry_after, raised.value.used_up) == ("openai", *expected)
+
+        assert openai.chat.completions.create.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_the_log_says_it_in_our_own_words(self, ai, caplog):
+        ai(
+            gemini=_gemini(error=await _google_429(DAY_USED_UP)),
+            openai=_openai(error=_openai_429("insufficient_quota")),
+        )
+
+        with caplog.at_level(logging.DEBUG), pytest.raises(RateLimitError) as raised:
+            await _bare_analyzer().analyze(POST)
+
+        assert "the day's 20 requests of the Gemini key are used up" in caplog.text
+        assert NO_CREDIT in caplog.text
+        for theirs in (SECRET, "OWN-TEXT", "FreeTier", "googleapis"):
+            assert theirs not in caplog.text + str(raised.value)
+
+
+class TestEachProviderHasAPauseOfItsOwn:
+    """After one mention that no provider answered, the word list scored the rest of the batch, although
+    Gemini would have answered the next one: only OpenAI was over its limit."""
+
+    @pytest.mark.asyncio
+    async def test_gemini_is_asked_while_openai_is_paused(self, ai, clock):
+        gemini = _gemini(error=_gemini_error(500, "INTERNAL", "Internal error."))
+        openai = _openai(error=_openai_429("insufficient_quota"))
+        ai(gemini=gemini, openai=openai)
+        analyzer = _bare_analyzer()
+        with pytest.raises(RateLimitError) as raised:
+            await analyzer.analyze("first")
+        assert raised.value.api_name == "openai"
+        assert analyzer.can_ask_ai()
+
+        gemini.aio.models.generate_content.side_effect = None
+        result = await analyzer.analyze("second")
+
+        assert result.sources_used == ["gemini"]
+        assert openai.chat.completions.create.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_paused_openai_is_told_as_if_it_had_refused(self, ai, clock):
+        gemini, openai = _gemini(error=_gemini_error(500, "INTERNAL", "Internal error.")), _openai()
+        ai(gemini=gemini, openai=openai)
+        analyzer = _bare_analyzer()
+        analyzer.pause("openai", 100, used_up="its credit")
+
+        clock.now += 40
+        with pytest.raises(RateLimitError) as raised:
+            await analyzer.analyze("test")
+
+        limit = raised.value
+        assert (limit.api_name, limit.retry_after, limit.overloaded, limit.used_up) == (
+            "openai",
+            60,
+            False,
+            "its credit",
+        )
+        openai.chat.completions.create.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_each_one_is_asked_again_when_its_own_pause_is_over(self, ai, clock):
+        gemini = _gemini(error=await _google_429(_google(_quota(MINUTE, "10"), _retry("30s"))))
+        openai = _openai(error=_openai_429("rate_limit_exceeded", "50"))
+        ai(gemini=gemini, openai=openai)
+        analyzer = _bare_analyzer()
+
+        asked, can_ask = [], []
+        for clock.now in (1000, 1029, 1030, 1049, 1050):
+            can_ask.append(analyzer.can_ask_ai())
+            with pytest.raises(RateLimitError) as raised:
+                await analyzer.analyze("test")
+            assert raised.value.api_name == "gemini"  # as before, when both refuse
+            asked.append((gemini.aio.models.generate_content.await_count, openai.chat.completions.create.await_count))
+
+        assert asked == [(1, 1), (1, 1), (2, 1), (2, 1), (2, 2)]
+        assert can_ask == [True, False, True, False, True]
+
+    @pytest.mark.parametrize(
+        ("configured", "paused", "expected"),
+        [
+            ("gemini openai", "", True),
+            ("gemini openai", "gemini", True),
+            ("gemini openai", "openai", True),
+            ("gemini openai", "gemini openai", False),
+            ("gemini", "openai", True),
+            ("gemini", "gemini", False),
+            ("openai", "gemini", True),
+            ("openai", "openai", False),
+            ("", "", False),
+        ],
+    )
+    def test_whether_there_is_somebody_to_ask(self, ai, clock, configured, paused, expected):
+        ai(**{name: MagicMock() for name in configured.split()})
+        analyzer = _bare_analyzer()
+        for name in paused.split():
+            analyzer.pause(name, 1)
+
+        assert analyzer.can_ask_ai() is expected
+        clock.now += 1
+        assert analyzer.can_ask_ai() is bool(configured)

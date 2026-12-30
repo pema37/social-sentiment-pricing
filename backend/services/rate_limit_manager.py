@@ -20,6 +20,7 @@ Usage:
             record_api_rate_limit("openai", retry_after=60)
 """
 
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
@@ -49,6 +50,10 @@ class CircuitBreaker:
     failure_count: int = 0
     failure_threshold: int = 2
     last_failure_message: str = ""
+    rate_limited: bool = False  # the last failure was a rate limit
+
+    def __post_init__(self):
+        self.normal_cooldown_seconds = self.cooldown_seconds
 
     def is_available(self) -> bool:
         """Check if the API is available for requests."""
@@ -67,6 +72,13 @@ class CircuitBreaker:
         # HALF_OPEN - allow one test request
         return True
 
+    def seconds_left(self) -> int:
+        """Whole seconds (rounded up) until requests are allowed again; 0 when they are now."""
+        if self.state != CircuitState.OPEN or not self.opened_at:
+            return 0
+        elapsed = (datetime.now(UTC) - self.opened_at).total_seconds()
+        return max(0, math.ceil(self.cooldown_seconds - elapsed))
+
     def record_success(self):
         """Record a successful API call."""
         if self.state == CircuitState.HALF_OPEN:
@@ -75,29 +87,28 @@ class CircuitBreaker:
         self.failure_count = 0
         self.opened_at = None
         self.last_failure_message = ""
+        self.cooldown_seconds = self.normal_cooldown_seconds
 
-    def record_failure(self, error_message: str = "", is_rate_limit: bool = False):
-        """Record a failed API call."""
+    def record_failure(self, error_message: str = "", is_rate_limit: bool = False, retry_after: int | None = None):
+        """Record a failed API call. `retry_after`: how long the API asked to be left alone."""
         self.failure_count += 1
         self.last_failure_message = error_message
+        self.rate_limited = is_rate_limit
 
         # Rate limits immediately open the circuit
         if is_rate_limit or self.failure_count >= self.failure_threshold:
+            # Each pause has its own length: the next failure may be over in a minute after one of an hour.
+            self.cooldown_seconds = max(retry_after or 0, self.normal_cooldown_seconds)
             self.state = CircuitState.OPEN
             self.opened_at = datetime.now(UTC)
             logger.warning(f"Circuit {self.name} → OPEN for {self.cooldown_seconds}s. Reason: {error_message}")
 
     def get_status(self) -> dict:
         """Get current circuit status."""
-        remaining = 0
-        if self.state == CircuitState.OPEN and self.opened_at:
-            elapsed = (datetime.now(UTC) - self.opened_at).total_seconds()
-            remaining = max(0, self.cooldown_seconds - elapsed)
-
         return {
             "name": self.name,
             "state": self.state.value,
-            "cooldown_remaining": int(remaining),
+            "cooldown_remaining": self.seconds_left(),
             "failure_count": self.failure_count,
         }
 
@@ -140,12 +151,10 @@ class RateLimitManager:
         """Record a successful API call."""
         self.get_circuit(api_name).record_success()
 
-    def record_rate_limit(self, api_name: str, retry_after: int | None = None):
-        """Record a rate limit (429) response."""
-        circuit = self.get_circuit(api_name)
-        if retry_after:
-            circuit.cooldown_seconds = max(retry_after, circuit.cooldown_seconds)
-        circuit.record_failure("Rate limit (429)", is_rate_limit=True)
+    def record_rate_limit(self, api_name: str, retry_after: int | None = None, used_up: str = ""):
+        """Record a rate limit (429) response. `used_up` says what is, for the log: never an API's own text."""
+        message = used_up or "Rate limit (429)"
+        self.get_circuit(api_name).record_failure(message, is_rate_limit=True, retry_after=retry_after)
 
     def record_failure(self, api_name: str, error_message: str = ""):
         """Record a non-rate-limit failure."""
@@ -181,9 +190,9 @@ def record_api_success(api_name: str):
     get_rate_limit_manager().record_success(api_name)
 
 
-def record_api_rate_limit(api_name: str, retry_after: int | None = None):
+def record_api_rate_limit(api_name: str, retry_after: int | None = None, used_up: str = ""):
     """Record rate limit hit."""
-    get_rate_limit_manager().record_rate_limit(api_name, retry_after)
+    get_rate_limit_manager().record_rate_limit(api_name, retry_after, used_up)
 
 
 def record_api_failure(api_name: str, error: str = ""):

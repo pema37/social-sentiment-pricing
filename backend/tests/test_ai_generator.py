@@ -3,8 +3,7 @@ Tests for services/ai_generator.py — AIGeneratorService
 
 Covers:
 - is_available / get_available_providers / _get_primary_provider
-- _call_gemini_sync: new API, legacy API
-- _call_gemini: async wrapper
+- _call_gemini: new API, legacy API
 - _call_openai: calls completions
 - _generate: gemini success, gemini fail → openai fallback, both fail, no providers
 - _parse_json_response: plain JSON, markdown fenced, invalid JSON
@@ -147,24 +146,26 @@ class TestGetPrimaryProvider:
         assert _make_service()._get_primary_provider() == "none"
 
 
-class TestCallGeminiSync:
-    def test_new_api(self):
+class TestCallGemini:
+    # 2026-12-29 (BUG-1110): the async client, so that a request over its time limit can be closed.
+    @pytest.mark.asyncio
+    async def test_new_api(self):
         mock_client = MagicMock()
         mock_response = MagicMock()
         mock_response.text = "  Generated text  "
-        mock_client.models.generate_content.return_value = mock_response
+        mock_client.aio.models.generate_content = AsyncMock(return_value=mock_response)
 
         svc = _make_service(gemini_client=mock_client)
         svc._using_new_api = True
 
-        result = svc._call_gemini_sync("System prompt", "User message")
+        result = await svc._call_gemini("System prompt", "User message")
         assert result == "Generated text"
-        call_kwargs = mock_client.models.generate_content.call_args
-        prompt = call_kwargs.kwargs.get("contents") or call_kwargs[1].get("contents")
+        prompt = mock_client.aio.models.generate_content.await_args.kwargs["contents"]
         assert "System prompt" in prompt
         assert "User message" in prompt
 
-    def test_legacy_api(self):
+    @pytest.mark.asyncio
+    async def test_legacy_api(self):
         mock_client = MagicMock()
         mock_response = MagicMock()
         mock_response.text = "  Legacy result  "
@@ -173,18 +174,8 @@ class TestCallGeminiSync:
         svc = _make_service(gemini_client=mock_client)
         svc._using_new_api = False
 
-        result = svc._call_gemini_sync("Sys", "User")
+        result = await svc._call_gemini("Sys", "User")
         assert result == "Legacy result"
-
-
-class TestCallGemini:
-    @pytest.mark.asyncio
-    async def test_async_wrapper(self):
-        svc = _make_service(gemini_client=MagicMock())
-        svc._call_gemini_sync = MagicMock(return_value="async result")
-
-        result = await svc._call_gemini("sys", "user")
-        assert result == "async result"
 
 
 class TestCallOpenAI:
@@ -288,7 +279,7 @@ class TestPublicParseJsonResponse:
         svc = _make_service(gemini_client=MagicMock(), openai_client=MagicMock())
 
         assert svc.parse_json_response(text) == {"key": "value"} == svc._parse_json_response(text)
-        svc.gemini_client.models.generate_content.assert_not_called()
+        svc.gemini_client.aio.models.generate_content.assert_not_called()
         svc.openai_client.chat.completions.create.assert_not_called()
 
     def test_invalid_json_raises_a_value_error(self):
@@ -517,14 +508,16 @@ class TestGeminiModel:
     def test_is_the_replacement_model(self):
         assert GEMINI_MODEL == "gemini-3.6-flash"
 
-    def test_new_sdk_requests_ask_for_it(self, generator_module, gemini_sdks, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_new_sdk_requests_ask_for_it(self, generator_module, gemini_sdks, monkeypatch):
         monkeypatch.setattr(generator_module, "GEMINI_NEW_API", True)
+        client = gemini_sdks.genai.Client.return_value
+        generate_content = client.aio.models.generate_content = AsyncMock(return_value=SimpleNamespace(text="text"))
         svc = AIGeneratorService()
 
-        svc._call_gemini_sync("System prompt", "User message")
+        await svc._call_gemini("System prompt", "User message")
 
-        generate_content = gemini_sdks.genai.Client.return_value.models.generate_content
-        assert generate_content.call_args.kwargs["model"] == GEMINI_MODEL
+        assert generate_content.await_args.kwargs["model"] == GEMINI_MODEL
         assert svc.get_health()["gemini_model"] == GEMINI_MODEL
 
     @pytest.mark.asyncio
@@ -647,6 +640,48 @@ class TestGeminiModelHasOneHome:
 
 
 # ===========================================================================
+# BUG-710: every Gemini request says how much it may write and how hard the model thinks
+# ===========================================================================
+
+
+def _calls_in_the_application(*names: str) -> list[tuple[str, set[str | None]]]:
+    """(where, the names of its keyword arguments) of every call of one of `names` in the application;
+    None stands for a **dict."""
+    found = []
+    for package in ("api", "core", "services", "workers"):
+        for path in sorted(Path(_backend_dir, package).rglob("*.py")):
+            source = path.read_text(encoding="utf-8")
+            if any(name in source for name in names):  # only a few files are parsed
+                found += [
+                    (f"{path.relative_to(_backend_dir)}:{node.lineno}", {keyword.arg for keyword in node.keywords})
+                    for node in ast.walk(ast.parse(source))
+                    if isinstance(node, ast.Call)
+                    and getattr(node.func, "attr", getattr(node.func, "id", None)) in names
+                ]
+    return found
+
+
+class TestEveryRequestHasALimitAndALevel:
+    """Left alone, the model may write 65,536 tokens and thinks at "medium", and a prompt can ask for that."""
+
+    def test_every_config_names_both(self):
+        configs = _calls_in_the_application("GenerateContentConfig")
+
+        # The one from a **dict is _with_time_limit's copy of a caller's config.
+        lacking = [
+            at for at, given in configs if None not in given and not {"max_output_tokens", "thinking_config"} <= given
+        ]
+        assert len(configs) >= 8  # the scan finds them
+        assert lacking == []
+
+    def test_every_request_with_options_of_its_own_gives_a_config(self):
+        requests = _calls_in_the_application("generate_content_with_config", "stream_content_with_config")
+
+        assert len(requests) >= 7
+        assert [at for at, given in requests if "config" not in given] == []
+
+
+# ===========================================================================
 # BUG-076, BUG-358: every model request goes through services/ai_generator.py
 # ===========================================================================
 
@@ -673,7 +708,14 @@ AI_GENERATOR_USERS = [
 SDK_CLIENT_CLASSES = {"Client", "GenerativeModel", "OpenAI", "AsyncOpenAI", "AzureOpenAI", "AsyncAzureOpenAI"}
 # Request methods of those SDKs, and AIGeneratorService's private ones.
 SDK_REQUEST_METHODS = {"generate_content", "generate_content_stream", "send_message", "start_chat"}
-PRIVATE_GENERATOR_METHODS = {"_generate", "_call_gemini", "_call_gemini_sync", "_call_openai"}
+PRIVATE_GENERATOR_METHODS = {
+    "_generate",
+    "_call_gemini",
+    "_ask_gemini",
+    "_gemini_chunks",
+    "_call_openai",
+    "_ask_openai",
+}
 # Every private member of AIGeneratorService: its private methods (_parse_json_response included)
 # and the SDK flag __init__ sets. The modules above use its public names instead.
 PRIVATE_GENERATOR_MEMBERS = {

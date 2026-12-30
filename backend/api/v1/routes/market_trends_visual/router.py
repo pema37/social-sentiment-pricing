@@ -219,7 +219,8 @@ async def analyze_image_only(
     Analyze just a chart image without additional market data.
 
     Useful for quick visual pattern recognition on uploaded charts.
-    Returns the visual analysis as plain text; 500 when the chart cannot be read.
+    Returns the visual analysis as plain text; 503 when no model answers, 500 when the chart
+    cannot be read.
     """
     # 400 when the file is not an image of a type we take, or is too large.
     image_bytes, image_type = await read_image_upload(image)
@@ -236,6 +237,8 @@ async def analyze_image_only(
 
     except Exception as e:
         logger.exception("Image-only analysis failed")
+        if no_ai_answer(e):
+            raise HTTPException(status_code=503, detail=AI_UNAVAILABLE) from None
         raise HTTPException(status_code=500, detail=IMAGE_ANALYSIS_FAILED) from e
 
 

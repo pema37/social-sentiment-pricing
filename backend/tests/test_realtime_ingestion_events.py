@@ -32,12 +32,14 @@ import sys
 import time
 import types
 from datetime import UTC, datetime
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import Insert
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
@@ -47,6 +49,7 @@ from sqlmodel import SQLModel, select
 import models  # noqa: F401  -- every table, so SQLAlchemy can configure the mappers
 from models.sentiment import Sentiment
 from models.social_mention import SocialMention
+from models.user import User
 from workers.tasks import ingestion_tasks
 
 pytestmark = pytest.mark.timeout(60)
@@ -85,7 +88,10 @@ class Session:
         self.added: list = []
         self.commits = 0
 
-    async def execute(self, statement):
+    async def execute(self, statement, rows=()):
+        if isinstance(statement, Insert):  # the mentions of fetch_for_product: each is stored
+            self.added.extend(SocialMention(**row) for row in rows)
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [row["id"] for row in rows]))
         if any(column.get("name") == "source_id" for column in statement.column_descriptions):
             # fetch_for_product's look for posts stored already (2026-12-11): none is.
             return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
@@ -334,6 +340,11 @@ def analyzer(monkeypatch):
     """The analyzer and rate-limit manager modules the task imports, as stand-ins scoring from SCORES."""
 
     class HybridSentimentAnalyzer:
+        pauses = types.MappingProxyType({})
+
+        def can_ask_ai(self):
+            return True
+
         def get_available_sources(self):
             return ["vader", "gemini"]
 
@@ -385,14 +396,16 @@ def _uuid_on_sqlite(type_, compiler, **kw):
 
 
 class Database:
-    """The social_mentions and sentiments tables in SQLite, and sessions on them configured like the task's."""
+    """The mentions with their owners, and their scores, in SQLite, and sessions on it configured like the task's."""
 
     def __init__(self, engine):
         self.engine = engine
         self.sessions = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
     async def add(self, rows):
+        owners = {row.user_id for row in rows}
         async with self.sessions() as session:
+            session.add_all(User(id=owner, email=f"{owner}@example.com", hashed_password="x") for owner in owners)
             session.add_all(rows)
             await session.commit()
 
@@ -417,7 +430,8 @@ async def database():
     pytest.importorskip("aiosqlite", reason="needs the async SQLite driver aiosqlite (requirements-dev.txt)")
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
     async with engine.begin() as connection:
-        await connection.run_sync(SQLModel.metadata.create_all, tables=[SocialMention.__table__, Sentiment.__table__])
+        tables = [User.__table__, SocialMention.__table__, Sentiment.__table__]
+        await connection.run_sync(SQLModel.metadata.create_all, tables=tables)
     yield Database(engine)
     await engine.dispose()
 
@@ -472,7 +486,8 @@ class TestProcessPendingMentions:
         }
         for envelope in sent:
             assert json.loads(json.dumps(envelope)) == envelope
-        assert log == ["commit", "commit", "commit", "publish", "publish"]
+        # Two for each mention: one ends its read, so that no connection is held while a model works.
+        assert log == [*["commit"] * 6, "publish", "publish"]
 
     async def test_a_row_that_fails_at_flush_is_left_out_and_marked(self, batch, sent, database):
         """The "great" row (the third) fails at flush, as a database error would, on a real session."""
@@ -487,6 +502,11 @@ class TestProcessPendingMentions:
         assert result["error_count"] == 1
         mentions, rows = await database.contents()
         assert sorted(row.raw_text for row in rows) == ["bad", "good"]
+        # What the analysis answered is kept with the scores (BUG-392).
+        assert {(row.raw_text, row.sentiment_label, row.confidence, row.analyzer) for row in rows} == {
+            ("good", "positive", Decimal("0.8"), "gemini"),
+            ("bad", "very_negative", Decimal("0.8"), "gemini"),
+        }
         assert all(mention.processed for mention in mentions.values())
         assert "refused" in mentions["great"].raw_data["sentiment_error"]
         assert "sentiment" not in mentions["great"].raw_data

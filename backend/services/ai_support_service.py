@@ -8,7 +8,25 @@ Both providers are services/ai_generator.py's clients, the app's one AI entry po
 
 import logging
 
+from services.ai_generator import (
+    GEMINI_TEXT_SECONDS,
+    UnusableAnswerError,
+    gemini_text_config,
+    hit_output_limit,
+    log_no_provider_left,
+    openai_may_follow,
+)
+
 logger = logging.getLogger(__name__)
+
+# What Gemini may write for one answer, in tokens, its thinking included (BUG-710): eight times what
+# OpenAI gets. A user can ask for a text of any length, so this one can be reached.
+GEMINI_MAX_OUTPUT_TOKENS = 4096
+
+# Added to an answer that was cut off at the limit.
+CUT_OFF_NOTE = "\n\n(This answer was cut off because it got too long. Ask me to go on, or ask about one part of it.)"
+# The page sends the answer back with the next message, and schemas/ai_support.py refuses a longer text there.
+HISTORY_TEXT_MAX_LENGTH = 5000
 
 
 def _ai():
@@ -140,9 +158,10 @@ class AISupportService:
         Send a message and get AI response.
         Tries Gemini first (primary), falls back to OpenAI if needed.
 
-        Gemini gets the conversation as one prompt (no request config: the model's default
-        thinking level, no output cap); OpenAI gets it as chat messages (max_tokens 500,
-        temperature 0.7). The Gemini request needs the google-genai SDK.
+        Gemini gets the conversation as one prompt (GEMINI_MAX_OUTPUT_TOKENS); OpenAI gets it as
+        chat messages (max_tokens 500, temperature 0.7), as a second call of the user's AI budget when
+        Gemini answered without text (openai_may_follow). An answer that was cut off says so
+        (CUT_OFF_NOTE). The Gemini request needs the google-genai SDK.
         """
         ai = _ai()
         if not ai.is_available():
@@ -167,21 +186,38 @@ class AISupportService:
         # Try Gemini first (primary), then OpenAI (fallback)
         provider = "none"
         assistant_message = None
+        ask_openai = "openai" in ai.get_available_providers()
 
         if ai.supports_gemini_config():
             try:
-                response = await ai.generate_content_with_config(self._gemini_prompt(messages), purpose="support.chat")
-                assistant_message = response.text
+                response = await ai.generate_content_with_config(
+                    self._gemini_prompt(messages),
+                    config=gemini_text_config(GEMINI_MAX_OUTPUT_TOKENS),
+                    purpose="support.chat",
+                    timeout=GEMINI_TEXT_SECONDS,
+                )
+                text = response.text
+                if not text or not text.strip():
+                    raise UnusableAnswerError("The answer has no text")
+                if hit_output_limit(response) or len(text) > HISTORY_TEXT_MAX_LENGTH:
+                    text = text[: HISTORY_TEXT_MAX_LENGTH - len(CUT_OFF_NOTE)] + CUT_OFF_NOTE
+                assistant_message = text
                 provider = "gemini"
             except Exception as e:
                 # ai_generator has logged the error by type; its text can quote the conversation.
                 logger.warning("Gemini failed, trying OpenAI: %s", type(e).__name__)
+                if ask_openai:
+                    ask_openai = openai_may_follow(e)
+                else:
+                    log_no_provider_left("support.chat", e)
 
-        if assistant_message is None and "openai" in ai.get_available_providers():
+        if assistant_message is None and ask_openai:
             try:
                 assistant_message = await ai.generate_openai_chat(
-                    messages, temperature=0.7, max_tokens=500, purpose="support.chat"
+                    messages, temperature=0.7, max_tokens=500, purpose="support.chat", cut_off_note=CUT_OFF_NOTE
                 )
+                if not assistant_message or not assistant_message.strip():
+                    raise UnusableAnswerError("The answer has no text")
                 provider = "openai"
             except Exception as e:
                 logger.error("OpenAI also failed: %s", type(e).__name__)

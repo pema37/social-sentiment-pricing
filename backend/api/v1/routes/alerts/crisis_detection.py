@@ -109,7 +109,8 @@ def _generate_basic_crisis_summary(name: str, severity: str, drop: float, count:
 
 async def _generate_crisis_summary(ai_generator, name: str, severity: str, drop: float, texts: list) -> dict:
     """Generate AI-powered crisis summary: services/ai_generator.py's generate_text, Gemini first
-    and OpenAI when Gemini fails (BUG-076). Raises when no provider answers."""
+    and OpenAI when Gemini fails (BUG-076). Raises when no provider answers, and logs that for
+    Sentry (BUG-1042): the scan goes on without the summary."""
 
     prompt = f"""Analyze this potential PR/sentiment crisis:
 
@@ -131,6 +132,7 @@ Return JSON: {{"summary": "...", "actions": ["...", "..."]}}"""
         prompt,
         temperature=0.5,
         max_tokens=400,
+        purpose="alerts.crisis_summary",
     )
 
     return ai_generator.parse_json_response(result_text)
@@ -155,7 +157,7 @@ async def detect_sentiment_crises(
     Scans all products for significant sentiment drops and provides
     AI-generated analysis of potential PR crises.
     """
-    from services.ai_generator import ai_generator
+    from services.ai_generator import ai_generator, no_ai_answer
 
     cutoff = datetime.now(UTC) - timedelta(hours=hours)
     previous_cutoff = cutoff - timedelta(hours=hours)
@@ -252,8 +254,9 @@ async def detect_sentiment_crises(
     if ai_generator.is_available():
         to_summarize = [index for index, alert in enumerate(crises) if alert.sample_texts][:AI_SUMMARIES_MAX]
         await session.commit()  # the connection goes back to the pool while the model works (BUG-722)
-        granted = grant_ai_calls(current_user.id, len(to_summarize))
-        for index in to_summarize[:granted]:
+        for index in to_summarize:
+            if not grant_ai_calls(current_user.id):
+                break
             alert = crises[index]
             try:
                 ai_result = await _generate_crisis_summary(
@@ -272,10 +275,11 @@ async def detect_sentiment_crises(
                         "ai_powered": True,
                     }
                 )
-            except Exception:
+            except Exception as e:
                 # No provider answered, or not with what was asked for: the alert keeps its
-                # non-AI summary.
-                continue
+                # non-AI summary. When nobody answered, the next request would wait as long.
+                if no_ai_answer(e):
+                    break
 
     return CrisisDetectionResponse(
         crises_detected=len(crises),

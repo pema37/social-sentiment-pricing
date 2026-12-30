@@ -9,12 +9,17 @@ AIGeneratorService's public entry points for model calls made outside services/a
   own provider order (the support chat's conversation, per-mention sentiment).
 
 Provider errors are logged by type and short status only: their text can echo the prompt.
+
+BUG-710: what an answer may hold, what happens with one that is of no use, and who pays when OpenAI
+is asked after it. BUG-1042: the error line of a feature that no provider is left to answer.
 """
 
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from google.genai import types
 
 from services.ai_generator import (
     GEMINI_MODEL,
@@ -22,6 +27,7 @@ from services.ai_generator import (
     AIGeneratorService,
     GeminiUnavailableError,
     OpenAIUnavailableError,
+    no_ai_answer,
 )
 
 SECRET = "SECRET-PROMPT-TEXT"
@@ -43,20 +49,33 @@ def _service(gemini_client=None, openai_client=None, new_api=True):
     return svc
 
 
-def _gemini_sync_client(text=None, error=None):
-    """A google-genai client whose sync generate_content answers `text` (what _generate uses)."""
+def _gemini_client(text=None, error=None, answer=None):
+    """A google-genai client whose generate_content answers `text`, or `answer` as it is."""
     client = MagicMock(name="genai.Client")
-    if error is not None:
-        client.models.generate_content.side_effect = error
-    else:
-        client.models.generate_content.return_value.text = text
+    client.aio.models.generate_content = AsyncMock(return_value=answer or MagicMock(text=text), side_effect=error)
     return client
 
 
-def _openai_client(content=None, error=None):
+def _answer(text, finish_reason="STOP"):
+    """One answer of Gemini's (or one chunk of a stream), as google-genai gives it."""
+    parts = [] if text is None else [types.Part(text=text)]
+    candidate = types.Candidate(content=types.Content(role="model", parts=parts), finish_reason=finish_reason)
+    return types.GenerateContentResponse(candidates=[candidate])
+
+
+def _text_config(max_output_tokens=8192):
+    """What a plain text request asks for: a limit and a level (BUG-710), and a time limit (BUG-1110)."""
+    return types.GenerateContentConfig(
+        max_output_tokens=max_output_tokens,
+        thinking_config=types.ThinkingConfig(thinking_level="low"),
+        http_options=types.HttpOptions(timeout=60_000),
+    )
+
+
+def _openai_client(content=None, error=None, finish_reason="stop"):
     client = MagicMock(name="AsyncOpenAI")
     response = MagicMock()
-    response.choices = [MagicMock()]
+    response.choices = [MagicMock(finish_reason=finish_reason)]
     response.choices[0].message.content = content
     client.chat.completions.create = AsyncMock(return_value=response, side_effect=error)
     return client
@@ -82,20 +101,26 @@ def _gemini_stream_client(stream=None, error=None):
 
 class TestGenerateText:
     async def test_gemini_answers_first(self):
-        gemini = _gemini_sync_client(text="  Gemini answer  ")
+        gemini = _gemini_client(text="  Gemini answer  ")
         openai = _openai_client(content="unused")
 
         result = await _service(gemini, openai).generate_text("System prompt", "User message")
 
         assert result == ("Gemini answer", "gemini")
-        # One prompt, no request config: no output cap, the model's default thinking level.
-        gemini.models.generate_content.assert_called_once_with(
-            model=GEMINI_MODEL, contents="System prompt\n\n---\n\nUser message"
+        gemini.aio.models.generate_content.assert_awaited_once_with(
+            model=GEMINI_MODEL, contents="System prompt\n\n---\n\nUser message", config=_text_config()
         )
         openai.chat.completions.create.assert_not_awaited()
 
+    async def test_a_caller_of_long_lists_may_ask_for_more(self):
+        gemini = _gemini_client(text="answer")
+
+        await _service(gemini).generate_text("sys", "msg", gemini_max_tokens=16_384)
+
+        assert gemini.aio.models.generate_content.await_args.kwargs["config"] == _text_config(16_384)
+
     async def test_openai_fallback_gets_the_temperature_and_token_limit(self):
-        gemini = _gemini_sync_client(error=_ProviderError(f"404 echo {SECRET}"))
+        gemini = _gemini_client(error=_ProviderError(f"404 echo {SECRET}"))
         openai = _openai_client(content="  OpenAI answer  ")
 
         result = await _service(gemini, openai).generate_text("sys", "msg", temperature=0.5, max_tokens=300)
@@ -124,10 +149,12 @@ class TestGenerateText:
         result = await _service(legacy, new_api=False).generate_text("sys", "msg")
 
         assert result == ("legacy answer", "gemini")
-        legacy.generate_content.assert_called_once_with("sys\n\n---\n\nmsg")
+        legacy.generate_content.assert_called_once_with(
+            "sys\n\n---\n\nmsg", generation_config={"max_output_tokens": 8192}, request_options={"timeout": 60}
+        )
 
     async def test_every_provider_failing_raises_value_error_without_provider_text(self, caplog):
-        gemini = _gemini_sync_client(error=_ProviderError(f"Gemini echoed {SECRET}"))
+        gemini = _gemini_client(error=_ProviderError(f"Gemini echoed {SECRET}"))
         openai = _openai_client(error=_ProviderError(f"OpenAI echoed {SECRET}", status_code=429))
 
         with caplog.at_level(logging.WARNING, logger="services.ai_generator"):
@@ -143,6 +170,163 @@ class TestGenerateText:
 
 
 # ===========================================================================
+# An answer that was billed and is of no use (BUG-710)
+# ===========================================================================
+
+
+OF_NO_USE = {
+    "no text": _answer(None, "MAX_TOKENS"),  # the model was still thinking when it reached the limit
+    "blank": _answer(" \n"),
+    "cut off": _answer('{"summary": "Reviews turned after', "MAX_TOKENS"),
+}
+
+
+@pytest.fixture
+def budget(monkeypatch):
+    """The AI budget of the user who asks: `left` calls are left, `asked` counts who wanted one more. How
+    core/rate_limit.py gets there: tests/integration_security/test_ai_budgets.py."""
+    state = SimpleNamespace(left=5, asked=0)
+
+    def one_more_ai_call():
+        state.asked += 1
+        state.left -= 1
+        return state.left >= 0
+
+    monkeypatch.setitem(AIGeneratorService._generate.__globals__, "one_more_ai_call", one_more_ai_call)
+    return state
+
+
+class TestAnAnswerOfNoUse:
+    @pytest.mark.parametrize("answer", OF_NO_USE.values(), ids=OF_NO_USE)
+    async def test_openai_is_asked_as_a_second_call(self, budget, answer):
+        openai = _openai_client(content="OpenAI answer")
+
+        result = await _service(_gemini_client(answer=answer), openai).generate_text("sys", "msg")
+
+        assert result == ("OpenAI answer", "openai")
+        assert budget.asked == 1
+
+    @pytest.mark.parametrize("answer", OF_NO_USE.values(), ids=OF_NO_USE)
+    async def test_openai_is_not_asked_when_the_budget_has_no_second_call(self, budget, answer):
+        budget.left = 0
+        openai = _openai_client(content="OpenAI answer")
+
+        with pytest.raises(ValueError, match="No AI service available"):
+            await _service(_gemini_client(answer=answer), openai).generate_text("sys", "msg")
+
+        openai.chat.completions.create.assert_not_awaited()
+
+    @pytest.mark.parametrize("answer", OF_NO_USE.values(), ids=OF_NO_USE)
+    async def test_without_openai_the_caller_gets_an_error_and_not_half_a_text(self, answer):
+        with pytest.raises(ValueError, match="No AI service available") as raised:
+            await _service(_gemini_client(answer=answer)).generate_text("sys", "msg")
+
+        assert no_ai_answer(raised.value) is False  # Gemini works: no 503 for the merchant
+
+    @pytest.mark.parametrize(
+        "error",
+        [ConnectionError("no route"), TimeoutError(), *(_ProviderError("refused", code) for code in (400, 429, 503))],
+        ids=["no connection", "time limit", "400", "429", "503"],
+    )
+    async def test_a_request_without_an_answer_and_openai_are_one_call(self, budget, error):
+        budget.left = 0
+        openai = _openai_client(content="OpenAI answer")
+
+        result = await _service(_gemini_client(error=error), openai).generate_text("sys", "msg")
+
+        assert result == ("OpenAI answer", "openai")
+        assert budget.asked == 0
+
+    async def test_a_whole_answer_is_one_call(self, budget):
+        assert await _service(_gemini_client(answer=_answer("Fine.")), _openai_client()).generate_text("s", "m") == (
+            "Fine.",
+            "gemini",
+        )
+        assert budget.asked == 0
+
+
+# ===========================================================================
+# No provider is left to answer (BUG-1042)
+# ===========================================================================
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The time by which the error lines are bounded; none was written before the test."""
+    names = AIGeneratorService._generate.__globals__
+    now = SimpleNamespace(seconds=1000.0)
+    monkeypatch.setitem(names, "_no_provider_left_logged", {})
+    monkeypatch.setitem(names, "time", SimpleNamespace(monotonic=lambda: now.seconds))
+    return now
+
+
+def _error_lines(caplog):
+    return [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+class TestNoProviderIsLeft:
+    LINE = "No AI provider is left to answer: purpose={} error={}"
+
+    async def test_the_explanation_of_a_price_says_so(self, clock, caplog):
+        svc = _service(_gemini_client(error=_ProviderError(f"429 echo {SECRET}", status_code=429)))
+
+        explanation = await svc.generate_pricing_explanation("Mug", 10.0, 12.0)
+
+        assert explanation["ai_generated"] is False  # the merchant reads the built-in text
+        assert _error_lines(caplog) == [self.LINE.format("pricing.explanation", "_ProviderError")]
+
+    async def test_one_line_in_ten_minutes(self, clock, caplog):
+        svc = _service(_gemini_client(error=ConnectionError(SECRET)))
+        line = self.LINE.format("pricing.explanation", "ConnectionError")
+
+        async def lines_after(seconds):
+            clock.seconds += seconds
+            for _request in range(3):
+                await svc.generate_pricing_explanation("Mug", 10.0, 12.0)
+            return _error_lines(caplog)
+
+        assert await lines_after(0) == [line]
+        assert await lines_after(599) == [line]
+        assert await lines_after(1) == [line, line]
+
+    async def test_each_purpose_has_its_own_line(self, clock, caplog):
+        svc = _service(_gemini_client(error=ConnectionError(SECRET)))
+
+        for purpose in ("one", "two", "one"):
+            with pytest.raises(ValueError):
+                await svc.generate_text("sys", "msg", purpose=purpose)
+
+        assert _error_lines(caplog) == [self.LINE.format(name, "ConnectionError") for name in ("one", "two")]
+
+    async def test_an_answer_of_no_use_counts_too(self, clock, caplog):
+        await _service(_gemini_client(answer=OF_NO_USE["cut off"])).generate_pricing_explanation("Mug", 10.0, 12.0)
+
+        assert _error_lines(caplog) == [self.LINE.format("pricing.explanation", "UnusableAnswerError")]
+
+    async def test_openai_failing_too_has_its_own_line(self, clock, caplog):
+        svc = _service(_gemini_client(error=ConnectionError()), _openai_client(error=ConnectionError()))
+
+        await svc.generate_pricing_explanation("Mug", 10.0, 12.0)
+
+        assert _error_lines(caplog) == ["OpenAI also failed: ConnectionError"]
+
+    async def test_a_spent_budget_is_no_outage(self, clock, budget, caplog):
+        budget.left = 0
+        svc = _service(_gemini_client(answer=OF_NO_USE["blank"]), _openai_client(content="unused"))
+
+        explanation = await svc.generate_pricing_explanation("Mug", 10.0, 12.0)
+
+        assert explanation["ai_generated"] is False
+        assert _error_lines(caplog) == []
+
+    async def test_a_caller_without_a_purpose_logs_the_failure_itself(self, clock, caplog):
+        with pytest.raises(ValueError):
+            await _service(_gemini_client(error=ConnectionError())).generate_text("sys", "msg")
+
+        assert _error_lines(caplog) == []
+
+
+# ===========================================================================
 # stream_content_with_config
 # ===========================================================================
 
@@ -151,13 +335,15 @@ class TestStreamContentWithConfig:
     async def test_yields_the_sdk_chunks_unchanged(self):
         first, second = MagicMock(text="one"), MagicMock(text="two")
         client = _gemini_stream_client(stream=_chunks(first, second))
-        config = object()
 
-        chunks = [c async for c in _service(client).stream_content_with_config("prompt", config=config)]
+        chunks = [c async for c in _service(client).stream_content_with_config("prompt", config={"temperature": 0.1})]
 
         assert chunks[0] is first and chunks[1] is second and len(chunks) == 2
+        # The config and a time limit (BUG-1110): tests/test_ai_time_limits.py.
         client.aio.models.generate_content_stream.assert_awaited_once_with(
-            model=GEMINI_MODEL, contents="prompt", config=config
+            model=GEMINI_MODEL,
+            contents="prompt",
+            config=types.GenerateContentConfig(temperature=0.1, http_options=types.HttpOptions(timeout=600_000)),
         )
 
     async def test_model_defaults_to_the_app_model_and_can_be_overridden(self):
@@ -170,7 +356,7 @@ class TestStreamContentWithConfig:
 
         calls = client.aio.models.generate_content_stream.await_args_list
         assert [call.kwargs["model"] for call in calls] == [GEMINI_MODEL, "other-model"]
-        assert calls[0].kwargs["config"] is None
+        assert calls[0].kwargs["config"] == {"http_options": {"timeout": 600_000}}
 
     @pytest.mark.parametrize("has_client,new_api", [(False, True), (True, False)])
     async def test_raises_when_gemini_is_not_on_the_google_genai_sdk(self, has_client, new_api):
@@ -205,6 +391,24 @@ class TestStreamContentWithConfig:
 
         assert received == [first]
         assert "ConnectionError" in caplog.text and SECRET not in caplog.text
+
+    async def test_an_answer_cut_off_at_its_limit_ends_with_an_error(self):
+        """The callers announce their agent as complete when the stream just ends (BUG-710)."""
+        client = _gemini_stream_client(stream=_chunks(_answer("The market", None), _answer(" is", "MAX_TOKENS")))
+        received = []
+
+        with pytest.raises(ValueError, match="cut off"):
+            async for chunk in _service(client).stream_content_with_config("x"):
+                received.append(chunk.text)
+
+        assert received == ["The market", " is"]
+
+    async def test_a_whole_answer_ends_without_one(self):
+        client = _gemini_stream_client(stream=_chunks(_answer("The market", None), _answer(" is flat.", "STOP")))
+
+        chunks = [c.text async for c in _service(client).stream_content_with_config("x")]
+
+        assert chunks == ["The market", " is flat."]
 
     async def test_closing_the_stream_early_closes_the_sdk_stream(self):
         closed = []
@@ -267,12 +471,11 @@ class TestGenerateOpenAIChat:
         assert (kwargs["temperature"], kwargs["max_completion_tokens"]) == (0.7, 800)
 
     async def test_never_asks_gemini(self):
-        gemini = _gemini_sync_client(text="unused")
+        gemini = _gemini_client(text="unused")
         openai = _openai_client(content="ok")
 
         await _service(gemini, openai).generate_openai_chat(MESSAGES)
 
-        gemini.models.generate_content.assert_not_called()
         gemini.aio.models.generate_content.assert_not_called()
 
     async def test_no_text_is_returned_as_none(self):
@@ -280,13 +483,25 @@ class TestGenerateOpenAIChat:
 
         assert await _service(openai_client=openai).generate_openai_chat(MESSAGES) is None
 
+    @pytest.mark.parametrize(
+        "content, finish_reason, answer",
+        [("Half a", "length", "Half a (cut off)"), ("Whole.", "stop", "Whole."), (None, "length", None)],
+    )
+    async def test_a_caller_that_shows_the_text_can_have_a_note_on_one_that_was_cut_off(
+        self, content, finish_reason, answer
+    ):
+        svc = _service(openai_client=_openai_client(content=content, finish_reason=finish_reason))
+
+        assert await svc.generate_openai_chat(MESSAGES, cut_off_note=" (cut off)") == answer
+        assert await svc.generate_openai_chat(MESSAGES) == content
+
     async def test_raises_when_openai_is_not_configured(self):
-        gemini = _gemini_sync_client(text="unused")
+        gemini = _gemini_client(text="unused")
 
         with pytest.raises(OpenAIUnavailableError):
             await _service(gemini).generate_openai_chat(MESSAGES)
 
-        gemini.models.generate_content.assert_not_called()
+        gemini.aio.models.generate_content.assert_not_called()
 
     async def test_an_sdk_error_is_logged_without_its_text_and_reraised_unchanged(self, caplog):
         error = _ProviderError(f"429 echo {SECRET}", status_code=429)

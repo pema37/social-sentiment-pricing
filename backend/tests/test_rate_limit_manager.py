@@ -188,6 +188,55 @@ class TestRecordFailure:
 
 
 # ──────────────────────────────────────────────
+# The length of a pause (BUG-1110)
+# ──────────────────────────────────────────────
+class TestTheLengthOfAPause:
+    @staticmethod
+    def _let_pass(cb, seconds):
+        cb.opened_at -= timedelta(seconds=seconds)
+
+    def test_the_seconds_left(self):
+        cb = CircuitBreaker(name="x")
+        assert cb.seconds_left() == 0
+        cb.record_failure("429", is_rate_limit=True, retry_after=3600)
+        self._let_pass(cb, 600.5)
+        assert 2990 <= cb.seconds_left() <= 3000
+        assert cb.get_status()["cooldown_remaining"] in (cb.seconds_left(), cb.seconds_left() + 1)
+        self._let_pass(cb, 3000)
+        assert cb.seconds_left() == 0
+        assert cb.is_available() is True
+
+    def test_a_success_ends_an_hours_pause_for_good(self):
+        mgr = RateLimitManager()
+        mgr.record_rate_limit("gemini", retry_after=3600)
+        mgr.record_success("gemini")
+        assert mgr.get_circuit("gemini").cooldown_seconds == 60
+
+        mgr.record_rate_limit("gemini")
+        assert mgr.get_circuit("gemini").cooldown_seconds == 60
+
+    def test_the_failure_after_an_hours_pause_has_a_pause_of_its_own(self):
+        """The hour is over, and the one request that may try does not keep up."""
+        mgr = RateLimitManager()
+        mgr.record_rate_limit("gemini", retry_after=3600)
+        cb = mgr.get_circuit("gemini")
+        self._let_pass(cb, 3600)
+        assert mgr.is_available("gemini") is True
+
+        mgr.record_failure("gemini", "no answer in time")
+
+        assert (cb.state, cb.rate_limited, cb.cooldown_seconds) == (CircuitState.OPEN, False, 60)
+
+    def test_the_reason_is_kept_for_the_log(self):
+        mgr = RateLimitManager()
+        mgr.record_rate_limit("gemini", 60)
+        assert mgr.get_circuit("gemini").last_failure_message == "Rate limit (429)"
+        mgr.record_rate_limit("gemini", 60, "the day's requests are used up")
+        assert mgr.get_circuit("gemini").last_failure_message == "the day's requests are used up"
+        assert mgr.get_circuit("gemini").rate_limited is True
+
+
+# ──────────────────────────────────────────────
 # CircuitBreaker.get_status
 # ──────────────────────────────────────────────
 class TestGetStatus:

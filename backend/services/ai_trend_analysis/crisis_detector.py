@@ -144,9 +144,11 @@ Your task is to identify potential crisis indicators:
 Be specific about timestamps, score changes, and volume changes.
 Flag anything where sentiment dropped more than 30% or volume spiked more than 2x."""
 
-        full_response = ""
+        full_response, broken = "", False
         async for chunk in ai_clients.stream_gemini3(monitor_prompt, model=self.model):
-            if chunk.text and not chunk.is_final:
+            if chunk.is_final:
+                broken = bool(chunk.text)  # the last chunk has a text only when the answer broke off or never came
+            elif chunk.text:
                 full_response += chunk.text
                 yield CrisisAgentMessage(
                     agent=CrisisAgentRole.MONITOR,
@@ -158,11 +160,14 @@ Flag anything where sentiment dropped more than 30% or volume spiked more than 2
         anomaly_detected, metrics = self._calculate_anomaly_metrics(sentiment_data, baseline_sentiment)
 
         status = "⚠️ ANOMALY DETECTED" if anomaly_detected else "✅ No crisis indicators"
+        unfinished = (
+            ". The AI did not finish: this rests on the figures alone" if broken or not full_response.strip() else ""
+        )
 
         yield CrisisAgentMessage(
             agent=CrisisAgentRole.MONITOR,
             thought_type=ThoughtType.DECISION,
-            content=f"\n\n{status}. Sentiment change: {metrics['sentiment_change']:.1%}, Volume change: {metrics['volume_change']:.1%}",
+            content=f"\n\n{status}. Sentiment change: {metrics['sentiment_change']:.1%}, Volume change: {metrics['volume_change']:.1%}{unfinished}",
             is_final=True,
             metadata={
                 "monitoring_result": {
@@ -221,9 +226,11 @@ Identify specific:
 - Affected aspects (product quality, customer service, pricing, etc.)
 - Scale of impact (isolated incident vs. widespread)"""
 
-        full_response = ""
+        full_response, broken = "", False
         async for chunk in ai_clients.stream_gemini3(investigate_prompt, model=self.model):
-            if chunk.text and not chunk.is_final:
+            if chunk.is_final:
+                broken = bool(chunk.text)  # as in run_monitor_agent
+            elif chunk.text:
                 full_response += chunk.text
                 yield CrisisAgentMessage(
                     agent=CrisisAgentRole.INVESTIGATOR,
@@ -233,11 +240,14 @@ Identify specific:
 
         # Determine severity based on metrics and analysis
         severity = self._assess_severity(monitoring_result)
+        outcome = "✅ Investigation complete. Assessed severity"
+        if broken or not full_response.strip():
+            outcome = "⚠️ Investigation not complete: the AI did not finish. Severity from the figures alone"
 
         yield CrisisAgentMessage(
             agent=CrisisAgentRole.INVESTIGATOR,
             thought_type=ThoughtType.DECISION,
-            content=f"\n\n✅ Investigation complete. Assessed severity: {severity.value.upper()}",
+            content=f"\n\n{outcome}: {severity.value.upper()}",
             is_final=True,
             metadata={
                 "investigation_result": {
@@ -300,9 +310,11 @@ End with a JSON block:
 }}
 ```"""
 
-        full_response = ""
+        full_response, broken = "", False
         async for chunk in ai_clients.stream_gemini3(response_prompt, model=self.model):
-            if chunk.text and not chunk.is_final:
+            if chunk.is_final:
+                broken = bool(chunk.text)  # as in run_monitor_agent
+            elif chunk.text:
                 full_response += chunk.text
                 yield CrisisAgentMessage(
                     agent=CrisisAgentRole.RESPONSE,
@@ -312,11 +324,14 @@ End with a JSON block:
 
         # Parse the JSON response
         response_data = self._parse_response_json(full_response)
+        outcome = f"✅ Response strategy complete: {response_data.get('crisis_title', 'Crisis Response Plan')}"
+        if broken or not full_response.strip():
+            outcome = "⚠️ Response strategy not complete: the AI did not finish. Please try again later."
 
         yield CrisisAgentMessage(
             agent=CrisisAgentRole.RESPONSE,
             thought_type=ThoughtType.RECOMMENDATION,
-            content=f"\n\n✅ Response strategy complete: {response_data.get('crisis_title', 'Crisis Response Plan')}",
+            content=f"\n\n{outcome}",
             is_final=True,
             metadata={"response_plan": response_data, "full_analysis": full_response},
         )
@@ -437,7 +452,7 @@ End with a JSON block:
 
             return json.loads(json_str.strip())
         except Exception as e:
-            logger.warning(f"Failed to parse response JSON: {e}")
+            logger.warning(f"Failed to parse response JSON: {type(e).__name__}")
             return {"crisis_title": "Crisis Response Plan", "immediate_actions": []}
 
     # =========================================================================

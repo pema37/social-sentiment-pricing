@@ -14,6 +14,7 @@ Now:
   fixed text GEMINI_STREAM_FAILED and no cause or context, after the chunks already yielded;
   the SDK error is logged by type and short status only (its text can quote the prompt);
 - a successful stream yields exactly what it did before (the text of each chunk that has text);
+- an answer that was cut off at the request's output limit is a failed stream too (BUG-710);
 - not configured: nothing, as before;
 - a stream the caller stops reading early is closed.
 
@@ -31,6 +32,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from google.genai import types
 
 from services.ai_generator import (
     GEMINI_MODEL,
@@ -41,6 +43,14 @@ from services.ai_generator import (
 )
 
 SECRET = "SECRET-PROMPT-TEXT"
+
+# All that a text stream's request asks for beside its model and contents: what it may write and how hard
+# the model thinks (BUG-710), and ten minutes (BUG-1110).
+REQUEST_CONFIG = types.GenerateContentConfig(
+    max_output_tokens=8192,
+    thinking_config=types.ThinkingConfig(thinking_level="low"),
+    http_options=types.HttpOptions(timeout=600_000),
+)
 
 
 class _ProviderError(Exception):
@@ -61,12 +71,14 @@ def _service(gemini_client=None, new_api=True):
 
 class _Stream:
     """An async stream of chunks like google-genai's: an async generator that records whether
-    it was closed, sleeps `delay` seconds before each chunk, and raises `error` after `items`."""
+    it was closed, sleeps `delay` seconds before each chunk, and raises `error` after `items`.
+    With a finish_reason, a last chunk without text gives it, as Gemini does."""
 
-    def __init__(self, *texts, error=None, delay=0.0):
+    def __init__(self, *texts, error=None, delay=0.0, finish_reason=None):
         self.texts = texts
         self.error = error
         self.delay = delay
+        self.finish_reason = finish_reason
         self.closed = False
         self.sent = 0
 
@@ -77,6 +89,8 @@ class _Stream:
                     await asyncio.sleep(self.delay)
                 self.sent += 1
                 yield SimpleNamespace(text=text)
+            if self.finish_reason is not None:
+                yield types.GenerateContentResponse(candidates=[types.Candidate(finish_reason=self.finish_reason)])
             if self.error is not None:
                 raise self.error
         finally:
@@ -123,7 +137,9 @@ class TestSuccessfulStream:
 
         # Chunks without text (empty or None) are skipped, as before.
         assert texts == ["Hello", " world"]
-        client.aio.models.generate_content_stream.assert_awaited_once_with(model=GEMINI_MODEL, contents="Analyse this")
+        client.aio.models.generate_content_stream.assert_awaited_once_with(
+            model=GEMINI_MODEL, contents="Analyse this", config=REQUEST_CONFIG
+        )
         client.models.generate_content_stream.assert_not_called()
 
     async def test_stream_content_passes_the_model_it_is_given(self):
@@ -154,6 +170,7 @@ class TestSuccessfulStream:
                     ]
                 }
             ],
+            config=REQUEST_CONFIG,
         )
         client.models.generate_content_stream.assert_not_called()
 
@@ -257,6 +274,41 @@ class TestFailedStream:
         assert SECRET not in caplog.text
         assert "_ProviderError(status_code=429)" in caplog.text
 
+    @CALLS
+    async def test_an_answer_cut_off_at_its_limit_is_a_failed_stream(self, call, caplog):
+        """BUG-710: the caller announces its agent as complete when the stream just ends."""
+        client = _client(_Stream("Prices fell because", finish_reason="MAX_TOKENS"))
+        received = []
+
+        with pytest.raises(GeminiStreamError) as excinfo:
+            async for text in call(_service(client)):
+                received.append(text)
+
+        assert received == ["Prices fell because"]
+        _assert_fixed_error(excinfo)
+        assert excinfo.value.no_answer is False  # Gemini works
+        assert "UnusableAnswerError" in caplog.text
+
+    @CALLS
+    @pytest.mark.parametrize("texts", [(), (None, "", " \n")], ids=["no-chunk", "no-text"])
+    @pytest.mark.parametrize("finish_reason", ["SAFETY", "STOP", None])
+    async def test_an_answer_without_any_text_is_a_failed_stream(self, call, finish_reason, texts, caplog):
+        """A blocked answer ends like a finished one: the agents reported their default values as a result."""
+        client = _client(_Stream(*texts, finish_reason=finish_reason))
+
+        with pytest.raises(GeminiStreamError) as excinfo:
+            await _read(call(_service(client)))
+
+        _assert_fixed_error(excinfo)
+        assert excinfo.value.no_answer is False  # Gemini works
+        assert "UnusableAnswerError" in caplog.text
+
+    @CALLS
+    async def test_an_answer_that_ends_by_itself_is_none(self, call):
+        client = _client(_Stream("Prices fell.", finish_reason="STOP"))
+
+        assert await _read(call(_service(client))) == ["Prices fell."]
+
     @pytest.mark.parametrize(
         "call, log_text",
         [(_text_call, "Gemini streaming failed"), (_image_call, "Gemini image streaming failed")],
@@ -283,7 +335,7 @@ class TestFailedStream:
 class TestEarlyStop:
     @CALLS
     async def test_a_stream_the_caller_stops_reading_is_closed(self, call):
-        stream = _Stream("one", "two", "three")
+        stream = _Stream("one", "two", "three", delay=0.01)  # the next chunk has not come yet
         agen = call(_service(_client(stream)))
 
         assert await agen.__anext__() == "one"

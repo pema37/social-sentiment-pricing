@@ -11,9 +11,9 @@ what the one production caller, api/v1/routes/market_trends_visual, does with it
 - the SSE route ends with the router's fixed ANALYSIS_FAILED event, never with the SDK's text;
 - the non-streaming route answers 503 when Gemini gave no answer (BUG-1032), else 500 with
   ANALYSIS_FAILED;
-- the chart-only route answers 500 with the router's IMAGE_ANALYSIS_FAILED, never the SDK's
-  text (until 2026-12-21 it answered 200 with "Image analysis failed: " + the error's text, until
-  2026-12-23 200 with a fixed text: BUG-944).
+- the chart-only route does the same with the router's IMAGE_ANALYSIS_FAILED (until 2026-12-21 it
+  answered 200 with "Image analysis failed: " + the error's text, until 2026-12-23 200 with a fixed
+  text: BUG-944, until 2026-12-29 500 also when Gemini gave no answer: BUG-1110).
 
 Application modules are imported inside the tests (see conftest.real_application_modules).
 """
@@ -75,18 +75,43 @@ async def test_an_agent_stops_with_the_error_instead_of_reporting_complete(gener
     assert not any(m.is_final for m in messages)
 
 
-async def test_the_chart_only_route_answers_500_with_the_fixed_text(router_module, monkeypatch):
+@pytest.mark.parametrize(
+    ("provider_status", "status", "text"),
+    [
+        (500, 503, "AI service is temporarily unavailable. Please try again later."),
+        (429, 503, "AI service is temporarily unavailable. Please try again later."),
+        (400, 500, "Failed to analyze the chart image."),
+    ],
+)
+async def test_the_chart_only_route_says_whether_a_model_answered(
+    router_module, generator, monkeypatch, provider_status, status, text
+):
     async def upload(image):
         return b"img", "png"
 
     monkeypatch.setattr(router_module, "read_image_upload", upload)
+    generator.ai_generator.gemini_client.aio.models.generate_content_stream.side_effect = lambda **_: (
+        _one_chunk_then_break(provider_status)
+    )
 
     with pytest.raises(HTTPException) as excinfo:
         await router_module.analyze_image_only("Widget", "Toys", image=None, current_user=SimpleNamespace(id=1))
 
-    assert excinfo.value.status_code == 500
-    assert excinfo.value.detail == router_module.IMAGE_ANALYSIS_FAILED == "Failed to analyze the chart image."
+    assert (excinfo.value.status_code, excinfo.value.detail) == (status, text)
     assert SECRET not in str(excinfo.value.__cause__)
+
+
+async def test_the_chart_only_route_answers_503_without_gemini(router_module, generator, monkeypatch):
+    async def upload(image):
+        return b"img", "png"
+
+    monkeypatch.setattr(router_module, "read_image_upload", upload)
+    monkeypatch.setattr(generator.ai_generator, "gemini_client", None)
+
+    with pytest.raises(HTTPException) as excinfo:
+        await router_module.analyze_image_only("Widget", "Toys", image=None, current_user=SimpleNamespace(id=1))
+
+    assert excinfo.value.status_code == 503
 
 
 async def test_the_sse_stream_ends_with_the_routers_fixed_error(router_module):

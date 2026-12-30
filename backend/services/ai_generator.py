@@ -7,13 +7,14 @@ Uses Google Gemini (primary, GEMINI_MODEL) with OpenAI as the fallback (OPENAI_M
 
 import asyncio
 import base64
-import inspect
 import json
 import logging
+import time
 from collections.abc import AsyncGenerator
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from typing import Any
 
+from core.ai_payer import one_more_ai_call
 from core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,25 @@ GEMINI_API_VERSION = "v1beta"
 # the model here, and check _openai_options below against the new one. gpt-4o-mini, used until
 # 2026-12-23, is switched off on 2027-01-14; OpenAI lists gpt-6-luna as its replacement (BUG-945).
 OPENAI_MODEL = "gpt-6-luna"
+
+# How long a request may take, in seconds (BUG-1110). Left alone, Google's library waits for ever and
+# OpenAI's ten minutes, three times over.
+GEMINI_TEXT_SECONDS = 60  # plain text: someone waits for it, and OpenAI is asked next
+GEMINI_REQUEST_SECONDS = 120  # with a config (tools, thinking): slower, and no second provider. The client's limit too
+GEMINI_SILENCE_SECONDS = 120  # a stream until its first chunk, and between two: a model that thinks sends nothing
+GEMINI_STREAM_SECONDS = 600  # a whole stream
+OPENAI_SECONDS = 60  # each try
+OPENAI_CONNECT_SECONDS = 5  # the library's own; it is gone when the client gets one number for all
+OPENAI_MORE_TRIES = 1
+OPENAI_PAUSE_SECONDS = 10  # between two tries, where the library would wait two minutes if OpenAI says so
+
+# What a Gemini request may write, in tokens, the model's thinking included (BUG-710). Left alone it may
+# write 65,536 and thinks at "medium", all of it billed as output. A model that reaches the limit while
+# it thinks gives a cut-off answer or none, and that is billed too: so each limit is far above the
+# longest answer its prompts ask for (at 3 characters a token).
+GEMINI_TEXT_TOKENS = 8192  # up to 2,100: a description, an explanation, one agent's text
+GEMINI_LONG_TEXT_TOKENS = 16384  # up to 8,700: an analysis of 20 products, 50 trends
+GEMINI_TEXT_THINKING_LEVEL = "low"
 
 # Try to import Google GenAI (primary)
 GEMINI_AVAILABLE = False
@@ -54,7 +74,9 @@ except ImportError:
 
 # What the providers' SDKs raise when no answer arrives at all, by name: google-genai the
 # TransportError of httpx2, or of httpx where httpx2 is not installed; the OpenAI SDK its own.
+# Their timeouts are among them.
 _NO_CONNECTION = {"TransportError", "APIConnectionError"}
+_TIMEOUTS = {"TimeoutException", "APITimeoutError"}
 
 # Try to import OpenAI (fallback)
 OPENAI_AVAILABLE = False
@@ -111,25 +133,100 @@ class AINoAnswerError(ValueError):
     """No provider is configured, or each one asked gave no answer (see no_ai_answer)."""
 
 
+class UnusableAnswerError(ValueError):
+    """A provider answered, and bills it, but the answer is of no use: no text, or cut off at the
+    request's output limit. The provider works, so no_ai_answer() is False for it."""
+
+
 # What a route answers with its 503 when no_ai_answer() says so.
 AI_UNAVAILABLE = "AI service is temporarily unavailable. Please try again later."
 
 
 def no_ai_answer(exc: BaseException) -> bool:
-    """True when `exc` says that no AI provider answered: none is configured or reachable, or it
-    is over its limit or failing (408, 429, 5xx). False for anything else: a request the provider
-    refused (another 4xx) and an error in our own code are faults."""
-    if isinstance(exc, (AINoAnswerError, GeminiUnavailableError, OpenAIUnavailableError)):
+    """True when `exc` says that no AI provider answered: none is configured or reachable, it is
+    over its limit or failing (408, 429, 5xx), or it took too long. False for anything else: a
+    request the provider refused (another 4xx) and an error in our own code are faults."""
+    if isinstance(exc, (AINoAnswerError, GeminiUnavailableError, OpenAIUnavailableError, TimeoutError)):
         return True
     if any(cls.__name__ in _NO_CONNECTION for cls in type(exc).__mro__):
         return True
-    if isinstance(exc, GeminiStreamError):
-        return exc.no_answer
+    no_answer = getattr(exc, "no_answer", None)  # GeminiStreamError, and errors that callers raise for a provider's
+    if isinstance(no_answer, bool):
+        return no_answer
     for attr in ("status_code", "code"):
         value = getattr(exc, attr, None)
         if isinstance(value, int):
             return value in (408, 429) or value >= 500
     return False
+
+
+def ran_out_of_time(exc: BaseException) -> bool:
+    """True when a provider did not answer within the time limit of the request, or says so itself (504)."""
+    if isinstance(exc, TimeoutError) or any(cls.__name__ in _TIMEOUTS for cls in type(exc).__mro__):
+        return True
+    return any(getattr(exc, attr, None) == 504 for attr in ("status_code", "code"))
+
+
+def hit_output_limit(response: Any) -> bool:
+    """True when Gemini stopped writing at the request's max_output_tokens: the text, if any, breaks
+    off. For a response, or for a chunk of a stream (the last one says it)."""
+    candidates = getattr(response, "candidates", None)
+    reason = getattr(candidates[0], "finish_reason", None) if candidates else None
+    return getattr(reason, "name", reason) == "MAX_TOKENS"
+
+
+def openai_may_follow(error: BaseException) -> bool:
+    """Whether OpenAI may be asked after Gemini failed with `error` (BUG-710).
+
+    An answer that cannot be used is billed, so OpenAI is a second paid call: counted here for the user
+    of this request, and not made when the budget has none left. A request that got no answer (no
+    connection, 429, 5xx, the time limit) and OpenAI's are one call together, although Google may bill
+    a request that ran out of time: whether it did, nobody here can know.
+    """
+    if not isinstance(error, UnusableAnswerError) or one_more_ai_call():
+        return True
+    logger.warning("OpenAI is not asked: it would be a second paid call, and the user's AI budget is spent")
+    return False
+
+
+# An outage is one line in this time for each purpose and process, not one for each request or post.
+NO_PROVIDER_LEFT_SECONDS = 600
+_no_provider_left_logged: dict[str, float] = {}  # purpose: when, by time.monotonic()
+
+
+def log_no_provider_left(purpose: str, error: BaseException) -> None:
+    """The error line, which Sentry gets, of a feature that goes on without the model because no provider
+    is left to ask after `error`: nobody would hear of an outage otherwise (BUG-1042)."""
+    now, last = time.monotonic(), _no_provider_left_logged.get(purpose)
+    if last is None or now - last >= NO_PROVIDER_LEFT_SECONDS:
+        _no_provider_left_logged[purpose] = now
+        logger.error("No AI provider is left to answer: purpose=%s error=%s", purpose, type(error).__name__)
+
+
+def gemini_text_config(max_output_tokens: int = GEMINI_TEXT_TOKENS) -> Any:
+    """The config of a Gemini request for plain text: its output limit and GEMINI_TEXT_THINKING_LEVEL."""
+    from google.genai import types
+
+    return types.GenerateContentConfig(
+        max_output_tokens=max_output_tokens,
+        thinking_config=types.ThinkingConfig(thinking_level=GEMINI_TEXT_THINKING_LEVEL),
+    )
+
+
+def _with_time_limit(config: Any, seconds: float) -> tuple[Any, float]:
+    """`config` for a google-genai request, with a time limit, and that limit in seconds: the
+    config's own (http_options.timeout), else `seconds`. The caller's object is never changed."""
+    if not config:
+        return {"http_options": {"timeout": round(seconds * 1000)}}, seconds
+    from google.genai import types
+
+    if isinstance(config, dict):
+        config = types.GenerateContentConfig(**config)
+    options = config.http_options or types.HttpOptions()
+    if isinstance(options.timeout, int) and options.timeout > 0:
+        return config, options.timeout / 1000
+    options = options.model_copy(update={"timeout": round(seconds * 1000)})
+    return config.model_copy(update={"http_options": options}), seconds
 
 
 # The text of every GeminiStreamError: fixed, so a caller that logs or shows it never passes on
@@ -162,7 +259,8 @@ class AIGeneratorService:
                 from google import genai
 
                 self.gemini_client = genai.Client(
-                    api_key=settings.GEMINI_API_KEY, http_options={"api_version": GEMINI_API_VERSION}
+                    api_key=settings.GEMINI_API_KEY,
+                    http_options={"api_version": GEMINI_API_VERSION, "timeout": round(GEMINI_REQUEST_SECONDS * 1000)},
                 )
                 self._using_new_api = True
                 logger.info("Gemini client initialized (primary) - new API")
@@ -177,7 +275,13 @@ class AIGeneratorService:
         self.openai_client = None
         self.openai_model = OPENAI_MODEL
         if OPENAI_AVAILABLE and settings.OPENAI_API_KEY and settings.OPENAI_API_KEY != "sk-xxxx":
-            self.openai_client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+            from openai import Timeout
+
+            self.openai_client = AsyncOpenAI(
+                api_key=settings.OPENAI_API_KEY,
+                timeout=Timeout(OPENAI_SECONDS, connect=OPENAI_CONNECT_SECONDS),
+                max_retries=OPENAI_MORE_TRIES,
+            )
             logger.info("OpenAI client initialized (fallback)")
 
         logger.info(
@@ -205,52 +309,123 @@ class AIGeneratorService:
             return "openai"
         return "none"
 
-    def _call_gemini_sync(self, system_prompt: str, user_message: str) -> str:
-        """Call Gemini API (sync)."""
+    async def _ask_gemini(self, model: str, contents: Any, config: Any, seconds: float) -> Any:
+        """One Gemini request, within the config's own time limit, else within `seconds`.
+
+        The SDK's limit counts each wait by itself (to connect, to send, for every piece of the
+        answer), so the whole is measured here. A request that is over it, or cancelled, is closed.
+        """
+        config, seconds = _with_time_limit(config, seconds)
+        async with asyncio.timeout(seconds):
+            return await self.gemini_client.aio.models.generate_content(model=model, contents=contents, config=config)
+
+    async def _gemini_chunks(self, model: str, contents: Any, config: Any = None) -> AsyncGenerator[Any, None]:
+        """The chunks of one Gemini stream. TimeoutError when Gemini is silent for longer than
+        GEMINI_SILENCE_SECONDS, or when all waits together take longer than the config's own limit,
+        else GEMINI_STREAM_SECONDS. What the caller does between two chunks does not count. The
+        connection is closed at the end, also when the caller stops reading early.
+        """
+        config, left = _with_time_limit(config, GEMINI_STREAM_SECONDS)
+        chunks = None
+        try:
+            while True:
+                asked_at = time.monotonic()
+                async with asyncio.timeout(min(GEMINI_SILENCE_SECONDS, left)):
+                    if chunks is None:
+                        stream = await self.gemini_client.aio.models.generate_content_stream(
+                            model=model, contents=contents, config=config
+                        )
+                        chunks = aiter(stream)
+                    try:
+                        chunk = await anext(chunks)
+                    except StopAsyncIteration:
+                        return
+                left -= time.monotonic() - asked_at
+                yield chunk
+        finally:
+            if chunks is not None:
+                # One more read, cancelled at once: the SDK closes its connection when a read fails.
+                # Its stream's own aclose() leaves the connection open for the garbage collector.
+                with suppress(Exception):
+                    async with asyncio.timeout(0):
+                        async for _ in chunks:
+                            pass
+
+    async def _call_gemini(
+        self, system_prompt: str, user_message: str, max_output_tokens: int = GEMINI_TEXT_TOKENS
+    ) -> str:
+        """Plain text from Gemini. UnusableAnswerError without a whole text."""
         full_prompt = f"{system_prompt}\n\n---\n\n{user_message}"
-
         if self._using_new_api:
-            response = self.gemini_client.models.generate_content(model=self.gemini_model_name, contents=full_prompt)
-            return response.text.strip()
+            config = gemini_text_config(max_output_tokens)
+            response = await self._ask_gemini(self.gemini_model_name, full_prompt, config, GEMINI_TEXT_SECONDS)
         else:
-            response = self.gemini_client.generate_content(full_prompt)
-            return response.text.strip()
-
-    async def _call_gemini(self, system_prompt: str, user_message: str) -> str:
-        """Call Gemini API with async wrapper."""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, self._call_gemini_sync, system_prompt, user_message)
+            response = await asyncio.to_thread(
+                self.gemini_client.generate_content,
+                full_prompt,
+                generation_config={"max_output_tokens": max_output_tokens},
+                request_options={"timeout": GEMINI_TEXT_SECONDS},
+            )
+        text = "" if hit_output_limit(response) else (response.text or "").strip()
+        if not text:
+            raise UnusableAnswerError("The answer has no text or was cut off")
+        return text
 
     async def _call_openai(
         self, system_prompt: str, user_message: str, temperature: float = 0.7, max_tokens: int = 800
     ) -> str:
         """Call OpenAI API."""
-        response = await self.openai_client.chat.completions.create(
-            model=self.openai_model,
-            messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_message}],
-            **_openai_options(temperature, max_tokens),
+        response = await self._ask_openai(
+            [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_message}],
+            _openai_options(temperature, max_tokens),
         )
         return response.choices[0].message.content.strip()
 
+    async def _ask_openai(
+        self, messages: list[dict[str, str]], options: dict[str, Any], max_retries: int | None = None
+    ) -> Any:
+        """One chat request to the OpenAI model, sent again when it fails: max_retries times, else
+        OPENAI_MORE_TRIES. Each try has options["timeout"] seconds, else OPENAI_SECONDS.
+
+        As in _ask_gemini, the SDK's limit counts each wait by itself, so the whole is measured here.
+        """
+        client, more_tries = self.openai_client, OPENAI_MORE_TRIES
+        if max_retries is not None:  # the SDK takes it for a client only; the copy shares the connections
+            client, more_tries = client.with_options(max_retries=max_retries), max_retries
+        seconds = options.get("timeout", OPENAI_SECONDS)
+        async with asyncio.timeout(seconds + more_tries * (OPENAI_PAUSE_SECONDS + seconds)):
+            return await client.chat.completions.create(model=self.openai_model, messages=messages, **options)
+
     async def _generate(
-        self, system_prompt: str, user_message: str, temperature: float = 0.7, max_tokens: int = 800
+        self,
+        system_prompt: str,
+        user_message: str,
+        temperature: float = 0.7,
+        max_tokens: int = 800,
+        gemini_max_tokens: int = GEMINI_TEXT_TOKENS,
+        purpose: str = "",
     ) -> tuple:
         """
         Generate text using Gemini (primary) with OpenAI fallback.
         Returns (response_text, provider_used)
         """
         no_answer = True  # until a provider asked fails in another way
+        ask_openai = self.openai_client is not None
         # Try Gemini first (primary)
         if self.gemini_client:
             try:
-                result = await self._call_gemini(system_prompt, user_message)
+                result = await self._call_gemini(system_prompt, user_message, gemini_max_tokens)
                 return result, "gemini"
             except Exception as e:
                 logger.warning("Gemini failed, trying OpenAI: %s", _error_summary(e))
                 no_answer = no_ai_answer(e)
+                if ask_openai:
+                    ask_openai = openai_may_follow(e)
+                elif purpose:
+                    log_no_provider_left(purpose, e)
 
         # Fallback to OpenAI
-        if self.openai_client:
+        if ask_openai:
             try:
                 result = await self._call_openai(system_prompt, user_message, temperature, max_tokens)
                 return result, "openai"
@@ -382,7 +557,9 @@ Change: {direction} by ${abs(price_change):.2f}"""
             user_message += f"\nFactors considered: {', '.join(factors)}"
 
         try:
-            result_text, provider = await self._generate(system_prompt, user_message, temperature=0.5, max_tokens=300)
+            result_text, provider = await self._generate(
+                system_prompt, user_message, temperature=0.5, max_tokens=300, purpose="pricing.explanation"
+            )
             result = self._parse_json_response(result_text)
 
             return {
@@ -418,7 +595,7 @@ Change: {direction} by ${abs(price_change):.2f}"""
 
         Yields the text of each chunk. Yields nothing when Gemini is not configured on the
         google-genai SDK. Raises GeminiStreamError (fixed text) when the request fails or the
-        stream breaks off.
+        stream breaks off, also at GEMINI_TEXT_TOKENS, or ends without any text (a blocked answer).
         """
         if not self.gemini_client or not self._using_new_api:
             logger.warning("Gemini streaming not available (client not configured or legacy API)")
@@ -436,24 +613,25 @@ Change: {direction} by ${abs(price_change):.2f}"""
     async def _stream_gemini_text(self, model: str, contents: Any, failure_log: str) -> AsyncGenerator[str, None]:
         """Yield the text of each chunk of one Gemini stream (client.aio: the event loop stays free).
 
-        A failure, when the request is refused or the stream breaks off, is logged as
+        A failure, when the request is refused, or the stream breaks off or has no text, is logged as
         `failure_log` with the error's type and short status (never its message) and raised as
         GeminiStreamError, outside the except block so that it carries no cause or context. A
         stream the caller stops reading early is closed with it.
         """
-        stream = None
         no_answer = None  # set by a failure
+        cut_off = any_text = False
         try:
-            stream = await self.gemini_client.aio.models.generate_content_stream(model=model, contents=contents)
-            async for chunk in stream:
-                if chunk.text:
-                    yield chunk.text
+            async with aclosing(self._gemini_chunks(model, contents, gemini_text_config())) as chunks:
+                async for chunk in chunks:
+                    cut_off = cut_off or hit_output_limit(chunk)
+                    if chunk.text:
+                        any_text = any_text or not chunk.text.isspace()
+                        yield chunk.text
+            if cut_off or not any_text:
+                raise UnusableAnswerError("The answer has no text or was cut off")
         except Exception as e:
             logger.error("%s: %s", failure_log, _error_summary(e))
             no_answer = no_ai_answer(e)
-        finally:
-            if inspect.isasyncgen(stream):
-                await stream.aclose()
         if no_answer is not None:
             raise GeminiStreamError(no_answer)
 
@@ -467,7 +645,8 @@ Change: {direction} by ${abs(price_change):.2f}"""
         """Stream image analysis from Gemini. Central entry point for multimodal streaming.
 
         Yields the text of each chunk; nothing when Gemini is not configured on the google-genai
-        SDK. Raises GeminiStreamError (fixed text) when the request fails or the stream breaks off.
+        SDK. Raises GeminiStreamError (fixed text) when the request fails or the stream breaks off,
+        also at GEMINI_TEXT_TOKENS, or ends without any text.
         """
         if not self.gemini_client or not self._using_new_api:
             logger.warning("Gemini image streaming not available")
@@ -506,13 +685,18 @@ Change: {direction} by ${abs(price_change):.2f}"""
         config: Any = None,
         model: str | None = None,
         purpose: str = "",
+        timeout: float | None = None,
     ) -> Any:
         """Send one Gemini request with the SDK's own config (tools, response schema, thinking level).
 
         The shared entry point for Gemini calls that need more than text in and text out.
         Returns the SDK response unchanged. There is no OpenAI fallback: tools, schemas and
-        thinking have no equivalent there. Raises GeminiUnavailableError when Gemini is not
-        configured on the google-genai SDK. An SDK error is logged by type only (never its
+        thinking have no equivalent there. The config has to hold an output limit and a thinking level
+        that fit the purpose (BUG-710; see GEMINI_TEXT_TOKENS), and the caller has to notice an answer
+        that was cut off (hit_output_limit). The answer must come within the config's own time limit
+        (http_options.timeout, in milliseconds), else within `timeout` seconds, else within
+        GEMINI_REQUEST_SECONDS: TimeoutError after that. Raises GeminiUnavailableError when Gemini
+        is not configured on the google-genai SDK. An SDK error is logged by type only (never its
         message, which can quote the prompt) and re-raised.
         """
         if not self.supports_gemini_config():
@@ -520,9 +704,7 @@ Change: {direction} by ${abs(price_change):.2f}"""
         model_name = model or self.gemini_model_name
         logger.debug("Gemini request: purpose=%s model=%s", purpose, model_name)
         try:
-            return await self.gemini_client.aio.models.generate_content(
-                model=model_name, contents=contents, config=config
-            )
+            return await self._ask_gemini(model_name, contents, config, timeout or GEMINI_REQUEST_SECONDS)
         except Exception as exc:
             logger.warning(
                 "Gemini request failed: purpose=%s model=%s error=%s", purpose, model_name, type(exc).__name__
@@ -536,17 +718,28 @@ Change: {direction} by ${abs(price_change):.2f}"""
         *,
         temperature: float = 0.3,
         max_tokens: int = 1024,
+        gemini_max_tokens: int = GEMINI_TEXT_TOKENS,
+        purpose: str = "",
     ) -> tuple[str, str]:
         """Plain text in, plain text out: Gemini first, OpenAI (OPENAI_MODEL) when Gemini fails.
 
         The shared entry point for callers outside this module that want text with the app's
         provider order. Returns (text, provider), provider "gemini" or "openai". Gemini gets the
-        system prompt and the message as one prompt with no request config (no output cap, the
-        model's default thinking level); temperature and max_tokens apply to the OpenAI fallback.
-        Raises ValueError when no provider is configured or every provider failed. Provider
-        errors are logged by type and short status only.
+        system prompt and the message as one prompt, a time limit, GEMINI_TEXT_THINKING_LEVEL and
+        gemini_max_tokens, which counts its thinking too; temperature and max_tokens apply to the
+        OpenAI fallback. After an answer of Gemini's that cannot be used, OpenAI is a second call of
+        the user's AI budget (openai_may_follow). Raises ValueError when no provider is configured or
+        every provider failed. Provider errors are logged by type and short status only. A caller that
+        hides the failure names its `purpose`: Sentry hears of an outage then (log_no_provider_left).
         """
-        return await self._generate(system_prompt, user_message, temperature=temperature, max_tokens=max_tokens)
+        return await self._generate(
+            system_prompt,
+            user_message,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            gemini_max_tokens=gemini_max_tokens,
+            purpose=purpose,
+        )
 
     async def stream_content_with_config(
         self,
@@ -560,30 +753,31 @@ Change: {direction} by ${abs(price_change):.2f}"""
         level, output cap): the streaming sibling of generate_content_with_config.
 
         Yields the SDK's response chunks unchanged (chunk.text, and the parts for callers that
-        look for thoughts). There is no OpenAI fallback. Raises GeminiUnavailableError when
+        look for thoughts). There is no OpenAI fallback. The config has to hold an output limit and a
+        thinking level (see generate_content_with_config). Raises GeminiUnavailableError when
         Gemini is not configured on the google-genai SDK. An SDK error, when the request fails
-        or when the stream breaks off, is logged by type only and re-raised. A stream the caller
-        stops reading early is closed with it.
+        or when the stream breaks off, and the TimeoutError of a stream that took too long (see
+        _gemini_chunks) are logged by type only and re-raised, and so is the UnusableAnswerError of an
+        answer that was cut off at the output limit. A stream the caller stops reading early is closed
+        with it.
         """
         if not self.supports_gemini_config():
             raise GeminiUnavailableError("Gemini is not configured with the google-genai SDK")
         model_name = model or self.gemini_model_name
         logger.debug("Gemini stream: purpose=%s model=%s", purpose, model_name)
-        stream = None
+        cut_off = False
         try:
-            stream = await self.gemini_client.aio.models.generate_content_stream(
-                model=model_name, contents=contents, config=config
-            )
-            async for chunk in stream:
-                yield chunk
+            async with aclosing(self._gemini_chunks(model_name, contents, config)) as chunks:
+                async for chunk in chunks:
+                    cut_off = cut_off or hit_output_limit(chunk)
+                    yield chunk
+            if cut_off:
+                raise UnusableAnswerError("The answer was cut off")
         except Exception as exc:
             logger.warning(
                 "Gemini stream failed: purpose=%s model=%s error=%s", purpose, model_name, type(exc).__name__
             )
             raise
-        finally:
-            if inspect.isasyncgen(stream):
-                await stream.aclose()
 
     async def generate_openai_chat(
         self,
@@ -592,16 +786,22 @@ Change: {direction} by ${abs(price_change):.2f}"""
         temperature: float = 0.7,
         max_tokens: int = 800,
         timeout: float | None = None,
+        max_retries: int | None = None,
         purpose: str = "",
+        cut_off_note: str = "",
     ) -> str | None:
         """Send one chat-completions request to the OpenAI fallback model (OPENAI_MODEL), with no Gemini attempt.
 
+        cut_off_note is for a caller that shows the text: it is added to one that was cut off at max_tokens.
+
         For callers that run their own provider order: a chat whose history goes as messages,
         or a caller that handles rate limits itself. Returns the message content unchanged (None
-        when the model sent no text). timeout (seconds) is sent only when given: openai reads
-        timeout=None as no timeout at all, so the client's own default applies otherwise. Raises
-        OpenAIUnavailableError when no OpenAI client is configured. An SDK error (rate limits
-        included) is logged by type and short status only and re-raised unchanged.
+        when the model sent no text). timeout (seconds, for each try) is sent only when given:
+        openai reads timeout=None as no timeout at all, so the client's own default applies
+        otherwise. max_retries is how often a request that failed or timed out is sent again,
+        when not as often as the client does (OPENAI_MORE_TRIES). Raises OpenAIUnavailableError
+        when no OpenAI client is configured. An SDK error (rate limits included) is logged by type
+        and short status only and re-raised unchanged, as is the TimeoutError of _ask_openai.
         """
         if self.openai_client is None:
             raise OpenAIUnavailableError("OpenAI is not configured")
@@ -609,13 +809,13 @@ Change: {direction} by ${abs(price_change):.2f}"""
         if timeout is not None:
             options["timeout"] = timeout
         try:
-            response = await self.openai_client.chat.completions.create(
-                model=self.openai_model, messages=messages, **options
-            )
+            response = await self._ask_openai(messages, options, max_retries)
         except Exception as exc:
             logger.warning("OpenAI request failed: purpose=%s error=%s", purpose, _error_summary(exc))
             raise
-        return response.choices[0].message.content
+        answer = response.choices[0]
+        text = answer.message.content
+        return text + cut_off_note if text and cut_off_note and answer.finish_reason == "length" else text
 
     def get_health(self) -> dict:
         """Health check for the service."""

@@ -6,8 +6,11 @@ Covers:
 - is_available / get_available_providers: services.ai_generator's providers
 - _detect_topic: market_insights, analytics, payments, pricing, general
 - _fallback_response: structure
-- the Gemini request: the conversation as one prompt (Instructions/User/Assistant lines), no config
+- the Gemini request: the conversation as one prompt (Instructions/User/Assistant lines), what the
+  answer may hold and the thinking level (BUG-710)
 - the OpenAI fallback: the conversation as chat messages, max_tokens 500, temperature 0.7
+- BUG-710: an answer without text or cut off at its limit, and who pays when OpenAI is asked after it
+- BUG-1042: one error line for Sentry when no provider is left to answer
 - chat: gemini success, gemini fail → openai fallback, both fail, no providers,
   topic context injection, conversation history trimming
 - get_topics: returns topics structure
@@ -20,12 +23,14 @@ services.ai_generator.ai_generator (the service looks the singleton up on each u
 """
 
 import importlib
+import logging
 import os
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from google.genai import types
 
 # ---------------------------------------------------------------------------
 # 1. sys.modules stub isolation
@@ -75,6 +80,7 @@ for _m in ("google", "google.genai", "google.generativeai", "openai"):
 # ---------------------------------------------------------------------------
 # 2. Import module under test
 # ---------------------------------------------------------------------------
+from schemas.ai_support import ChatMessageSchema
 from services.ai_generator import GEMINI_MODEL, OPENAI_MODEL
 from services.ai_support_service import (
     DEFAULT_GREETING,
@@ -102,19 +108,21 @@ del _m
 # ===========================================================================
 
 APOLOGY = "I apologize, but I'm having trouble right now. Please try again."
+CUT_OFF_NOTE = "\n\n(This answer was cut off because it got too long. Ask me to go on, or ask about one part of it.)"
 
 
-def _gemini(text="Hello from Gemini!", error=None):
+def _gemini(text="Hello from Gemini!", error=None, finish_reason="STOP"):
     """A google-genai client stand-in: aio.models.generate_content answers `text`."""
     client = MagicMock(name="genai.Client")
-    client.aio.models.generate_content = AsyncMock(return_value=SimpleNamespace(text=text), side_effect=error)
+    answer = SimpleNamespace(text=text, candidates=[types.Candidate(finish_reason=finish_reason)])
+    client.aio.models.generate_content = AsyncMock(return_value=answer, side_effect=error)
     return client
 
 
-def _openai(content="OpenAI response", error=None):
+def _openai(content="OpenAI response", error=None, finish_reason="stop"):
     client = MagicMock(name="AsyncOpenAI")
     response = MagicMock()
-    response.choices = [MagicMock()]
+    response.choices = [MagicMock(finish_reason=finish_reason)]
     response.choices[0].message.content = content
     client.chat.completions.create = AsyncMock(return_value=response, side_effect=error)
     return client
@@ -336,18 +344,20 @@ class TestFallbackResponse:
 
 class TestGeminiRequest:
     @pytest.mark.asyncio
-    async def test_the_conversation_goes_as_one_prompt_with_no_config(self, ai):
+    async def test_the_conversation_goes_as_one_prompt_with_a_time_limit(self, ai):
         gemini = _gemini()
         ai(gemini=gemini)
 
         await AISupportService().chat("Hi there")
 
         kwargs = gemini.aio.models.generate_content.await_args.kwargs
+        config = kwargs.pop("config")
         assert kwargs == {
             "model": GEMINI_MODEL,
             "contents": f"Instructions: {SYSTEM_PROMPT}\n\nUser: Hi there\n\nAssistant:",
-            "config": None,
         }
+        assert (config.max_output_tokens, config.thinking_config.thinking_level) == (4096, types.ThinkingLevel.LOW)
+        assert config.http_options.timeout == 60_000  # OpenAI is asked next (BUG-1110)
 
     @pytest.mark.asyncio
     async def test_history_and_topic_lines(self, ai):
@@ -499,6 +509,115 @@ class TestChat:
         result = await AISupportService().chat("pricing recommendations")
 
         assert result["suggested_actions"] == TOPIC_ACTIONS["pricing"]
+
+
+class TestAnAnswerThatIsNotWhole:
+    """BUG-710: the answer has a limit now, and a user can ask for a text of any length."""
+
+    @pytest.mark.asyncio
+    async def test_a_cut_off_answer_says_so(self, ai):
+        openai = _openai()
+        ai(gemini=_gemini(text="Step 1: open", finish_reason="MAX_TOKENS"), openai=openai)
+
+        result = await AISupportService().chat("Explain every page at length")
+
+        assert (result["message"], result["ai_provider"]) == ("Step 1: open" + CUT_OFF_NOTE, "gemini")
+        openai.chat.completions.create.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("finish_reason", ["MAX_TOKENS", "STOP"])
+    async def test_the_user_can_ask_it_to_go_on(self, ai, finish_reason):
+        """The page sends the answer back as history, and the schema refuses a text that is too long."""
+        ai(gemini=_gemini(text="a word " * 2_000, finish_reason=finish_reason))
+
+        result = await AISupportService().chat("Explain every page at length")
+
+        assert result["message"].endswith(CUT_OFF_NOTE)
+        ChatMessageSchema(role="assistant", content=result["message"])
+
+    @pytest.mark.asyncio
+    async def test_an_answer_that_just_fits_stays_whole(self, ai):
+        ai(gemini=_gemini(text="x" * 5_000))
+
+        assert (await AISupportService().chat("Explain every page at length"))["message"] == "x" * 5_000
+
+    @pytest.mark.asyncio
+    async def test_openais_cut_off_answer_says_so_too(self, ai):
+        ai(openai=_openai(content="Step 1: open", finish_reason="length"))
+
+        assert (await AISupportService().chat("Hi"))["message"] == "Step 1: open" + CUT_OFF_NOTE
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", [None, "", " \n"])
+    async def test_no_text_from_either_provider_gives_the_apology(self, ai, text):
+        """The schema refuses a message without text too: an empty answer broke the rest of the chat."""
+        ai(gemini=_gemini(text=text), openai=_openai(content=text))
+
+        result = await AISupportService().chat("Hello")
+
+        assert (result["message"], result["ai_provider"]) == (APOLOGY, "none")
+
+
+class TestTheSecondCall:
+    """BUG-710: OpenAI after an answer of Gemini's that was billed is a second call of the user's budget."""
+
+    @pytest.fixture
+    def budget(self, monkeypatch):
+        state = SimpleNamespace(left=5, asked=0)
+
+        def one_more_ai_call():
+            state.asked += 1
+            state.left -= 1
+            return state.left >= 0
+
+        names = vars(importlib.import_module("services.ai_generator"))
+        monkeypatch.setitem(names, "one_more_ai_call", one_more_ai_call)
+        return state
+
+    @pytest.mark.asyncio
+    async def test_it_is_counted(self, ai, budget):
+        ai(gemini=_gemini(text=None), openai=_openai(content="OpenAI answer"))
+
+        assert (await AISupportService().chat("Hello"))["message"] == "OpenAI answer"
+        assert budget.asked == 1
+
+    @pytest.mark.asyncio
+    async def test_it_is_not_made_when_the_budget_is_spent(self, ai, budget):
+        budget.left = 0
+        openai = _openai()
+        ai(gemini=_gemini(text=None), openai=openai)
+
+        result = await AISupportService().chat("Hello")
+
+        assert (result["message"], result["ai_provider"]) == (APOLOGY, "none")
+        openai.chat.completions.create.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_request_without_an_answer_needs_none(self, ai, budget):
+        budget.left = 0
+        ai(gemini=_gemini(error=RuntimeError("503")), openai=_openai(content="OpenAI answer"))
+
+        assert (await AISupportService().chat("Hello"))["message"] == "OpenAI answer"
+        assert budget.asked == 0
+
+
+class TestNoProviderIsLeft:
+    """BUG-1042: the user reads an apology; only a line of level error reaches Sentry."""
+
+    @pytest.fixture(autouse=True)
+    def _no_line_yet(self, monkeypatch):
+        names = vars(importlib.import_module("services.ai_generator"))
+        monkeypatch.setitem(names, "_no_provider_left_logged", {})
+
+    @pytest.mark.asyncio
+    async def test_one_error_line_when_gemini_fails_and_there_is_no_openai(self, ai, caplog):
+        ai(gemini=_gemini(error=RuntimeError("quotes the conversation")))
+
+        for _message in range(3):
+            assert (await AISupportService().chat("Hello"))["message"] == APOLOGY
+
+        errors = [record.getMessage() for record in caplog.records if record.levelno >= logging.ERROR]
+        assert errors == ["No AI provider is left to answer: purpose=support.chat error=RuntimeError"]
 
 
 class TestGetTopics:
