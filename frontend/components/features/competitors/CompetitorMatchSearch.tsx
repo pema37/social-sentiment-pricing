@@ -35,6 +35,10 @@ interface CompetitorMatchSearchProps {
   compact?: boolean;
 }
 
+/** What the API takes (CompetitorSearchRequest in backend/api/v1/routes/competitors/matching.py). */
+const MIN_NAME_LENGTH = 2;
+const MAX_RESULTS = 50;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Sub-components
 // ─────────────────────────────────────────────────────────────────────────────
@@ -200,9 +204,12 @@ export function CompetitorMatchSearch({
     reset: resetSearch,
   } = useCompetitorSearch();
 
+  const nameLength = productName.trim().length;
+  const canSearch = nameLength >= MIN_NAME_LENGTH;
+
   // Handle search
   const handleSearch = useCallback(() => {
-    if (!productName.trim()) return;
+    if (!canSearch) return;
 
     const request: CompetitorSearchRequest = {
       product_name: productName.trim(),
@@ -226,7 +233,7 @@ export function CompetitorMatchSearch({
     }
 
     search(request);
-  }, [productId, productName, keywords, ourPrice, preferredMerchants, maxResults, search]);
+  }, [canSearch, productId, productName, keywords, ourPrice, preferredMerchants, maxResults, search]);
 
   // Handle keyword management
   const addKeyword = (keyword: string) => {
@@ -295,6 +302,11 @@ export function CompetitorMatchSearch({
                 className="pl-10"
               />
             </div>
+            {nameLength > 0 && !canSearch && (
+              <p className="mt-1 text-xs text-gray-500">
+                Enter at least {MIN_NAME_LENGTH} characters
+              </p>
+            )}
           </div>
 
           {/* Two-column layout for compact mode */}
@@ -330,9 +342,9 @@ export function CompetitorMatchSearch({
                 <Input
                   type="number"
                   min="1"
-                  max="50"
+                  max={MAX_RESULTS}
                   value={maxResults}
-                  onChange={(e) => setMaxResults(parseInt(e.target.value) || 10)}
+                  onChange={(e) => setMaxResults(Math.min(Math.max(parseInt(e.target.value) || 10, 1), MAX_RESULTS))}
                 />
               </div>
             )}
@@ -375,7 +387,7 @@ export function CompetitorMatchSearch({
           <div className="flex items-center gap-3 pt-2">
             <Button
               onClick={handleSearch}
-              disabled={!productName.trim() || isSearching}
+              disabled={!canSearch || isSearching}
               className="flex-1 sm:flex-none"
             >
               {isSearching ? (

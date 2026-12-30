@@ -160,11 +160,8 @@ export interface PriceRecommendation {
   triggered_rule_id: string | null;
   current_price: string;
   recommended_price: string;
-  /**
-   * Text in the answer too ("5.00"): read it with Number(). Still typed number because
-   * components/features/dashboard/PendingRecommendations.tsx compares it as one.
-   */
-  change_percent: number;
+  /** In percent of the current price, as text too ("-5.00"): read it with Number(). */
+  change_percent: string;
   /** From 0 to 1: read it with lib/domain/confidence. */
   confidence_score: string;
   reasoning: string;

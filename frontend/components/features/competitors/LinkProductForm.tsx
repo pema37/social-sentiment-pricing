@@ -250,6 +250,7 @@ export function LinkProductForm({
                   type="number"
                   step="0.01"
                   min="0"
+                  max="99999999.99" // the largest price the API stores
                   value={currentPrice}
                   onChange={(e) => setCurrentPrice(e.target.value)}
                   placeholder="0.00"

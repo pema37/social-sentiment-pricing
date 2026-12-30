@@ -1,7 +1,5 @@
 'use client';
 
-export const dynamic = 'force-dynamic';
-
 /**
  * Integrations Page
  *
@@ -195,7 +193,8 @@ function IntegrationsContent() {
               </h2>
               {!hasIntegrations && (
                 <p className="mb-4 text-sm text-gray-500">
-                  Connect your Shopify or WooCommerce store to sync products and enable AI-powered pricing.
+                  Connect your {availablePlatforms.map((platform) => PLATFORM_CONFIGS[platform].name).join(' or ')} store to
+                  sync products and enable AI-powered pricing.
                 </p>
               )}
               <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">

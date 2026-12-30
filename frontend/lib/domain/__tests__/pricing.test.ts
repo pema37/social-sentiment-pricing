@@ -56,7 +56,7 @@ const mockRule: PricingRule = {
   updated_at: '2026-01-16T12:00:00Z',
 };
 
-// As the API sends it: Decimals as text (change_percent too, which its type calls a number).
+// As the API sends it: Decimals as text.
 const mockRecommendation: PriceRecommendation = {
   id: 'rec-1',
   user_id: 'user-1',
@@ -64,7 +64,7 @@ const mockRecommendation: PriceRecommendation = {
   triggered_rule_id: 'rule-1',
   current_price: '29.99',
   recommended_price: '31.49',
-  change_percent: '5.00' as unknown as number,
+  change_percent: '5.00',
   confidence_score: '0.85',
   reasoning: 'Positive sentiment detected',
   factors: { sentiment: 0.8 },
@@ -471,7 +471,7 @@ describe('toRecommendationDisplay', () => {
   });
 
   it('flags aggressive changes > 10%', () => {
-    const aggressive = { ...mockRecommendation, change_percent: 15.0 };
+    const aggressive = { ...mockRecommendation, change_percent: '15.00' };
     expect(toRecommendationDisplay(aggressive).isAggressive).toBe(true);
   });
 
@@ -483,9 +483,9 @@ describe('toRecommendationDisplay', () => {
   });
 
   it('detects change direction', () => {
-    expect(toRecommendationDisplay({ ...mockRecommendation, change_percent: 5 }).changeDirection).toBe('up');
-    expect(toRecommendationDisplay({ ...mockRecommendation, change_percent: -5 }).changeDirection).toBe('down');
-    expect(toRecommendationDisplay({ ...mockRecommendation, change_percent: 0 }).changeDirection).toBe('flat');
+    expect(toRecommendationDisplay({ ...mockRecommendation, change_percent: '5.00' }).changeDirection).toBe('up');
+    expect(toRecommendationDisplay({ ...mockRecommendation, change_percent: '-5.00' }).changeDirection).toBe('down');
+    expect(toRecommendationDisplay({ ...mockRecommendation, change_percent: '0.00' }).changeDirection).toBe('flat');
   });
 });
 

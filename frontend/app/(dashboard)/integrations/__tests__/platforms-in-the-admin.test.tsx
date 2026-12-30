@@ -69,4 +69,17 @@ describe('the platforms the integrations page offers', () => {
     expect(screen.getByRole('button', { name: 'Connect Shopify' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Connect WooCommerce' })).toBeTruthy();
   });
+
+  it.each([
+    [true, 'WooCommerce'],
+    [false, 'Shopify or WooCommerce'],
+  ])('asks an account without a store for one it offers (in the admin: %s)', (isEmbedded, platforms) => {
+    mocks.isEmbedded = isEmbedded;
+    mocks.integrations = [];
+    renderPage();
+
+    expect(
+      screen.getByText(`Connect your ${platforms} store to sync products and enable AI-powered pricing.`)
+    ).toBeTruthy();
+  });
 });

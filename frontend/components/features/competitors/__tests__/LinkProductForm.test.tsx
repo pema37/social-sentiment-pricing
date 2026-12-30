@@ -238,3 +238,16 @@ describe('LinkProductForm double submission (BUG-110)', () => {
     expect(onSubmit).toHaveBeenCalledWith(expectedLink);
   });
 });
+
+describe('LinkProductForm price', () => {
+  it('has a price that the API cannot store refused at the field, by the browser', () => {
+    render(<LinkProductForm onSubmit={vi.fn<SubmitLink>()} onCancel={vi.fn()} />);
+    const price = screen.getByPlaceholderText<HTMLInputElement>('0.00');
+
+    fireEvent.change(price, { target: { value: '100000000' } });
+    expect(price.validity.rangeOverflow).toBe(true);
+
+    fireEvent.change(price, { target: { value: '99999999.99' } });
+    expect(price.validity.rangeOverflow).toBe(false);
+  });
+});

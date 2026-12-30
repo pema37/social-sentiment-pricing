@@ -13,11 +13,8 @@ import type { PriceRecommendation } from '@/types';
 
 type Backend = components['schemas']['PriceRecommendationResponse'];
 
-/**
- * change_percent is text in the answer, like every Decimal, and still typed number (see
- * types/pricing.ts). The generated schema calls factors optional; the backend always sends it.
- */
-type Different = 'change_percent' | 'factors';
+/** The generated schema calls it optional; the backend always sends it. */
+type Different = 'factors';
 
 describe('PriceRecommendation matches the backend PriceRecommendationResponse', () => {
   it('has its fields', () => {

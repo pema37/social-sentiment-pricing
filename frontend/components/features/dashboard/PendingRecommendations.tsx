@@ -13,7 +13,7 @@ interface PendingRecommendationsProps {
 }
 
 function RecommendationRow({ recommendation }: { recommendation: PriceRecommendation }) {
-  const changePercent = recommendation.change_percent ?? 0;  
+  const changePercent = Number(recommendation.change_percent ?? 0);
   const isIncrease = changePercent > 0;
   
   // Safe price parsing - handles null, undefined, empty string, and NaN
@@ -61,7 +61,7 @@ function RecommendationRow({ recommendation }: { recommendation: PriceRecommenda
           }`}
         >
           {isIncrease ? '+' : ''}
-          {(Number(changePercent ?? 0)).toFixed(1)}%
+          {changePercent.toFixed(1)}%
         </p>
         <p className="text-xs text-gray-400 flex items-center gap-1 justify-end">
           <Clock className="w-3 h-3" />
