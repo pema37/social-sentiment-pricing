@@ -66,7 +66,7 @@ export interface AlertAnalytics {
   by_type: Record<string, unknown>;
   by_severity: Record<string, unknown>;
   avg_resolution_time_hours: number | null;
-  by_status?: Record<string, number>;
+  by_status: Record<string, number>;
 }
 
 // ============================================
@@ -96,6 +96,8 @@ export interface SentimentTrendAnalytics {
 export interface RuleTypeStats {
   count: number;
   positive: number;
+  /** Of count: those no sales figures can judge. success_rate leaves them out. */
+  inconclusive: number;
   revenue_impact: number;
   success_rate: number;
 }

@@ -51,3 +51,20 @@ async def test_the_dashboard_and_the_bell_say_the_same(everything, db, tables, m
     bell = await routes.get_unread_count(request=None, session=db, current_user=merchants[0])
 
     assert (dashboard.unread_alerts, bell) == (2, {"unread_count": 2})
+
+
+async def test_the_analytics_page_gets_a_count_for_each_status(everything, db, tables):
+    """BUG-1123: the answer had none, so the "By Status" chart was empty for every merchant."""
+    alerts = importlib.import_module("models.alert")
+    service = importlib.import_module("services.analytics.analytics_service")
+    merchant = tables.User(email="a@example.com", hashed_password="x", is_active=True)
+    db.add(merchant)
+    await db.flush()
+    for status in ("pending", "pending", "acknowledged", "resolved"):
+        alert_type, stored = alerts.AlertType.COMPETITOR_PRICE_CHANGE, alerts.AlertStatus(status)
+        db.add(alerts.Alert(user_id=merchant.id, alert_type=alert_type, title="t", message="m", status=stored))
+    await db.commit()
+
+    answer = await service.AnalyticsService(db, merchant.id).get_alert_analytics()
+
+    assert answer.model_dump()["by_status"] == {"pending": 2, "acknowledged": 1, "resolved": 1}

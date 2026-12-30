@@ -1,6 +1,9 @@
 # services/analytics/analytics_service.py
 """
 Analytics service for dashboard metrics and reporting.
+
+FIX (2026-12-30, BUG-1139): an average sentiment of exactly 0 was answered as none, and the sentiment
+page said "No data" of a product whose posts are neutral.
 """
 
 from datetime import UTC, datetime, timedelta
@@ -87,7 +90,7 @@ class AnalyticsService:
         sentiment_48h = await self._get_average_sentiment(hours=48, offset_hours=24)
 
         trend = "stable"
-        if sentiment_24h and sentiment_48h:
+        if sentiment_24h is not None and sentiment_48h is not None:
             diff = sentiment_24h - sentiment_48h
             if diff > 0.05:
                 trend = "improving"
@@ -267,6 +270,7 @@ class AnalyticsService:
 
         by_type = {}
         by_severity = {}
+        by_status = {}
 
         for alert in alerts:
             # By type
@@ -277,10 +281,15 @@ class AnalyticsService:
             sev_key = alert.severity.value
             by_severity[sev_key] = by_severity.get(sev_key, 0) + 1
 
+            # By status
+            status_key = alert.status.value
+            by_status[status_key] = by_status.get(status_key, 0) + 1
+
         return AlertAnalytics(
             total_alerts_7d=len(alerts),
             by_type=by_type,
             by_severity=by_severity,
+            by_status=by_status,
             avg_resolution_time_hours=None,  # Would need resolved_at tracking
         )
 
@@ -349,8 +358,8 @@ class AnalyticsService:
         return SentimentAnalytics(
             product_id=product_id,
             period_days=days,
-            current_score=round(current_score, 3) if current_score else None,
-            previous_score=round(previous_score, 3) if previous_score else None,
+            current_score=None if current_score is None else round(current_score, 3),
+            previous_score=None if previous_score is None else round(previous_score, 3),
             change=change,
             trend=trend,
             timeline=timeline,
@@ -370,4 +379,4 @@ class AnalyticsService:
         )
         avg_result = result.scalar_one()
 
-        return round(float(avg_result), 3) if avg_result else None
+        return None if avg_result is None else round(float(avg_result), 3)

@@ -113,4 +113,5 @@ class AlertAnalytics(BaseModel):
     total_alerts_7d: int
     by_type: dict  # {"sentiment_change": 5, "price_recommendation": 12, ...}
     by_severity: dict  # {"low": 10, "medium": 5, "high": 2, "critical": 1}
+    by_status: dict  # {"pending": 12, "acknowledged": 5, "resolved": 1}
     avg_resolution_time_hours: float | None = None

@@ -239,6 +239,8 @@ def _make_alert(**overrides):
     a.alert_type.value = overrides.get("alert_type", "price_change")
     a.severity = MagicMock()
     a.severity.value = overrides.get("severity", "high")
+    a.status = MagicMock()
+    a.status.value = overrides.get("status", "pending")
     return a
 
 
@@ -391,6 +393,25 @@ class TestGetDashboardOverview:
         result = await svc.get_dashboard_overview()
         assert result.sentiment_trend == "stable"
         assert result.average_sentiment is None
+
+    @pytest.mark.asyncio
+    @_patch_sql
+    async def test_an_average_of_exactly_0_is_a_score(self):
+        session = _make_session()
+        svc = AnalyticsService(session=session, user_id="user-1")
+
+        session.execute = AsyncMock(
+            side_effect=[
+                *[_scalar_one_result(0) for _ in range(7)],
+                _scalar_one_result(Decimal("0.000")),
+                _scalar_one_result(Decimal("0.300")),
+                _scalar_one_result(4),
+            ]
+        )
+
+        result = await svc.get_dashboard_overview()
+        assert result.average_sentiment == 0.0
+        assert result.sentiment_trend == "declining"
 
 
 # ──────────────────────────────────────────────
@@ -726,16 +747,17 @@ class TestGetAlertAnalytics:
         assert result.total_alerts_7d == 0
         assert result.by_type == {}
         assert result.by_severity == {}
+        assert result.by_status == {}
 
     @pytest.mark.asyncio
     @_patch_sql
-    async def test_counts_by_type_and_severity(self):
+    async def test_counts_by_type_severity_and_status(self):
         session = _make_session()
         svc = AnalyticsService(session=session, user_id="user-1")
 
         alerts = [
             _make_alert(alert_type="price_change", severity="high"),
-            _make_alert(alert_type="price_change", severity="medium"),
+            _make_alert(alert_type="price_change", severity="medium", status="acknowledged"),
             _make_alert(alert_type="competitor", severity="high"),
         ]
 
@@ -745,6 +767,7 @@ class TestGetAlertAnalytics:
         assert result.total_alerts_7d == 3
         assert result.by_type == {"price_change": 2, "competitor": 1}
         assert result.by_severity == {"high": 2, "medium": 1}
+        assert result.by_status == {"pending": 2, "acknowledged": 1}
 
     @pytest.mark.asyncio
     @_patch_sql
@@ -887,6 +910,22 @@ class TestGetSentimentTrend:
         result = await svc.get_sentiment_trend()
         assert len(result.timeline) == 1
         assert result.current_score is not None
+
+    @pytest.mark.asyncio
+    @_patch_sql
+    async def test_an_average_of_exactly_0_is_a_score(self):
+        session = _make_session()
+        svc = AnalyticsService(session=session, user_id="user-1")
+
+        now = datetime.now(UTC)
+        days = [
+            MagicMock(bucket_time=now - timedelta(days=ago), avg_score=Decimal("0.000"), mention_count=1)
+            for ago in (1, 0)
+        ]
+        session.execute = AsyncMock(side_effect=[_rows_result(days)])
+
+        result = await svc.get_sentiment_trend()
+        assert (result.previous_score, result.current_score, result.change) == (0.0, 0.0, 0.0)
 
     @pytest.mark.asyncio
     @_patch_sql

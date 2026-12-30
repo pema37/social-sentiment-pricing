@@ -259,6 +259,7 @@ class TestAlertAnalytics:
             total_alerts_7d=18,
             by_type={"sentiment_change": 5, "price_recommendation": 12, "competitor": 1},
             by_severity={"low": 10, "medium": 5, "high": 2, "critical": 1},
+            by_status={"pending": 12, "acknowledged": 6},
         )
         assert a.avg_resolution_time_hours is None
 
@@ -267,6 +268,7 @@ class TestAlertAnalytics:
             total_alerts_7d=25,
             by_type={"sentiment_change": 10, "price_recommendation": 15},
             by_severity={"low": 12, "medium": 8, "high": 4, "critical": 1},
+            by_status={"pending": 20, "acknowledged": 4, "resolved": 1},
             avg_resolution_time_hours=4.5,
         )
         assert a.avg_resolution_time_hours == 4.5

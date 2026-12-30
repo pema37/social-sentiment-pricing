@@ -40,6 +40,8 @@ const TYPE_COLORS = [
 
 const STATUS_COLORS: Record<string, string> = {
   pending: '#f59e0b',
+  sent: '#06b6d4',
+  failed: '#ef4444',
   acknowledged: '#3b82f6',
   resolved: '#10b981',
 };
