@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 @router.get("/recommendations/stats")
 async def get_recommendation_stats(
     request: Request,
-    days: int = Query(default=30, le=365),
+    days: int = Query(default=30, ge=1, le=365),
     db: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
@@ -89,8 +89,8 @@ async def get_recommendation_stats(
         "total_expired": total_expired,
         "total_pending": total_pending,
         "approval_rate": round(approval_rate, 1),
-        "avg_confidence": round(float(avg_confidence), 2) if avg_confidence else None,
-        "avg_price_change_percent": round(float(avg_price_change), 2) if avg_price_change else None,
+        "avg_confidence": None if avg_confidence is None else round(float(avg_confidence), 2),
+        "avg_price_change_percent": None if avg_price_change is None else round(float(avg_price_change), 2),
     }
 
 

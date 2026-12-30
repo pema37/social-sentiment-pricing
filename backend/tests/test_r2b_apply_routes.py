@@ -39,7 +39,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import httpx
@@ -552,6 +552,23 @@ async def test_diagnosing_a_product_does_not_return_the_text_of_an_error(app, ap
     assert body["signals"] == {"error": "Could not gather the market signals."}
     assert "SIGNAL_ERROR: Could not gather the market signals for this product." in body["issues"]
     assert "GENERATION_ERROR: Could not generate a recommendation for this product." in body["issues"]
+
+
+async def test_the_diagnosis_says_that_the_sentiment_is_exactly_0(app, api, session_factory, store):
+    seeded = await seed(session_factory)
+    api.user_id = seeded.user_id
+    signals = importlib.import_module("services.pricing.rule_evaluator").MarketSignals(
+        sentiment_score=Decimal("0.000"), sentiment_change_24h=Decimal("0.000")
+    )
+
+    with (
+        patch.object(app.SignalProcessor, "gather_signals", AsyncMock(return_value=signals)),
+        patch.object(app.RecommendationService, "generate_recommendation", AsyncMock(return_value=None)),
+    ):
+        response = await api.client.get(f"/api/v1/pricing/recommendations/diagnose/{seeded.product_id}")
+
+    said = response.json()["signals"]
+    assert (said["sentiment_score"], said["sentiment_change_24h"]) == (0.0, 0.0)
 
 
 @pytest.mark.parametrize(

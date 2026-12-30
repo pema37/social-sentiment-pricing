@@ -1,6 +1,6 @@
 """
-Two answers of the pricing routes that were wrong (round 3d, step misc, 2026-12-23; docs
-finding F12).
+Three answers of the pricing routes that were wrong (round 3d, step misc, 2026-12-23; docs
+finding F12; the last one 2026-12-30, BUG-1139).
 
   * GET /pricing/stats: auto_approval_ratio was 0.0 for every merchant.
     ApprovalService.get_approval_stats() counts the recommendations by the value of their
@@ -10,6 +10,7 @@ finding F12).
     and no text of its own in the routes' answers: 400 "This recommendation could not be
     processed. Please try again.", as for a code nobody knows. It is a refusal like the
     others now: 409, and a text that says what to do.
+  * GET /pricing/recommendations/stats: an average change of exactly 0 was answered as none.
 
 The routes, the services and the database (in-memory SQLite) are those of
 tests/test_r3b_apply_b_settings_route.py; its fixtures are imported from there, so the tests'
@@ -18,6 +19,7 @@ parameters of the same names are no redefinition. Nothing leaves the process.
 
 # ruff: noqa: F811
 
+import importlib
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
@@ -25,7 +27,9 @@ from uuid import UUID, uuid4
 import pytest
 
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
+from models.user import User
 from tests.test_r3b_apply_b_settings_route import (  # noqa: F401  fixtures and helpers
+    ROUTES_PACKAGE,
     _mock_core_config,
     _mock_core_logging,
     a_merchant,
@@ -48,7 +52,9 @@ NEEDS_REVIEW = "This price change was not applied automatically. Review the reco
 # ---------------------------------------------------------------------------
 
 
-async def recommendations(session_factory, user_id: UUID, *statuses: RecommendationStatus, days_ago: float = 1) -> None:
+async def recommendations(
+    session_factory, user_id: UUID, *statuses: RecommendationStatus, days_ago: float = 1, price: str = "39.20"
+) -> None:
     """One recommendation of the merchant for each of `statuses`, made `days_ago`."""
     made = datetime.now(UTC) - timedelta(days=days_ago)
     async with session_factory() as db:
@@ -59,7 +65,7 @@ async def recommendations(session_factory, user_id: UUID, *statuses: Recommendat
                     user_id=user_id,
                     product_id=uuid4(),
                     current_price=Decimal("40.00"),
-                    recommended_price=Decimal("39.20"),
+                    recommended_price=Decimal(price),
                     change_percent=Decimal("-2.00"),
                     confidence_score=Decimal("0.80"),
                     reasoning="Competitors lowered their prices.",
@@ -122,6 +128,23 @@ async def test_the_days_asked_for_decide_what_the_ratio_counts(api, session_fact
 
     assert (await stats(api, merchant.user_id, days=30))["auto_approval_ratio"] == 1.0
     assert (await stats(api, merchant.user_id, days=60))["auto_approval_ratio"] == 0.5
+
+
+# ---------------------------------------------------------------------------
+# GET /pricing/recommendations/stats: the averages
+# ---------------------------------------------------------------------------
+
+
+async def test_an_average_change_of_exactly_0_is_an_average(app, session_factory):
+    merchant = await a_merchant(session_factory)
+    for price in ("44.00", "36.00"):  # 10 % up and 10 % down
+        await recommendations(session_factory, merchant.user_id, PENDING, price=price)
+    routes = importlib.import_module(f"{ROUTES_PACKAGE}._list_endpoints")
+
+    async with session_factory() as db:
+        answer = await routes.get_recommendation_stats(None, 30, db, await db.get(User, merchant.user_id))
+
+    assert (answer["avg_confidence"], answer["avg_price_change_percent"]) == (0.8, 0.0)
 
 
 # ---------------------------------------------------------------------------
