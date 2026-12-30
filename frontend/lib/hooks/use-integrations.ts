@@ -214,6 +214,9 @@ export function useSyncStatus(
             pollingStartTime.current = null;
             queryClient.invalidateQueries({ queryKey: integrationKeys.lists() });
             queryClient.invalidateQueries({ queryKey: integrationKeys.detail(integrationId!) });
+            // Imported, linked or unlinked by the sync:
+            queryClient.invalidateQueries({ queryKey: productKeys.all });
+            queryClient.invalidateQueries({ queryKey: integrationKeys.linkedProducts(integrationId!) });
             return false;
           }
           

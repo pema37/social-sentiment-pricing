@@ -3,12 +3,13 @@
 // frontend/lib/hooks/use-product-sync.ts
 // Hooks for product synchronization with e-commerce stores
 
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api/client';
 import { getErrorMessage, isAuthError } from '@/lib/api/errors';
 import { createProductLink } from '@/lib/api/integrations';
 import { toast } from 'sonner';
 import { integrationKeys, productKeys } from '@/lib/api/query-keys';
+import type { IntegrationStatus } from '@/types/integration';
 
 // backend/api/v1/routes/product_sync.py: router prefix "/products", mounted under "/api/v1".
 // The client puts the endpoint right after the API host, so the prefix belongs here.
@@ -30,6 +31,8 @@ export interface SyncLink {
   integration_id: string;
   platform: string;
   store_url: string;
+  /** The store's connection. A store that is not active keeps its links. Absent from older backends. */
+  integration_status?: IntegrationStatus;
   external_product_id: string;
   external_variant_id?: string | null;
   /** False for a link the store no longer has: no price goes through it. */
@@ -239,16 +242,10 @@ export function useSyncProduct() {
         integration_id: integrationId || null
       });
     },
-    onSuccess: (_, variables) => {
-      // Invalidate sync status
-      queryClient.invalidateQueries({ 
-        queryKey: productKeys.syncStatusDetail(variables.productId) 
-      });
-      
-      // Also invalidate product details
-      queryClient.invalidateQueries({
-        queryKey: productKeys.detail(variables.productId)
-      });
+    // After a refusal too: the store may have been paused, or the product linked, meanwhile.
+    onSettled: (answer, _error, { productId, integrationId }) => {
+      const stores = answer?.results?.map((store) => store.integration_id) ?? (integrationId ? [integrationId] : []);
+      void refreshLinksOf(queryClient, productId, stores);
     },
   });
 }
@@ -304,13 +301,8 @@ export function useSyncProductToStores() {
       }
       return { product_id: productId, product_name: productName, results };
     },
-    onSettled: (_data, _error, variables) => {
-      queryClient.invalidateQueries({
-        queryKey: productKeys.syncStatusDetail(variables.productId)
-      });
-      queryClient.invalidateQueries({
-        queryKey: productKeys.detail(variables.productId)
-      });
+    onSettled: (_data, _error, { productId, stores }) => {
+      void refreshLinksOf(queryClient, productId, stores.map((store) => store.integration_id));
     },
   });
 }
@@ -373,6 +365,24 @@ export function useSyncProductWithToast() {
 }
 
 /**
+ * Reads again what shows a product's links: its card, its page (they decide whether its price can be
+ * applied here, BUG-527), the product list and the links of `stores`. Resolves when the card has been
+ * read: a hook that returns this keeps its buttons off for so long. A second click on the old row would
+ * end in an error.
+ */
+function refreshLinksOf(queryClient: QueryClient, productId: string, stores: string[]): Promise<void> {
+  const cardIsRead = queryClient.invalidateQueries({ queryKey: productKeys.syncStatusDetail(productId) });
+  for (const queryKey of [
+    productKeys.detail(productId),
+    productKeys.lists(),
+    ...stores.map((store) => integrationKeys.linkedProducts(store)),
+  ]) {
+    void queryClient.invalidateQueries({ queryKey });
+  }
+  return cardIsRead;
+}
+
+/**
  * Hook to manually link a product to an e-commerce product
  */
 export function useLinkProduct() {
@@ -386,11 +396,9 @@ export function useLinkProduct() {
         external_variant_id: params.externalVariantId,
       });
     },
-    onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ 
-        queryKey: productKeys.syncStatusDetail(variables.productId) 
-      });
+    onSuccess: (_, { productId, integrationId }) => {
       toast.success('Product linked successfully');
+      return refreshLinksOf(queryClient, productId, [integrationId]);
     },
     onError: (error: ApiError) => {
       toast.error('Failed to link product', {
@@ -412,17 +420,18 @@ export function useUnlinkProduct() {
         `${PRODUCTS_API}/${productId}/link/${integrationId}?link_id=${encodeURIComponent(linkId)}`
       );
     },
-    onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ 
-        queryKey: productKeys.syncStatusDetail(variables.productId) 
-      });
-      toast.success('Product unlinked from store');
+    onSuccess: () => {
+      // Not "Product unlinked": another variant's link can still be there.
+      toast.success('Link removed');
     },
     onError: (error: ApiError) => {
       toast.error('Failed to unlink product', {
         description: error.response?.data?.detail || error.message || 'Unknown error'
       });
     },
+    // After a refusal too: the link may be gone already.
+    onSettled: (_data, _error, { productId, integrationId }) =>
+      refreshLinksOf(queryClient, productId, [integrationId]),
   });
 }
 
@@ -456,10 +465,7 @@ export function useLinkItemAgain() {
       });
     },
     // After a refusal too: the item may have been linked meanwhile.
-    onSettled: (_data, _error, { productId, item }) => {
-      queryClient.invalidateQueries({ queryKey: productKeys.syncStatusDetail(productId) });
-      queryClient.invalidateQueries({ queryKey: integrationKeys.linkedProducts(item.integration_id) });
-    },
+    onSettled: (_data, _error, { productId, item }) => refreshLinksOf(queryClient, productId, [item.integration_id]),
   });
 }
 

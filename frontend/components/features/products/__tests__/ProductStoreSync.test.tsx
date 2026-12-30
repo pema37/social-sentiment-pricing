@@ -17,10 +17,16 @@
 //
 // BUG-575: a sync leaves the store items the merchant unlinked alone, so the card lists them with a
 // way back. "Sync" was the only one offered, and it creates the product in the store a second time.
+//
+// The product's page shows the card since 2026-12-30. It offers no push there that can create the product
+// in a store: offersCreation is off unless a page asks for it.
+//
+// A store that is disconnected, paused or refuses its credentials keeps its links: the card called such a
+// product "Synced".
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 const mockApi = vi.hoisted(() => ({
   get: vi.fn(),
@@ -61,6 +67,9 @@ const SHOPIFY_LINK: SyncLink = {
   external_price: null,
 };
 
+// The same link once a sync has read the item.
+const READ_LINK: SyncLink = { ...SHOPIFY_LINK, last_synced_at: '2026-12-01T10:30:00+00:00', external_price: 12.5 };
+
 const WOO_STORE: AvailableIntegration = {
   integration_id: 'int-2',
   platform: 'woocommerce',
@@ -91,13 +100,13 @@ function storeResult(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function renderCard(productId = 'p-1') {
+function renderCard(props: { offersCreation?: boolean } = { offersCreation: true }) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 }, mutations: { retry: false } },
   });
   return render(
     <QueryClientProvider client={queryClient}>
-      <ProductStoreSync productId={productId} />
+      <ProductStoreSync productId="p-1" {...props} />
     </QueryClientProvider>
   );
 }
@@ -150,14 +159,27 @@ describe('ProductStoreSync: status', () => {
     expect(mockApi.get).toHaveBeenNthCalledWith(2, '/api/v1/products/p-1/sync-status');
   });
 
-  it('offers to connect a store when the user has none', async () => {
+  it('leads to the integrations page when no store is active: it may only be paused', async () => {
     mockApi.get.mockResolvedValue(syncStatus({ has_links: false, links: [], available_integrations: [] }));
 
     renderCard();
 
-    expect(await screen.findByText('No store connections available')).toBeTruthy();
+    expect(await screen.findByText('No active store')).toBeTruthy();
     expect(screen.getByText('Not linked to any stores')).toBeTruthy();
-    expect(screen.getByRole('link', { name: /Connect a Store/ }).getAttribute('href')).toBe('/integrations');
+    expect(screen.getByRole('link', { name: /Open Integrations/ }).getAttribute('href')).toBe('/integrations');
+  });
+
+  it('is folded and unfolded by the keyboard', async () => {
+    mockApi.get.mockResolvedValue(syncStatus());
+    renderCard();
+    const details = await screen.findByRole('button', { name: 'Store details', expanded: true });
+
+    fireEvent.click(details); // what Enter and the space bar do
+
+    expect(details.getAttribute('aria-expanded')).toBe('false');
+    expect(screen.queryByText('demo.myshopify.com')).toBeNull();
+    fireEvent.click(details);
+    expect(screen.getByText('demo.myshopify.com')).toBeTruthy();
   });
 });
 
@@ -204,7 +226,65 @@ describe('ProductStoreSync: sync', () => {
   });
 });
 
+describe('ProductStoreSync: a link no sync has read yet', () => {
+  // "Link again" makes one. A new price for a product with several variants is refused until all prices are known.
+  const NOT_KNOWN = 'Its price in the store is not known yet: sync the store before you apply a new one';
+
+  it('is not called synced, and its row says what to do', async () => {
+    const links = [{ ...READ_LINK, external_variant_id: '7' }, { ...SHOPIFY_LINK, link_id: 'l-8', external_variant_id: '8' }];
+    mockApi.get.mockResolvedValue(syncStatus({ links, available_integrations: [] }));
+
+    renderCard({});
+
+    expect(await screen.findAllByText(NOT_KNOWN)).toHaveLength(1);
+    expect(screen.getByText('Linked to 1 store(s)')).toBeTruthy();
+    expect(screen.queryByText('Synced')).toBeNull();
+  });
+
+  it('says nothing of it when the store is not active: it cannot be synced', async () => {
+    mockApi.get.mockResolvedValue(syncStatus({ links: [{ ...SHOPIFY_LINK, integration_status: 'disconnected' }] }));
+
+    renderCard({});
+
+    expect(await screen.findByText('Store disconnected: nothing is synced with it')).toBeTruthy();
+    expect(screen.queryByText(NOT_KNOWN)).toBeNull();
+  });
+});
+
+describe('ProductStoreSync: without a connection', () => {
+  it('goes on loading instead of saying that the product is linked to no store', async () => {
+    mockApi.get.mockResolvedValue(syncStatus());
+    onlineManager.setOnline(false);
+    try {
+      renderCard({});
+
+      expect(await screen.findByText('Loading sync status...')).toBeTruthy();
+      expect(mockApi.get).not.toHaveBeenCalled();
+    } finally {
+      act(() => onlineManager.setOnline(true));
+    }
+    expect(await screen.findByText('Linked to 1 store(s)')).toBeTruthy();
+  });
+});
+
 describe('ProductStoreSync: unlink', () => {
+  it('shows only the row that was clicked as busy, and takes no click on the others meanwhile', async () => {
+    let answer: (result: unknown) => void = () => undefined;
+    const links = ['7', '8'].map((variant) => ({ ...READ_LINK, link_id: `l-${variant}`, external_variant_id: variant }));
+    mockApi.get.mockResolvedValue(syncStatus({ links }));
+    mockApi.delete.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    renderCard({});
+    const [first, second] = await screen.findAllByRole<HTMLButtonElement>('button', { name: /^Unlink variant/ });
+
+    fireEvent.click(first);
+
+    await waitFor(() => expect(first.querySelector('.animate-spin')).toBeTruthy());
+    expect(second.querySelector('.animate-spin')).toBeNull();
+    expect([first.disabled, second.disabled]).toEqual([true, true]);
+    answer({ success: true });
+    await waitFor(() => expect([first.disabled, second.disabled]).toEqual([false, false]));
+  });
+
   it('unlinks the link of its row with DELETE /api/v1/products/{id}/link/{integration_id}?link_id=', async () => {
     mockApi.get.mockResolvedValue(syncStatus());
     mockApi.delete.mockResolvedValue({
@@ -218,11 +298,29 @@ describe('ProductStoreSync: unlink', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Unlink product 111 from demo.myshopify.com' }));
 
-    await waitFor(() => expect(mockToast.success).toHaveBeenCalledWith('Product unlinked from store'));
+    await waitFor(() => expect(mockToast.success).toHaveBeenCalledWith('Link removed'));
     expect(mockApi.delete).toHaveBeenCalledTimes(1);
     expect(mockApi.delete).toHaveBeenCalledWith('/api/v1/products/p-1/link/int-1?link_id=l-1');
     // The status is read again after the unlink.
     await waitFor(() => expect(mockApi.get).toHaveBeenCalledTimes(2));
+  });
+
+  it('takes no second click on a row that is still shown', async () => {
+    let readAgain: (answer: unknown) => void = () => undefined;
+    mockApi.get.mockResolvedValueOnce(syncStatus());
+    mockApi.get.mockReturnValueOnce(new Promise((resolve) => (readAgain = resolve)));
+    mockApi.delete.mockResolvedValue({ success: true });
+    renderCard();
+    const button = await screen.findByRole('button', { name: /^Unlink product 111/ });
+
+    fireEvent.click(button);
+    await waitFor(() => expect(mockApi.get).toHaveBeenCalledTimes(2));
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 50))); // the first click is over, but for that answer
+    fireEvent.click(button);
+
+    expect(mockApi.delete).toHaveBeenCalledTimes(1);
+    readAgain(syncStatus({ links: [] }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: /^Unlink product 111/ })).toBeNull());
   });
 
   it('shows why the backend refused the unlink', async () => {
@@ -236,6 +334,8 @@ describe('ProductStoreSync: unlink', () => {
       expect(mockToast.error).toHaveBeenCalledWith('Failed to unlink product', { description: 'Link not found' })
     );
     expect(mockToast.success).not.toHaveBeenCalled();
+    // The status is read again: the link may have been removed elsewhere.
+    await waitFor(() => expect(mockApi.get).toHaveBeenCalledTimes(2));
   });
 });
 
@@ -279,7 +379,7 @@ const VARIANT_NOT_FOUND = 'Variant not found in store; the store still has the p
 
 describe('ProductStoreSync: links the store no longer has', () => {
   it('shows an active link as synced', async () => {
-    mockApi.get.mockResolvedValue(syncStatus({ has_active_links: true, links: [{ ...SHOPIFY_LINK, status: 'active' }] }));
+    mockApi.get.mockResolvedValue(syncStatus({ has_active_links: true, links: [{ ...READ_LINK, status: 'active' }] }));
 
     renderCard();
 
@@ -386,7 +486,7 @@ describe('ProductStoreSync: links the store no longer has', () => {
     mockApi.get.mockResolvedValue(
       syncStatus({
         has_active_links: true,
-        links: [{ ...SHOPIFY_LINK, status: 'active' }, GONE_WOO_LINK],
+        links: [{ ...READ_LINK, status: 'active' }, GONE_WOO_LINK],
         available_integrations: [WOO_STORE],
       })
     );
@@ -453,8 +553,8 @@ describe('ProductStoreSync: links the store no longer has', () => {
       syncStatus({
         has_active_links: true,
         links: [
-          { ...SHOPIFY_LINK, external_variant_id: '7', status: 'active' },
-          { ...SHOPIFY_LINK, link_id: 'l-8', external_variant_id: '8', status: 'active' },
+          { ...READ_LINK, external_variant_id: '7', status: 'active' },
+          { ...READ_LINK, link_id: 'l-8', external_variant_id: '8', status: 'active' },
         ],
         available_integrations: [],
       })
@@ -498,7 +598,7 @@ describe('ProductStoreSync: unlinking one link of a store', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Unlink variant 8 from demo.myshopify.com' }));
 
-    await waitFor(() => expect(mockToast.success).toHaveBeenCalledWith('Product unlinked from store'));
+    await waitFor(() => expect(mockToast.success).toHaveBeenCalledWith('Link removed'));
     expect(mockApi.delete).toHaveBeenCalledTimes(1);
     expect(mockApi.delete).toHaveBeenCalledWith('/api/v1/products/p-1/link/int-1?link_id=l-8');
     await waitFor(() => expect(mockApi.get).toHaveBeenCalledTimes(2));
@@ -511,7 +611,7 @@ describe('ProductStoreSync: unlinking one link of a store', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: 'Unlink variant 7 from demo.myshopify.com' }));
 
-    await waitFor(() => expect(mockToast.success).toHaveBeenCalledWith('Product unlinked from store'));
+    await waitFor(() => expect(mockToast.success).toHaveBeenCalledWith('Link removed'));
     expect(mockApi.delete).toHaveBeenCalledTimes(1);
     expect(mockApi.delete).toHaveBeenCalledWith('/api/v1/products/p-1/link/int-1?link_id=l-1');
   });
@@ -543,7 +643,11 @@ describe('ProductStoreSync: unlinking one link of a store', () => {
 describe('ProductStoreSync: a store with an active and a not-found link', () => {
   it('counts the store once, as linked, and says some of its variants were not found', async () => {
     // The header said "Linked to 1 store(s)" and "Not found in 1 store(s)" about the one store.
-    mockApi.get.mockResolvedValue(mixedStoreStatus());
+    const [active, gone] = MIXED_STORE_LINKS;
+    mockApi.get.mockResolvedValue({
+      ...mixedStoreStatus(),
+      links: [{ ...active, last_synced_at: READ_LINK.last_synced_at }, gone],
+    });
 
     renderCard();
 
@@ -810,6 +914,24 @@ describe('ProductStoreSync: items the merchant unlinked', () => {
     await waitFor(() => expect(screen.queryByText('Unlinked by You')).toBeNull());
   });
 
+  it('takes no second click on a row that is still shown', async () => {
+    let readAgain: (answer: unknown) => void = () => undefined;
+    mockApi.get.mockResolvedValueOnce(syncStatus({ unlinked_items: [UNLINKED_VARIANT] }));
+    mockApi.get.mockReturnValueOnce(new Promise((resolve) => (readAgain = resolve)));
+    mockApi.post.mockResolvedValue({ id: 'l-9' });
+    renderCard();
+    const button = await screen.findByRole('button', { name: LINK_AGAIN });
+
+    fireEvent.click(button);
+    await waitFor(() => expect(mockApi.get).toHaveBeenCalledTimes(2));
+    await act(() => new Promise<void>((resolve) => setTimeout(resolve, 50))); // the first click is over, but for that answer
+    fireEvent.click(button);
+
+    expect(mockApi.post).toHaveBeenCalledTimes(1);
+    readAgain(syncStatus());
+    await waitFor(() => expect(screen.queryByRole('button', { name: LINK_AGAIN })).toBeNull());
+  });
+
   it('shows why the backend refused it, and reads the status again', async () => {
     mockApi.get.mockResolvedValue(syncStatus({ unlinked_items: [UNLINKED_VARIANT] }));
     mockApi.post.mockRejectedValue(new ApiError(400, 'This external product variant is already linked'));
@@ -845,5 +967,210 @@ describe('ProductStoreSync: items the merchant unlinked', () => {
     ).toBeTruthy();
     // The other store never had it.
     expect(screen.getAllByText('Click "Sync" to create this product in the store')).toHaveLength(1);
+  });
+});
+
+describe('ProductStoreSync: a store that is not active', () => {
+  const linkIn = (integration_status: SyncLink['integration_status'], link: Partial<SyncLink> = {}): SyncLink => ({
+    ...READ_LINK,
+    integration_status,
+    ...link,
+  });
+
+  it.each([
+    ['disconnected', 'Store disconnected: nothing is synced with it'],
+    ['paused', 'Store paused: no price goes to it'],
+    ['error', 'The connection to this store has a problem: check the store under Integrations'],
+  ] as const)('is not called synced when it is %s', async (state, text) => {
+    mockApi.get.mockResolvedValue(syncStatus({ links: [linkIn(state)], available_integrations: [] }));
+
+    renderCard({});
+
+    const warning = await screen.findByText(text);
+    // The product is linked all the same: its price comes from that store.
+    expect(screen.getByText('Linked to 1 store(s)')).toBeTruthy();
+    expect(screen.getByText('1 store(s) not active')).toBeTruthy();
+    expect(screen.queryByText('Synced')).toBeNull();
+    const unlinkButton = screen.getByRole('button', { name: 'Unlink product 111 from demo.myshopify.com' });
+    expect(unlinkButton.getAttribute('aria-describedby')).toBe(warning.id);
+  });
+
+  it('is not synced when another one is active', async () => {
+    const woo = linkIn('active', { link_id: 'l-2', integration_id: 'int-2', store_url: 'https://shop.example.com' });
+    mockApi.get.mockResolvedValue(syncStatus({ links: [linkIn('paused'), woo], available_integrations: [] }));
+
+    renderCard({});
+
+    expect(await screen.findByText('Linked to 2 store(s)')).toBeTruthy();
+    expect(screen.getByText('1 store(s) not active')).toBeTruthy();
+    expect(screen.queryByText('Synced')).toBeNull();
+  });
+
+  it('is synced when it is active', async () => {
+    mockApi.get.mockResolvedValue(syncStatus({ links: [linkIn('active')] }));
+
+    renderCard({});
+
+    expect(await screen.findByText('Synced')).toBeTruthy();
+    expect(screen.queryByText(/not active/)).toBeNull();
+  });
+
+  it('says of a link it lost before that too', async () => {
+    const link = linkIn('disconnected', { sync_enabled: false, status: 'not_found' });
+    mockApi.get.mockResolvedValue(syncStatus({ links: [link], available_integrations: [] }));
+
+    renderCard({});
+
+    expect(
+      await screen.findByText('Not found in store. Store disconnected: nothing is synced with it')
+    ).toBeTruthy();
+    expect(screen.queryByText(/not active/)).toBeNull(); // the product is not linked there any more
+  });
+
+  describe('and a new store the product is not linked to', () => {
+    const helped = () => screen.queryByText(/once you unlink the disconnected store here/);
+
+    it('is what keeps "Fix Now" from linking the new one, so the card says what to do', async () => {
+      mockApi.get.mockResolvedValue(syncStatus({ links: [linkIn('disconnected')] }));
+
+      renderCard({});
+
+      expect(await screen.findByText(/^Not linked to shop\.example\.com\./)).toBeTruthy();
+      expect(helped()).toBeTruthy();
+    });
+
+    it.each([
+      ['it is only paused', [linkIn('paused')]],
+      ['the product is linked to an active one too', [linkIn('disconnected'), linkIn('active', { link_id: 'l-3', integration_id: 'int-3' })]],
+      ['its link is off', [linkIn('disconnected', { sync_enabled: false, status: 'not_found' as const })]],
+    ])('is not mentioned when %s', async (_label, links) => {
+      mockApi.get.mockResolvedValue(syncStatus({ links }));
+
+      renderCard({});
+
+      expect(await screen.findByText('Not linked to shop.example.com.')).toBeTruthy();
+      expect(helped()).toBeNull();
+    });
+  });
+});
+
+describe("ProductStoreSync on the product's page: creates nothing in a store", () => {
+  const advice = () => screen.queryByText(/run the diagnostic under/);
+
+  it('says how to link a product no store is linked to, instead of offering to create it there', async () => {
+    mockApi.get.mockResolvedValue(syncStatus({ has_links: false, links: [] }));
+
+    renderCard({});
+
+    expect(await screen.findByText(/^Not linked to shop\.example\.com\./)).toBeTruthy();
+    expect(advice()).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Integrations' }).getAttribute('href')).toBe('/integrations');
+    expect(screen.queryByText('Available Stores')).toBeNull();
+    expect(screen.queryByRole('button', { name: /sync/i })).toBeNull();
+  });
+
+  it('only names the other store of a product that is linked to one: "Fix Now" is not offered for it', async () => {
+    mockApi.get.mockResolvedValue(syncStatus());
+
+    renderCard({});
+
+    expect(await screen.findByText('Not linked to shop.example.com.')).toBeTruthy();
+    expect(advice()).toBeNull();
+    expect(screen.queryByRole('button', { name: /sync/i })).toBeNull();
+  });
+
+  it('offers no push for a product the store lost: it would create the product there again', async () => {
+    mockApi.get.mockResolvedValue(notFoundStatus());
+
+    renderCard({});
+
+    expect(
+      await screen.findByText(
+        'If the store gets this item back, its next sync links it. If you added the product there anew, ' +
+          'unlink it here, then use "Fix Now" under Integrations.'
+      )
+    ).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /sync/i })).toBeNull();
+    expect(screen.queryByText(/Click "Sync"/)).toBeNull();
+    expect(screen.queryByText(/^Not linked to demo/)).toBeNull();
+  });
+
+  it('does not send a lost product to "Fix Now" when another store has it: it is left alone there', async () => {
+    const elsewhere = { ...READ_LINK, link_id: 'l-9', integration_id: 'int-9' };
+    mockApi.get.mockResolvedValue(notFoundStatus({ links: [GONE_SHOPIFY_LINK, elsewhere] }));
+
+    renderCard({});
+
+    expect(await screen.findByText('If the store gets this item back, its next sync links it.')).toBeTruthy();
+    expect(screen.queryByText(/Fix Now/)).toBeNull();
+  });
+
+  it('leaves the store the merchant unlinked it from to "Link again"', async () => {
+    mockApi.get.mockResolvedValue(
+      syncStatus({
+        has_links: false,
+        links: [],
+        available_integrations: [SHOPIFY_STORE],
+        unlinked_items: [UNLINKED_VARIANT],
+      })
+    );
+
+    renderCard({});
+
+    expect(await screen.findByRole('button', { name: /^Link again/ })).toBeTruthy();
+    expect(screen.queryByText(/^Not linked to demo/)).toBeNull();
+  });
+});
+
+describe('ProductStoreSync: a product with many variants', () => {
+  const unlinkButtons = () => screen.getAllByRole('button', { name: /^Unlink variant/ });
+  const variants = (count: number) =>
+    Array.from({ length: count }, (_, n) => ({ ...READ_LINK, link_id: `l-${n}`, external_variant_id: `v${n}` }));
+
+  it.each([
+    ['of a paused store', { integration_id: 'int-9', integration_status: 'paused' }, 'Store paused: no price goes to it'],
+    ['no sync has read yet', { last_synced_at: null }, /^Its price in the store is not known yet/],
+  ] as const)('shows a link %s among the first ten: the header counts it', async (_case, change, text) => {
+    const links = variants(12);
+    links[11] = { ...links[11], ...change };
+    mockApi.get.mockResolvedValue(syncStatus({ links, available_integrations: [] }));
+
+    renderCard({});
+
+    expect(await screen.findByText(text)).toBeTruthy();
+    expect(unlinkButtons()).toHaveLength(10);
+    expect(new Set(unlinkButtons().map((button) => button.getAttribute('aria-label'))).size).toBe(10);
+    expect(screen.queryByText('Synced')).toBeNull();
+  });
+
+  it('shows ten links, those the store lost first, and the rest on request', async () => {
+    const links = variants(12);
+    links[11] = { ...links[11], sync_enabled: false, status: 'not_found' };
+    mockApi.get.mockResolvedValue(syncStatus({ links, available_integrations: [] }));
+    renderCard();
+
+    const showAll = await screen.findByRole('button', { name: 'Show all 12 links' });
+    expect(unlinkButtons()).toHaveLength(10);
+    expect(unlinkButtons()[0]).toBe(screen.getByRole('button', { name: 'Unlink variant v11 from demo.myshopify.com' }));
+
+    const before = unlinkButtons().map((button) => button.getAttribute('aria-label'));
+
+    fireEvent.click(showAll);
+
+    expect(unlinkButtons()).toHaveLength(12);
+    expect(screen.queryByRole('button', { name: /^Show all/ })).toBeNull();
+    // The rows shown stay where they were, and the keyboard goes on at the first one added.
+    expect(unlinkButtons().slice(0, 10).map((button) => button.getAttribute('aria-label'))).toEqual(before);
+    expect(document.activeElement?.contains(unlinkButtons()[10])).toBe(true);
+    expect(document.activeElement?.contains(unlinkButtons()[9])).toBe(false);
+  });
+
+  it('shows all of ten', async () => {
+    mockApi.get.mockResolvedValue(syncStatus({ links: variants(10), available_integrations: [] }));
+    renderCard();
+
+    expect(await screen.findByText('Synced')).toBeTruthy();
+    expect(unlinkButtons()).toHaveLength(10);
+    expect(screen.queryByRole('button', { name: /^Show all/ })).toBeNull();
   });
 });

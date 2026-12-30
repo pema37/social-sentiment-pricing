@@ -5,6 +5,7 @@ export { ProductInfoCard } from './ProductInfoCard';
 export { AutoPricingCard } from './AutoPricingCard';
 export { PriceSuggestionCard } from './PriceSuggestionCard';
 export { PriceHistoryCard } from './PriceHistoryCard';
+export { ProductStoreSync } from './ProductStoreSync';
 export { KeywordsManager } from './KeywordsManager';
 // List page components
 export { ProductsFilterBar } from './ProductsFilterBar';

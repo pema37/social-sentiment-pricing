@@ -13,6 +13,7 @@ import {
   AutoPricingCard,
   PriceSuggestionCard,
   PriceHistoryCard,
+  ProductStoreSync,
   DeleteProductModal,
   KeywordsManager,
   GenerateDescriptionModal,
@@ -188,6 +189,8 @@ export default function ProductDetailPage() {
       </div>
 
       <PriceHistoryCard productId={productId} />
+
+      <ProductStoreSync productId={productId} />
 
       <DeleteProductModal
         productId={productId}

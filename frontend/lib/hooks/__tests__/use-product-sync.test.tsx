@@ -239,8 +239,13 @@ describe('useSyncProduct', () => {
     expect(mockApi.post).toHaveBeenCalledTimes(1);
     expect(mockApi.post).toHaveBeenCalledWith('/api/v1/products/p-1/sync', { integration_id: 'int-2' });
     expect(answer).toEqual(ONE_STORE_SYNCED);
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: productKeys.syncStatusDetail('p-1') });
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: productKeys.detail('p-1') });
+    // What shows the product's links: its card, its page, the product list and the store's page.
+    expect(invalidate.mock.calls).toEqual([
+      [{ queryKey: productKeys.syncStatusDetail('p-1') }],
+      [{ queryKey: productKeys.detail('p-1') }],
+      [{ queryKey: productKeys.lists() }],
+      [{ queryKey: integrationKeys.linkedProducts('int-2') }],
+    ]);
   });
 
   it('sends integration_id null to sync to every active store', async () => {
@@ -255,7 +260,7 @@ describe('useSyncProduct', () => {
     expect(mockApi.post).toHaveBeenCalledWith('/api/v1/products/p-1/sync', { integration_id: null });
   });
 
-  it('rejects with the client error and refreshes nothing when the backend refuses', async () => {
+  it("rejects with the client error when the backend refuses, and refreshes: the store's state has changed", async () => {
     const refused = new ApiError(404, 'Integration not found or not active');
     mockApi.post.mockRejectedValue(refused);
     const { wrapper, invalidate } = setup();
@@ -265,7 +270,8 @@ describe('useSyncProduct', () => {
       await expect(result.current.mutateAsync({ productId: 'p-1', integrationId: 'int-9' })).rejects.toBe(refused);
     });
 
-    expect(invalidate).not.toHaveBeenCalled();
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: productKeys.syncStatusDetail('p-1') });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: integrationKeys.linkedProducts('int-9') });
   });
 });
 
@@ -322,8 +328,13 @@ describe('useSyncProductToStores', () => {
       product_name: 'Blue Mug',
       results: [createdIn(WOO_STORE), createdIn(OUTLET_STORE)],
     });
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: productKeys.syncStatusDetail('p-1') });
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: productKeys.detail('p-1') });
+    expect(invalidate.mock.calls).toEqual([
+      [{ queryKey: productKeys.syncStatusDetail('p-1') }],
+      [{ queryKey: productKeys.detail('p-1') }],
+      [{ queryKey: productKeys.lists() }],
+      [{ queryKey: integrationKeys.linkedProducts('int-2') }],
+      [{ queryKey: integrationKeys.linkedProducts('int-3') }],
+    ]);
   });
 
   it('sends one request at a time: the next store waits for the answer of the one before', async () => {
@@ -610,11 +621,18 @@ describe('useUnlinkProduct', () => {
     expect(mockApi.delete).toHaveBeenCalledTimes(1);
     expect(mockApi.delete).toHaveBeenCalledWith('/api/v1/products/p-1/link/int-1?link_id=l-8');
     expect(answer).toEqual(unlinked);
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: productKeys.syncStatusDetail('p-1') });
-    expect(mockToast.success).toHaveBeenCalledWith('Product unlinked from store');
+    // Its page decides from the links whether the price can be applied here (BUG-527).
+    expect(invalidate.mock.calls).toEqual([
+      [{ queryKey: productKeys.syncStatusDetail('p-1') }],
+      [{ queryKey: productKeys.detail('p-1') }],
+      [{ queryKey: productKeys.lists() }],
+      [{ queryKey: integrationKeys.linkedProducts('int-1') }],
+    ]);
+    // Not "Product unlinked": another variant's link can still be there.
+    expect(mockToast.success).toHaveBeenCalledWith('Link removed');
   });
 
-  it('shows why the backend refused the unlink, and refreshes nothing', async () => {
+  it('shows why the backend refused the unlink, and refreshes: the link may be gone already', async () => {
     const refused = new ApiError(404, 'Link not found');
     mockApi.delete.mockRejectedValue(refused);
     const { wrapper, invalidate } = setup();
@@ -627,7 +645,8 @@ describe('useUnlinkProduct', () => {
     });
 
     expect(mockApi.delete).toHaveBeenCalledWith('/api/v1/products/p-1/link/int-1?link_id=l-9');
-    expect(invalidate).not.toHaveBeenCalled();
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: productKeys.syncStatusDetail('p-1') });
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: integrationKeys.linkedProducts('int-1') });
     expect(mockToast.error).toHaveBeenCalledWith('Failed to unlink product', { description: 'Link not found' });
     expect(mockToast.success).not.toHaveBeenCalled();
   });
@@ -765,6 +784,8 @@ describe('useLinkItemAgain', () => {
   };
   const REFRESHED = [
     [{ queryKey: productKeys.syncStatusDetail('p-1') }],
+    [{ queryKey: productKeys.detail('p-1') }],
+    [{ queryKey: productKeys.lists() }],
     [{ queryKey: integrationKeys.linkedProducts('int-2') }],
   ];
 

@@ -31,6 +31,7 @@ import { integrationKeys, productKeys } from '@/lib/api/query-keys';
 import {
   useConnectWooCommerce,
   useDisconnectIntegration,
+  useSyncStatus,
   useUpdateIntegration,
 } from '@/lib/hooks/use-integrations';
 
@@ -89,6 +90,32 @@ describe.each([
 
     await expect(run(change)).rejects.toThrow('refused');
 
+    expect([LIST, DETAIL, integrationKeys.lists()].map(isStale)).toEqual([false, false, false]);
+  });
+});
+
+describe("the end of a store's sync", () => {
+  // "Fix Now" is on the integrations page: a product's page kept saying "Not linked to any stores" after it.
+  it.each(['idle', 'error'])('refreshes the products and the integrations (%s)', async (sync_status) => {
+    const card = productKeys.syncStatusDetail('p-1');
+    // The store's own page lists its linked products: it went on saying "No products synced yet".
+    const linked = integrationKeys.linkedProducts('int-1');
+    for (const key of [card, linked]) queryClient.setQueryData(key, {});
+    mockApi.get.mockResolvedValue({ sync_status });
+
+    renderHook(() => useSyncStatus('int-1', { polling: true }), { wrapper });
+
+    await waitFor(() =>
+      expect([LIST, DETAIL, card, linked, integrationKeys.lists()].map(isStale)).toEqual([true, true, true, true, true])
+    );
+  });
+
+  it('refreshes nothing while the sync runs', async () => {
+    mockApi.get.mockResolvedValue({ sync_status: 'syncing' });
+
+    const { result } = renderHook(() => useSyncStatus('int-1', { polling: true }), { wrapper });
+
+    await waitFor(() => expect(result.current.data).toEqual({ sync_status: 'syncing' }));
     expect([LIST, DETAIL, integrationKeys.lists()].map(isStale)).toEqual([false, false, false]);
   });
 });
