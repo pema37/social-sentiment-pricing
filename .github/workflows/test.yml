@@ -59,7 +59,8 @@ jobs:
       # result, where `|| true` reported success no matter what.
       - name: MyPy type check
         continue-on-error: true
-        run: mypy . --ignore-missing-imports --no-error-summary
+        # Without --explicit-package-bases mypy stops at backend/__init__.py and checks nothing.
+        run: mypy . --explicit-package-bases --ignore-missing-imports --no-error-summary
 
   # ──────────────────────────────────────────────
   # Backend: Pytest Suite
