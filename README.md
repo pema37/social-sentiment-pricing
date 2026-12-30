@@ -239,7 +239,7 @@ docker-compose up -d
 
 Traditional payment processors charge 2.5-3% and hold funds for days. For a merchant doing $100K/month, that's $3K in fees and constant cash flow pressure.
 
-MNEE changes the economics: near-zero fees, instant settlement, and programmable money that can automatically split revenue the moment a transaction confirms.
+MNEE changes the economics: near-zero fees, and settlement as soon as the transaction confirms.
 
 ---
 
