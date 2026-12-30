@@ -122,8 +122,7 @@ export function AlertConfigurationForm({
       
       return { ...prev, ...updates };
     });
-    if (errors.channels) setErrors(prev => ({ ...prev, channels: undefined }));
-  }, [errors]);
+  }, []);
 
   const handleProductToggle = useCallback((productId: string) => {
     setFormData(prev => ({
@@ -375,7 +374,8 @@ export function AlertConfigurationForm({
               NOTIFICATION CHANNELS
               ═══════════════════════════════════════════════════════════════════ */}
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-2">Notification Channels *</label>
+            <label className="block text-sm font-medium text-gray-700 mb-1">Notification Channels</label>
+            <p className="text-xs text-gray-500 mb-2">Every alert is listed in the app. Choose where else it goes.</p>
             <div className="space-y-2">
               {ALERT_CHANNELS.map((channel) => (
                 <label
@@ -392,7 +392,6 @@ export function AlertConfigurationForm({
                 </label>
               ))}
             </div>
-            {errors.channels && <p className="text-red-500 text-xs mt-1">{errors.channels}</p>}
           </div>
 
           {/* ═══════════════════════════════════════════════════════════════════

@@ -68,17 +68,35 @@ export const ALERT_SEVERITIES: { value: AlertSeverity; label: string; color: str
   { value: 'critical', label: 'Critical', color: 'red' },
 ];
 
+/** Where an alert goes besides the app. Every alert is listed there, so that is no choice (BUG-1020). */
 export const ALERT_CHANNELS: { value: AlertChannel; label: string }[] = [
-  { value: 'in_app', label: 'In-App' },
   { value: 'email', label: 'Email' },
   { value: 'slack', label: 'Slack' },
   { value: 'webhook', label: 'Webhook' },
 ];
 
-/** An alert's channels after the email and the in-app switch: the others, Slack and webhook, stay. */
-export function switchedChannels(channels: AlertChannel[], on: { email: boolean; inApp: boolean }): AlertChannel[] {
-  const others = channels.filter((channel) => channel !== 'email' && channel !== 'in_app');
-  return [...(on.email ? (['email'] as const) : []), ...(on.inApp ? (['in_app'] as const) : []), ...others];
+/** The channels with in_app among them: an alert that has no channel at all is never made. */
+export function withInApp(channels: AlertChannel[]): AlertChannel[] {
+  return channels.includes('in_app') ? channels : ['in_app', ...channels];
+}
+
+/** An alert's channels after the email switch: the others, Slack and webhook, stay. */
+export function switchedEmail(channels: AlertChannel[], email: boolean): AlertChannel[] {
+  const others = channels.filter((channel) => channel !== 'email');
+  return withInApp(email ? ['email', ...others] : others);
+}
+
+/** Whether the alert is made. One without a channel is not; the notification settings could store that. */
+export function alertIsOn(alert: Pick<AlertConfiguration, 'is_active' | 'channels'>): boolean {
+  return alert.is_active && alert.channels.length > 0;
+}
+
+/** Why the merchant gets no alert of this type, for the notification settings; null when alerts come. */
+export function whyNoAlerts(type: AlertType, configurations: AlertConfiguration[]): string | null {
+  if (alertTypeNeedsSocialData(type)) return 'Not sent yet: needs social data';
+  const ofType = configurations.filter((configuration) => configuration.alert_type === type);
+  if (ofType.length === 0) return 'Starts when you save';
+  return ofType.some(alertIsOn) ? null : 'Off: turn it on in Alert Settings';
 }
 
 export const ALERT_STATUSES: { value: AlertStatus; label: string }[] = [
@@ -207,7 +225,7 @@ export const alertConfigFormSchema = z.object({
   alert_type: z.enum(alertTypes),
   is_active: z.boolean(),
   product_ids: z.array(z.string()),
-  channels: z.array(z.enum(alertChannels)).min(1, 'Select at least one channel'),
+  channels: z.array(z.enum(alertChannels)),
   cooldown_minutes: z.string().refine((val) => {
     if (val === '') return true;
     const num = parseInt(val, 10);
@@ -292,7 +310,7 @@ export function formDataToCreateAlertConfig(form: AlertConfigFormData): AlertCon
     name: form.name.trim(),
     alert_type: form.alert_type,
     is_active: form.is_active,
-    channels: form.channels,
+    channels: withInApp(form.channels),
     cooldown_minutes: parseInteger(form.cooldown_minutes) ?? 60,
     max_per_day: parseInteger(form.max_per_day) ?? 10,
   };
@@ -362,7 +380,7 @@ export function formDataToUpdateAlertConfig(
     description: form.description.trim() || null,
     is_active: form.is_active,
     product_ids: form.product_ids.length > 0 ? form.product_ids : null,
-    channels: form.channels,
+    channels: withInApp(form.channels),
     conditions,
     channel_settings: channelSettings,
     cooldown_minutes: parseInteger(form.cooldown_minutes) ?? 60,

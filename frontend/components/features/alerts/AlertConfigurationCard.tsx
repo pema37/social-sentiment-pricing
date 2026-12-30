@@ -8,6 +8,7 @@ import {
   useDeleteAlertConfiguration
 } from '@/lib/hooks/use-alerts';
 import { useToast } from '@/lib/hooks/use-toast';
+import { alertIsOn, withInApp } from '@/lib/domain/alerts';
 import type { AlertConfiguration, AlertChannel } from '@/types';
 
 interface AlertConfigurationCardProps {
@@ -38,9 +39,13 @@ export function AlertConfigurationCard({ configuration, onEdit }: AlertConfigura
   const updateConfig = useUpdateAlertConfiguration();
   const deleteConfig = useDeleteAlertConfiguration();
 
+  const isOn = alertIsOn(configuration);
+
   const handleToggleActive = () => {
+    // An alert that is off for want of a channel needs one to come on again
+    const channels = configuration.channels.length > 0 ? {} : { channels: withInApp([]) };
     updateConfig.mutate(
-      { id: configuration.id, data: { is_active: !configuration.is_active } },
+      { id: configuration.id, data: isOn ? { is_active: false } : { is_active: true, ...channels } },
       { onError: () => toast.error('Failed to update alert configuration') },
     );
   };
@@ -60,7 +65,7 @@ export function AlertConfigurationCard({ configuration, onEdit }: AlertConfigura
 
   return (
     <div className={`bg-white rounded-lg border p-4 ${
-      configuration.is_active ? 'border-gray-200' : 'border-gray-100 opacity-60'
+      isOn ? 'border-gray-200' : 'border-gray-100 opacity-60'
     }`}>
       <div className="flex items-start justify-between gap-4">
         <div className="flex-1 min-w-0">
@@ -76,7 +81,7 @@ export function AlertConfigurationCard({ configuration, onEdit }: AlertConfigura
           )}
 
           <div className="flex flex-wrap gap-1 mt-2">
-            {configuration.channels.map((channel) => (
+            {withInApp(configuration.channels).map((channel) => (
               <span
                 key={channel}
                 className="px-2 py-0.5 text-xs bg-blue-50 text-blue-700 rounded"
@@ -100,13 +105,13 @@ export function AlertConfigurationCard({ configuration, onEdit }: AlertConfigura
             onClick={handleToggleActive}
             disabled={updateConfig.isPending}
             className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
-              configuration.is_active ? 'bg-blue-600' : 'bg-gray-200'
+              isOn ? 'bg-blue-600' : 'bg-gray-200'
             }`}
-            aria-label={configuration.is_active ? 'Disable' : 'Enable'}
+            aria-label={isOn ? 'Disable' : 'Enable'}
           >
             <span
               className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                configuration.is_active ? 'translate-x-6' : 'translate-x-1'
+                isOn ? 'translate-x-6' : 'translate-x-1'
               }`}
             />
           </button>

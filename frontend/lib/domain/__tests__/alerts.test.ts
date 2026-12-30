@@ -18,9 +18,12 @@ import {
   MAX_COOLDOWN_MINUTES,
   SOCIAL_DATA_ALERT_TYPES,
   alertTypeNeedsSocialData,
+  alertIsOn,
+  switchedEmail,
+  whyNoAlerts,
   type AlertConfigFormData,
 } from '../alerts';
-import type { AlertChannel } from '@/types/alert';
+import type { AlertChannel, AlertConfiguration, AlertType } from '@/types/alert';
 
 describe('validateAlertConfigForm', () => {
   it('requires name', () => {
@@ -35,10 +38,10 @@ describe('validateAlertConfigForm', () => {
     expect(errors.name).toBe('Name is required');
   });
 
-  it('requires at least one channel', () => {
+  // Every alert is listed in the app (BUG-1020): it needs no further channel
+  it('takes an alert that goes nowhere but into the app', () => {
     const form: AlertConfigFormData = { ...DEFAULT_ALERT_CONFIG_FORM, name: 'Test', channels: [] };
-    const errors = validateAlertConfigForm(form);
-    expect(errors.channels).toBeDefined();
+    expect(validateAlertConfigForm(form)).toEqual({});
   });
 
   it('passes with valid data', () => {
@@ -93,7 +96,7 @@ describe('formDataToCreateAlertConfig', () => {
     const request = formDataToCreateAlertConfig(form);
     expect(request.name).toBe('Critical Alerts');
     expect(request.alert_type).toBe('sentiment_drop');
-    expect(request.channels).toEqual(['email']);
+    expect(request.channels).toEqual(['in_app', 'email']);
   });
 
   it('parses cooldown_minutes as integer', () => {
@@ -311,12 +314,12 @@ describe('validateAndCreateAlertConfig', () => {
   });
 
   it('returns errors with invalid data', () => {
-    const form: AlertConfigFormData = { ...DEFAULT_ALERT_CONFIG_FORM, name: '', channels: [] };
+    const form: AlertConfigFormData = { ...DEFAULT_ALERT_CONFIG_FORM, name: '', max_per_day: '0' };
     const result = validateAndCreateAlertConfig(form);
     expect(result.success).toBe(false);
     if (!result.success) {
       expect(result.errors.name).toBeDefined();
-      expect(result.errors.channels).toBeDefined();
+      expect(result.errors.max_per_day).toBeDefined();
     }
   });
 });
@@ -417,12 +420,53 @@ describe('constants', () => {
     expect(ALERT_TYPES.find(t => t.value === 'viral_mention')).toBeDefined();
   });
 
-  it('ALERT_CHANNELS has all channels', () => {
-    expect(ALERT_CHANNELS.length).toBe(4);
-    expect(ALERT_CHANNELS.find(c => c.value === 'email')).toBeDefined();
-    expect(ALERT_CHANNELS.find(c => c.value === 'slack')).toBeDefined();
-    expect(ALERT_CHANNELS.find(c => c.value === 'webhook')).toBeDefined();
-    expect(ALERT_CHANNELS.find(c => c.value === 'in_app')).toBeDefined();
+  it('ALERT_CHANNELS has the channels a merchant can choose', () => {
+    expect(ALERT_CHANNELS.map((channel) => channel.value)).toEqual(['email', 'slack', 'webhook']);
+  });
+});
+
+// The In-App switch had no effect of its own (BUG-1020): the app lists every alert, whatever its channels
+// are, and without any channel none is made. So in_app is always stored, and is_active says whether it is on.
+describe('an alert and the app', () => {
+  const alert = (alert_type: AlertType, channels: AlertChannel[], is_active = true) =>
+    ({ alert_type, channels, is_active }) as AlertConfiguration;
+
+  it('stores in_app with every alert, once', () => {
+    const channels = (chosen: AlertChannel[]) => {
+      const form: AlertConfigFormData = { ...DEFAULT_ALERT_CONFIG_FORM, name: 'Test', channels: chosen };
+      const created = formDataToCreateAlertConfig(form).channels;
+      expect(formDataToUpdateAlertConfig(form).channels).toEqual(created);
+      return created;
+    };
+    expect(channels([])).toEqual(['in_app']);
+    expect(channels(['slack'])).toEqual(['in_app', 'slack']);
+    expect(channels(['email', 'in_app'])).toEqual(['email', 'in_app']);
+  });
+
+  it('switches the email and nothing else', () => {
+    expect(switchedEmail(['email', 'slack', 'webhook'], false)).toEqual(['in_app', 'slack', 'webhook']);
+    expect(switchedEmail(['in_app', 'slack'], true)).toEqual(['email', 'in_app', 'slack']);
+    expect(switchedEmail([], true)).toEqual(['in_app', 'email']);
+    expect(switchedEmail([], false)).toEqual(['in_app']);
+  });
+
+  it('is off when paused, and without a channel', () => {
+    expect(alertIsOn(alert('price_applied', ['in_app']))).toBe(true);
+    expect(alertIsOn(alert('price_applied', ['email']))).toBe(true);
+    expect(alertIsOn(alert('price_applied', ['email'], false))).toBe(false);
+    expect(alertIsOn(alert('price_applied', []))).toBe(false);
+  });
+
+  it('says why the merchant gets none', () => {
+    const paused = alert('competitor_price_change', ['in_app'], false);
+    const type = 'competitor_price_change';
+    expect(whyNoAlerts(type, [])).toBe('Starts when you save');
+    expect(whyNoAlerts(type, [alert('price_applied', ['in_app'])])).toBe('Starts when you save');
+    expect(whyNoAlerts(type, [paused])).toBe('Off: turn it on in Alert Settings');
+    expect(whyNoAlerts(type, [alert(type, [])])).toBe('Off: turn it on in Alert Settings');
+    // One for some products is paused, another one is on
+    expect(whyNoAlerts(type, [paused, alert(type, ['email'])])).toBeNull();
+    expect(whyNoAlerts('sentiment_drop', [alert('sentiment_drop', ['in_app'])])).toBe('Not sent yet: needs social data');
   });
 });
 
