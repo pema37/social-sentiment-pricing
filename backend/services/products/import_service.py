@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 MAX_PRICE = Decimal("99999999.99")
 MIN_PRICE = Decimal("0.01")
 _HALF_CENT = Decimal("0.005")
+MAX_TEXT = 100_000  # characters of a description or an image's address, as in schemas/product.py (BUG-673)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -60,9 +61,9 @@ class ImportProductRow(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     sku: str | None = Field(default=None, max_length=100)
     base_price: Decimal = Field(..., gt=0)
-    description: str | None = None
+    description: str | None = Field(default=None, max_length=MAX_TEXT)
     category: str | None = Field(default=None, max_length=100)
-    image_url: str | None = None
+    image_url: str | None = Field(default=None, max_length=MAX_TEXT)
     stock_quantity: int | None = Field(default=None, ge=0)
 
     @field_validator("base_price", mode="before")

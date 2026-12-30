@@ -215,6 +215,21 @@ class TestPricingRuleCreate:
 # =====================================================================
 
 
+@pytest.mark.parametrize(
+    ("field", "values"),
+    [
+        ("applies_to_products", [str(uuid.UUID(int=n)) for n in range(10_001)]),
+        ("applies_to_categories", [f"Serums {n}" for n in range(1001)]),
+    ],
+    ids=["products", "categories"],
+)
+def test_a_rule_names_so_many_products_or_categories_at_most(field, values):
+    """The rules are read again for each product that is priced (BUG-673). The form offers every product."""
+    assert getattr(PricingRuleUpdate(**{field: values[:-1]}), field) == values[:-1]
+    with pytest.raises(ValidationError):
+        PricingRuleUpdate(**{field: values})
+
+
 class TestPricingRuleUpdate:
     def test_empty_update(self):
         u = PricingRuleUpdate()

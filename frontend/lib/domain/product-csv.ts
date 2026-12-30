@@ -17,6 +17,7 @@ export const MAX_PRODUCTS = 1000;
 const MAX_NAME_LENGTH = 255;
 const MAX_SKU_LENGTH = 100;
 const MAX_CATEGORY_LENGTH = 100;
+const MAX_TEXT_LENGTH = 100_000; // a description, or an image's address
 const MIN_PRICE = 0.01;
 const MAX_PRICE = 99_999_999.99;
 
@@ -138,6 +139,9 @@ function readRow(
     description = description.replaceAll('\\n', '\n');
     category = (/^(?:\\,|[^,])*/.exec(category)?.[0] ?? '').replaceAll('\\,', ',').trim();
   }
+  if (description.length > MAX_TEXT_LENGTH) return { error: `The description of "${name}" is longer than ${MAX_TEXT_LENGTH} characters` };
+  const imageUrl = valueOf('image_url').split(',')[0].trim();
+  if (imageUrl.length > MAX_TEXT_LENGTH) return { error: `The image address of "${name}" is longer than ${MAX_TEXT_LENGTH} characters` };
   if (category.length > MAX_CATEGORY_LENGTH) {
     category = (category.split('>').at(-1) ?? '').trim().slice(0, MAX_CATEGORY_LENGTH); // of a path its last part
   }
@@ -148,7 +152,7 @@ function readRow(
       sku: sku || undefined,
       description: description || undefined,
       category: category || undefined,
-      image_url: valueOf('image_url').split(',')[0].trim() || undefined,
+      image_url: imageUrl || undefined,
     },
   };
 }

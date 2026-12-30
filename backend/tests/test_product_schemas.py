@@ -114,6 +114,24 @@ class TestProductCreate:
         with pytest.raises(ValidationError):
             ProductCreate(name="Test", base_price=Decimal("10"), category="x" * 101)
 
+    @pytest.mark.parametrize(
+        ("field", "most", "too_much"),
+        [
+            ("description", "x" * 100_000, "x" * 100_001),
+            ("image_url", "x" * 100_000, "x" * 100_001),
+            ("keywords", ["serum"] * 1_000, ["serum"] * 1_001),
+            ("keywords", ["x" * 255], ["x" * 256]),
+        ],
+        ids=["description", "image_url", "keywords", "a keyword"],
+    )
+    @pytest.mark.parametrize("schema", [ProductCreate, ProductUpdate])
+    def test_what_a_page_of_the_list_can_hold(self, schema, field, most, too_much):
+        """A hundred products with all of their texts are one page: with 1 MB in each, 100 MB (BUG-673)."""
+        product = {"name": "Test", "base_price": Decimal("10")}
+        assert getattr(schema(**product, **{field: most}), field) == most
+        with pytest.raises(ValidationError):
+            schema(**product, **{field: too_much})
+
     def test_cost_must_be_non_negative(self):
         with pytest.raises(ValidationError):
             ProductCreate(name="Test", base_price=Decimal("10"), cost=Decimal("-1"))

@@ -237,6 +237,13 @@ class TestImportProductRow:
         with pytest.raises(Exception):
             ImportProductRow(name="X", base_price=Decimal("9.99"), stock_quantity=-1)
 
+    @pytest.mark.parametrize("field", ["description", "image_url"])
+    def test_a_text_too_long_for_the_product_list_is_rejected(self, field):
+        """As schemas/product.py (BUG-673). The import window leaves such a row out before it sends the others."""
+        assert getattr(_make_row(**{field: "x" * 100_000}), field) == "x" * 100_000
+        with pytest.raises(ValidationError):
+            _make_row(**{field: "x" * 100_001})
+
 
 class TestImportResult:
     """Test ImportResult model."""

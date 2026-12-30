@@ -167,6 +167,18 @@ describe("a merchant's own list", () => {
     ]);
   });
 
+  it('leaves out a row whose description or image address is too long to store', () => {
+    const most = 'x'.repeat(100_000);
+    const file = readProductFile(
+      csv('name,price,description,image_url', `Sofa,5,${most},${most}`, `Lamp,5,${most}x,`, `Rug,5,,${most}x`)
+    );
+    expect(file.products.map((product) => product.name)).toEqual(['Sofa']);
+    expect(file.errors).toEqual([
+      'Row 3: The description of "Lamp" is longer than 100000 characters',
+      'Row 4: The image address of "Rug" is longer than 100000 characters',
+    ]);
+  });
+
   it('keeps the last part of a category too long to store', () => {
     const path = `${'Home & Garden > '.repeat(8)}Kitchen Utensil Sets`;
     expect(path.length).toBeGreaterThan(100);

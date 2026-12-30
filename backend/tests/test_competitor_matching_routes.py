@@ -254,6 +254,35 @@ async def test_an_answer_from_the_cache_costs_nothing(route, searches):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "field"),
+    [
+        (SEARCH, "keywords"),
+        (SEARCH, "exclude_domains"),
+        (SEARCH, "preferred_merchants"),
+        (PRODUCT, "exclude_domains"),
+        (PRODUCT, "preferred_merchants"),
+    ],
+)
+async def test_a_search_takes_a_thousand_words_of_a_kind(route, searches, path, field):
+    """
+    Each offer it finds is compared with every one of them: 100,000 domains took ten seconds (BUG-673). A product can
+    have a thousand keywords, and the page searches with all of them.
+    """
+    user = uuid.uuid4()
+    catalog = Catalog(user, "Mug one")
+    body = {"product_name": "Mug one", "product_id": str(next(iter(catalog.products)))}
+
+    answers = [
+        await post(route, path, {**body, field: words}, user, catalog)
+        for words in (["mug.example"] * 1_000, ["mug.example"] * 1_001, ["x" * 256])
+    ]
+
+    assert [answer.status_code for answer in answers] == [200, 422, 422]
+    assert searches == ["Mug one"]
+
+
+@pytest.mark.asyncio
 async def test_a_product_match_counts_too(route, searches):
     user = uuid.uuid4()
     catalog = Catalog(user, "Mug one", "Mug two", "Mug three")

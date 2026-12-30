@@ -26,10 +26,11 @@ FIX (2026-12-24, BUG-726): the three kept a connection of the API's pool while t
 
 import logging
 from decimal import Decimal
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.deps import get_current_user, get_user_and_release_connection
@@ -56,17 +57,30 @@ router = APIRouter(prefix="/match", tags=["competitor-matching"])
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+# Each offer that a search finds is compared with every word of these lists: 100,000 domains took ten seconds (BUG-673).
+# As many as a product can have keywords (schemas/product.py): the page searches with all of them.
+MAX_WORDS = 1_000
+Word = Annotated[str, StringConstraints(max_length=255)]
+
+
 class CompetitorSearchRequest(BaseModel):
     """Request schema for competitor search."""
 
     product_name: str = Field(..., min_length=2, max_length=500, description="Product name to search")
-    keywords: list[str] | None = Field(default=None, fail_fast=True, description="Additional keywords")
+    keywords: list[Word] | None = Field(
+        default=None, max_length=MAX_WORDS, fail_fast=True, description="Additional keywords"
+    )
     our_price: Decimal | None = Field(default=None, ge=0, description="Our product price for comparison")
     max_results: int = Field(default=10, ge=1, le=50, description="Maximum results to return")
-    exclude_domains: list[str] | None = Field(
-        default=None, fail_fast=True, description="Whole domains to exclude (their subdomains included)"
+    exclude_domains: list[Word] | None = Field(
+        default=None,
+        max_length=MAX_WORDS,
+        fail_fast=True,
+        description="Whole domains to exclude (their subdomains included)",
     )
-    preferred_merchants: list[str] | None = Field(default=None, fail_fast=True, description="Preferred merchants")
+    preferred_merchants: list[Word] | None = Field(
+        default=None, max_length=MAX_WORDS, fail_fast=True, description="Preferred merchants"
+    )
     product_id: UUID | None = Field(
         default=None, description="Your product that the search is for: the answer has its currency in `our_currency`"
     )
@@ -91,10 +105,13 @@ class ProductMatchRequest(BaseModel):
 
     product_id: UUID = Field(..., description="Product ID to find competitors for")
     max_results: int = Field(default=10, ge=1, le=50)
-    exclude_domains: list[str] | None = Field(
-        default=None, fail_fast=True, description="Whole domains to exclude (their subdomains included)"
+    exclude_domains: list[Word] | None = Field(
+        default=None,
+        max_length=MAX_WORDS,
+        fail_fast=True,
+        description="Whole domains to exclude (their subdomains included)",
     )
-    preferred_merchants: list[str] | None = Field(default=None, fail_fast=True)
+    preferred_merchants: list[Word] | None = Field(default=None, max_length=MAX_WORDS, fail_fast=True)
     auto_link: bool = Field(default=False, description="Automatically link high-confidence matches")
     auto_link_threshold: float = Field(default=0.8, ge=0.5, le=1, description="Confidence threshold for auto-linking")
 

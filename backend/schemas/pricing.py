@@ -47,10 +47,11 @@ class _RuleValues(BaseModel):
     several values: services/pricing/rule_checks.py.
     """
 
-    # Which products: one, chosen ones, categories, or all (applies_to_all_products)
+    # Which products: one, chosen ones, categories, or all (applies_to_all_products). The rules are read again for
+    # each product that is priced: a rule with 250,000 categories made that slow (BUG-673).
     product_id: UUID | None = None
-    applies_to_products: list[str] | None = Field(default=None, fail_fast=True)  # List of UUID strings
-    applies_to_categories: list[Category] | None = Field(default=None, fail_fast=True)
+    applies_to_products: list[str] | None = Field(default=None, max_length=10_000, fail_fast=True)  # UUID strings
+    applies_to_categories: list[Category] | None = Field(default=None, max_length=1000, fail_fast=True)
 
     description: str | None = Field(default=None, max_length=500)
 
