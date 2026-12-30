@@ -111,6 +111,11 @@ _CANCELLED_HERE_ONLY_MESSAGE = (
     "The subscription of this store was cancelled. Your plan is unchanged: "
     "it is paid through another of your Shopify stores."
 )
+# The plan has no Shopify charge: it was paid with MNEE, and what ended is a subscription besides it.
+# The plan became Free with it (BUG-1113).
+_CANCELLED_NOT_THE_PLAN_MESSAGE = (
+    "The subscription of this store was cancelled. Your plan is unchanged: it is not paid through Shopify."
+)
 # Answer to a change to Free that is done, for a merchant who had no paid plan too (it was
 # "Downgraded to free tier.").
 _FREE_NOW_MESSAGE = "Your plan is Free now."
@@ -371,6 +376,37 @@ def _may_still_bill(integration: Integration) -> bool:
     """
     uninstalled = integration.status == IntegrationStatus.DISCONNECTED and _stored_token(integration) == b"revoked"
     return _held_a_token(integration) and not uninstalled
+
+
+def _paid_with_mnee(plan: Subscription | None) -> bool:
+    """
+    True for a plan that Shopify has no charge for and whose paid time is not over: the end of a
+    store's subscription does not end it (BUG-1113). Nothing else ends such a plan (BUG-552), so one
+    whose time is over becomes free with that subscription, as before.
+    """
+    if plan is None or plan.tier == "free" or subscription_gid(plan.shopify_charge_id) is not None:
+        return False
+    ends = plan.current_period_end
+    return ends is None or (ends if ends.tzinfo else ends.replace(tzinfo=UTC)) > datetime.now(UTC)
+
+
+async def shopify_store_that_pays(session: AsyncSession, user_id: UUID) -> Literal["known", "unconnected"] | None:
+    """
+    For a page that cannot end a Shopify charge (the Payments page, BUG-1113). None: the merchant's
+    plan has no such charge. "known": it has one, and a store of theirs may still be billed for it
+    (_may_still_bill). "unconnected": it has one, and the store that paid is no longer known here;
+    None then for a plan that is Free or on hold, because that page shows both as Free.
+    """
+    plans = await session.execute(select(Subscription).where(Subscription.user_id == user_id))
+    plan = plans.scalar_one_or_none()
+    if plan is None or subscription_gid(plan.shopify_charge_id) is None:
+        return None
+    stores = await session.execute(
+        select(Integration).where(Integration.user_id == user_id, Integration.platform == EcommercePlatform.SHOPIFY)
+    )
+    if any(_may_still_bill(store) for store in stores.scalars().all()):
+        return "known"
+    return "unconnected" if plan.tier != "free" and plan.status == "active" else None
 
 
 @dataclass
@@ -1027,9 +1063,11 @@ class ShopifyBillingService:
             if status_resp.has_active_subscription:
                 cancelled = await self.cancel_subscription(prorate=True, user_id=user_id, shop_domain=shop_domain)
                 # Only this store's charge ended: the plan goes on when another store pays for it
-                # (BUG-825), and the charge of a store that is no longer connected may (BUG-986).
+                # (BUG-825) or it is not paid through Shopify (BUG-1113), and the charge of a store
+                # that is no longer connected may go on (BUG-986).
                 if not cancelled.success or cancelled.message in (
                     _CANCELLED_HERE_ONLY_MESSAGE,
+                    _CANCELLED_NOT_THE_PLAN_MESSAGE,
                     _CANCELLED_AND_PAID_BY_UNCONNECTED_STORE_MESSAGE,
                 ):
                     return ShopifySubscribeResponse(success=cancelled.success, tier="free", message=cancelled.message)
@@ -1352,7 +1390,7 @@ class ShopifyBillingService:
             if paid_in is None:
                 return read.status
             plan = await self._plan_of(read.integration)
-            # What the charge pays for: a change of plan under Payments (MNEE) leaves the charge as it is.
+            # What the charge pays for: until BUG-1113 a change of plan under Payments (MNEE) left it.
             tier = self._tier_from_plan_name(plan.shopify_plan_name or "") or plan.tier
             return read.status.model_copy(update={"plan_paid_in": paid_in, "paying_store": store, "account_tier": tier})
         except Exception as exc:
@@ -1693,9 +1731,10 @@ class ShopifyBillingService:
         reconnected.
 
         BUG-825: an account with several Shopify stores has to name the one it means. Its plan
-        stays as it is when another of them pays for it (_plan_paid_elsewhere): only this
-        store's subscription ends. When the plan was paid through a store that is no longer
-        connected, it becomes free, and the message says that its charge may go on (BUG-986).
+        stays as it is when another of them pays for it (_plan_paid_elsewhere), or while a time
+        paid with MNEE runs (_paid_with_mnee): only this store's subscription ends. When the plan
+        was paid through a store that is no longer connected, it becomes free, and the message
+        says that its charge may go on (BUG-986).
         """
         if await self._leaves_the_store_open(user_id, shop_domain):
             return ShopifyCancelResponse(success=False, message=_NAME_THE_STORE_MESSAGE)
@@ -1780,6 +1819,8 @@ class ShopifyBillingService:
             logger.info(f"Cancelled Shopify subscription for {shop}")
             if paid_in == "another_store":
                 return ShopifyCancelResponse(success=True, message=_CANCELLED_HERE_ONLY_MESSAGE, status="cancelled")
+            if _paid_with_mnee(await self._plan_of(integration)):
+                return ShopifyCancelResponse(success=True, message=_CANCELLED_NOT_THE_PLAN_MESSAGE, status="cancelled")
 
             # Downgrade local subscription to free
             await self._downgrade_local_subscription(integration)

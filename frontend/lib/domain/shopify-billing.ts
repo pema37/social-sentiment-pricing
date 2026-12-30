@@ -82,9 +82,11 @@ export function cancelTexts(status: BillingStatus): { description: string; quest
       `${accountPlan(status)} does not change: it is billed through ${payingStore(status)}.`;
     return { description: ends, question: `Are you sure you want to cancel? ${ends}` };
   }
+  // A plan paid with MNEE does not end with it (BUG-1113), and the status does not tell such a plan.
+  const ends = 'If your plan is paid through Shopify, it becomes Free.';
   return {
-    description: 'Cancel your subscription and downgrade to the free plan.',
-    question: 'Are you sure you want to cancel your subscription? You will be downgraded to the free plan.',
+    description: `Cancel this store's subscription. ${ends}`,
+    question: `Are you sure you want to cancel this store's subscription? ${ends}`,
   };
 }
 

@@ -9866,6 +9866,11 @@ export interface components {
              * @default 0
              */
             products_used: number;
+            /**
+             * Message
+             * @description After a change to Free: what the merchant still has to do
+             */
+            message?: string | null;
         };
         /**
          * SupportChatRequest

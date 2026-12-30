@@ -85,6 +85,8 @@ export interface Subscription {
     api_calls: number;
   };
   features: string[];
+  /** After a change to Free: what the merchant still has to do. */
+  message?: string | null;
 }
 
 // ============================================

@@ -17,6 +17,7 @@ import { http, HttpResponse } from 'msw';
 import { server } from '@/lib/testing';
 import {
   confirmationOutcome,
+  downgradeToFree,
   getPayment,
   getPaymentHistory,
   paymentNetworkOf,
@@ -74,6 +75,17 @@ describe('subscribe', () => {
 
 it('gives the amount of a payment request as the server sent it, in both forms', async () => {
   expect(await subscribe({ tier: 'starter' })).toMatchObject({ amount: '29.00037', amount_raw: 2900037 });
+});
+
+it('hands on what the merchant still has to do after a change to Free', async () => {
+  const message = 'Your plan is Free now. Uninstall ActualPrice there to end the charge.';
+  server.use(
+    http.post(`${API}/api/v1/payments/downgrade-to-free`, () =>
+      HttpResponse.json({ tier: 'free', status: 'active', product_limit: 5, products_used: 3, message })
+    )
+  );
+
+  expect(await downgradeToFree()).toMatchObject({ tier: 'free', message });
 });
 
 it('reads a payment from its own path (it asked /payments/payments/{id}, a 404)', async () => {

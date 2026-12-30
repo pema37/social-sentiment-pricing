@@ -42,6 +42,7 @@ interface ApiSubscription {
   current_period_end: string | null;
   product_limit: number;
   products_used: number;
+  message?: string | null;
 }
 
 interface ApiPayment {
@@ -172,6 +173,7 @@ function transformApiSubscription(apiSub: ApiSubscription): Subscription {
       api_calls: config.apiCalls,
     },
     features: config.features,
+    message: apiSub.message,
   };
 }
 

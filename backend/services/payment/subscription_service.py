@@ -253,6 +253,7 @@ class SubscriptionService:
             subscription.tier = "free"
             subscription.status = "active"
             subscription.monthly_price = "0.00"
+            self._forget_shopify_charge(subscription)
             subscription.cancel_at_period_end = False
             subscription.cancelled_at = datetime.now(UTC)
             subscription.updated_at = datetime.now(UTC)
@@ -1025,6 +1026,7 @@ class SubscriptionService:
         elif subscription:
             subscription.tier = tier
             subscription.status = "active"
+            self._forget_shopify_charge(subscription)
             subscription.current_period_start = datetime.now(UTC)
             subscription.current_period_end = period_end
             subscription.updated_at = datetime.now(UTC)
@@ -1043,6 +1045,22 @@ class SubscriptionService:
         payment.subscription_id = subscription.id
 
         return subscription
+
+    @staticmethod
+    def _forget_shopify_charge(subscription: Subscription) -> None:
+        """
+        The plan is not the one its Shopify charge pays for any more, so the end of that charge must
+        not make it Free (BUG-1113). Nothing here ends the charge itself: the log keeps its id.
+        """
+        if subscription.shopify_charge_id:
+            logger.warning(
+                "The plan of user %s (now %s) is no longer paid as %s, which Shopify may go on billing",
+                subscription.user_id,
+                subscription.tier,
+                subscription.shopify_charge_id,
+            )
+        subscription.shopify_charge_id = None
+        subscription.shopify_plan_name = None
 
     @staticmethod
     def _keeps_running(subscription: Subscription, payment: Payment, tier: str, period_end: datetime) -> bool:

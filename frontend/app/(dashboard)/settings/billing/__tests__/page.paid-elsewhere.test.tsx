@@ -91,9 +91,11 @@ const FREE_BUT_STILL_BILLED =
   'Uninstall ActualPrice there to end the charge.';
 const APPROVE = 'Redirect merchant to confirmation URL to approve the charge.';
 
-// What the card asks before it cancels the subscription that pays for the plan (cancelTexts).
+// The Cancel card, and what it asks before it cancels the subscription that pays for the plan (cancelTexts).
+const CANCEL_TEXT = "Cancel this store's subscription. If your plan is paid through Shopify, it becomes Free.";
 const CANCEL_QUESTION =
-  'Are you sure you want to cancel your subscription? You will be downgraded to the free plan.';
+  "Are you sure you want to cancel this store's subscription? " +
+  'If your plan is paid through Shopify, it becomes Free.';
 
 type ChangeAnswer = ShopifySubscribeResponse | ShopifyCancelResponse;
 
@@ -373,7 +375,7 @@ describe('Billing page when the store that paid is no longer connected here (BUG
     expect(planButton('Starter').textContent).toBe('Current Plan');
     expect(planButton('Professional').disabled).toBe(false);
     // Here a cancellation does end the plan.
-    expect(screen.getByText('Cancel your subscription and downgrade to the free plan.')).toBeTruthy();
+    expect(screen.getByText(CANCEL_TEXT)).toBeTruthy();
   });
 });
 
@@ -446,7 +448,7 @@ describe('Billing page for a status that names no other store', () => {
       ]);
       expect(PLANS.map(({ name }) => planButton(name).disabled)).toEqual([false, true, false]);
       expect(screen.queryByText(/pay for ActualPrice twice|may still bill another store/)).toBeNull();
-      expect(screen.getByText('Cancel your subscription and downgrade to the free plan.')).toBeTruthy();
+      expect(screen.getByText(CANCEL_TEXT)).toBeTruthy();
 
       cancelSubscription(CANCEL_QUESTION, 'Confirm');
 

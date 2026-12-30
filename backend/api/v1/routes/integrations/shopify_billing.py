@@ -468,7 +468,8 @@ async def cancel_shopify_subscription(
 
     Calls Shopify's appSubscriptionCancel mutation and downgrades
     the local subscription to free tier, unless another of the caller's Shopify stores pays
-    for the plan (BUG-825: then only this store's subscription ends, and the message says so).
+    for the plan (BUG-825) or it is paid with MNEE (BUG-1113): then only this store's
+    subscription ends, and the message says so.
     The message also says when Shopify may go on billing a store that paid for the plan and is
     no longer connected here (BUG-986).
 

@@ -297,11 +297,15 @@ export function SubscriptionPlans() {
     try {
       // Handle downgrade to free separately (no payment needed)
       if (tier === 'free') {
-        await downgradeToFreeMutation.mutateAsync();
-        toast.success({
-          title: 'Plan Changed',
-          message: 'You are now on the Free plan.',
-        });
+        const { message } = await downgradeToFreeMutation.mutateAsync();
+        if (message) {
+          toast.warning({ title: 'Plan Changed', message, duration: 0 }); // until it is closed
+        } else {
+          toast.success({
+            title: 'Plan Changed',
+            message: 'You are now on the Free plan.',
+          });
+        }
         setSelectedTier(null);
         refetchSubscription();
         return;
@@ -332,8 +336,10 @@ export function SubscriptionPlans() {
           error instanceof Error && error.message.trim()
             ? error.message
             : 'Failed to process subscription. Please try again.',
+        duration: 30_000, // what the merchant has to do instead can take three sentences
       });
       setSelectedTier(null);
+      refetchSubscription(); // the plan may be another than the page shows (begun in Shopify)
     }
   };
 

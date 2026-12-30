@@ -17,6 +17,10 @@ PAYMENTS_NOT_AVAILABLE and makes nothing. The refusals written for the merchant 
 FIX (2026-12-23, BUG-554): every payment request asks for an amount of its own, and only a transfer
 of exactly that amount confirms it (services/payment/subscription_service.py). When no amount is
 free, POST /subscribe answers 503 NO_PAYMENT_AMOUNT_FREE and makes nothing.
+
+FIX (2026-12-29, BUG-1113): a plan that Shopify bills was changed here only. Its charge went on, for
+a plan that was Free or next to one paid with MNEE, and when it ended, that plan ended with it. Such
+a plan is not changed here while a store is known that may be billed for it (BILLED_BY_SHOPIFY).
 """
 
 import re
@@ -40,6 +44,8 @@ from schemas.payment import (
     SubscribeRequest,
     SubscriptionInfo,
 )
+from schemas.shopify_billing import SHOPIFY_PLANS
+from services.integration.shopify_billing import shopify_store_that_pays
 from services.payment import PLANS, SubscriptionService, ethereum_payment_service
 from services.payment.bsv_service import BSV_PAYMENTS_UNAVAILABLE
 from services.payment.subscription_service import NO_PAYMENT_AMOUNT_FREE
@@ -55,6 +61,31 @@ MERCHANT_REFUSALS = frozenset({"Free tier doesn't require payment", BSV_PAYMENTS
 PAID_TIERS = tuple(plan.tier for plan in PLANS if plan.price_monthly > 0)
 # 400 for any other refusal (in practice a tier that is not a plan).
 UNKNOWN_PLAN = f"Unknown plan. Choose one of: {', '.join(PAID_TIERS)}."
+# 400 while a store that may be billed for the plan is known (shopify_store_that_pays). With a second
+# store connected, that one's Shopify admin changes a plan whose store has uninstalled the app.
+_IF_UNINSTALLED = (
+    "If you have uninstalled ActualPrice there, use the Shopify admin of another connected store or, "
+    "if there is none, delete the store under Integrations and try again here."
+)
+BILLED_BY_SHOPIFY = (
+    "Shopify bills one of your stores for ActualPrice, so your plan was not changed here. "
+    "To change it, open ActualPrice in that store's Shopify admin. " + _IF_UNINSTALLED
+)
+# The same for a plan that Shopify does not sell (SHOPIFY_PLANS).
+NOT_SOLD_BY_SHOPIFY = (
+    "Shopify bills one of your stores for ActualPrice, and this plan is not sold there. "
+    "Change to Free in that store's Shopify admin first, then choose this plan here. " + _IF_UNINSTALLED
+)
+# When it is not: 400 to a paid plan, and the message with the change to Free.
+DOWNGRADE_FIRST = (
+    "Your plan was paid through a Shopify store that is no longer connected here. "
+    "Downgrade to Free first, then choose the new plan."
+)
+FREE_AND_MAYBE_BILLED = (
+    "Your plan is Free now. It was paid through a Shopify store that is no longer connected here. "
+    "If ActualPrice is still installed in that store, Shopify goes on billing it. "
+    "Uninstall ActualPrice there to end the charge."
+)
 
 # An address the payments page can pay (viem's isAddress; it also checks the case of the letters).
 _ETHEREUM_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
@@ -115,14 +146,24 @@ async def get_subscription(
 async def downgrade_to_free(
     current_user: User = Depends(get_current_user),
     service: SubscriptionService = Depends(get_subscription_service),
+    session: AsyncSession = Depends(get_session),
 ):
     """
     Downgrade the current user's subscription to the free tier.
 
     This cancels any active paid subscription and moves them to free.
     No payment required.
+
+    A plan that Shopify bills answers 400 BILLED_BY_SHOPIFY and stays. When the store that paid is no
+    longer known here, the plan becomes Free with a `message`: Shopify may go on billing that store.
     """
-    return await service.downgrade_to_free(current_user)
+    paying_store = await shopify_store_that_pays(session, current_user.id)
+    if paying_store == "known":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=BILLED_BY_SHOPIFY)
+    plan = await service.downgrade_to_free(current_user)
+    if paying_store == "unconnected":
+        plan.message = FREE_AND_MAYBE_BILLED
+    return plan
 
 
 @router.post("/subscribe", response_model=PaymentRequest)
@@ -132,6 +173,7 @@ async def subscribe(
     data: SubscribeRequest,
     current_user: User = Depends(get_current_user),
     service: SubscriptionService = Depends(get_subscription_service),
+    session: AsyncSession = Depends(get_session),
 ):
     """
     Create a subscription payment request.
@@ -148,7 +190,17 @@ async def subscribe(
     are not configured. Configured or not, "free" answers 400 "Free tier doesn't require payment"
     and a tier that is not a plan 400 UNKNOWN_PLAN. 503 NO_PAYMENT_AMOUNT_FREE, which also makes
     nothing: no amount is free for the plan now, or the merchant made too many requests for it.
+
+    While Shopify bills the merchant's plan, a paid plan answers 400 BILLED_BY_SHOPIFY (or
+    NOT_SOLD_BY_SHOPIFY), and DOWNGRADE_FIRST when the store that paid is no longer known here.
     """
+    paying_store = await shopify_store_that_pays(session, current_user.id) if data.tier in PAID_TIERS else None
+    if paying_store == "known":
+        refusal = BILLED_BY_SHOPIFY if data.tier in SHOPIFY_PLANS else NOT_SOLD_BY_SHOPIFY
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=refusal)
+    if paying_store == "unconnected":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=DOWNGRADE_FIRST)
+
     if data.network == "ethereum" and data.tier in PAID_TIERS:
         faults = _payment_setting_faults(service)
         if faults:

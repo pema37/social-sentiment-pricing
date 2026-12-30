@@ -23,6 +23,7 @@ Everything first-party is real (see conftest.py); each store has a fake Shopify 
 import asyncio
 import importlib
 import json
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -53,6 +54,9 @@ PAID_BY_ANOTHER_STORE = (
 CANCELLED_HERE_ONLY = (
     "The subscription of this store was cancelled. Your plan is unchanged: "
     "it is paid through another of your Shopify stores."
+)
+CANCELLED_NOT_THE_PLAN = (
+    "The subscription of this store was cancelled. Your plan is unchanged: it is not paid through Shopify."
 )
 UNREADABLE = "Could not check your Shopify subscription right now, so your plan was not changed. Please try again."
 CANCEL_FAILED = (
@@ -201,10 +205,11 @@ async def account(make_app, routes, network, session_factory, db, tables, user_i
             row = (await session.execute(mine)).scalar_one()
             return row.tier, row.shopify_charge_id
 
-    async def set_plan(tier, charge, name=None):
+    async def set_plan(tier, charge, name=None, ends=None):
         async with session_factory() as session:
             row = (await session.execute(mine)).scalar_one()
             row.tier, row.shopify_charge_id, row.shopify_plan_name = tier, charge, name
+            row.current_period_end = ends
             await session.commit()
 
     client = make_app(routes.shopify_billing, session=session_factory, user=SimpleNamespace(id=user_id))
@@ -278,6 +283,38 @@ class TestNoStoreIsNamed:
 
         assert (answer.status_code, answer.json()["has_active_subscription"]) == (200, False)
         assert who_pays(answer.json()) == ("another_store", PAYS, "professional")
+
+
+class TestAPlanThatIsNotPaidThroughShopify:
+    """It was paid with MNEE, and the store is billed for a subscription besides (BUG-1113)."""
+
+    @pytest.mark.parametrize("ends", [None, datetime.now(UTC) + timedelta(days=3)], ids=["no-end", "paid-time-runs"])
+    @pytest.mark.parametrize(("route", "body"), [("cancel", {}), *TO_FREE])
+    async def test_it_outlives_the_subscription_of_the_store(self, account, route, body, ends):
+        """It became Free: "Subscription cancelled successfully."."""
+        await account.set_plan("enterprise", None, ends=ends)
+        here = await account.add(PAYS, charges={OTHER_CHARGE: "ACTIVE"})
+
+        assert await account.ask(route, body, PAYS) == (200, CANCELLED_NOT_THE_PLAN)
+        assert here.charges == {OTHER_CHARGE: "CANCELLED"}
+        assert await account.plan() == ("enterprise", None)
+
+    @pytest.mark.parametrize(("route", "body"), [("cancel", {}), *TO_FREE])
+    async def test_one_whose_paid_time_is_over_ends_with_it(self, account, route, body):
+        """Nobody pays for it any more, and nothing else would end it (BUG-552)."""
+        await account.set_plan("enterprise", None, ends=datetime.now(UTC) - timedelta(minutes=1))
+        await account.add(PAYS, charges={OTHER_CHARGE: "ACTIVE"})
+
+        assert (await account.ask(route, body, PAYS))[0] == 200
+        assert await account.plan() == FREE
+
+    @pytest.mark.parametrize(("route", "body"), TO_FREE)
+    async def test_free_ends_it_in_a_store_that_is_billed_for_nothing(self, account, route, body):
+        await account.set_plan("enterprise", None)
+        await account.add(PAYS)
+
+        assert await account.ask(route, body, PAYS) == (200, FREE_NOW)
+        assert await account.plan() == FREE
 
 
 class TestFreeInTheStoreThatDoesNotPay:
@@ -536,7 +573,7 @@ class TestTheStatusSaysWhoPays:
 
     @pytest.mark.parametrize("tier", ["free", "enterprise"])
     async def test_the_plan_is_the_one_the_charge_pays_for(self, account, tier):
-        """The plan was changed under Payments (MNEE), which leaves the charge: "Your Free plan is paid through ..."."""
+        """Payments (MNEE) changed the plan and left its charge until BUG-1113: "Your Free plan is paid ..."."""
         await account.set_plan(tier, PLAN_CHARGE, "ActualPrice Professional")
         await account.add(PAYS, charges={PLAN_CHARGE: "ACTIVE"})
         await account.add(OTHER)

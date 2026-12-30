@@ -9,13 +9,18 @@
  * the merchant sees once the transaction is sent: SubscriptionPlans-confirm.test.tsx.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import type { SubscriptionPlan } from '@/types/payment';
 
 const mocks = vi.hoisted(() => ({
+  tier: 'free',
   subscribe: vi.fn(),
+  downgrade: vi.fn(),
+  toastSuccess: vi.fn(),
+  toastWarning: vi.fn(),
   toastError: vi.fn(),
+  refetch: vi.fn(),
 }));
 
 const ETH_ADDRESS = '0x1111111111111111111111111111111111111111';
@@ -29,16 +34,22 @@ const STARTER: SubscriptionPlan = {
   api_calls_limit: 10000,
   features: ['Daily price checks'],
 };
+const FREE: SubscriptionPlan = { ...STARTER, id: 'free', name: 'Free', monthly_price: '0' };
 
 vi.mock('@/lib/hooks/use-payments', () => ({
-  usePlans: () => ({ data: { plans: [STARTER] }, isLoading: false }),
-  useSubscription: () => ({ data: { tier: 'free' }, isLoading: false, refetch: () => {} }),
+  usePlans: () => ({ data: { plans: [FREE, STARTER] }, isLoading: false }),
+  useSubscription: () => ({ data: { tier: mocks.tier }, isLoading: false, refetch: mocks.refetch }),
   useSubscribe: () => ({ mutateAsync: mocks.subscribe, isPending: false }),
-  useDowngradeToFree: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useDowngradeToFree: () => ({ mutateAsync: mocks.downgrade, isPending: false }),
 }));
 
 vi.mock('@/lib/hooks/use-toast', () => ({
-  useToast: () => ({ success: () => {}, info: () => {}, error: mocks.toastError, warning: () => {} }),
+  useToast: () => ({
+    success: mocks.toastSuccess,
+    info: () => {},
+    error: mocks.toastError,
+    warning: mocks.toastWarning,
+  }),
 }));
 
 vi.mock('wagmi', async (original) => ({
@@ -55,6 +66,7 @@ import { SubscriptionPlans } from '@/components/features/payments/SubscriptionPl
 describe('SubscriptionPlans payment request', () => {
   beforeEach(() => {
     mocks.toastError.mockReset();
+    mocks.refetch.mockReset();
     mocks.subscribe.mockReset().mockResolvedValue({
       amount: '29.00037',
       amount_raw: 2900037,
@@ -94,8 +106,9 @@ describe('SubscriptionPlans payment request', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Upgrade to Starter' }));
 
-    await waitFor(() => expect(mocks.toastError).toHaveBeenCalledWith({ title: 'Error', message }));
+    await waitFor(() => expect(mocks.toastError).toHaveBeenCalledWith({ title: 'Error', message, duration: 30_000 }));
     expect(screen.queryByText(ETH_ADDRESS)).toBeNull();
+    expect(mocks.refetch).toHaveBeenCalledTimes(1); // the page may show an older plan than the server refused for
     consoleError.mockRestore();
   });
 
@@ -118,5 +131,40 @@ describe('SubscriptionPlans payment request', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Upgrade to Starter' }));
 
     expect(await screen.findByText('Ethereum payments are not configured. Please contact support.')).toBeTruthy();
+  });
+});
+
+describe('SubscriptionPlans change to Free', () => {
+  beforeEach(() => {
+    mocks.tier = 'starter';
+    mocks.downgrade.mockReset();
+    mocks.toastSuccess.mockReset();
+    mocks.toastWarning.mockReset();
+  });
+  afterEach(() => {
+    mocks.tier = 'free';
+  });
+
+  it('says that the plan is Free now', async () => {
+    mocks.downgrade.mockResolvedValue({ tier: 'free', message: null });
+    render(<SubscriptionPlans />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Downgrade to Free' }));
+
+    await waitFor(() =>
+      expect(mocks.toastSuccess).toHaveBeenCalledWith({ title: 'Plan Changed', message: 'You are now on the Free plan.' }),
+    );
+    expect(mocks.toastWarning).not.toHaveBeenCalled();
+  });
+
+  it('shows what the merchant still has to do, until it is closed', async () => {
+    const message = 'Your plan is Free now. Uninstall ActualPrice there to end the charge.';
+    mocks.downgrade.mockResolvedValue({ tier: 'free', message });
+    render(<SubscriptionPlans />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Downgrade to Free' }));
+
+    await waitFor(() => expect(mocks.toastWarning).toHaveBeenCalledWith({ title: 'Plan Changed', message, duration: 0 }));
+    expect(mocks.toastSuccess).not.toHaveBeenCalled();
   });
 });

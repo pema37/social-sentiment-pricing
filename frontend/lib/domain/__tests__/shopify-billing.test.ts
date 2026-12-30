@@ -51,8 +51,10 @@ const OWN_SUBSCRIPTION: StatusFields = {
 const ELSEWHERE = { plan_paid_in: 'somewhere_else', account_tier: 'professional' } as unknown as StatusFields;
 
 const USUAL_CANCEL_TEXTS = {
-  description: 'Cancel your subscription and downgrade to the free plan.',
-  question: 'Are you sure you want to cancel your subscription? You will be downgraded to the free plan.',
+  description: "Cancel this store's subscription. If your plan is paid through Shopify, it becomes Free.",
+  question:
+    "Are you sure you want to cancel this store's subscription? " +
+    'If your plan is paid through Shopify, it becomes Free.',
 };
 
 describe('paidInAnotherStoreText', () => {
@@ -141,7 +143,7 @@ describe('cancelTexts', () => {
     });
   });
 
-  // The plan becomes free in each of these, also when the store that paid is no longer connected.
+  // A plan that Shopify bills becomes free in each of these, also when the store that paid is no longer connected.
   it.each([
     ['no status', undefined],
     ['a status without the new fields', statusWith(OWN_SUBSCRIPTION)],

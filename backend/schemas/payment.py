@@ -46,6 +46,7 @@ class SubscriptionInfo(BaseModel):
     current_period_end: datetime | None = None
     product_limit: int
     products_used: int = 0
+    message: str | None = Field(None, description="After a change to Free: what the merchant still has to do")
 
 
 class SubscribeRequest(BaseModel):
