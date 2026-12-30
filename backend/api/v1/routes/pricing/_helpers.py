@@ -105,7 +105,7 @@ class IntegrationNotFoundError(RecommendationError):
 
     def __init__(self):
         super().__init__(
-            message="No store connected. Please connect your Shopify or WooCommerce store in Settings → Integrations.",
+            message="No store connected. Please connect your Shopify or WooCommerce store under Integrations.",
             status_code=422,
             error_code="INTEGRATION_NOT_FOUND",
         )
@@ -116,7 +116,7 @@ class IntegrationNotActiveError(RecommendationError):
 
     def __init__(self, platform: str = "store"):
         super().__init__(
-            message=f"Your {platform} connection is inactive. Please reconnect in Settings → Integrations.",
+            message=f"Your {platform} connection is inactive. Please reconnect under Integrations.",
             status_code=422,
             error_code="INTEGRATION_NOT_ACTIVE",
         )

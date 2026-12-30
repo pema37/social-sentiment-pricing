@@ -102,7 +102,7 @@ _PUSH_FAILURE_TEXT = {
     INTEGRATION_NOT_ACTIVE: INTEGRATION_NOT_ACTIVE_MESSAGE,
     STORE_RATE_LIMITED: STORE_RATE_LIMITED_MESSAGE,
     "CREDENTIALS_INVALID_RECONNECT_REQUIRED": (
-        "Your store refused ActualPrice's credentials. Reconnect your store in Settings → Integrations."
+        "Your store refused ActualPrice's credentials. Reconnect your store under Integrations."
     ),
     METADATA_FLUSH_FAILED: METADATA_FLUSH_FAILED_MESSAGE,
 }

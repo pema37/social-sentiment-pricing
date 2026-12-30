@@ -103,7 +103,7 @@ VARIANTS_DIFFER = (
     "This product's variants have different prices in your store, so ActualPrice can't apply one price "
     "to all of them. Change these prices in your store."
 )
-RECONNECT = "Your store refused ActualPrice's credentials. Reconnect your store in Settings → Integrations."
+RECONNECT = "Your store refused ActualPrice's credentials. Reconnect your store under Integrations."
 PUSH_FAILED = "Failed to update price in your store. Please try again."
 
 

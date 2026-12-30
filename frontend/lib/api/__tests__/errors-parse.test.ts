@@ -27,7 +27,7 @@ import {
 } from '@/lib/api/errors';
 
 const API = 'http://localhost:8000/api/v1';
-const RECONNECT = "Your store refused ActualPrice's credentials. Reconnect your store in Settings → Integrations.";
+const RECONNECT = "Your store refused ActualPrice's credentials. Reconnect your store under Integrations.";
 
 /** What the backend answers for HTTPException(status, detail): http_exception_handler's body. */
 function productionError(status: number, detail: unknown) {
@@ -89,7 +89,7 @@ describe('parseApiError for an ApiError of the client', () => {
 
     expect(getErrorDetails(error)).toEqual({
       message: RECONNECT,
-      suggestion: 'Go to Settings → Integrations to reconnect your store',
+      suggestion: 'Go to Integrations to reconnect your store',
     });
     expect(parseApiError(error)).toMatchObject({ code: ErrorCodes.INTEGRATION_NOT_ACTIVE, status: 502 });
     expect(isIntegrationError(error)).toBe(true);

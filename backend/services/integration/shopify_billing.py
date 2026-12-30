@@ -85,7 +85,7 @@ _CANCEL_NOT_CONFIRMED_MESSAGE = (
 # GET /status too (ShopifyBillingService.RECONNECT_REQUIRED_MESSAGE).
 RECONNECT_REQUIRED_MESSAGE = (
     "ActualPrice can no longer use your Shopify store's connection, so your subscription could not be "
-    "checked or changed. Reconnect your store in Settings → Integrations, then try again."
+    "checked or changed. Reconnect your store under Integrations, then try again."
 )
 # Answers when a create or a cancel could not be sent or answered (BUG-507). They were
 # "Failed to ...: <the error's text>": Shopify's error messages, an httpx error naming the
@@ -105,7 +105,7 @@ _NAME_THE_STORE_MESSAGE = (
 _PAID_BY_ANOTHER_STORE_MESSAGE = (
     "Your plan is paid through another of your Shopify stores, so it was not changed. "
     "To change it, open ActualPrice in the Shopify admin of that store. "
-    "If you have uninstalled ActualPrice there, delete that store under Settings → Integrations first."
+    "If you have uninstalled ActualPrice there, delete that store under Integrations first."
 )
 _CANCELLED_HERE_ONLY_MESSAGE = (
     "The subscription of this store was cancelled. Your plan is unchanged: "

@@ -49,7 +49,7 @@ NAME_THE_STORE = (
 PAID_BY_ANOTHER_STORE = (
     "Your plan is paid through another of your Shopify stores, so it was not changed. "
     "To change it, open ActualPrice in the Shopify admin of that store. "
-    "If you have uninstalled ActualPrice there, delete that store under Settings → Integrations first."
+    "If you have uninstalled ActualPrice there, delete that store under Integrations first."
 )
 CANCELLED_HERE_ONLY = (
     "The subscription of this store was cancelled. Your plan is unchanged: "
@@ -65,7 +65,7 @@ CANCEL_FAILED = (
 CREATE_FAILED = "Could not start the subscription with Shopify right now. Please try again."
 RECONNECT = (
     "ActualPrice can no longer use your Shopify store's connection, so your subscription could not be "
-    "checked or changed. Reconnect your store in Settings → Integrations, then try again."
+    "checked or changed. Reconnect your store under Integrations, then try again."
 )
 FREE_NOW = "Your plan is Free now."
 PAID_BY_UNCONNECTED_STORE = (

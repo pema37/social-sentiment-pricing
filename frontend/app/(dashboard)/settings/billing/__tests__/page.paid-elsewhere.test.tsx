@@ -84,7 +84,7 @@ const CANCELLED_HERE_ONLY =
 const PAID_BY_ANOTHER_STORE =
   'Your plan is paid through another of your Shopify stores, so it was not changed. ' +
   'To change it, open ActualPrice in the Shopify admin of that store. ' +
-  'If you have uninstalled ActualPrice there, delete that store under Settings → Integrations first.';
+  'If you have uninstalled ActualPrice there, delete that store under Integrations first.';
 const FREE_BUT_STILL_BILLED =
   'Your plan is Free now. It was paid through a store that is no longer connected here. ' +
   'If ActualPrice is still installed in that store, Shopify goes on billing it. ' +

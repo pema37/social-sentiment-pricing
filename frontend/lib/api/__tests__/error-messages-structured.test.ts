@@ -22,7 +22,7 @@ import { api, ApiError } from '@/lib/api/client';
 import { pricingApi, ApprovalError } from '@/lib/api/pricing';
 
 const API = 'http://localhost:8000/api/v1';
-const RECONNECT = "Your store refused ActualPrice's credentials. Reconnect your store in Settings → Integrations.";
+const RECONNECT = "Your store refused ActualPrice's credentials. Reconnect your store under Integrations.";
 
 /** What the backend answers for HTTPException(status, detail): http_exception_handler's body. */
 function productionError(status: number, detail: unknown) {

@@ -68,7 +68,7 @@ APPROVAL_ERROR_MESSAGES: dict[str, str] = {
     "EXPIRED": _EXPIRED,
     "NO_ACTIVE_INTEGRATION_LINK": _NOT_LINKED,
     "PRODUCT_NOT_LINKED": _NOT_LINKED,
-    "INTEGRATION_NOT_FOUND": "No store connected. Go to Settings → Integrations to connect your store.",
+    "INTEGRATION_NOT_FOUND": "No store connected. Go to Integrations to connect your store.",
     INTEGRATION_NOT_ACTIVE: INTEGRATION_NOT_ACTIVE_MESSAGE,
     # Shown only when the service gives no message (see SERVICE_MESSAGE_CODES).
     "OUT_OF_BOUNDS": (
@@ -89,7 +89,7 @@ APPROVAL_ERROR_MESSAGES: dict[str, str] = {
     METADATA_FLUSH_FAILED: METADATA_FLUSH_FAILED_MESSAGE,
     "STORE_ERROR": "Your store returned an error. Please check your store connection.",
     "CREDENTIALS_INVALID_RECONNECT_REQUIRED": (
-        "Your store refused ActualPrice's credentials. Reconnect your store in Settings → Integrations."
+        "Your store refused ActualPrice's credentials. Reconnect your store under Integrations."
     ),
     "UNAUTHORIZED": _NOT_YOURS,
     "NOT_OWNER": _NOT_YOURS,

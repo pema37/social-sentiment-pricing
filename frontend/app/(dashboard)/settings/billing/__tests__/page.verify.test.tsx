@@ -53,7 +53,7 @@ import BillingSettingsPage from '@/app/(dashboard)/settings/billing/page';
 
 const RECONNECT =
   "ActualPrice can no longer use your Shopify store's connection, so your subscription could not be " +
-  'checked or changed. Reconnect your store in Settings → Integrations, then try again.';
+  'checked or changed. Reconnect your store under Integrations, then try again.';
 const TRY_AGAIN = 'Could not verify your subscription with Shopify right now. Please try again.';
 
 function answer(fields: Partial<ShopifyBillingCallbackResponse>): ShopifyBillingCallbackResponse {

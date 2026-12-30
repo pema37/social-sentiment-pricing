@@ -96,7 +96,7 @@ TABLES = [
 # What the pricing routes answer for each code (api/v1/routes/pricing/_helpers.py), and so what
 # a failure note says after "Auto-approval failed: ".
 PUSH_FAILED = "Failed to update price in your store. Please try again."
-RECONNECT = "Your store refused ActualPrice's credentials. Reconnect your store in Settings → Integrations."
+RECONNECT = "Your store refused ActualPrice's credentials. Reconnect your store under Integrations."
 NOT_LINKED = "Product is not linked to your store. Go to Products → Edit → Link to Store."
 RATE_LIMITED = (
     "Your store is limiting how fast ActualPrice can send it changes, so the new price could not be applied. "

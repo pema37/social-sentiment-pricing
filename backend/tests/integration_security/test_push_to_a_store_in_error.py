@@ -39,7 +39,7 @@ IN_ERROR = "INTEGRATION_NOT_ACTIVE"
 NOT_LINKED = "NO_ACTIVE_INTEGRATION_LINK"
 TEXT = (
     "The price was not changed, because the connection to a store this product is linked to has a problem. "
-    "Settings → Integrations shows what is wrong. ActualPrice checks the connection again every 30 minutes. "
+    "The Integrations page shows what is wrong. ActualPrice checks the connection again every 30 minutes. "
     "If the problem stays, reconnect the store there, or disconnect it if you no longer use it."
 )
 

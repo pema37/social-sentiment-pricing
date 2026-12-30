@@ -63,7 +63,7 @@ interface ApiErrorResponse {
  * reconnect the store, and retrying does not help.
  */
 export const RECONNECT_STORE_MESSAGE =
-  "Your store refused ActualPrice's credentials. Reconnect your store in Settings → Integrations.";
+  "Your store refused ActualPrice's credentials. Reconnect your store under Integrations.";
 
 /**
  * The backend's codes for a store that refused ActualPrice's credentials: the approval routes'
@@ -320,7 +320,7 @@ function parseResponseError(status: number, data?: ApiErrorResponse): ParsedApiE
       return {
         code: ErrorCodes.PRICE_PUSH_FAILED,
         message: typeof detail === 'string' ? detail : 'Failed to update your store',
-        suggestion: 'Please check your store connection in Settings → Integrations',
+        suggestion: 'Please check your store connection under Integrations',
         status,
       };
 
@@ -384,10 +384,10 @@ function getSuggestionForErrorCode(code: ErrorCode): string | undefined {
   const suggestions: Partial<Record<ErrorCode, string>> = {
     [ErrorCodes.RECOMMENDATION_EXPIRED]: 'Please generate a new price recommendation',
     [ErrorCodes.RECOMMENDATION_ALREADY_PROCESSED]: 'Refresh the page to see the latest status',
-    [ErrorCodes.INTEGRATION_NOT_FOUND]: 'Go to Settings → Integrations to connect your store',
-    [ErrorCodes.INTEGRATION_NOT_ACTIVE]: 'Go to Settings → Integrations to reconnect your store',
+    [ErrorCodes.INTEGRATION_NOT_FOUND]: 'Go to Integrations to connect your store',
+    [ErrorCodes.INTEGRATION_NOT_ACTIVE]: 'Go to Integrations to reconnect your store',
     [ErrorCodes.PRODUCT_NOT_LINKED]: 'Go to Products → Edit → Link to Store',
-    [ErrorCodes.PRICE_PUSH_FAILED]: 'Check your store connection in Settings → Integrations',
+    [ErrorCodes.PRICE_PUSH_FAILED]: 'Check your store connection under Integrations',
     [ErrorCodes.AUTHENTICATION_ERROR]: 'Your session may have expired',
     [ErrorCodes.RATE_LIMIT]: 'Please wait a moment before trying again',
   };

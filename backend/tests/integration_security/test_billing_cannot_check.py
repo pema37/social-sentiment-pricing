@@ -54,7 +54,7 @@ REMOTE_TEXT = "REMOTE-qx9k-<script>"
 
 RECONNECT = (
     "ActualPrice can no longer use your Shopify store's connection, so your subscription could not be "
-    "checked or changed. Reconnect your store in Settings → Integrations, then try again."
+    "checked or changed. Reconnect your store under Integrations, then try again."
 )
 VERIFY_FAILED = "Could not verify your subscription with Shopify right now. Please try again."
 CREATE_FAILED = "Could not start the subscription with Shopify right now. Please try again."

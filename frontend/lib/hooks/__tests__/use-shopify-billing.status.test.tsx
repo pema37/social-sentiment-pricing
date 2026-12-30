@@ -22,7 +22,7 @@ const API = 'http://localhost:8000';
 const STATUS_PATH = '/api/v1/integrations/shopify/billing/status';
 const RECONNECT =
   "ActualPrice can no longer use your Shopify store's connection, so your subscription could not be " +
-  'checked or changed. Reconnect your store in Settings → Integrations, then try again.';
+  'checked or changed. Reconnect your store under Integrations, then try again.';
 
 let statusRequests = 0;
 
