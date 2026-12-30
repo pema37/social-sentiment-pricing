@@ -196,6 +196,7 @@ export default function WooCommerceConnectPage() {
           <ol className="mt-2 list-inside list-decimal space-y-1 text-sm text-blue-700">
             <li>Go to WooCommerce → Settings → Advanced → REST API</li>
             <li>Click &quot;Add key&quot; and enter a description</li>
+            <li>Set permissions to <span className="font-medium">Read/Write</span></li>
             <li>Click &quot;Generate API key&quot;</li>
             <li>Copy the Consumer Key and Consumer Secret</li>
           </ol>

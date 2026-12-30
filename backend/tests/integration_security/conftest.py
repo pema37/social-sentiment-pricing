@@ -264,7 +264,9 @@ class Network:
         """
         The WooCommerce store at `store` has no webhook yet and takes new ones: what registering
         its webhooks asks (WooCommerceService.register_webhooks), the list and a POST per topic.
+        Its keys may write, which is asked before they are saved (WooCommerceService.may_write).
         """
+        self.answer("POST", f"{store}/wp-json/wc/v3/products/batch", httpx.Response(200, json=[]))
         webhooks = f"{store}/wp-json/wc/v3/webhooks"
         self.answer(
             "GET", f"{webhooks}?per_page=100&page=1", httpx.Response(200, json=[], headers={"X-WP-TotalPages": "1"})

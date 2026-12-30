@@ -45,6 +45,11 @@ def key_check(store=STORE) -> tuple[str, str]:
     return "GET", f"{store}/wp-json/wc/v3/products?per_page=1"
 
 
+def write_check(store=STORE) -> tuple[str, str]:
+    """The one WooCommerceService.may_write makes after it: a change of no product (BUG-1120)."""
+    return "POST", f"{store}/wp-json/wc/v3/products/batch"
+
+
 def joined(keys) -> str:
     return f"{keys['consumer_key']}:{keys['consumer_secret']}"
 
@@ -185,7 +190,7 @@ class TestChangedWhileTheStoreChecksTheKeys:
         after = await rows(db, tables)
         assert set(after) == {stores}
         assert (after[stores].status, after[stores].keys) == (tables.IntegrationStatus.PAUSED, joined(FIRST_KEYS))
-        assert merchant.network.sent == [key_check()]  # no webhooks for a paused store
+        assert merchant.network.sent == [key_check(), write_check()]  # no webhooks for a paused store
 
     async def test_an_error_of_the_old_keys_does_not_stay(self, merchant, db, tables, integration):
         """A health check found them refused meanwhile. The new ones are good, and its text used to stay."""

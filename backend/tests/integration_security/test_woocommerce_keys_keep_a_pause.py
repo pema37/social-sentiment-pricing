@@ -40,6 +40,8 @@ NEW_SECRET = "cs_9876543210"
 NEW_KEYS = {"consumer_key": NEW_KEY, "consumer_secret": NEW_SECRET}
 # The request WooCommerceService.verify_credentials makes with the new keys.
 KEY_CHECK = ("GET", f"{PRODUCTS_URL}?per_page=1")
+# The one WooCommerceService.may_write makes after it: a change of no product (BUG-1120).
+WRITE_CHECK = ("POST", f"{PRODUCTS_URL}/batch")
 CONNECT = "/api/v1/integrations/woocommerce/connect"
 
 
@@ -152,7 +154,7 @@ class TestNewKeys:
         await db.refresh(paused)
         assert (paused.status, paused.error_message) == (tables.IntegrationStatus.PAUSED, None)
         assert keys_of(paused, encryption) == f"{NEW_KEY}:{NEW_SECRET}"
-        assert store.sent == [KEY_CHECK]
+        assert store.sent == [KEY_CHECK, WRITE_CHECK]
 
     @pytest.mark.parametrize("before", ["ERROR", "DISCONNECTED", "ACTIVE"])
     async def test_end_an_error_or_a_disconnection(
@@ -184,7 +186,7 @@ class TestNewKeys:
         await db.refresh(active)
         assert active.status == tables.IntegrationStatus.PAUSED
         assert keys_of(active, encryption) == f"{NEW_KEY}:{NEW_SECRET}"
-        assert store.sent == [KEY_CHECK]
+        assert store.sent == [KEY_CHECK, WRITE_CHECK]
 
     async def test_sent_with_status_active_resume_the_store(
         self, store, merchant, add_integration, db, tables, encryption
@@ -239,7 +241,7 @@ class TestChangedWhileTheStoreChecksTheKeys:
         await db.refresh(integration)
         assert (integration.status, integration.error_message) == (tables.IntegrationStatus.PAUSED, None)
         assert keys_of(integration, encryption) == f"{NEW_KEY}:{NEW_SECRET}"
-        assert store.sent == [KEY_CHECK]  # no webhooks for a paused store
+        assert store.sent == [KEY_CHECK, WRITE_CHECK]  # no webhooks for a paused store
 
     @pytest.mark.parametrize("before", ["ERROR", "ACTIVE", "PAUSED"])
     async def test_a_disconnection_holds(
@@ -261,7 +263,7 @@ class TestChangedWhileTheStoreChecksTheKeys:
         await db.refresh(integration)
         assert (integration.status, integration.store_name) == (tables.IntegrationStatus.DISCONNECTED, "My shop")
         assert keys_of(integration, encryption) == OLD_KEYS
-        assert store.sent == [KEY_CHECK]
+        assert store.sent == [KEY_CHECK, WRITE_CHECK]
 
     async def test_a_deleted_store_is_not_found(
         self, store, merchant, add_integration, while_the_store_checks, db, tables
@@ -339,7 +341,7 @@ class TestConnectingAStoreAgain:
         assert (paused.status, paused.error_message) == (tables.IntegrationStatus.PAUSED, None)
         assert keys_of(paused, encryption) == f"{NEW_KEY}:{NEW_SECRET}"
         assert [row.id for row in (await db.execute(select(tables.Integration))).scalars().all()] == [paused.id]
-        assert store.sent == [KEY_CHECK]
+        assert store.sent == [KEY_CHECK, WRITE_CHECK]
 
     @pytest.mark.parametrize("before", ["ERROR", "DISCONNECTED"])
     async def test_an_error_or_a_disconnection_ends(

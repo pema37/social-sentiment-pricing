@@ -51,6 +51,7 @@ KEYS = {"consumer_key": "ck_0123456789", "consumer_secret": CONSUMER_SECRET}
 CREDENTIALS = f"{KEYS['consumer_key']}:{CONSUMER_SECRET}"
 CONNECT = "/api/v1/integrations/woocommerce/connect"
 KEY_CHECK = ("GET", f"{API}/products?per_page=1")
+WRITE_CHECK = ("POST", f"{API}/products/batch")  # may the keys write (BUG-1120)
 LIST = ("GET", f"{API}/webhooks?per_page=100&page=1")
 CREATE = ("POST", f"{API}/webhooks")
 RECONNECT = "Stored credentials are invalid. Please reconnect your integration."
@@ -89,6 +90,7 @@ class WooStore:
         self.app = None  # the client deliveries are posted with
         network.resolve("shop.example")
         network.answer(*KEY_CHECK, httpx.Response(200, json=[]))
+        network.answer(*WRITE_CHECK, httpx.Response(200, json=[]))
         for page in range(1, 12):
             network.answer("GET", f"{API}/webhooks?per_page=100&page={page}", self._list)
         network.answer(*CREATE, self._create)
@@ -325,12 +327,16 @@ class TestAConnectedStore:
         integration = await row()
         await assert_deliveries_are_accepted(app, store, integration.id)
         assert sorted(integration.webhook_ids) == sorted(str(webhook_id) for webhook_id in store.webhooks)
-        assert app.network.sent == [KEY_CHECK, LIST, *[CREATE] * len(TOPICS)]
+        assert app.network.sent == [KEY_CHECK, WRITE_CHECK, LIST, *[CREATE] * len(TOPICS)]
 
     async def test_the_webhooks_are_named_and_active(self, app, store):
         await connect(app)
 
-        created = [json.loads(request.content) for request in app.network.requests if request.method == "POST"]
+        created = [
+            json.loads(request.content)
+            for request in app.network.requests
+            if request.method == "POST" and request.url.path.endswith("/webhooks")
+        ]
         assert [(webhook["name"], webhook["topic"], webhook["status"]) for webhook in created] == [
             ("SSP - Created", "product.created", "active"),
             ("SSP - Updated", "product.updated", "active"),
@@ -606,6 +612,28 @@ class TestAStoreThatFails:
 
         assert [result.success for result in results] == [True] * len(TOPICS)
         assert (await row()).webhook_ids == [str(webhook_id) for webhook_id in kept]
+
+    @pytest.mark.parametrize("duplicates", [5, 6], ids=["before-the-next-topic", "between-two-duplicates"])
+    async def test_one_left_alone_halfway_keeps_the_webhooks_it_has_by_then(
+        self, app, store, add_integration, register, row, duplicates
+    ):
+        """
+        The circuit breaker opens after five failed requests. Its error took the ids along, and
+        disconnecting the store left those webhooks there.
+        """
+        integration = await add_integration()
+        kept = store.add("product.created", address_of(integration.id))
+        for _ in range(duplicates):
+            duplicate = store.add("product.created", address_of(integration.id))
+            app.network.answer("DELETE", f"{API}/webhooks/{duplicate}?force=true", httpx.ConnectError("no route"))
+
+        results = await register(integration.id)
+
+        assert [(result.success, result.error) for result in results] == [
+            (True, None),
+            *[(False, "Service temporarily unavailable")] * 3,
+        ]
+        assert (await row()).webhook_ids == [str(kept)]
 
     async def test_an_address_that_is_not_allowed_is_refused_before_any_request(
         self, app, store, add_integration, register
@@ -910,7 +938,7 @@ class TestAStoreThatBecomesActive:
         answer = await self.patch(app, integration, **KEYS)
 
         assert answer["status"] == "paused"
-        assert app.network.sent == [KEY_CHECK]
+        assert app.network.sent == [KEY_CHECK, WRITE_CHECK]
 
     @pytest.mark.parametrize(
         "body",
@@ -964,5 +992,5 @@ class TestConnectingAPausedStoreAgain:
             response = await connect(app)
 
         assert response.json()["status"] == "paused"
-        assert app.network.sent == [KEY_CHECK]
+        assert app.network.sent == [KEY_CHECK, WRITE_CHECK]
         assert [record.getMessage() for record in caplog.records if "webhook" in record.getMessage().lower()] == []

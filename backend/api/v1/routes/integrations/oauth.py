@@ -163,6 +163,9 @@ FIXED (2026-12-23):
     health check recorded in that time, for the old token, stayed beside the new one. Both now
     read the integration again after the wait, under a row lock. Two connects of one WooCommerce
     store at once make one integration.
+
+FIXED (2026-12-29), POST /woocommerce/connect:
+  - BUG-1120: keys that may only read are refused, with a text that says which to make.
 """
 
 import logging
@@ -234,6 +237,7 @@ from services.integration.shopify_service import (
 )
 from services.integration.store_address import same_store_address, store_address_identity
 from services.integration.token_manager import shop_lock_key, store_token_pair
+from services.integration.woocommerce_service import ERROR_KEYS_CANNOT_WRITE
 
 logger = logging.getLogger(__name__)
 
@@ -1264,6 +1268,8 @@ async def connect_woocommerce(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid API credentials. Please verify your consumer key and secret.",
         )
+    if not await service.may_write(data.store_url, credentials):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=ERROR_KEYS_CANNOT_WRITE)
 
     # Not before the store has answered: no other request waits for it. The advisory lock is for
     # a store that has no integration yet, where there is no row to lock.

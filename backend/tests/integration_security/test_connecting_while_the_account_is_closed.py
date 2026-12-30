@@ -52,10 +52,14 @@ def ask_the_store(make_app, routes, network, session_factory, merchant, monkeypa
             await meanwhile()
             return True
 
+        async def may_write(self, *_args):
+            return True
+
         async def register(self, _integration):
             return None
 
         monkeypatch.setattr(routers[method].WooCommerceService, "verify_credentials", verify)
+        monkeypatch.setattr(routers[method].WooCommerceService, "may_write", may_write)
         monkeypatch.setattr(routers[method].WebhookRegistrationService, "register_if_active", register)
         client = make_app(routers[method], session=session_factory, user=SimpleNamespace(id=merchant))
         return await client.request(method, f"/api/v1/integrations/{path}", json=body)

@@ -61,6 +61,7 @@ from services.integration.replaced_products import REPLACING_PRODUCTS_SETTING
 from services.integration.shopify_billing import _PENDING_SETTINGS
 from services.integration.store_currency import STORE_CURRENCY_SETTING
 from services.integration.unlinked_items import UNLINKED_ITEMS_SETTING
+from services.integration.woocommerce_service import ERROR_KEYS_CANNOT_WRITE
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -195,6 +196,8 @@ async def update_integration(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid API credentials. Please verify your consumer key and secret.",
             )
+        if not await service.may_write(integration.store_url, credentials):  # BUG-1120
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=ERROR_KEYS_CANNOT_WRITE)
 
         # The account can have been closed while the store checked the keys: its stores stay disconnected
         if not await account_is_open(db, current_user.id):

@@ -29,6 +29,15 @@ function connectAStore() {
   fireEvent.submit(container.querySelector('form') as HTMLFormElement);
 }
 
+describe('WooCommerceConnectPage, how to get the keys', () => {
+  it('asks for keys that may write: the API refuses others (BUG-1120)', () => {
+    render(<WooCommerceConnectPage />);
+
+    const steps = screen.getAllByRole('listitem').map((step) => step.textContent);
+    expect(steps).toContain('Set permissions to Read/Write');
+  });
+});
+
 describe('WooCommerceConnectPage, after the keys were saved', () => {
   beforeEach(() => vi.clearAllMocks());
 

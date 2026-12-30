@@ -789,6 +789,7 @@ class TestWebhookRegistrationAfterAConnection:
     async def test_woocommerce_connect(self, make_app, routes, network, session_factory, user_id, monkeypatch, caplog):
         network.resolve("shop.example")
         network.answer("GET", "https://shop.example/wp-json/wc/v3/products?per_page=1", httpx.Response(200, json=[]))
+        network.answer("POST", "https://shop.example/wp-json/wc/v3/products/batch", httpx.Response(200, json=[]))
         monkeypatch.setattr(routes.oauth.WebhookRegistrationService, "register_webhooks", _broken_registration)
         client = make_app(routes.oauth, session=session_factory, user=SimpleNamespace(id=user_id))
         body = {

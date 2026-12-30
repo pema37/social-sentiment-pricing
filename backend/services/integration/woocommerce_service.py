@@ -32,6 +32,9 @@ store, the store's answer to the update decides, as for Shopify (BUG-911).
 
 ADDED (2026-12-24): BUG-666, fetch_products_by_id. The product list is read by page number, and a
 product deleted meanwhile moves the ones behind it to other pages.
+
+ADDED (2026-12-29): BUG-1120, may_write. A store was connected with keys that can only read, which
+is what WooCommerce makes unless the merchant chooses otherwise, and took no price and no webhook.
 """
 
 import base64
@@ -74,6 +77,11 @@ ERROR_UNEXPECTED_ANSWER = "The store returned an unexpected answer"
 # for a page cursor that is not a number too, with the cursor's value.
 ERROR_CREDENTIALS_UNREADABLE = "The store's saved API keys could not be read. Reconnect the store."
 ERROR_BAD_PAGE_CURSOR = "The sync asked for a page of products that does not exist. Run the sync again."
+# The routes that take new keys: what the merchant reads when these may not write (may_write).
+ERROR_KEYS_CANNOT_WRITE = (
+    "These API keys can only read your store, so ActualPrice could not change a price. In WooCommerce, go to "
+    "Settings → Advanced → REST API, add a key with the permission Read/Write, and enter that one here."
+)
 
 # update_price: the check after the update could not read the store.
 _CHECK_FAILED_TEXT = "Verification error"
@@ -83,12 +91,15 @@ _CHECK_FAILED_TEXT = "Verification error"
 _UNEXPECTED_ANSWER = (ValueError, TypeError, AttributeError, KeyError, IndexError)
 
 # What one request about the store's webhooks can fail with. CircuitOpenError is not among
-# them: the store is left alone for now, and the caller says so.
+# them: the store is left alone for now, and the caller says so. Once a registration has begun to
+# change them it is a failed topic too, for the ids of the topics before it (register_webhooks).
 _WEBHOOK_FAILURES = (httpx.HTTPStatusError, httpx.RequestError, *_UNEXPECTED_ANSWER)
 
 
 def _webhook_error_text(failure: Exception) -> str:
-    """The fixed text for one of _WEBHOOK_FAILURES."""
+    """The fixed text for one of _WEBHOOK_FAILURES, or for CircuitOpenError."""
+    if isinstance(failure, CircuitOpenError):
+        return "Service temporarily unavailable"
     if isinstance(failure, StoreUrlNotAllowedError):  # a ValueError, so before the others
         return ERROR_URL_NOT_ALLOWED
     if isinstance(failure, httpx.HTTPStatusError):
@@ -187,6 +198,23 @@ class WooCommerceService(EcommerceService):
                 return True
         except Exception:
             return False
+
+    async def may_write(self, store_url: str, access_token: str) -> bool:
+        """
+        False when the store answers that these keys may not write. WooCommerce refuses every POST of
+        a key with the permission "Read" (401) before it looks at what is asked, and a batch of
+        nothing, which is asked here, changes nothing. Any other answer, or none, says nothing of the
+        keys. For keys that verify_credentials() has found valid: they are what a 401 is about then.
+        """
+        try:
+            url = f"{self.normalize_store_url(store_url)}/wp-json/{self.API_VERSION}/products/batch"
+            async with RetryableClient(store_url, "woocommerce", RetryConfig(max_retries=1), 10.0) as client:
+                await client.post(url, auth=self._parse_credentials(access_token), json={})
+        except httpx.HTTPStatusError as refused:
+            return refused.response.status_code != 401
+        except Exception:
+            return True
+        return True
 
     # ========== Products ==========
 
@@ -606,7 +634,8 @@ class WooCommerceService(EcommerceService):
         store's list cannot be read nothing is created: each try would add them all again.
 
         One result per topic. A webhook that is there but could not be updated is a failure that
-        carries its id, for the caller to delete it when the store is disconnected.
+        carries its id, for the caller to delete it when the store is disconnected. So it is when the
+        circuit breaker opens between two topics: raised, it took the ids of the first ones along.
         """
         auth = self._parse_credentials(access_token)
         webhooks_url = self._webhooks_url(store_url)
@@ -638,7 +667,7 @@ class WooCommerceService(EcommerceService):
                     else:
                         changes = {"secret": secret} if paused else {"secret": secret, "status": "active"}
                         await client.put(f"{webhooks_url}/{webhook_id}", auth=auth, json=changes)
-                except _WEBHOOK_FAILURES as failure:
+                except (*_WEBHOOK_FAILURES, CircuitOpenError) as failure:
                     results.append(
                         WebhookRegistration(
                             success=False,
@@ -650,7 +679,11 @@ class WooCommerceService(EcommerceService):
                     continue
                 results.append(WebhookRegistration(success=True, webhook_id=str(webhook_id), topic=topic))
                 extra = [duplicate for duplicate, _paused in duplicates]
-                if not await self._delete_webhooks(client, webhooks_url, auth, extra):
+                try:
+                    all_deleted = await self._delete_webhooks(client, webhooks_url, auth, extra)
+                except CircuitOpenError:
+                    all_deleted = False
+                if not all_deleted:
                     logger.warning("WooCommerce kept a duplicate webhook for %s: it could not be deleted", topic)
         return results
 
