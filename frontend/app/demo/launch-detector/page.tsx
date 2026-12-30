@@ -99,7 +99,7 @@ export default function LaunchDetectorDemo() {
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  accept="image/png,image/jpeg,image/webp"
                   onChange={handleImageChange}
                   className="w-full bg-gray-800 border border-gray-700 rounded px-4 py-2 text-sm text-white"
                   disabled={isRunning}

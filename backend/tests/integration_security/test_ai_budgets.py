@@ -25,12 +25,18 @@ Also 2026-12-21: check_ai_call_budget answers a spent call budget with the same 
 nothing, for the trend analyses, which read the account's data before they know whether they
 will ask the model (TestCheckingTheCallBudget).
 
+BUG-710 (2026-12-29): a request that took a call can count a second one for the same user, when an
+answer of Gemini's was billed and OpenAI is asked after it: core/ai_payer.py (TestASecondPaidCall).
+Which requests do that is checked in test_ai_routes_hold_no_connection.py, on every AI route.
+
 Also here, because the same change added them: core/uploads.py (a bounded read of an uploaded
 image) and the length bounds of the request schemas whose texts go into prompts.
 
 The routes that count against the budgets are checked in test_ai_spend_routes.py.
 """
 
+import asyncio
+import contextvars
 import importlib
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -263,6 +269,77 @@ class TestCheckingTheCallBudget:
         rate_limit.check_ai_call_budget(other)
 
 
+class TestASecondPaidCall:
+    """one_more_ai_call, for services that do not know the user: the last one charged in this request pays."""
+
+    @pytest.fixture
+    def payer(self, real_application_modules):
+        return importlib.import_module("core.ai_payer")
+
+    @pytest.fixture
+    def in_a_request(self):
+        """in_a_request(function) runs it as a request of its own: what it notes ends with it."""
+        return lambda function: contextvars.copy_context().run(function)
+
+    @pytest.mark.parametrize("take", ["charge_ai_call", "grant_ai_calls"])
+    def test_it_is_a_call_of_the_same_user(self, rate_limit, payer, in_a_request, take):
+        user = uuid4()
+
+        def request():
+            getattr(rate_limit, take)(user)
+            return payer.one_more_ai_call()
+
+        assert in_a_request(request) is True
+        assert rate_limit.grant_ai_calls(user, 100) == 28
+
+    def test_it_is_refused_when_the_budget_has_none_left(self, rate_limit, payer, in_a_request):
+        user = uuid4()
+        rate_limit.grant_ai_calls(user, 29)
+
+        def request():
+            rate_limit.charge_ai_call(user)  # the last one
+            return [payer.one_more_ai_call() for _ in range(2)]
+
+        assert in_a_request(request) == [False, False]
+
+    def test_the_user_who_was_charged_last_pays(self, rate_limit, payer, in_a_request):
+        first, second = uuid4(), uuid4()
+
+        def request():
+            rate_limit.charge_ai_call(first)
+            rate_limit.charge_ai_call(second)
+            payer.one_more_ai_call()
+
+        in_a_request(request)
+        assert [rate_limit.grant_ai_calls(user, 100) for user in (first, second)] == [29, 28]
+
+    def test_without_a_charge_nobody_pays(self, rate_limit, payer, in_a_request):
+        """A background job, and a run, which its own budget counts as a whole."""
+        user = uuid4()
+
+        def run():
+            rate_limit.charge_ai_pipeline(user)
+            return payer.one_more_ai_call()
+
+        assert (in_a_request(payer.one_more_ai_call), in_a_request(run)) == (True, True)
+        assert rate_limit.grant_ai_calls(user, 100) == 30
+
+    async def test_requests_at_the_same_time_do_not_pay_for_each_other(self, rate_limit, payer):
+        users = [uuid4() for _ in range(3)]
+        all_charged = asyncio.Barrier(len(users))
+
+        async def service():
+            return payer.one_more_ai_call()
+
+        async def request(user):
+            rate_limit.charge_ai_call(user)
+            await all_charged.wait()
+            return await asyncio.create_task(service())  # a task of the request pays like the request
+
+        assert await asyncio.gather(*(asyncio.create_task(request(user)) for user in users)) == [True] * 3
+        assert [rate_limit.grant_ai_calls(user, 100) for user in users] == [28] * 3
+
+
 class TestWhenTheCountersCannotBeReached:
     """
     Fail closed: a storage that raises must not open the AI routes to anyone. (The limiter's own
@@ -307,6 +384,15 @@ class TestWhenTheCountersCannotBeReached:
         assert rate_limit.grant_ai_calls(uuid4()) == 0
         assert rate_limit.grant_ai_calls(uuid4(), 5) == 0
         assert rate_limit.ai_pipeline_allowed(uuid4()) is False
+
+    def test_a_second_call_is_refused(self, rate_limit, broken):
+        payer = importlib.import_module("core.ai_payer")
+
+        def request():
+            rate_limit.grant_ai_calls(uuid4())
+            return payer.one_more_ai_call()
+
+        assert contextvars.copy_context().run(request) is False
 
     def test_the_log_names_the_error_class_not_its_text(self, rate_limit, broken):
         rate_limit.grant_ai_calls(uuid4(), 5)
@@ -543,8 +629,7 @@ class TestReadImageUpload:
             (b"\xff\xd8\xff\xe1", "image/pjpeg", "jpeg"),
             (b"\xff\xd8\xff\xdb", "image/png", "jpeg"),
             (b"RIFF\x04\x00\x00\x00WEBP", "image/webp", "webp"),
-            (b"GIF87a", "image/gif", "gif"),
-            (b"GIF89a", "image/*", "gif"),
+            (b"RIFF\x04\x00\x00\x00WEBP", "image/*", "webp"),
         ],
     )
     async def test_the_type_is_the_one_the_bytes_say(self, uploads, data, content_type, image_type):
@@ -560,8 +645,10 @@ class TestReadImageUpload:
             b"BM\x00\x00",
             b"\x00\x00\x00\x18ftypheic",
             b"<svg/>",
+            b"GIF87a",
+            b"GIF89a",
         ],
-        ids=["empty", "png-cut-off", "jpeg-cut-off", "wav", "bmp", "heic", "svg"],
+        ids=["empty", "png-cut-off", "jpeg-cut-off", "wav", "bmp", "heic", "svg", "gif-87", "gif-89"],
     )
     async def test_a_file_that_only_says_it_is_an_image_is_refused(self, uploads, data):
         with pytest.raises(HTTPException) as caught:

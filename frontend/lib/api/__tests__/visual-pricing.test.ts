@@ -192,7 +192,7 @@ describe('visualPricingApi.streamAnalysis', () => {
   });
 
   it.each([
-    ['File must be an image (PNG, JPEG, WebP, or GIF)'],
+    ['File must be an image (PNG, JPEG, or WebP)'],
     ['Image too large. Maximum size is 10MB.'],
   ])('rejects with the text of a screenshot the route refuses (400): %s', async (detail) => {
     fetchMock.mockResolvedValueOnce(jsonResponse(400, { detail }));

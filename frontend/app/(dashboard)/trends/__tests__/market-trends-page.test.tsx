@@ -189,6 +189,13 @@ describe('MarketTrendsPage analysis stream', () => {
     expect(form.get('image')).toMatchObject({ name: 'trend.png', type: 'image/png' });
   });
 
+  it('offers the image types the route takes, and no GIF (BUG-720)', () => {
+    const { container } = render(<MarketTrendsPage />);
+
+    const picker = container.querySelector<HTMLInputElement>('input[type="file"]');
+    expect(picker?.accept).toBe('image/png,image/jpeg,image/webp');
+  });
+
   it('shows why the analysis could not be run', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse(503, { detail: 'The AI provider is not configured.' }));
     render(<MarketTrendsPage />);

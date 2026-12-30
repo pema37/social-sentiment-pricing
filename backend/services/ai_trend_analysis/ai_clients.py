@@ -36,7 +36,13 @@ from enum import StrEnum
 from typing import Literal
 
 from core.logging import get_logger
-from services.ai_generator import GEMINI_MODEL, error_summary
+from services.ai_generator import (
+    GEMINI_LONG_TEXT_TOKENS,
+    GEMINI_MODEL,
+    GEMINI_TEXT_TOKENS,
+    error_summary,
+    no_ai_answer,
+)
 
 logger = get_logger(__name__)
 
@@ -113,7 +119,7 @@ class AIClients:
         thinking_level: str = "low",
     ) -> dict:
         """
-        Build Gemini 3 GenerateContentConfig with thinking level.
+        Build Gemini 3 GenerateContentConfig with thinking level and output limit (GEMINI_TEXT_TOKENS).
 
         Levels gemini-3.6-flash supports (Google's thinking docs, checked 2026-12-11):
           - "minimal" : fastest, almost no internal reasoning
@@ -128,6 +134,7 @@ class AIClients:
             from google.genai import types
 
             return types.GenerateContentConfig(
+                max_output_tokens=GEMINI_TEXT_TOKENS,
                 thinking_config=types.ThinkingConfig(
                     thinking_level=thinking_level,
                 ),
@@ -153,11 +160,12 @@ class AIClients:
         use_model says. The OpenAI fallback gets temperature 0.7 and max_tokens 800.
 
         Returns:
-            Tuple of (response_dict, model_used)
+            Tuple of (response_dict, model_used). When the call failed, model_used is "fallback" and
+            the dict is _get_fallback_response(), with "no_answer" when no provider answered at all.
         """
         try:
             result_text, provider = await _ai().generate_text(
-                system_prompt, user_prompt, temperature=0.7, max_tokens=800
+                system_prompt, user_prompt, temperature=0.7, max_tokens=800, gemini_max_tokens=GEMINI_LONG_TEXT_TOKENS
             )
             text = result_text
             if "```json" in text:
@@ -168,7 +176,10 @@ class AIClients:
         except Exception as e:
             # Type and status only: ai_generator's errors can carry a provider's text (BUG-475).
             logger.error(f"AI call via ai_generator failed: {error_summary(e)}")
-            return self._get_fallback_response(), "fallback"
+            fallback = self._get_fallback_response()
+            if no_ai_answer(e):
+                fallback["no_answer"] = True
+            return fallback, "fallback"
 
     def _get_fallback_response(self) -> dict:
         """Return a safe fallback response when AI fails."""
@@ -290,7 +301,7 @@ class AIClients:
     async def analyze_image_stream(
         self,
         image_data: bytes,
-        image_type: Literal["png", "jpeg", "webp", "gif"] = "png",
+        image_type: Literal["png", "jpeg", "webp"] = "png",
         analysis_prompt: str | None = None,
         model: str = DEFAULT_MODEL,
         thinking_level: str = "low",
@@ -375,7 +386,7 @@ Be specific and structured in your analysis. Start each section with the thought
     async def analyze_image(
         self,
         image_data: bytes,
-        image_type: Literal["png", "jpeg", "webp", "gif"] = "png",
+        image_type: Literal["png", "jpeg", "webp"] = "png",
         model: str = DEFAULT_MODEL,
         thinking_level: str = "low",
     ) -> ImageAnalysisResult:

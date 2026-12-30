@@ -33,10 +33,10 @@ export interface VisualPricingForm {
 }
 
 /** The screenshot types the page offers (those the route takes). */
-export const VISUAL_PRICING_SCREENSHOT_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const;
+export const VISUAL_PRICING_SCREENSHOT_TYPES = ['image/png', 'image/jpeg', 'image/webp'] as const;
 
 export const VISUAL_PRICING_FIELDS_REQUIRED = 'Please fill in all required fields';
-export const VISUAL_PRICING_SCREENSHOT_NOT_SUPPORTED = 'Invalid file type. Please upload PNG, JPEG, WebP, or GIF.';
+export const VISUAL_PRICING_SCREENSHOT_NOT_SUPPORTED = 'Invalid file type. Please upload PNG, JPEG, or WebP.';
 export const VISUAL_PRICING_NAME_TOO_LONG = `The product name is too long (at most ${VISUAL_PRICING_NAME_MAX_LENGTH} characters).`;
 export const VISUAL_PRICING_PRICE_NOT_VALID = `The current price must be a number from ${VISUAL_PRICING_PRICE_MIN} to ${VISUAL_PRICING_PRICE_MAX.toLocaleString('en-US')}.`;
 export const VISUAL_PRICING_CURRENCY_NOT_VALID = `The currency must be a code of at most ${VISUAL_PRICING_CURRENCY_MAX_LENGTH} characters.`;

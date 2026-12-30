@@ -141,6 +141,19 @@ describe('Demo visual pricing page', () => {
     expect(screen.getByText('Read the screenshot')).toBeTruthy();
   });
 
+  it('offers no GIF, and refuses one that is dropped on it (BUG-720)', () => {
+    const { container } = render(<VisualPricingDemo />);
+    expect(container.querySelector<HTMLInputElement>('input[type="file"]')?.accept).toBe(
+      'image/png,image/jpeg,image/webp'
+    );
+
+    const gif = new File(['GIF89a'], 'shop.gif', { type: 'image/gif' });
+    fireEvent.drop(screen.getByText('Upload competitor screenshot'), { dataTransfer: { files: [gif] } });
+
+    expect(screen.getByText('Invalid file type. Please upload PNG, JPEG, or WebP.')).toBeTruthy();
+    expect(screen.queryByText('shop.gif')).toBeNull();
+  });
+
   it('refuses in the form a price the route refuses', () => {
     fillIn('0');
 

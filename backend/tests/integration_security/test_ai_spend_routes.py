@@ -23,6 +23,7 @@ storage), with the services that would ask a model replaced by stand-ins that co
 Nothing is sent over the network.
 """
 
+import base64
 import importlib
 import json
 from datetime import UTC, datetime
@@ -54,7 +55,9 @@ MODEL_CALLS = 30  # AI_CALL_RATE_LIMIT, a minute
 
 PNG = b"\x89PNG\r\n\x1a\n"
 JPEG = b"\xff\xd8\xff\xe0"
-NOT_AN_IMAGE = "File must be an image (PNG, JPEG, WebP, or GIF)"
+WEBP = b"RIFF\x04\x00\x00\x00WEBP"
+GIF = b"GIF89a"
+NOT_AN_IMAGE = "File must be an image (PNG, JPEG, or WebP)"
 IMAGE_TOO_LARGE = "Image too large. Maximum size is 10MB."
 
 # What a failing service raises: nothing of it may reach a client.
@@ -637,7 +640,7 @@ def multipart_with_an_empty_file_field(fields: dict[str, str], file_field: str) 
 
 @pytest.mark.parametrize(
     ("data", "content_type", "image_type"),
-    [(PNG, "image/png", "png"), (JPEG, "image/pjpeg", "jpeg"), (b"GIF89a", "image/gif", "gif")],
+    [(PNG, "image/png", "png"), (JPEG, "image/pjpeg", "jpeg"), (WEBP, "image/webp", "webp")],
 )
 async def test_a_launch_screenshot_reaches_the_detector_with_its_type(
     routes, app_for, monkeypatch, data, content_type, image_type
@@ -675,10 +678,11 @@ async def test_a_launch_request_without_a_screenshot_runs_without_one(routes, ap
     [
         (("notes.pdf", b"%PDF-1.7", "application/pdf"), NOT_AN_IMAGE),
         (("shot.bmp", b"BM", "image/bmp"), NOT_AN_IMAGE),
+        (("shot.gif", GIF, "image/gif"), NOT_AN_IMAGE),
         (("shot.png", b"\x89PNG", "image/png"), NOT_AN_IMAGE),
         (("shot.png", b"x" * 17, "image/png"), IMAGE_TOO_LARGE),
     ],
-    ids=["not-an-image", "a-type-not-taken", "cut-off", "too-large"],
+    ids=["not-an-image", "a-type-not-taken", "a-gif", "cut-off", "too-large"],
 )
 async def test_a_launch_screenshot_that_is_refused_costs_nothing(
     routes, app_for, rate_limit, merchant, monkeypatch, upload, text
@@ -749,10 +753,11 @@ def _nothing_may_be_asked(routes, monkeypatch) -> list:
     [
         (("notes.pdf", b"%PDF-1.7", "application/pdf"), NOT_AN_IMAGE),
         (("shot.bmp", b"BM", "image/bmp"), NOT_AN_IMAGE),
+        (("shot.gif", GIF, "image/gif"), NOT_AN_IMAGE),
         (("shot.png", b"\x89PNG", "image/png"), NOT_AN_IMAGE),
         (("shot.png", b"x" * 17, "image/png"), IMAGE_TOO_LARGE),
     ],
-    ids=["not-an-image", "a-type-not-taken", "cut-off", "too-large"],
+    ids=["not-an-image", "a-type-not-taken", "a-gif", "cut-off", "too-large"],
 )
 async def test_an_image_that_is_refused_costs_nothing(
     routes, app_for, rate_limit, merchant, monkeypatch, route, path, form, field, upload, text
@@ -983,7 +988,11 @@ def test_a_socket_request_at_the_bounds_passes(routes, socket, monkeypatch):
     assert analyzer.asked() == 1
 
 
-@pytest.mark.parametrize("image_base64", ["Qk0AAA==", "iVBORw==", "!!!!"], ids=["bmp", "png-cut-off", "nothing"])
+@pytest.mark.parametrize(
+    "image_base64",
+    ["Qk0AAA==", base64.b64encode(GIF).decode(), "iVBORw==", "!!!!"],
+    ids=["bmp", "gif", "png-cut-off", "nothing"],
+)
 def test_a_socket_image_of_a_type_not_taken_is_refused_and_costs_nothing(
     routes, socket, rate_limit, monkeypatch, image_base64
 ):
@@ -1374,9 +1383,11 @@ async def test_a_saved_analysis_counts_per_user_not_per_product(app_for, rate_li
 
 
 @pytest.mark.parametrize("path", ["/api/v1/sentiment/analyze", "/api/v1/sentiment/analyze/{product_id}"])
-async def test_the_providers_own_rate_limit_is_not_a_500(app_for, analyzers, serum, path):
-    """The hybrid analyzer raises RateLimitError for it; nothing caught it."""
-    analyzers.model.side_effect = analyzers.provider_limit("Gemini", retry_after=30)
+@pytest.mark.parametrize(("overloaded", "why"), [(False, "is over its rate limit"), (True, "does not keep up")])
+async def test_the_providers_own_rate_limit_is_not_a_500(app_for, analyzers, serum, path, overloaded, why, caplog):
+    """The hybrid analyzer raises RateLimitError for it; nothing caught it. It raises the same when no
+    provider answered in time, and the log tells the two apart (BUG-1110)."""
+    analyzers.model.side_effect = analyzers.provider_limit("Gemini", retry_after=30, overloaded=overloaded)
     client = app_for("sentiment")
 
     response = await client.post(path.format(product_id=serum), params={"use_ai": "true"}, json={"text": "Love it"})
@@ -1385,6 +1396,7 @@ async def test_the_providers_own_rate_limit_is_not_a_500(app_for, analyzers, ser
     body = response.json()
     assert (body["ai_powered"], body["sentiment_label"]) == (False, "neutral")
     assert "provider_rate_limited" not in response.text
+    assert f"Gemini {why}: the text is analyzed without the model" in caplog.text
 
 
 async def test_a_bulk_request_asks_the_model_for_as_many_texts_as_the_budget_covers(

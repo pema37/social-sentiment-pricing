@@ -38,10 +38,16 @@ const FORM: VisualPricingForm = {
 };
 
 describe('visualPricingScreenshotError', () => {
-  it('takes the four offered types up to 10MB', () => {
-    for (const type of ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'IMAGE/PNG']) {
+  it('takes the three offered types up to 10MB', () => {
+    for (const type of ['image/png', 'image/jpeg', 'image/webp', 'IMAGE/PNG']) {
       expect(visualPricingScreenshotError(image(type, VISUAL_PRICING_IMAGE_MAX_BYTES))).toBeNull();
     }
+  });
+
+  it('refuses a GIF, and names the types it takes (BUG-720)', () => {
+    expect(visualPricingScreenshotError(image('image/gif', 4))).toBe(
+      'Invalid file type. Please upload PNG, JPEG, or WebP.'
+    );
   });
 
   it('refuses another type, and a file over 10MB with its size', () => {

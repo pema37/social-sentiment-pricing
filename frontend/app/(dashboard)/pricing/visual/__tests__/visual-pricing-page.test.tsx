@@ -247,6 +247,17 @@ describe('VisualPricingPage', () => {
     expect(screen.getByRole('alert').textContent).toContain('Maximum is 10MB.');
   });
 
+  it('offers no GIF, and refuses one that is dropped on it (BUG-720)', () => {
+    const { container } = render(<VisualPricingPage />);
+    expect(fileInput(container).accept).toBe('image/png,image/jpeg,image/webp');
+
+    const gif = new File(['GIF89a'], 'shot.gif', { type: 'image/gif' });
+    fireEvent.drop(screen.getByText('Upload competitor screenshot'), { dataTransfer: { files: [gif] } });
+
+    expect(screen.getByRole('alert').textContent).toBe('Invalid file type. Please upload PNG, JPEG, or WebP.');
+    expect(screen.queryByText('shot.gif')).toBeNull();
+  });
+
   it('pre-fills the name and the price from the catalog', () => {
     render(<VisualPricingPage />);
 

@@ -238,15 +238,19 @@ describe('LaunchDetectorPage', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('refuses a file that is not an image', () => {
+  it.each([
+    ['a file that is not an image', 'doc.pdf', 'application/pdf'],
+    ['a GIF (BUG-720)', 'shot.gif', 'image/gif'],
+  ])('refuses %s', (_what, name, type) => {
     render(<LaunchDetectorPage />);
     choose();
+    expect(screen.getByLabelText<HTMLInputElement>(/Product Screenshot/).accept).toBe('image/png,image/jpeg,image/webp');
 
     fireEvent.change(screen.getByLabelText(/Product Screenshot/), {
-      target: { files: [new File(['%PDF'], 'doc.pdf', { type: 'application/pdf' })] },
+      target: { files: [new File(['content'], name, { type })] },
     });
 
-    expect(screen.getByRole('alert').textContent).toContain('File must be an image (PNG, JPEG, WebP, or GIF)');
+    expect(screen.getByRole('alert').textContent).toContain('File must be an image (PNG, JPEG, or WebP)');
     expect((screen.getByRole('button', { name: 'Detect Launch' }) as HTMLButtonElement).disabled).toBe(true);
   });
 

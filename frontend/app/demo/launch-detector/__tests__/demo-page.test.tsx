@@ -143,6 +143,19 @@ describe('Demo launch detector page', () => {
     expect((calls()[0][1].signal as AbortSignal).aborted).toBe(true);
   });
 
+  it('offers no GIF, and refuses one before it is sent (BUG-720)', async () => {
+    const { container } = render(<LaunchDetectorDemo />);
+    const picker = container.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(picker.accept).toBe('image/png,image/jpeg,image/webp');
+
+    fireEvent.change(picker, { target: { files: [new File(['GIF89a'], 'shot.gif', { type: 'image/gif' })] } });
+
+    expect((await screen.findByRole('alert')).textContent).toBe('File must be an image (PNG, JPEG, or WebP)');
+    expect(runButton().disabled).toBe(true);
+    fireEvent.click(runButton());
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('does not ask without both names', () => {
     render(<LaunchDetectorDemo />);
 

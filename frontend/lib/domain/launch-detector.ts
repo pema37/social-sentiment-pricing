@@ -23,7 +23,7 @@ export interface LaunchForm {
 }
 
 export const LAUNCH_IMAGE_TOO_LARGE = 'Image too large. Maximum size is 10MB.';
-export const LAUNCH_NOT_AN_IMAGE = 'File must be an image (PNG, JPEG, WebP, or GIF)';
+export const LAUNCH_NOT_AN_IMAGE = 'File must be an image (PNG, JPEG, or WebP)';
 export const LAUNCH_COMPETITOR_TOO_LONG = `The competitor name is too long (at most ${LAUNCH_NAME_MAX_LENGTH} characters).`;
 export const LAUNCH_PRODUCT_TOO_LONG = `The product name is too long (at most ${LAUNCH_NAME_MAX_LENGTH} characters).`;
 
@@ -72,8 +72,10 @@ export function launchFormError(form: LaunchForm): string | null {
   if (characters(form.yourProduct) > LAUNCH_NAME_MAX_LENGTH) return LAUNCH_PRODUCT_TOO_LONG;
   const image = form.image;
   if (image) {
-    // Which image types are taken is the route's to say, with this same text (core/uploads.py).
-    if (!image.type.toLowerCase().startsWith('image/')) return LAUNCH_NOT_AN_IMAGE;
+    // No GIF (BUG-720). Which other image types are taken is the route's to say, with this same
+    // text (core/uploads.py).
+    const type = image.type.toLowerCase();
+    if (!type.startsWith('image/') || type === 'image/gif') return LAUNCH_NOT_AN_IMAGE;
     if (image.size > LAUNCH_IMAGE_MAX_BYTES) return LAUNCH_IMAGE_TOO_LARGE;
   }
   return null;

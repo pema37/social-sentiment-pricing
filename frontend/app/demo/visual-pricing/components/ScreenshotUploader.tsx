@@ -4,7 +4,7 @@ import React, { useState, useCallback, useRef, useMemo, useEffect } from "react"
 import Image from "next/image";
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10MB
-const ACCEPTED_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const ACCEPTED_TYPES = ["image/png", "image/jpeg", "image/webp"];
 
 interface ScreenshotUploaderProps {
   onFileSelect: (file: File) => void;
@@ -37,7 +37,7 @@ export function ScreenshotUploader({
 
   const validateFile = useCallback((file: File): string | null => {
     if (!ACCEPTED_TYPES.includes(file.type)) {
-      return "Invalid file type. Please upload PNG, JPEG, WebP, or GIF.";
+      return "Invalid file type. Please upload PNG, JPEG, or WebP.";
     }
     if (file.size > MAX_FILE_SIZE) {
       return `File too large (${(file.size / 1024 / 1024).toFixed(1)}MB). Maximum is 10MB.`;
@@ -150,7 +150,7 @@ export function ScreenshotUploader({
         <input
           ref={inputRef}
           type="file"
-          accept="image/png,image/jpeg,image/webp,image/gif"
+          accept="image/png,image/jpeg,image/webp"
           onChange={handleChange}
           className="hidden"
           disabled={disabled}

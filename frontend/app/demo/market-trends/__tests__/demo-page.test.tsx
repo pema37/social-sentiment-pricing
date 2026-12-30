@@ -100,6 +100,13 @@ describe('Demo market trends page', () => {
     expect((init.body as FormData).get('product')).toBe('Wireless Earbuds');
   });
 
+  it('offers the image types the route takes, and no GIF (BUG-720)', () => {
+    const { container } = render(<MarketTrendsDemo />);
+
+    const picker = container.querySelector<HTMLInputElement>('input[type="file"]');
+    expect(picker?.accept).toBe('image/png,image/jpeg,image/webp');
+  });
+
   it('shows the messages, the forecast and the market data, and no error', async () => {
     const forecast = {
       direction: 'strong_up',

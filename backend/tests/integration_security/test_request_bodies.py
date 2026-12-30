@@ -485,7 +485,7 @@ class TestAForm:
 
         assert (response.status_code, response.json()["detail"]) == (
             400,
-            "File must be an image (PNG, JPEG, WebP, or GIF)",
+            "File must be an image (PNG, JPEG, or WebP)",
         )
 
     @pytest.mark.parametrize("kind", ["application/x-www-form-urlencoded; charset=UTF-8", "multipart/form-data"])

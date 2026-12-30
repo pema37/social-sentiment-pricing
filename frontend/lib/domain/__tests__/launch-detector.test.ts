@@ -73,15 +73,20 @@ describe('launchFormError', () => {
     );
   });
 
-  it('leaves the image type to the route', () => {
-    for (const type of ['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'IMAGE/PNG', 'image/bmp']) {
+  it('refuses a GIF, and leaves every other image type to the route (BUG-720)', () => {
+    for (const type of ['image/gif', 'IMAGE/GIF']) {
+      expect(launchFormError({ competitor: 'Acme', yourProduct: 'Mug', image: fakeImage(10, type) })).toBe(
+        LAUNCH_NOT_AN_IMAGE
+      );
+    }
+    for (const type of ['image/png', 'image/jpeg', 'image/webp', 'IMAGE/PNG', 'image/bmp']) {
       expect(launchFormError({ competitor: 'Acme', yourProduct: 'Mug', image: fakeImage(10, type) })).toBeNull();
     }
   });
 
   it('uses the route texts for the image', () => {
     expect(LAUNCH_IMAGE_TOO_LARGE).toBe('Image too large. Maximum size is 10MB.');
-    expect(LAUNCH_NOT_AN_IMAGE).toBe('File must be an image (PNG, JPEG, WebP, or GIF)');
+    expect(LAUNCH_NOT_AN_IMAGE).toBe('File must be an image (PNG, JPEG, or WebP)');
   });
 });
 

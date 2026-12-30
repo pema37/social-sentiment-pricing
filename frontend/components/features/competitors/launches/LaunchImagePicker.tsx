@@ -52,7 +52,7 @@ export function LaunchImagePicker({ image, showPreview, disabled, onChange }: La
             id={inputId}
             ref={inputRef}
             type="file"
-            accept="image/png,image/jpeg,image/webp,image/gif"
+            accept="image/png,image/jpeg,image/webp"
             onChange={(e) => onChange(e.target.files?.[0] ?? null)}
             className="w-full rounded-lg border bg-background px-4 py-2 text-sm text-muted-foreground disabled:opacity-50"
             disabled={disabled}
