@@ -15,6 +15,7 @@ Tests cover:
 Total: ~85 tests
 """
 
+import random
 import sys
 from unittest.mock import MagicMock
 
@@ -23,10 +24,12 @@ if "db.session" not in sys.modules:
     sys.modules["db.session"] = MagicMock()
 
 import pytest
+from vaderSentiment.vaderSentiment import BOOSTER_DICT, NEGATE, SPECIAL_CASES, SentimentIntensityAnalyzer
 
 from services.sentiment_analyzer import (
     SentimentAnalyzer,
     SentimentResult,
+    Vader,
     sentiment_analyzer,
 )
 
@@ -504,7 +507,90 @@ class TestCalculateAggregate:
 
 
 # ============================================================
-# 7. Singleton Instance
+# 7. The library, with less work (BUG-672)
+# ============================================================
+
+
+class TestVader:
+    def test_gives_the_scores_of_the_library(self):
+        """For texts that use what the library knows: negations, boosters, idioms, emoticons, "but", "least", "no"."""
+        library, chance = SentimentIntensityAnalyzer(), random.Random(7)
+        words = [
+            *chance.sample(sorted(library.lexicon), 200),
+            *BOOSTER_DICT,
+            *NEGATE,
+            *SPECIAL_CASES,
+            *(["no", "or", "nor", "but", "least", "at", "very", "never", "so", "this", "without", "doubt"] * 10),
+            *(["kind", "of", "the", "serum", "great", "bad", "!!!", "??", ":)", "\N{GRINNING FACE}"] * 10),
+        ]
+        texts = [" ".join(chance.choices(words, k=chance.randrange(12))) for _ in range(1500)]
+        texts += ["Great", "not good", "It was never so good", "GREAT but BAD", "without a doubt the best", ""]
+
+        for text in texts + [text.title() for text in texts[:300]]:
+            assert sentiment_analyzer.analyzer.polarity_scores(text) == library.polarity_scores(text), text
+
+    def test_of_a_row_of_emoji_the_first_500_count(self):
+        """Fifty texts of 5,000 emoji, each of them several words, took half a minute."""
+        library, vader = SentimentIntensityAnalyzer(), Vader()
+        smile, cry = "\N{GRINNING FACE}", "\N{LOUDLY CRYING FACE}"
+
+        for text in (f"{smile * 499}{cry} awful", f"{smile * 250} awful {cry * 250}"):
+            assert vader.polarity_scores(text) == library.polarity_scores(text)
+        assert vader.polarity_scores(f"{smile * 500} not {cry * 4500} good") == library.polarity_scores(
+            f"{smile * 500} not  good"
+        )
+
+    def test_the_checks_of_a_word_get_the_words_around_it(self, monkeypatch):
+        """They got the whole text, and lowered every word of it: a second for ":) a " over 5,000 characters."""
+        sizes = {}
+        for name in ("_negation_check", "_special_idioms_check"):
+            check = getattr(SentimentIntensityAnalyzer, name)
+
+            def recorded(valence, words, *place, name=name, check=check):
+                sizes.setdefault(name, []).append(len(words))
+                return check(valence, words, *place)
+
+            monkeypatch.setattr(SentimentIntensityAnalyzer, name, staticmethod(recorded))
+
+        Vader().polarity_scores(":) a " * 1000)
+
+        assert {name: (len(each) > 900, max(each)) for name, each in sizes.items()} == {
+            "_negation_check": (True, 6),
+            "_special_idioms_check": (True, 6),
+        }
+
+    def test_a_but_changes_the_scores_the_library_changes(self):
+        """It changes the first word with a score, which is another word when several have the same."""
+        chance = random.Random(7)
+        for _ in range(3000):
+            scores = chance.choices([0, 0, 0.5, 1, 1.5, 2, 3, 4, -1, -1.5, -2], k=chance.randrange(1, 25))
+            words = ["word"] * len(scores)
+            for place in chance.sample(range(len(scores)), chance.randrange(min(3, len(scores) + 1))):
+                words[place] = chance.choice(["but", "But", "BUT"])
+            assert Vader._but_check(words, scores[:]) == SentimentIntensityAnalyzer._but_check(words, scores[:])
+
+    def test_a_but_is_no_dearer_among_many_words(self):
+        """Four seconds for a "but" and 4,900 emoji: for each score, the library compared it with all the others."""
+        compared = 0
+
+        class Score(float):
+            __hash__ = float.__hash__
+
+            def __eq__(self, other):
+                nonlocal compared
+                compared += 1
+                return float(self) == float(other)
+
+            def __mul__(self, factor):
+                return Score(float(self) * factor)
+
+        Vader._but_check(["but"] + ["word"] * 2000, [Score(1 + n % 9 / 10) for n in range(2001)])
+
+        assert compared < 30_000  # a few for each word; the library: 200,000
+
+
+# ============================================================
+# 8. Singleton Instance
 # ============================================================
 
 
@@ -516,7 +602,7 @@ class TestSingletonInstance:
         assert isinstance(sentiment_analyzer, SentimentAnalyzer)
 
     def test_singleton_has_vader(self):
-        assert hasattr(sentiment_analyzer, "analyzer")
+        assert type(sentiment_analyzer.analyzer) is Vader
 
     @pytest.mark.asyncio
     async def test_singleton_can_analyze(self):
@@ -525,7 +611,7 @@ class TestSingletonInstance:
 
 
 # ============================================================
-# 8. Edge Cases
+# 9. Edge Cases
 # ============================================================
 
 

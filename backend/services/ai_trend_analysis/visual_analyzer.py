@@ -99,8 +99,10 @@ _CURRENCY_WORDS = {
     "LEI": frozenset({"RON"}),
     "RS": frozenset({"INR", "PKR", "LKR", "NPR"}),
 }
-# A "$" and the word before it, if any: "C$", "U.S.$", "AU $", or "Now $".
-_DOLLAR_SIGN = re.compile(r"(?:(?<![^\W\d_])((?:[^\W\d_]+\.?)+)(\s?))?\$")
+# A "$" and the word before it, if any: "C$", "U.S.$", "AU $", or "Now $". A chain of letters and dots is tried
+# once, from its beginning: before, each letter of a word without a "$" doubled the time, and one of 30 letters
+# in the price the model read held up the server for minutes (BUG-671).
+_DOLLAR_SIGN = re.compile(r"(?:(?<![^\W\d_])(?<![^\W\d_]\.)([^\W\d_]+(?:\.[^\W\d_]+)*\.?)(\s?))?\$")
 _WORD = re.compile(r"[^\W\d_]+")
 
 # A shipping that costs nothing ("$0.00 shipping", "Delivery: 0,00 €"), with the amount it starts

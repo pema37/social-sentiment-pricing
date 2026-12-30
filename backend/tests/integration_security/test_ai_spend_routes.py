@@ -1300,7 +1300,7 @@ def analyzers(routes, monkeypatch):
                 emotions={"positive": 0.2, "negative": 0.1, "neutral": 0.7},
             )
 
-    monkeypatch.setattr(routes.sentiment, "SentimentAnalyzer", Vader)
+    monkeypatch.setattr(routes.sentiment, "sentiment_analyzer", Vader())
     monkeypatch.setattr(routes.sentiment, "broadcast_sentiment_update", AsyncMock())
     return SimpleNamespace(model=model, provider_limit=routes.sentiment.RateLimitError)
 

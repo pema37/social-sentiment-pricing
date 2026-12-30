@@ -13,6 +13,7 @@ services/ai_trend_analysis/visual_analyzer.py, with a stand-in for its AI client
 
 import importlib
 import json
+import time
 from decimal import Decimal
 from unittest.mock import MagicMock
 
@@ -335,6 +336,7 @@ class TestTheComparison:
             ("CAD", "USD", "$24.99", True),  # a "$" may be a Canadian one
             ("CAD", "$", "$24.99", True),
             ("CAD", "USD", "US$24.99", False),
+            ("CAD", None, "U.S.$24.99", False),
             ("CAD", "USD", "24.99 USD", False),
             ("USD", "EUR", "24,99 €", False),
             ("GBP", "USD", "$24.99", False),
@@ -362,6 +364,9 @@ class TestTheComparison:
             ("USD", "USD", "Now $24.99", True),
             ("USD", None, "$24.99", True),
             ("AUD", "$", "AU $24.99", True),
+            ("USD", None, "U.S.$24.99", True),
+            ("USD", None, "Now only U.S.$24.99", True),
+            ("USD", None, "Now.Only.$24.99", False),  # nothing we know
             ("BRL", None, "R$ 24,99", True),
             ("EUR", None, "29,99 EUR", True),
             ("JPY", "JPY", "¥2,499", True),
@@ -376,6 +381,20 @@ class TestTheComparison:
         assert ("the two prices are in different currencies" in analyst.content) is not compared
         # An unknown difference is not "+0.0%".
         assert ("- Price differential: unknown" in clients.prompts[1]) is not compared
+
+
+@pytest.mark.parametrize("unit", ["x", "x.", "x ", "Now ", "$", "x$", ".", "0", "€ "])
+def test_a_long_text_beside_the_price_is_read_at_once(unit):
+    """With the word "Geschwindigkeitsbegrenzung" beside a price, the server stood still for 26 s (BUG-671)."""
+    started = time.process_time()
+    visual._currencies_in(unit * 22 + " 24.99")  # each letter more doubled the time: 1.6 s for these 22
+
+    assert time.process_time() - started < 0.5
+    for shown in (unit * 5000 + " 24.99", "24.99 " + unit * 5000):
+        visual._in_one_currency("USD", "USD", shown)
+        visual._shown_price(shown)
+
+    assert time.process_time() - started < 5
 
 
 class TestWhatTheScoutRead:

@@ -282,7 +282,55 @@ async def test_a_bulk_request_sends_one_event_with_its_last_row_and_the_count(po
         )
     ]
     assert json.loads(json.dumps(sent[0])) == sent[0]
-    assert log == ["commit", "publish"]
+    assert log[-2:] == ["commit", "publish"]
+
+
+async def test_a_bulk_request_keeps_no_connection_while_it_analyzes(post, sent, log, product):
+    """Fifteen at a time kept all there are, and nobody else could sign in (BUG-672)."""
+
+    def analyses(text, _use_ai):
+        log.append(text)
+        return LOVE_IT
+
+    items = [{"text": "Love it"}, {"text": "Hate it"}]
+    await post(f"/api/v1/sentiment/analyze/{product.id}/bulk", {"items": items}, product, analyses)
+
+    assert log == ["commit", "Love it", "Hate it", "commit", "publish"]
+
+
+async def test_everybody_else_has_a_turn_between_two_texts_of_a_bulk_request(post, sent, product):
+    """Without the model nothing in the loop waits, so all others waited for the last of 50 texts (BUG-672)."""
+    turns = 0
+    at_each_text = []
+
+    async def somebody_else():
+        nonlocal turns
+        while True:
+            turns += 1
+            await asyncio.sleep(0)
+
+    def analyses(_text, _use_ai):
+        at_each_text.append(turns)
+        return LOVE_IT
+
+    other = asyncio.create_task(somebody_else())
+    try:
+        response, _session = await post(
+            f"/api/v1/sentiment/analyze/{product.id}/bulk", {"items": [{"text": "Love it"}] * 5}, product, analyses
+        )
+    finally:
+        other.cancel()
+
+    assert response.status_code == 200
+    assert len(set(at_each_text)) == 5
+
+
+async def test_a_text_is_analyzed_without_reading_the_word_list_again(route):
+    vader = importlib.import_module("services.sentiment_analyzer").Vader
+    with patch.object(vader, "__init__", side_effect=AssertionError("a second analyzer")):
+        result = await route.analysis.get_sentiment_result("Love it")
+
+    assert (result["label"], result["sources_used"]) == ("very_positive", ["vader"])
 
 
 async def test_an_empty_bulk_request_sends_nothing(post, sent, product):
@@ -312,7 +360,7 @@ async def test_a_failing_redis_does_not_fail_the_request(route, post, product, s
 
     publish.assert_awaited_once()
     assert response.status_code == 200
-    assert session.commits == 1
+    assert session.commits == (2 if suffix else 1)
 
 
 async def test_a_hung_redis_holds_the_request_up_for_the_bound_at_most(route, post, product):

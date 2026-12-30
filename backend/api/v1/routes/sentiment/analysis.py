@@ -37,7 +37,7 @@ from schemas.sentiment import (
 # Changed: Use hybrid analyzer (Gemini primary, OpenAI fallback) instead of OpenAI-only
 from services.ai_generator import GEMINI_MODEL, OPENAI_MODEL
 from services.hybrid_sentiment_analyzer import RateLimitError, hybrid_sentiment_analyzer
-from services.sentiment_analyzer import SentimentAnalyzer
+from services.sentiment_analyzer import sentiment_analyzer
 
 logger = logging.getLogger(__name__)
 
@@ -109,8 +109,7 @@ def _ai_granted(use_ai: bool, user_id: UUID) -> bool:
 
 async def _rule_based_result(text: str) -> dict[str, Any]:
     """The analysis of a text by VADER alone: no model is asked."""
-    analyzer = SentimentAnalyzer()
-    result = await analyzer.analyze(text)
+    result = await sentiment_analyzer.analyze(text)
     return {
         "score": result.score,
         "label": result.label,
@@ -265,8 +264,9 @@ async def analyze_bulk(
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
 
-    if use_ai:
-        await session.commit()  # the connection goes back to the pool while the model works (BUG-722)
+    # The connection goes back to the pool while the texts are analyzed: by a model (BUG-722), or without one,
+    # which can take seconds too (BUG-672)
+    await session.commit()
     results = []
 
     # One model call per text, each taken from the user's AI budget as it is made. Once the
@@ -274,6 +274,7 @@ async def analyze_bulk(
     # the rest of the request is analyzed without the model.
     ask_model = use_ai
     for item in payload.items:
+        await asyncio.sleep(0)  # the turn of everybody else: without the model, nothing here waits (BUG-672)
         ask_model = _ai_granted(ask_model, current_user.id)
         analysis = await get_sentiment_result(item.text, ask_model)
         if analysis.get(_PROVIDER_RATE_LIMITED):

@@ -1,6 +1,8 @@
 # backend/services/sentiment_analyzer.py
 
+import heapq
 from dataclasses import dataclass
+from itertools import count
 
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
@@ -16,6 +18,65 @@ class SentimentResult:
     raw_scores: dict[str, float] | None = None
 
 
+class Vader(SentimentIntensityAnalyzer):
+    """
+    VADER, with the same scores in less time. For every word with a sentiment, the library lowers all the words of
+    the text again, up to four times, and then looks at the three words before it and the two after it: 5,000
+    characters took more than a second. These checks get the words they look at (BUG-672).
+    """
+
+    MAX_EMOJI = 500
+
+    def polarity_scores(self, text):
+        """
+        The first MAX_EMOJI emoji of a text count. The library weighs each word of their descriptions ("cat face with
+        tears of joy"), so that a text of nothing else took as long as ten others.
+        """
+        emoji = count()
+        return super().polarity_scores(
+            "".join(char for char in text if char not in self.emojis or next(emoji) < self.MAX_EMOJI)
+        )
+
+    @staticmethod
+    def _negation_check(valence, words_and_emoticons, start_i, i):
+        words, place = Vader._around(words_and_emoticons, i)
+        return SentimentIntensityAnalyzer._negation_check(valence, words, start_i, place)
+
+    @staticmethod
+    def _special_idioms_check(valence, words_and_emoticons, i):
+        words, place = Vader._around(words_and_emoticons, i)
+        return SentimentIntensityAnalyzer._special_idioms_check(valence, words, place)
+
+    @staticmethod
+    def _around(words: list[str], i: int) -> tuple[list[str], int]:
+        """The word at `i` with the three before it and the two after it, and its place among them."""
+        start = max(0, i - 3)
+        return words[start : i + 3], i - start
+
+    @staticmethod
+    def _but_check(words_and_emoticons, sentiments):
+        """
+        Words before the text's first "but" count half, those after it half as much again. To give the library's
+        scores, this does what its loop does: it takes the scores in turn, and changes the first word that has this
+        score at the time. The library searched the whole list for that word, each time.
+        """
+        words = [word.lower() for word in words_and_emoticons]
+        if "but" not in words:
+            return sentiments
+        but = words.index("but")
+        places: dict[float, list[int]] = {}  # the words with a score, as a heap: the first word first
+        for place, score in enumerate(sentiments):
+            places.setdefault(score, []).append(place)
+        for turn in range(len(sentiments)):
+            score = sentiments[turn]
+            first = places[score][0]
+            if first != but:
+                heapq.heappop(places[score])
+                sentiments[first] = score * (0.5 if first < but else 1.5)
+                heapq.heappush(places.setdefault(sentiments[first], []), first)
+        return sentiments
+
+
 class SentimentAnalyzer:
     """
     VADER-based sentiment analysis service.
@@ -25,7 +86,7 @@ class SentimentAnalyzer:
     """
 
     def __init__(self):
-        self.analyzer = SentimentIntensityAnalyzer()
+        self.analyzer = Vader()
 
     def _get_label(self, compound: float) -> str:
         """Convert compound score to descriptive label."""
