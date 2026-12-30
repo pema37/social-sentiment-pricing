@@ -10,7 +10,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from models.pricing_rule import PricingRule, RuleAction
 from models.product import Product
 
-from .rule_evaluator import DEFAULT_UNDERCUT_PERCENT, MarketSignals, in_force
+from .rule_evaluator import MarketSignals, undercut_percent
 
 _CENT = Decimal("0.01")
 
@@ -25,6 +25,22 @@ def _whole_cents(bound, rounding: str) -> Decimal:
 def is_new_price(price: Decimal, product: Product) -> bool:
     """Whether a price inside the bounds is one to recommend: above 0, and not the product's own."""
     return price > 0 and price != product.current_price
+
+
+def gives_no_price(product: Product, rule: PricingRule, signals: MarketSignals, match_details: dict) -> bool:
+    """
+    Whether the action of a rule that matches gives no price at all: a stored "set to 0", "100 % less"
+    or undercut of 100 %, the price of a competitor without one, less than half a cent, or more than can
+    be counted in cents. A generation passes such a rule over. The product's own price is a price: that
+    rule is at its goal.
+    """
+    if not product.current_price:
+        return False  # the product has no price to change, whatever the rule
+    try:
+        price = PriceCalculator.calculate_new_price(product, rule, signals, match_details)
+        return price is None or BoundaryEnforcer.apply_boundaries(price, product, rule) <= 0
+    except ArithmeticError:  # Decimal refuses a stored 1e30: the API took any number until 2026-12-24
+        return True
 
 
 class PriceCalculator:
@@ -86,15 +102,10 @@ class PriceCalculator:
     ) -> Decimal | None:
         """Price below the competitor's by undercut_percent; None at 100 % and more, which leave nothing of it."""
         competitor_price = PriceCalculator._competitor_price(rule, signals, match_details)
-        percent = PriceCalculator.undercut_percent(rule)
+        percent = undercut_percent(rule)
         if competitor_price is None or percent >= 100:
             return None
         return competitor_price * (1 - percent / 100)
-
-    @staticmethod
-    def undercut_percent(rule: PricingRule) -> Decimal:
-        """How far an undercut goes: competitor_margin_percent, else the action's value (the form's), else 5 %."""
-        return rule.competitor_margin_percent or in_force(rule)["action_value"] or DEFAULT_UNDERCUT_PERCENT
 
 
 class BoundaryEnforcer:
@@ -208,7 +219,7 @@ class ReasoningGenerator:
     def _competitor_detail(details: dict, rule: PricingRule) -> str:
         comp_price = details.get("competitor_price", 0)
         if rule.action == RuleAction.UNDERCUT_COMPETITOR:
-            percent = float(PriceCalculator.undercut_percent(rule))
+            percent = float(undercut_percent(rule))
             return f"The rule goes {percent:g}% below the competitor's price (${comp_price:.2f})."
         return f"Adjusting relative to competitor price (${comp_price:.2f})."
 

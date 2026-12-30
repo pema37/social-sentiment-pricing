@@ -23,7 +23,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 # === Import isolation ===
 for mod in [
@@ -38,6 +38,7 @@ for mod in [
 import pytest
 
 # Import after isolation
+from models.pricing_rule import RuleAction
 from services.pricing.rule_evaluator import (
     MarketSignals,
     RuleEvaluator,
@@ -90,6 +91,8 @@ def make_rule(
     viral_threshold_reach=None,
     viral_threshold_engagement=None,
     viral_sentiment_min=None,
+    action=RuleAction.INCREASE_PERCENT,
+    action_value=Decimal("5"),
 ):
     rule = MagicMock()
     rule.id = RULE_ID
@@ -114,6 +117,10 @@ def make_rule(
     rule.viral_threshold_reach = viral_threshold_reach
     rule.viral_threshold_engagement = viral_threshold_engagement
     rule.viral_sentiment_min = viral_sentiment_min
+    rule.action = action
+    rule.action_value = action_value
+    rule.max_change_percent = Decimal("15")
+    rule.min_price = rule.max_price = None
     rule.created_at = rule.updated_at = None  # a rule that is not stored yet
     return rule
 
@@ -122,6 +129,8 @@ def make_product(id=None, category=None):
     product = MagicMock()
     product.id = id or PRODUCT_ID
     product.category = category
+    product.current_price = Decimal("40")
+    product.min_price = product.max_price = None
     return product
 
 
@@ -477,24 +486,33 @@ class TestEvalCompetitorRelative:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_margin_percent_in_result(self):
+    @pytest.mark.parametrize(
+        ("margin", "value", "percent"),
+        [(Decimal("7.5"), Decimal("2"), 7.5), (None, Decimal("10"), 10.0), (None, Decimal("0"), 5.0)],
+        ids=["its margin", "the form's value", "neither"],
+    )
+    async def test_an_undercut_names_the_percentage_it_goes_by(self, margin, value, percent):
+        rule = make_rule(
+            competitor_id=COMP_ID_A,
+            competitor_margin_percent=margin,
+            action=RuleAction.UNDERCUT_COMPETITOR,
+            action_value=value,
+        )
+        signals = make_signals(competitor_prices={COMP_ID_A: Decimal("100")})
+        result = await self.evaluator._eval_competitor_relative(rule, signals)
+        assert result["margin_percent"] == percent
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["INCREASE_PERCENT", "DECREASE_PERCENT", "SET_ABSOLUTE", "MATCH_COMPETITOR"])
+    async def test_another_action_names_no_percentage(self, action):
         rule = make_rule(
             competitor_id=COMP_ID_A,
             competitor_margin_percent=Decimal("7.5"),
+            action=getattr(RuleAction, action),
         )
         signals = make_signals(competitor_prices={COMP_ID_A: Decimal("100")})
         result = await self.evaluator._eval_competitor_relative(rule, signals)
-        assert result["margin_percent"] == 7.5
-
-    @pytest.mark.asyncio
-    async def test_null_margin_defaults_to_zero(self):
-        rule = make_rule(
-            competitor_id=COMP_ID_A,
-            competitor_margin_percent=None,
-        )
-        signals = make_signals(competitor_prices={COMP_ID_A: Decimal("100")})
-        result = await self.evaluator._eval_competitor_relative(rule, signals)
-        assert result["margin_percent"] == 0
+        assert "margin_percent" not in result
 
 
 # ============================================================
@@ -607,6 +625,21 @@ class TestMatchCompetitorByName:
 
         result = await self.evaluator._match_competitor_by_name(COMP_ID_A, {COMP_ID_B: Decimal("99.99")})
         assert result is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("numbers", [(1, 2), (2, 1)])
+    @patch(f"{SERVICE_PATH}.select")
+    async def test_of_two_entries_at_one_price_the_smaller_id_counts(self, mock_select, numbers):
+        """In whatever order the database gives them."""
+        entries = [UUID(int=number) for number in numbers]
+        target, available = MagicMock(), MagicMock()
+        target.scalar.return_value = "Amazon"
+        available.all.return_value = [(entry, "Amazon") for entry in entries]
+        self.db.execute.side_effect = [target, available]
+
+        result = await self.evaluator._match_competitor_by_name(COMP_ID_A, dict.fromkeys(entries, Decimal("99.99")))
+
+        assert result["competitor_id"] == UUID(int=1)
 
 
 # ============================================================
@@ -843,6 +876,13 @@ class TestEvalViralDetection:
         result = self.evaluator._eval_viral_detection(rule, signals)
         assert result["viral_sentiment"] == 0.9
 
+    def test_a_viral_sentiment_of_exactly_0_is_in_the_result(self):
+        rule = make_rule(viral_threshold_reach=0, viral_threshold_engagement=0)
+        signals = make_signals(
+            viral_detected=True, viral_reach=1000, viral_engagement=100, viral_sentiment=Decimal("0.000")
+        )
+        assert self.evaluator._eval_viral_detection(rule, signals)["viral_sentiment"] == 0.0
+
     def test_result_viral_sentiment_none(self):
         rule = make_rule(viral_threshold_reach=0, viral_threshold_engagement=0)
         signals = make_signals(
@@ -1045,6 +1085,19 @@ class TestFindMatchingRule:
 
         result_rule, _details = await self.evaluator.find_matching_rule(product, USER_ID, signals)
         assert result_rule is rule2
+
+    @pytest.mark.asyncio
+    async def test_passes_over_rules_without_a_price(self):
+        """A stored "set to 0" or "100 % less" gives none (2026-12-24); the rule after them does."""
+        free = make_rule(rule_type=TIME_BASED, action=RuleAction.SET_ABSOLUTE, action_value=Decimal("0"))
+        gone = make_rule(rule_type=TIME_BASED, action=RuleAction.DECREASE_PERCENT, action_value=Decimal("100"))
+        rule = make_rule(rule_type=TIME_BASED)
+
+        for rules, found in (([free, gone, rule], rule), ([free, gone], None)):
+            self.evaluator.get_active_rules = AsyncMock(return_value=rules)
+            result_rule, details = await self.evaluator.find_matching_rule(make_product(), USER_ID, make_signals())
+            assert result_rule is found
+            assert (details is None) == (found is None)
 
     @pytest.mark.asyncio
     async def test_passes_product_category_to_get_active_rules(self):

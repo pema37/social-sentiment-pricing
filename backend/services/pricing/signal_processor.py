@@ -10,6 +10,7 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
 
+from models.competitor import Competitor
 from models.competitor_product import CompetitorProduct
 from models.integration import Integration, ProductIntegrationLink
 from models.product import Product
@@ -191,17 +192,30 @@ class SignalProcessor:
         return viral_detected, total_reach, total_engagement, viral_sentiment
 
     async def _get_competitor_prices(self, product_id: UUID) -> dict[UUID, Decimal]:
-        """Get current competitor prices for the product, without those in another currency (BUG-625)."""
+        """
+        Get current competitor prices for the product, without those in another currency (BUG-625).
+        Of a competitor's listings the lowest price counts. One that said "sold out" when it was last
+        read (price_available) counts only when the competitor has no available one with a price.
+        """
 
-        stmt = select(CompetitorProduct).where(CompetitorProduct.product_id == product_id, CompetitorProduct.is_active)
+        # The lowest first. Without an order the database's own decided which price counted.
+        stmt = (
+            select(CompetitorProduct, Competitor.name)
+            .join(Competitor, Competitor.id == CompetitorProduct.competitor_id)
+            .where(CompetitorProduct.product_id == product_id, CompetitorProduct.is_active)
+            .order_by(CompetitorProduct.current_price, CompetitorProduct.id)
+        )
 
-        result = await self.db.execute(stmt)
-        competitor_products = await comparable_prices(self.db, result.scalars().all())
+        rows = (await self.db.execute(stmt)).all()
+        # Entries of one name are one competitor, as in RuleEvaluator._match_competitor_by_name.
+        names = {cp.id: name.lower().strip() for cp, name in rows}
+        listings = [cp for cp in await comparable_prices(self.db, [cp for cp, _ in rows]) if cp.current_price]
+        on_sale = {names[cp.id] for cp in listings if cp.price_available}
 
         prices = {}
-        for cp in competitor_products:
-            if cp.current_price:
-                prices[cp.competitor_id] = cp.current_price
+        for cp in listings:
+            if cp.price_available or names[cp.id] not in on_sale:
+                prices.setdefault(cp.competitor_id, cp.current_price)
 
         return prices
 

@@ -227,7 +227,7 @@ class TestFindValidCompetitorPrice:
     def setup_method(self):
         self.svc = CompetitorFallbackService(make_mock_db())
 
-    def test_returns_first_valid_price(self):
+    def test_returns_the_valid_price(self):
         prices = {COMP_ID: Decimal("99.99")}
         price, comp_id = self.svc._find_valid_competitor_price(prices)
         assert price == Decimal("99.99")
@@ -263,12 +263,19 @@ class TestFindValidCompetitorPrice:
         price, _ = self.svc._find_valid_competitor_price(prices)
         assert price is None
 
-    def test_finds_first_valid_among_invalid(self):
+    def test_finds_the_valid_among_invalid(self):
         id2 = uuid4()
         prices = {COMP_ID: Decimal("0"), id2: Decimal("50")}
         price, comp_id = self.svc._find_valid_competitor_price(prices)
         assert price == Decimal("50")
         assert comp_id == id2
+
+    @pytest.mark.parametrize("order", [("35", "60"), ("60", "35")])
+    def test_the_lowest_valid_price_counts(self, order):
+        """In whatever order the signals hold them, and with the prices that do not count among them."""
+        ids = {price: uuid4() for price in order}
+        prices = {uuid4(): Decimal("0"), **{ids[price]: Decimal(price) for price in order}, uuid4(): Decimal("6000")}
+        assert self.svc._find_valid_competitor_price(prices) == (Decimal("35"), ids["35"])
 
 
 # ============================================================

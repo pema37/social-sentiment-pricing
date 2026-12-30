@@ -506,7 +506,7 @@ class TestGetCompetitorPrices:
         cp1 = MagicMock(competitor_id=COMP_ID_A, current_price=Decimal("95"))
         cp2 = MagicMock(competitor_id=COMP_ID_B, current_price=Decimal("110"))
         result_mock = MagicMock()
-        result_mock.scalars.return_value.all.return_value = [cp1, cp2]
+        result_mock.all.return_value = [(cp1, "Rival"), (cp2, "Other")]
         db.execute.return_value = result_mock
 
         sp = SignalProcessor(db)
@@ -525,7 +525,7 @@ class TestGetCompetitorPrices:
         cp1 = MagicMock(competitor_id=COMP_ID_A, current_price=Decimal("95"))
         cp2 = MagicMock(competitor_id=COMP_ID_B, current_price=None)
         result_mock = MagicMock()
-        result_mock.scalars.return_value.all.return_value = [cp1, cp2]
+        result_mock.all.return_value = [(cp1, "Rival"), (cp2, "Other")]
         db.execute.return_value = result_mock
 
         sp = SignalProcessor(db)
@@ -542,7 +542,7 @@ class TestGetCompetitorPrices:
 
         db = make_mock_db()
         result_mock = MagicMock()
-        result_mock.scalars.return_value.all.return_value = []
+        result_mock.all.return_value = []
         db.execute.return_value = result_mock
 
         sp = SignalProcessor(db)

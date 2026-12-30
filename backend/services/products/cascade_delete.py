@@ -21,7 +21,7 @@ Usage:
 import logging
 from uuid import UUID
 
-from sqlalchemy import delete
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.alert import Alert
@@ -38,6 +38,7 @@ from models.pricing_rule import PricingRule
 from models.recommendation_outcome import RecommendationOutcome
 from models.sentiment import Sentiment
 from models.social_mention import SocialMention
+from services.pricing.rule_scope import drop_products_from_rules
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,9 @@ async def cascade_delete_product(
     """
     Delete all records related to a product, then delete the product.
 
+    A pricing rule that covers more than this product only loses the product, and is not counted
+    (services/pricing/rule_scope.py).
+
     Args:
         session: AsyncSession - Database session (caller manages transaction)
         product_id: UUID - The product to delete
@@ -92,15 +96,21 @@ async def cascade_delete_product(
     """
     deleted_counts = {}
 
+    if not dry_run:
+        # Held first: the job that records what ran out (OutcomeService.record_expired) could add an
+        # outcome after the outcomes are deleted, and no recommendation can go while one names it.
+        recommendations = select(PriceRecommendation.id).where(PriceRecommendation.product_id == product_id)
+        await session.execute(recommendations.with_for_update())
+
     for model_class, fk_column, description in PRODUCT_DEPENDENCIES:
         try:
             # Get the FK column dynamically
             fk_attr = getattr(model_class, fk_column)
 
-            if dry_run:
+            if model_class is PricingRule:
+                count, _kept = await drop_products_from_rules(session, [product_id], dry_run=dry_run)
+            elif dry_run:
                 # Count only - useful for preview/confirmation dialogs
-                from sqlmodel import func, select
-
                 count_stmt = select(func.count()).where(fk_attr == product_id)
                 result = await session.execute(count_stmt)
                 count = result.scalar() or 0
@@ -117,7 +127,7 @@ async def cascade_delete_product(
                 logger.debug(f"{action} {count} {description} for product {product_id}")
 
         except Exception as e:
-            logger.error(f"Failed to delete {description} for product {product_id}: {e}")
+            logger.error(f"Failed to delete {description} for product {product_id}: {type(e).__name__}")
             raise
 
     total = sum(deleted_counts.values())

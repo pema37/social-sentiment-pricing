@@ -3,6 +3,9 @@ Tests for services/products/cascade_delete.py
 
 cascade_delete_product — async cascade deletion with dry_run support.
 get_deletion_preview — convenience wrapper.
+
+The pricing rules are looked at one by one (services/pricing/rule_scope.py), and the mock sessions
+here have none: their count is 0. tests/test_r3b_rule_deletion.py has real ones.
 """
 
 # ── Import isolation ──────────────────────────────────────────────
@@ -13,6 +16,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
+
+import services.pricing.rule_scope  # noqa: F401  # loaded before the stand-ins below, or it would keep them
 
 _backend_dir = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
 
@@ -241,7 +246,7 @@ class TestCascadeDeleteProduct:
     async def test_calls_execute_for_each_dependency(self):
         session = _make_session(rowcount=0)
         await cascade_delete_product(session, uuid4())
-        assert session.execute.call_count == len(PRODUCT_DEPENDENCIES)
+        assert session.execute.call_count == len(PRODUCT_DEPENDENCIES) + 1  # first, the recommendations are held
 
     @pytest.mark.asyncio
     async def test_returns_counts_per_table(self):
@@ -254,6 +259,7 @@ class TestCascadeDeleteProduct:
     async def test_rowcount_reflected(self):
         session = _make_session(rowcount=3)
         result = await cascade_delete_product(session, uuid4())
+        assert result.pop("pricing_rules") == 0
         for count in result.values():
             assert count == 3
 
@@ -287,6 +293,7 @@ class TestCascadeDeleteDryRun:
     async def test_dry_run_uses_count(self):
         session = _make_session(scalar_value=7)
         result = await cascade_delete_product(session, uuid4(), dry_run=True)
+        assert result.pop("pricing_rules") == 0
         for count in result.values():
             assert count == 7
 
@@ -333,7 +340,7 @@ class TestGetDeletionPreview:
     async def test_total_records_sum(self):
         session = _make_session(scalar_value=3)
         result = await get_deletion_preview(session, uuid4())
-        expected_total = 3 * len(PRODUCT_DEPENDENCIES)
+        expected_total = 3 * (len(PRODUCT_DEPENDENCIES) - 1)  # all but the rules
         assert result["total_records"] == expected_total
 
     @pytest.mark.asyncio

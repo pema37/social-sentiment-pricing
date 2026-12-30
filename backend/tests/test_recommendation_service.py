@@ -455,7 +455,7 @@ class TestGenerateRecommendation:
         svc.rule_evaluator.find_matching_rule = AsyncMock(return_value=None)
 
         await svc.generate_recommendation(product, USER_ID)
-        svc.competitor_fallback.generate.assert_awaited_once_with(product, USER_ID, signals)
+        svc.competitor_fallback.generate.assert_awaited_once_with(product, USER_ID, signals, apply_automatically=True)
 
     @pytest.mark.asyncio
     async def test_falls_back_when_rule_is_none_tuple(self):
@@ -484,7 +484,9 @@ class TestGenerateRecommendation:
         svc._create_rule_based_recommendation = AsyncMock(return_value=make_mock_recommendation())
 
         await svc.generate_recommendation(product, USER_ID)
-        svc._create_rule_based_recommendation.assert_awaited_once_with(product, USER_ID, rule, match_details, signals)
+        svc._create_rule_based_recommendation.assert_awaited_once_with(
+            product, USER_ID, rule, match_details, signals, apply_automatically=True
+        )
 
 
 # ============================================================

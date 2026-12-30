@@ -2,7 +2,7 @@
 """
 Competitor Fallback Service - Generates recommendations based on competitor price alone.
 
-Used when no pricing rules match (e.g., insufficient sentiment data).
+Used when no pricing rule matches and gives a price (e.g., insufficient sentiment data).
 Provides basic price recommendations based on competitive positioning.
 
 FIX (2026-01-24): Now respects user's auto-approval settings.
@@ -60,9 +60,12 @@ class CompetitorFallbackService:
         self.db = db
         self.settings_service = SettingsService(db)
 
-    async def generate(self, product: Product, user_id: UUID, signals: MarketSignals) -> PriceRecommendation | None:
+    async def generate(
+        self, product: Product, user_id: UUID, signals: MarketSignals, *, apply_automatically: bool = True
+    ) -> PriceRecommendation | None:
         """
-        Generate a recommendation based on competitor price alone.
+        Generate a recommendation based on competitor price alone. apply_automatically: False leaves
+        it pending, whatever the merchant's settings.
 
         Returns:
             PriceRecommendation with data_source='competitor_only', or None
@@ -107,15 +110,21 @@ class CompetitorFallbackService:
             settings=settings,
             signals=signals,
             raw_price_before_constraints=raw_price_before_constraints,
+            apply_automatically=apply_automatically,
         )
 
     def _find_valid_competitor_price(self, competitor_prices: dict) -> tuple[Decimal | None, str | None]:
-        """Find first valid competitor price."""
-        for comp_id, price in competitor_prices.items():
-            if price and price > 0 and price < MAX_VALID_COMPETITOR_PRICE:
-                logger.debug(f"Using competitor {comp_id} price: ${price}")
-                return Decimal(str(price)), comp_id
-        return None, None
+        """The lowest valid competitor price, as in a rule for any competitor, and whose it is."""
+        valid = {
+            comp_id: price
+            for comp_id, price in competitor_prices.items()
+            if price and price > 0 and price < MAX_VALID_COMPETITOR_PRICE
+        }
+        if not valid:
+            return None, None
+        comp_id, price = min(valid.items(), key=lambda item: item[1])
+        logger.debug(f"Using competitor {comp_id} price: ${price}")
+        return Decimal(str(price)), comp_id
 
     def _is_valid_current_price(self, product: Product) -> bool:
         """Check if product has valid current price."""
@@ -189,6 +198,8 @@ class CompetitorFallbackService:
         settings: PricingSettings,
         signals: MarketSignals,
         raw_price_before_constraints: Decimal | None = None,
+        *,
+        apply_automatically: bool,
     ) -> PriceRecommendation:
         """Create and persist the recommendation."""
         valid_until = datetime.now(UTC) + timedelta(hours=settings.recommendation_valid_hours)
@@ -221,7 +232,7 @@ class CompetitorFallbackService:
                     "components": {
                         "signal_agreement": {"score": 0.5},
                         "market_stability": {"score": 0.5},
-                        "rule_confidence": {"score": 0.3},  # Lower: no rule matched
+                        "rule_confidence": {"score": 0.3},  # Lower: no rule gave the price
                         "data_quality": {"score": round(scout_output.data_completeness, 4)},
                         "historical_accuracy": {"score": 0.5},
                     },
@@ -301,7 +312,8 @@ class CompetitorFallbackService:
         )
 
         # Auto-apply if eligible
-        await self._try_auto_apply(recommendation, user_id, settings)
+        if apply_automatically:
+            await self._try_auto_apply(recommendation, user_id, settings)
 
         return recommendation
 

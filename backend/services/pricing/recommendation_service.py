@@ -72,6 +72,7 @@ from services.scoring.ie_orchestrator import (
 
 from .competitor_fallback import CompetitorFallbackService
 from .confidence_calculator import ConfidenceCalculator, ConfidenceResult
+from .outcome_service import OutcomeService
 from .pipeline_adapter import PipelineAdapter
 from .price_sync_service import PriceSyncService
 from .recommendation_helpers import (
@@ -173,7 +174,12 @@ class RecommendationService:
         self.competitor_fallback = CompetitorFallbackService(db)
 
     async def generate_recommendation(
-        self, product: Product, user_id: UUID, *, requested_by_merchant: bool = False
+        self,
+        product: Product,
+        user_id: UUID,
+        *,
+        requested_by_merchant: bool = False,
+        apply_automatically: bool = True,
     ) -> PriceRecommendation | None:
         """
         Generate a price recommendation for a product.
@@ -184,8 +190,8 @@ class RecommendationService:
         3. Check for existing pending recommendations, and (2026-12-16) the merchant's global
            cooldown (_held_back_by_cooldown), unless the merchant asked for this generation
         4. Gather market signals
-        5. Find matching pricing rule
-        6. If no rule matches, try competitor fallback
+        5. Find the first pricing rule that matches and gives a price (the product's own is one too)
+        6. Without such a rule, try competitor fallback
         7. Calculate price and create recommendation
         8. Auto-apply if settings allow
 
@@ -194,6 +200,9 @@ class RecommendationService:
         progress, and what it creates is still not applied automatically then (ApprovalService).
         False, the default, for the scheduled runs (the hourly generation, the competitor-price
         check).
+
+        apply_automatically: False leaves what it creates pending, whatever the merchant's settings
+        (the diagnosis, a GET: it changed prices, 2026-12-24).
         """
         # =============================================================
         # BUGFIX (2026-01-28): Always refresh product from DB first
@@ -236,15 +245,19 @@ class RecommendationService:
         # Step 5: Find matching rule
         result = await self.rule_evaluator.find_matching_rule(product, user_id, signals)
 
-        # Step 6: No rule matched - try competitor fallback
+        # Step 6: No rule matched and gave a price - try competitor fallback
         if not result or result[0] is None:
-            logger.info(f"No rule matched for product {product.id}, trying competitor fallback")
-            return await self.competitor_fallback.generate(product, user_id, signals)
+            logger.info(f"No rule gave a price for product {product.id}, trying competitor fallback")
+            return await self.competitor_fallback.generate(
+                product, user_id, signals, apply_automatically=apply_automatically
+            )
 
         rule, match_details = result
 
         # Step 7: Generate rule-based recommendation
-        return await self._create_rule_based_recommendation(product, user_id, rule, match_details, signals)
+        return await self._create_rule_based_recommendation(
+            product, user_id, rule, match_details, signals, apply_automatically=apply_automatically
+        )
 
     async def _has_pending_recommendation(self, product_id: UUID, user_id: UUID) -> bool:
         """Check if pending recommendation already exists."""
@@ -438,7 +451,14 @@ class RecommendationService:
     # =========================================================================
 
     async def _create_rule_based_recommendation(
-        self, product: Product, user_id: UUID, rule: PricingRule, match_details: dict, signals
+        self,
+        product: Product,
+        user_id: UUID,
+        rule: PricingRule,
+        match_details: dict,
+        signals,
+        *,
+        apply_automatically: bool = True,
     ) -> PriceRecommendation | None:
         """Create recommendation based on a matched pricing rule."""
         # Calculate new price. A product without a price has none to change (a change in percent of 0).
@@ -664,7 +684,7 @@ class RecommendationService:
         )
 
         # Auto-apply if eligible
-        if not requires_approval and settings.auto_approve_enabled:
+        if apply_automatically and not requires_approval and settings.auto_approve_enabled:
             await self._try_auto_apply(recommendation, user_id)
 
         return recommendation
@@ -736,6 +756,7 @@ class RecommendationService:
         """Mark expired recommendations. Returns count of expired.
 
         One UPDATE: an apply that claims a recommendation meanwhile (ApprovalService._claim) keeps it.
+        Each leaves an outcome (BUG-925), and so does one that an approval found expired.
         """
         result = await self.db.execute(
             update(PriceRecommendation)
@@ -747,6 +768,7 @@ class RecommendationService:
         )
         expired = result.rowcount
         await self.db.commit()
+        await OutcomeService(self.db).record_expired()
 
         logger.info(f"Expired {expired} old recommendations")
         return expired

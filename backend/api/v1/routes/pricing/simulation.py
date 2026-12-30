@@ -7,7 +7,7 @@ RuleEvaluator._evaluate_rule without await, so every rule seemed to match, and t
 that RecommendationService does not have. They show what a generation would recommend by the rule
 now (_recommended_price); nothing is stored, pushed to a store or recorded. The simulation also
 counts the rules for the product's category, and its best recommendation is the one of the first
-rule that matches, as in a generation.
+rule that matches and gives a price, as in a generation.
 """
 
 import contextlib
@@ -29,7 +29,7 @@ from schemas.pricing import (
     SimulationRequest,
     SimulationResponse,
 )
-from services.pricing.recommendation_helpers import BoundaryEnforcer, PriceCalculator, is_new_price
+from services.pricing.recommendation_helpers import BoundaryEnforcer, PriceCalculator, gives_no_price, is_new_price
 from services.pricing.rule_evaluator import MarketSignals, RuleEvaluator
 from services.pricing.signal_processor import SignalProcessor
 
@@ -37,6 +37,11 @@ router = APIRouter()
 
 # The reason given for a rule that matches and has no price in the answer.
 _NO_NEW_PRICE = "The rule matches, but gives no new price: nothing would be recommended"
+# The same in a simulation, where something else can decide instead.
+_PASSED_OVER = (
+    "The rule matches, but its action gives no price: it is passed over; "
+    "without another rule the lowest competitor price decides"
+)
 
 
 def _recommended_price(
@@ -51,8 +56,10 @@ def _recommended_price(
     As RecommendationService._create_rule_based_recommendation computes it: the rule's price, then
     its maximum change and the price bounds, which win (the rule's own, else the product's).
     """
+    if not product.current_price or gives_no_price(product, rule, signals, match_details):
+        return None, None
     price = PriceCalculator.calculate_new_price(product, rule, signals, match_details)
-    if price is None or price == product.current_price or not product.current_price:
+    if price == product.current_price:
         return None, None
     price = BoundaryEnforcer.apply_boundaries(price, product, rule)
     if not is_new_price(price, product):
@@ -172,7 +179,8 @@ async def simulate_pricing(
 
     The merchant's active rules that apply to the product, by priority, each with whether it matches
     and the price a generation would then recommend. The rules' cooldowns are not looked at. A
-    generation without a rule that matches can still follow a competitor's price; that is not shown.
+    generation without a rule that gives a price can still follow the lowest competitor price: the
+    reason of a rule that is passed over says so, the price is not shown.
     """
     product = await db.get(Product, data.product_id)
     if not product or product.user_id != current_user.id:
@@ -200,10 +208,12 @@ async def simulate_pricing(
 
         if match_details:
             calculated_price, change_percent = _recommended_price(product, rule, signals, match_details)
-            if calculated_price is None:
-                reason = _NO_NEW_PRICE
-            else:
+            if calculated_price is not None:
                 reason = f"Would change price to ${calculated_price} ({change_percent:+.2f}%)"
+            elif gives_no_price(product, rule, signals, match_details):
+                reason = _PASSED_OVER
+            else:
+                reason = _NO_NEW_PRICE
         else:
             reason = "Conditions not met"
 
@@ -221,9 +231,9 @@ async def simulate_pricing(
         )
 
     # Best recommendation (highest priority triggered rule). A generation takes the first rule that
-    # matches and tries no other when it gives no new price.
+    # matches and is not passed over, and tries no other when it gives the price the product has.
     best_recommendation = None
-    first = next((tr for tr in triggered_rules if tr.would_trigger), None)
+    first = next((tr for tr in triggered_rules if tr.would_trigger and tr.reason != _PASSED_OVER), None)
     if first is not None and first.calculated_price is not None and first.change_percent is not None:
         best_recommendation = {
             "rule_id": str(first.rule_id),

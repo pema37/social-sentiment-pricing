@@ -28,7 +28,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import Depends, FastAPI
-from sqlalchemy import event
+from sqlalchemy import event, update
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -106,6 +106,8 @@ def app():
             session=importlib.import_module("db.session"),
             routes=importlib.import_module(f"{ROUTES_PACKAGE}.rules"),
             simulation=importlib.import_module(f"{ROUTES_PACKAGE}.simulation"),
+            settings=importlib.import_module(f"{ROUTES_PACKAGE}.settings"),
+            outcomes=importlib.import_module(f"{ROUTES_PACKAGE}.outcomes"),
             evaluator=importlib.import_module("services.pricing.rule_evaluator"),
             helpers=importlib.import_module("services.pricing.recommendation_helpers"),
             service=importlib.import_module("services.pricing.recommendation_service"),
@@ -191,6 +193,7 @@ async def a_competitor(session_factory, user_id: UUID) -> UUID:
 async def a_stored_rule(session_factory, user_id: UUID, **values) -> UUID:
     """A row as it is in the database, also one the routes would refuse today."""
     fields = {
+        "id": uuid4(),
         "applies_to_all_products": True,
         "name": "Stored",
         "rule_type": RuleType.TIME_BASED,
@@ -199,7 +202,7 @@ async def a_stored_rule(session_factory, user_id: UUID, **values) -> UUID:
         "created_at": datetime.now(UTC),
         **values,
     }
-    rule = PricingRule(id=uuid4(), user_id=user_id, **fields)
+    rule = PricingRule(user_id=user_id, **fields)
     async with session_factory() as db:
         db.add(rule)
         await db.commit()
@@ -421,6 +424,42 @@ async def test_a_value_the_rule_cannot_have_is_refused_by_name(api, field, value
         assert answer.json()["detail"][0]["loc"][1] == field
 
 
+NUMBERS = [
+    "sentiment_threshold",
+    "competitor_margin_percent",
+    "viral_sentiment_min",
+    "action_value",
+    "min_price",
+    "max_price",
+    "max_change_percent",
+]
+# One decimal place more than a NUMERIC column holds.
+TOO_FINE = {"a tiny number": "1e-16384", "zeros at the end": "0.5" + "0" * 16_383}
+
+
+@pytest.mark.parametrize("spelling", TOO_FINE)
+@pytest.mark.parametrize("field", NUMBERS)
+async def test_a_number_finer_than_its_column_is_refused_by_name(api, field, spelling):
+    """PostgreSQL refused it at the commit (503). SQLite, here, takes it."""
+    rule_id = (await create(api)).json()["id"]
+    values = {field: TOO_FINE[spelling]}
+
+    for answer in (await create(api, **values), await change(api, rule_id, **values)):
+        assert answer.status_code == 422, answer.text
+        assert answer.json()["detail"][0]["loc"] == ["body", field]
+        assert answer.json()["detail"][0]["msg"] == "Value error, Use at most 16383 decimal places"
+
+
+@pytest.mark.parametrize("field", NUMBERS)
+async def test_every_number_a_browser_sends_or_a_rule_can_hold_is_taken(api, field):
+    """A browser's numbers have up to 324 decimal places; the last one is as fine as the column."""
+    rule_id = (await create(api)).json()["id"]
+
+    for value in (0.30000000000000004, 1e-25, 5e-324, "0.005", "1e-16383"):
+        assert (await create(api, **{field: value})).status_code == 201, value
+        assert (await change(api, rule_id, **{field: value})).status_code == 200, value
+
+
 @pytest.mark.parametrize(
     "field",
     [
@@ -623,6 +662,17 @@ async def test_of_two_rules_with_the_same_priority_the_newer_one_counts(app, api
     assert found == [listed[0]["id"]] * 2
 
 
+async def test_of_two_rules_made_at_the_same_moment_the_smaller_id_counts(app, api, session_factory):
+    """Not the one the database happens to give first."""
+    now, smaller, larger = datetime.now(UTC), UUID(int=1), UUID(int=2)
+    for rule_id in (larger, smaller):
+        await a_stored_rule(session_factory, api.user_id, id=rule_id, priority=10, created_at=now)
+    listed = (await api.client.get("/api/v1/pricing/rules")).json()["items"]
+
+    assert await matching(app, session_factory, api.products[0]) == smaller
+    assert [rule["id"] for rule in listed] == [str(smaller), str(larger)]
+
+
 # ── Conditions ───────────────────────────────────────────────────────────────────────────────────
 
 RIVAL, OTHER = uuid4(), uuid4()
@@ -716,6 +766,21 @@ async def test_a_rule_of_the_old_form_is_shown_as_it_works_and_stays_so_through_
             assert (await change(api, rule_id, **edit)).status_code == 200
         rule = await stored(session_factory, rule_id)
         assert (rule.price_position, rule.action_value) == (None, Decimal(value))
+
+
+async def test_a_rule_without_the_time_of_its_last_save_goes_by_its_creation(api, session_factory):
+    """The column can be empty."""
+    undercut = {**OLD_FORM, "action": RuleAction.UNDERCUT_COMPETITOR, "action_value": Decimal("29.99")}
+    since = {**undercut, "created_at": datetime(2026, 12, 24, tzinfo=UTC)}
+    rules = [await a_stored_rule(session_factory, api.user_id, **values) for values in (undercut, since)]
+    async with session_factory() as db:
+        await db.execute(update(PricingRule).values(updated_at=None))  # the model puts now for a None
+        await db.commit()
+
+    shown = [(await api.client.get(f"/api/v1/pricing/rules/{rule_id}")).json() for rule_id in rules]
+
+    assert [rule["updated_at"] for rule in shown] == [None, None]
+    assert [(rule["price_position"], rule["action_value"]) for rule in shown] == [(None, "5.00"), ("below", "29.99")]
 
 
 async def test_what_is_chosen_for_a_rule_of_the_old_form_counts_from_then_on(app, api, session_factory):

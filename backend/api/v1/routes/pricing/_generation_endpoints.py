@@ -27,7 +27,8 @@ at once: "status" in each result with a recommendation, and "recommendations_app
 
 FIX (2026-12-24): diagnose names a rule's cooldown for this product (RuleEvaluator.cooldown_ends)
 and the price position that holds a competitor rule back, and no longer calls a competitor rule
-without a competitor faulty: it goes by the lowest price.
+without a competitor faulty: it goes by the lowest price. It names a rule that matches and is passed
+over, because its action gives no price, and one that it cannot check (2026-12-29).
 """
 
 import contextlib
@@ -49,6 +50,7 @@ from models.product import Product
 from models.user import User
 from schemas.pricing import PriceRecommendationResponse
 from services.integration.store_currency import can_be_compared, product_currencies
+from services.pricing.recommendation_helpers import gives_no_price
 from services.pricing.recommendation_service import RecommendationService
 from services.pricing.rule_evaluator import RuleEvaluator, in_force
 from services.pricing.signal_processor import SignalProcessor
@@ -189,13 +191,16 @@ async def diagnose_product_recommendations(
         diagnosis["rules"].append(rule_info)
 
     # Gather current signals
+    signals = None
     try:
         signal_processor = SignalProcessor(db)
         signals = await signal_processor.gather_signals(product)
 
         diagnosis["signals"] = {
-            "sentiment_score": float(signals.sentiment_score) if signals.sentiment_score else None,
-            "sentiment_change_24h": float(signals.sentiment_change_24h) if signals.sentiment_change_24h else None,
+            "sentiment_score": None if signals.sentiment_score is None else float(signals.sentiment_score),
+            "sentiment_change_24h": (
+                None if signals.sentiment_change_24h is None else float(signals.sentiment_change_24h)
+            ),
             "mention_count_24h": signals.mention_count_24h,
             "mention_baseline": signals.mention_baseline,
             "viral_detected": signals.viral_detected,
@@ -210,8 +215,19 @@ async def diagnose_product_recommendations(
                 "NO_COMPETITOR_SIGNALS: No competitor prices found in signals. "
                 "Check that CompetitorProduct records have current_price set."
             )
+    except Exception:
+        logger.exception(f"Diagnose: gathering the signals of product {product_id} failed")
+        diagnosis["signals"] = {"error": _SIGNALS_FAILED}
+        diagnosis["issues"].append("SIGNAL_ERROR: Could not gather the market signals for this product.")
 
-        for rule in active_rules:
+    for rule in active_rules if signals is not None else []:
+        try:
+            match_details = await evaluator._evaluate_rule(rule, product, signals)
+            if match_details and gives_no_price(product, rule, signals, match_details):
+                diagnosis["issues"].append(
+                    f"RULE_GIVES_NO_PRICE: Rule '{rule.name}' matches, but its action gives no price, "
+                    "so it is passed over"
+                )
             if rule.rule_type != RuleType.COMPETITOR_RELATIVE:
                 continue
             details = await evaluator._eval_competitor_relative(rule, signals)
@@ -221,16 +237,17 @@ async def diagnose_product_recommendations(
                     f"PRICE_POSITION: Rule '{rule.name}' acts only while your price is {position} the competitor's. "
                     f"Yours is {product.current_price}, the competitor's {details['competitor_price']:.2f}"
                 )
-
-    except Exception:
-        logger.exception(f"Diagnose: gathering the signals of product {product_id} failed")
-        diagnosis["signals"] = {"error": _SIGNALS_FAILED}
-        diagnosis["issues"].append("SIGNAL_ERROR: Could not gather the market signals for this product.")
+        except Exception as e:
+            logger.error(f"Diagnose: rule {rule.id} could not be checked for product {product_id}: {type(e).__name__}")
+            diagnosis["issues"].append(f"RULE_ERROR: Rule '{rule.name}' could not be checked")
 
     # Try to generate recommendation and capture why it fails
     try:
         service = RecommendationService(db)
-        recommendation = await service.generate_recommendation(product, current_user.id, requested_by_merchant=True)
+        # A GET: it changes no price. What it stores is a pending recommendation like any other.
+        recommendation = await service.generate_recommendation(
+            product, current_user.id, requested_by_merchant=True, apply_automatically=False
+        )
 
         if recommendation:
             diagnosis["recommendations"].append(
@@ -251,7 +268,7 @@ async def diagnose_product_recommendations(
         else:
             diagnosis["issues"].append(
                 "NO_RECOMMENDATION_GENERATED: RecommendationService returned None. "
-                "This means no rule matched, no competitor fallback was possible, "
+                "This means no rule gave a price, no competitor fallback was possible, "
                 "or the calculated price equals current price."
             )
     except Exception:
@@ -425,7 +442,7 @@ async def generate_all_recommendations(
                         "product_name": product_name,
                         "success": True,
                         "recommendation_id": None,
-                        "message": "No rule matched and no competitor fallback applicable, or price unchanged",
+                        "message": "No rule gave a price and no competitor fallback applicable, or price unchanged",
                     }
                 )
         except Exception:

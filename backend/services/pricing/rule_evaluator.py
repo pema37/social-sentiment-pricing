@@ -61,8 +61,8 @@ def in_force(rule: PricingRule) -> dict:
     (competitor_margin_percent still wins).
 
     The engine never looked at the position or at an undercut's value until then, and the form did not
-    say so: it sent "below" with every competitor rule, whatever the merchant did, and asked for an
-    "Action Value (e.g., 29.99)" for an undercut. Read as they are now, they would stop rules, or cut a
+    say so: it sent a position with every competitor rule ("below" unless the merchant chose another),
+    and asked for an "Action Value (e.g., 29.99)" for an undercut. Read as they are now, they would stop rules, or cut a
     price by 29.99 %, without anybody having chosen it. An edit stores what is in force first
     (update_rule in routes/pricing/rules.py), so what the merchant leaves as it is stays, and what
     they choose counts.
@@ -74,6 +74,11 @@ def in_force(rule: PricingRule) -> dict:
         if rule.action == RuleAction.UNDERCUT_COMPETITOR:
             values["action_value"] = DEFAULT_UNDERCUT_PERCENT
     return values
+
+
+def undercut_percent(rule: PricingRule) -> Decimal:
+    """How far an undercut goes: competitor_margin_percent, else the action's value (the form's), else 5 %."""
+    return rule.competitor_margin_percent or in_force(rule)["action_value"] or DEFAULT_UNDERCUT_PERCENT
 
 
 def _cooldown(rule: PricingRule) -> timedelta:
@@ -178,7 +183,11 @@ class RuleEvaluator:
     async def find_matching_rule(
         self, product: Product, user_id: UUID, signals: MarketSignals
     ) -> tuple[PricingRule | None, dict | None]:
-        """Find the highest priority rule that matches current signals."""
+        """
+        Find the highest priority rule that matches current signals and gives a price. One whose action
+        gives none is passed over: it held back the rules below it and the competitor fallback.
+        """
+        from .recommendation_helpers import gives_no_price  # it imports this module
 
         # Get rules with category context
         rules = await self.get_active_rules(product.id, user_id, product.category)
@@ -190,7 +199,7 @@ class RuleEvaluator:
 
             # PATCHED: Now async to support name-based competitor matching
             match_details = await self._evaluate_rule(rule, product, signals)
-            if match_details:
+            if match_details and not gives_no_price(product, rule, signals, match_details):
                 # Check cross-platform price consistency
                 mismatch = self._check_cross_platform_consistency(signals)
                 if mismatch:
@@ -314,6 +323,9 @@ class RuleEvaluator:
         # A price of 0 is no price
         prices = {competitor_id: price for competitor_id, price in signals.competitor_prices.items() if price > 0}
         position = in_force(rule)["price_position"]
+        # Only an undercut has a percentage: the one its price is calculated with.
+        is_undercut = rule.action == RuleAction.UNDERCUT_COMPETITOR
+        margin = {"margin_percent": float(undercut_percent(rule))} if is_undercut else {}
 
         # If a specific competitor is set on the rule
         if rule.competitor_id:
@@ -325,7 +337,7 @@ class RuleEvaluator:
                     "rule_type": "competitor_relative",
                     "competitor_id": str(rule.competitor_id),
                     "competitor_price": float(competitor_price),
-                    "margin_percent": float(rule.competitor_margin_percent or 0),
+                    **margin,
                     "price_position": position,
                 }
 
@@ -345,7 +357,7 @@ class RuleEvaluator:
                     "rule_type": "competitor_relative",
                     "competitor_id": str(matched["competitor_id"]),
                     "competitor_price": float(matched["price"]),
-                    "margin_percent": float(rule.competitor_margin_percent or 0),
+                    **margin,
                     "price_position": position,
                     "matched_by": "name",  # Flag for debugging
                     "original_competitor_id": str(rule.competitor_id),  # For audit trail
@@ -361,7 +373,7 @@ class RuleEvaluator:
                 "rule_type": "competitor_relative",
                 "competitor_id": str(min_competitor_id),
                 "competitor_price": float(min_price),
-                "margin_percent": float(rule.competitor_margin_percent or 0),
+                **margin,
                 "price_position": position,
             }
 
@@ -424,15 +436,19 @@ class RuleEvaluator:
         result = await self.db.execute(stmt)
         available_competitors = result.all()
 
-        # Find matching competitor by name
-        for comp_id, comp_name in available_competitors:
-            if comp_name and comp_name.lower().strip() == target_name_normalized:
-                logger.debug(f"Found name match: {comp_id} ('{comp_name}')")
-                return {
-                    "competitor_id": comp_id,
-                    "price": available_competitor_prices[comp_id],
-                    "name": comp_name,
-                }
+        # Find matching competitor by name: of several the lowest price (of equal ones the smaller id)
+        found = min(
+            (
+                (available_competitor_prices[comp_id], comp_id, comp_name)
+                for comp_id, comp_name in available_competitors
+                if comp_name and comp_name.lower().strip() == target_name_normalized
+            ),
+            default=None,
+        )
+        if found:
+            price, comp_id, comp_name = found
+            logger.debug(f"Found name match: {comp_id} ('{comp_name}')")
+            return {"competitor_id": comp_id, "price": price, "name": comp_name}
 
         logger.debug(f"No name match found for '{target_name}' among {[c[1] for c in available_competitors]}")
         return None
@@ -508,7 +524,7 @@ class RuleEvaluator:
                 "rule_type": "viral_detection",
                 "viral_reach": signals.viral_reach,
                 "viral_engagement": signals.viral_engagement,
-                "viral_sentiment": float(signals.viral_sentiment) if signals.viral_sentiment else None,
+                "viral_sentiment": None if signals.viral_sentiment is None else float(signals.viral_sentiment),
             }
 
         return None

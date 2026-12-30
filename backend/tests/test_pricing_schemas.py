@@ -540,6 +540,25 @@ class TestMockSignals:
         assert m.sentiment_score == Decimal("-0.5")
         assert m.viral_detected is True
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("sentiment_score", "1.01"),
+            ("sentiment_change_24h", "-2.5"),
+            ("viral_sentiment", "1e30"),
+            ("mention_count_24h", -1),
+            ("mention_baseline", 10**30),
+            ("viral_reach", -5),
+            ("viral_engagement", 10**12),
+            ("competitor_prices", {"Rival": "-1"}),
+            ("competitor_prices", {"Rival": "1e30"}),
+        ],
+    )
+    def test_a_signal_no_market_has_is_refused(self, field, value):
+        """The rule test and the simulation answered 500 to such numbers."""
+        with pytest.raises(ValidationError, match=field):
+            MockSignals(**{field: value})
+
 
 class TestRuleTestRequest:
     def test_empty(self):

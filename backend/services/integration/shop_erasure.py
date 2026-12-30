@@ -18,7 +18,8 @@ What this erases, in one transaction, children before parents:
      outside them, and owned by the owner of an integration that links it. A product also
      linked to another store of its owner (a WooCommerce store, another shop), a product
      the merchant made by hand and never linked, and a product of another account are not
-     the shop's: they lose their link to the shop and nothing else.
+     the shop's: they lose their link to the shop, their outcomes the ids they had in it
+     (price_applied_in), also under a connection that was deleted before, and nothing else.
   3. Everything derived from the shop's products: recommendations (with their context
      snapshots), their outcomes, alerts, sentiment, social mentions, competitor product
      links and their price history, pricing rules that target those products alone.
@@ -36,19 +37,19 @@ What it keeps:
     pricing settings, subscription and payments, competitors, alert configurations,
     retrospective audits, and the account's other stores.
   * A pricing rule that also applies to something else (all products, other products,
-    categories), or that a kept recommendation or outcome refers to: it only loses its
-    legacy product_id (a rule with no scope left applies to nothing, see
-    services/pricing/rule_evaluator.py).
+    categories), or that a kept recommendation or outcome refers to: it only loses the
+    shop's products (services/pricing/rule_scope.py; a rule with no scope left applies to
+    nothing, see services/pricing/rule_evaluator.py).
 
 Idempotent: once the integrations are gone, nothing names the shop any more, and a second
 delivery finds no integration and changes nothing.
 
 Cost, and what it is NOT bounded by. The statements are a fixed set per chunk of ID_CHUNK
-products, and lists of product and rule ids go out in chunks of ID_CHUNK (well under
-asyncpg's limit of 32,767 bind parameters; the shop's integration ids, one or two, go
-whole). Most statements use an index (product_id, integration_id, recommendation_id,
-competitor_product_id, id; alerts by alerts.user_id, which reads all of the owners'
-alerts once per chunk). These do not
+products, one per kept rule and one per kept outcome that names the shop, and lists of
+product and rule ids go out in chunks of ID_CHUNK (well under asyncpg's limit of 32,767 bind parameters; the shop's integration
+ids, one or two, go whole). Most statements use an index (product_id, integration_id,
+recommendation_id, competitor_product_id, id; alerts by alerts.user_id, which reads all
+of the owners' alerts once per chunk). These do not
 (the migrations create no index on alerts.product_id, alerts.recommendation_id or
 price_recommendations.triggered_rule_id, ae4a25042fb1 and d99408af71fc):
 
@@ -58,7 +59,8 @@ price_recommendations.triggered_rule_id, ae4a25042fb1 and d99408af71fc):
     rule fires the price_recommendations.triggered_rule_id check, a scan of the whole
     price_recommendations table.
   * The lookup of what still refers to a rule reads price_recommendations whole, once per
-    chunk of rules (_erase_rules).
+    chunk of rules, and that of the owners' rules reads pricing_rules whole, once per chunk
+    of products (services/pricing/rule_scope.py).
   * Finding the shop reads every Shopify integration (store_url is matched in Python).
 
 So the time grows with (the shop's deleted recommendations + products) x the rows of
@@ -79,7 +81,7 @@ from dataclasses import dataclass, field
 from uuid import UUID
 from zlib import crc32
 
-from sqlalchemy import delete, select, text, update
+from sqlalchemy import String, cast, delete, func, or_, select, text, union, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.alert import Alert
@@ -94,6 +96,7 @@ from models.recommendation_outcome import RecommendationOutcome
 from models.sentiment import Sentiment
 from models.social_mention import SocialMention
 from services.integration.shopify_auth import InvalidShopDomainError, normalize_shop_domain
+from services.pricing.rule_scope import drop_products_from_rules
 
 logger = logging.getLogger(__name__)
 
@@ -186,7 +189,9 @@ class ShopErasureService:
             owners = {owner for owner in integration_owner.values() if owner is not None}
             audited = await self._products_with_audit_rows(shop_products)
             await self._erase_product_data(shop_products, owners, result)
-            result.add(ProductIntegrationLink.__tablename__, await self._delete_links(integration_ids))
+        await self._forget_the_shop_in_outcomes(integration_owner)  # reads the links
+        result.add(ProductIntegrationLink.__tablename__, await self._delete_links(integration_ids))
+        if shop_products:
             to_delete = [product_id for product_id in shop_products if product_id not in audited]
             for chunk in _chunks(to_delete):
                 rows = await self._delete(Product, Product.id.in_(chunk))
@@ -195,8 +200,6 @@ class ShopErasureService:
             for chunk in _chunks(kept):
                 await self._empty_product_rows(chunk)
             result.products_kept_for_audit = len(kept)
-        else:
-            result.add(ProductIntegrationLink.__tablename__, await self._delete_links(integration_ids))
 
         result.add(
             IntegrationSyncLog.__tablename__,
@@ -290,12 +293,12 @@ class ShopErasureService:
         Everything that refers to the shop's products, except their audit rows (price_history).
         owners: the owners of the shop's integrations, who own every one of these products.
         """
-        erased = set(product_ids)
-        rule_ids: set[UUID] = set()
         for chunk in _chunks(product_ids):
             # A subquery, not a list of ids: a product gathers a recommendation per run, and
             # a list of those for ID_CHUNK products could pass the bind-parameter limit.
             recommendations = select(PriceRecommendation.id).where(PriceRecommendation.product_id.in_(chunk))
+            # Held first, as in services/products/cascade_delete.py; counted, not read, for the same reason.
+            await self.session.execute(select(func.count()).select_from(recommendations.with_for_update().subquery()))
             # alerts.product_id and alerts.recommendation_id have no index and the table holds
             # every merchant's alerts: the owners' alerts are found by alerts.user_id, which
             # has one. An alert of another account that points here is not deleted; the
@@ -328,73 +331,53 @@ class ShopErasureService:
                 CompetitorProduct.__tablename__,
                 await self._delete(CompetitorProduct, CompetitorProduct.product_id.in_(chunk)),
             )
-            rules = await self.session.execute(select(PricingRule.id).where(PricingRule.product_id.in_(chunk)))
-            rule_ids.update(rules.scalars().all())
-
-        if rule_ids:
-            await self._erase_rules(rule_ids, erased, result)
-
-    async def _erase_rules(self, rule_ids: set[UUID], erased: set[UUID], result: ShopErasureResult) -> None:
-        """
-        Pricing rules whose legacy product_id is one of the shop's products. Deleted when
-        that is all they apply to and nothing kept refers to them; otherwise they keep their
-        other scope and lose the product_id (the foreign key would stop the product's delete).
-        Runs after the shop's recommendations and outcomes are deleted: what still refers to
-        a rule then is kept data.
-        """
-        erased_text = {str(product_id) for product_id in erased}
-        ids = list(rule_ids)
-        referenced: set[UUID] = set()
-        for chunk in _chunks(ids):
-            # price_recommendations.triggered_rule_id has no index: this reads the whole table
-            # once per chunk of rules. It is not narrowed to the owners on purpose: a
-            # recommendation of any account that refers to a rule would make the rule's DELETE
-            # fail, and the whole erasure with it.
-            by_recommendation = await self.session.execute(
-                select(PriceRecommendation.triggered_rule_id).where(PriceRecommendation.triggered_rule_id.in_(chunk))
-            )
-            referenced.update(by_recommendation.scalars().all())
-            by_outcome = await self.session.execute(
-                select(RecommendationOutcome.rule_id).where(RecommendationOutcome.rule_id.in_(chunk))
-            )
-            referenced.update(by_outcome.scalars().all())
-
-        rows = []
-        for chunk in _chunks(ids):
-            found = await self.session.execute(
-                select(
-                    PricingRule.id,
-                    PricingRule.applies_to_all_products,
-                    PricingRule.applies_to_products,
-                    PricingRule.applies_to_categories,
-                ).where(PricingRule.id.in_(chunk))
-            )
-            rows.extend(found.all())
-        to_delete: list[UUID] = []
-        to_unscope: list[UUID] = []
-        for row in rows:
-            only_shop_products = (
-                not row.applies_to_all_products
-                and not row.applies_to_categories
-                and all(str(item) in erased_text for item in (row.applies_to_products or []))
-            )
-            if only_shop_products and row.id not in referenced:
-                to_delete.append(row.id)
-            else:
-                to_unscope.append(row.id)
-        for chunk in _chunks(to_delete):
-            result.add(PricingRule.__tablename__, await self._delete(PricingRule, PricingRule.id.in_(chunk)))
-        for chunk in _chunks(to_unscope):
-            await self.session.execute(
-                update(PricingRule)
-                .where(PricingRule.id.in_(chunk))
-                .values(product_id=None)
-                .execution_options(**_NO_SYNC)
-            )
-        result.rules_unscoped += len(to_unscope)
+        rules_deleted, rules_kept = await drop_products_from_rules(self.session, product_ids, chunk_size=ID_CHUNK)
+        result.add(PricingRule.__tablename__, rules_deleted)
+        result.rules_unscoped += rules_kept
 
     async def _delete_links(self, integration_ids: Sequence[UUID]) -> int:
         return await self._delete(ProductIntegrationLink, ProductIntegrationLink.integration_id.in_(integration_ids))
+
+    async def _forget_the_shop_in_outcomes(self, integration_owner: dict[UUID, UUID | None]) -> None:
+        """
+        The outcomes that are kept name each store that took the price, with the product's ids there
+        (price_applied_in). The shop stays named, by our id of its connection alone: without it the outcome would
+        be measured on the other stores only, against a baseline of all of them. An entry that holds one of the
+        product's ids in the shop is the shop's too: that of a connection the merchant has deleted since.
+        """
+        shop = {str(integration_id) for integration_id in integration_owner}
+        link, outcome = ProductIntegrationLink, RecommendationOutcome
+        linked = link.integration_id.in_(list(integration_owner))
+        ids_in_the_shop: dict[UUID, set[str]] = {}
+        for product_id, id_there in await self.session.execute(
+            select(link.product_id, link.external_product_id).where(linked)
+        ):
+            ids_in_the_shop.setdefault(product_id, set()).add(id_there)
+
+        names_the_shop = select(outcome.id).where(
+            outcome.user_id.in_({owner for owner in integration_owner.values() if owner}),
+            or_(*(cast(outcome.price_applied_in, String).contains(name) for name in shop)),
+        )
+        of_a_linked_product = select(outcome.id).where(outcome.product_id.in_(select(link.product_id).where(linked)))
+        rows = await self.session.execute(
+            select(outcome.id, outcome.product_id, outcome.price_applied_in)
+            .where(outcome.id.in_(union(names_the_shop, of_a_linked_product)), outcome.price_applied_in.is_not(None))
+            .order_by(outcome.id)
+            .with_for_update()  # the erasure of another shop of the account can write the same values
+        )
+        for outcome_id, product_id, applied_in in rows.all():
+            of_the_shop = ids_in_the_shop.get(product_id, set())
+            kept = {
+                name: [] if name in shop or of_the_shop.intersection(product_ids) else product_ids
+                for name, product_ids in applied_in.items()
+            }
+            if kept != applied_in:
+                await self.session.execute(
+                    update(outcome)
+                    .where(outcome.id == outcome_id)
+                    .values(price_applied_in=kept)
+                    .execution_options(**_NO_SYNC)
+                )
 
     async def _empty_product_rows(self, product_ids: Sequence[UUID]) -> None:
         """Keep a product row its audit rows refer to, without the shop's catalogue data."""
