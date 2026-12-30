@@ -23,7 +23,7 @@ import { ApiError } from '@/lib/api/client';
 import { ErrorCodes } from '@/lib/api/errors';
 import { sentimentApi, type AnalyzeOnlyRequest, type SentimentAnalyzeBody } from '@/lib/api/sentiment';
 import type { components, operations } from '@/types/api-generated';
-import type { AnalyzeRequest, SentimentSource } from '@/types';
+import type { AnalyzeRequest, SentimentSource, SentimentSummary } from '@/types';
 
 const API = 'http://localhost:8000';
 const PRODUCT_ID = '6b0c2f4e-1a2b-4c3d-8e9f-0a1b2c3d4e5f';
@@ -226,6 +226,44 @@ describe('sentimentApi.analyzeOnly: POST /api/v1/sentiment/analyze', () => {
       status: 429,
       code: ErrorCodes.RATE_LIMIT,
     });
+  });
+});
+
+describe('sentimentApi.getSummary: GET /api/v1/sentiment/product/{product_id}/summary', () => {
+  const SUMMARY: SentimentSummary = {
+    product_id: PRODUCT_ID,
+    total_mentions: 4,
+    total_records: 4,
+    average_compound: '0.35',
+    average_score: '0.35',
+    positive_count: 3,
+    negative_count: 1,
+    neutral_count: 0,
+    label_distribution: { positive: 3, negative: 1, neutral: 0 },
+    trend: null,
+    period_start: null,
+    period_end: null,
+  };
+
+  it('gives the counts of the product', async () => {
+    answerAll(() => HttpResponse.json(SUMMARY));
+
+    await expect(sentimentApi.getSummary(PRODUCT_ID)).resolves.toEqual(SUMMARY);
+    expect(sent).toEqual([
+      { method: 'GET', path: `/api/v1/sentiment/product/${PRODUCT_ID}/summary`, query: [], body: undefined },
+    ]);
+  });
+
+  it('gives null for a product without an analysis (404)', async () => {
+    answerAll(() => HttpResponse.json({ detail: 'No sentiment data found' }, { status: 404 }));
+
+    await expect(sentimentApi.getSummary(PRODUCT_ID)).resolves.toBeNull();
+  });
+
+  it.each([403, 500])('rejects on a %s: that is no answer', async (status) => {
+    answerAll(() => HttpResponse.json({ detail: 'Refused' }, { status }));
+
+    await expect(sentimentApi.getSummary(PRODUCT_ID)).rejects.toMatchObject({ status });
   });
 });
 

@@ -45,8 +45,8 @@ export type SentimentAnalyzer = 'vader' | 'gemini' | 'openai' | 'hybrid';
 // ============================================
 
 /**
- * Social mention from the API
- * Matches: components["schemas"]["MentionResponse"]
+ * Social mention from the API. It names no sentiment: the analyses are counted in SentimentSummary.
+ * Matches: components["schemas"]["SocialMentionResponse"]
  */
 export interface SocialMention {
   id: string;
@@ -61,9 +61,6 @@ export interface SocialMention {
   published_at: string | null;
   collected_at: string;
   processed: boolean;
-  // Sentiment fields (populated after analysis)
-  sentiment_score: number | null;
-  sentiment_label: SentimentLabel | null;
 }
 
 /**
@@ -148,17 +145,22 @@ export interface SentimentTrend {
 }
 
 /**
- * Aggregated sentiment summary
- * Matches: components["schemas"]["SentimentSummaryResponse"]
+ * Aggregated sentiment summary: all analyses of one product. The averages arrive as text ("0.35").
+ * Matches: components["schemas"]["SentimentSummary"]
  */
 export interface SentimentSummary {
   product_id: string;
-  average_score: number;
   total_mentions: number;
+  total_records: number;
+  average_compound?: string | null;
+  average_score?: string | null;
   positive_count: number;
   negative_count: number;
   neutral_count: number;
-  trend: SentimentTrendDirection;
+  label_distribution?: Record<string, unknown> | null;
+  trend?: string | null;
+  period_start?: string | null;
+  period_end?: string | null;
 }
 
 // ============================================

@@ -1,5 +1,5 @@
 // Sentiment API
-import { api, apiClient } from './client';
+import { api, apiClient, ApiError } from './client';
 import type {
   AnalyzeRequest,
   AnalyzeResponse,
@@ -7,6 +7,7 @@ import type {
   PaginatedResponse,
   AIStatusResponse,
   SentimentSource,
+  SentimentSummary,
 } from '@/types';
 
 /**
@@ -75,6 +76,17 @@ export const sentimentApi = {
   // Get sentiment results for a product: one page of them (the route answers PaginatedResponse[SentimentResponse])
   getByProduct: (productId: string) =>
     api.get<PaginatedResponse<AnalyzeResponse>>(`/api/v1/sentiment/product/${productId}`),
+
+  // Get how many of a product's analyses are positive, neutral and negative, or null when it has
+  // none yet: the route answers 404 then.
+  getSummary: async (productId: string): Promise<SentimentSummary | null> => {
+    try {
+      return await api.get<SentimentSummary>(`/api/v1/sentiment/product/${productId}/summary`);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return null;
+      throw error;
+    }
+  },
 
   // Get social mentions for a product
   getMentions: (productId: string, params?: { page?: number; page_size?: number }) =>

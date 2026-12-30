@@ -30,6 +30,7 @@ vi.mock('@/lib/hooks', () => ({
   useProducts: () => ({ data: mocks.products, isLoading: mocks.productsLoading }),
   useSentimentTrend: () => ({ data: undefined, isLoading: false, error: null }),
   useMentions: () => ({ data: undefined, isLoading: false }),
+  useSentimentSummary: () => ({ data: null, isPending: false }),
   useDashboardOverview: () => ({ data: undefined }),
   useAnalyzeSentiment: () => ({
     mutateAsync: vi.fn(),

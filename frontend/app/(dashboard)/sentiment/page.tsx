@@ -19,6 +19,7 @@ import {
 } from '@/components/features/sentiment';
 import { useSentimentTrend, useDashboardOverview } from '@/lib/hooks';
 import { useProducts, useMentions } from '@/lib/hooks';
+import { sentimentLabel } from '@/lib/domain/sentiment';
 import { readableTimeline } from '@/lib/domain/sentiment-timeline';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -28,13 +29,6 @@ import { readableTimeline } from '@/lib/domain/sentiment-timeline';
 function formatScore(score: number | null | undefined): string {
   if (score === null || score === undefined) return '—';
   return (score * 100).toFixed(0);
-}
-
-function getSentimentLabel(score: number | null | undefined): string {
-  if (score === null || score === undefined) return 'No data';
-  if (score >= 0.5) return 'Positive';
-  if (score >= 0) return 'Neutral';
-  return 'Negative';
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -122,14 +116,14 @@ export default function SentimentPage() {
         <KpiCard
           title="Current Sentiment"
           value={formatScore(trendData?.current_score)}
-          subtitle={getSentimentLabel(trendData?.current_score)}
+          subtitle={sentimentLabel(trendData?.current_score)}
           trend={trendData?.trend}
           change={trendData?.change}
         />
         <KpiCard
           title="Previous Period"
           value={formatScore(trendData?.previous_score)}
-          subtitle={getSentimentLabel(trendData?.previous_score)}
+          subtitle={sentimentLabel(trendData?.previous_score)}
         />
         <KpiCard
           title="Total Mentions"
@@ -187,13 +181,7 @@ export default function SentimentPage() {
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           <Card className="p-6">
             <h3 className="text-lg font-medium mb-4">Sentiment Breakdown</h3>
-            {mentionsLoading ? (
-              <div className="flex items-center justify-center h-48">
-                <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-blue-600" />
-              </div>
-            ) : (
-              <SentimentBreakdown mentions={mentionsData?.items || []} />
-            )}
+            <SentimentBreakdown productId={selectedProductId} />
           </Card>
 
           <Card className="p-6">

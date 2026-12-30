@@ -15,7 +15,7 @@ import { http, HttpResponse } from 'msw';
 import { server } from '@/lib/testing';
 import { useUnreadAlertCount } from '@/lib/hooks/use-alerts';
 import { useProducts } from '@/lib/hooks/use-products';
-import { useSentimentByProduct } from '@/lib/hooks/use-sentiment';
+import { useSentimentByProduct, useSentimentSummary } from '@/lib/hooks/use-sentiment';
 import { useRealtimeAlerts, useRealtimePrices, useRealtimeSentiment } from '@/lib/ws';
 
 const API = 'http://localhost:8000';
@@ -113,6 +113,14 @@ describe('the realtime hooks', () => {
       usePage: () => {
         useRealtimeSentiment({ productId: 'p-1' });
         useSentimentByProduct('p-1');
+      },
+    },
+    {
+      channel: 'sentiment (the summary)',
+      path: '/api/v1/sentiment/product/p-1/summary',
+      usePage: () => {
+        useRealtimeSentiment({ productId: 'p-1' });
+        useSentimentSummary('p-1');
       },
     },
   ])('$channel: a reconnect refreshes what the channel refreshes, the first connection does not', async ({ path, usePage }) => {

@@ -43,6 +43,7 @@ vi.mock('@/lib/hooks', () => ({
   // The sentiment page's other data hooks, for the "+ Analyze Text" tests at the bottom.
   useSentimentTrend: () => ({ data: undefined, isLoading: false, error: null }),
   useMentions: () => ({ data: undefined, isLoading: false }),
+  useSentimentSummary: () => ({ data: null, isPending: false }),
   useDashboardOverview: () => ({ data: undefined }),
 }));
 

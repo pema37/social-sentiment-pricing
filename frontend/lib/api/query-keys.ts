@@ -90,6 +90,8 @@ export const sentimentKeys = {
   mentions: (params?: Record<string, unknown>) => [...sentimentKeys.all, 'mentions', params] as const,
   trends: (params?: Record<string, unknown>) => [...sentimentKeys.all, 'trends', params] as const,
   productSentiment: (productId: string) => [...sentimentKeys.all, 'product', productId] as const,
+  /** Below productSentiment: what refreshes a product's analyses refreshes their summary too. */
+  productSummary: (productId: string) => [...sentimentKeys.productSentiment(productId), 'summary'] as const,
 };
 
 export const analyticsKeys = {

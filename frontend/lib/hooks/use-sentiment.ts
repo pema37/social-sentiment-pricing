@@ -20,6 +20,17 @@ export function useSentimentByProduct(productId: string | null) {
   });
 }
 
+// Get the counts of a product's positive, neutral and negative analyses (null when it has none)
+export function useSentimentSummary(productId: string | null) {
+  return useQuery({
+    queryKey: sentimentKeys.productSummary(productId || ''),
+    queryFn: () => sentimentApi.getSummary(productId!),
+    enabled: !!productId,
+    staleTime: 60 * 1000,
+    refetchOnMount: true,
+  });
+}
+
 // Get mentions for a product
 export function useMentions(
   productId: string | null,
