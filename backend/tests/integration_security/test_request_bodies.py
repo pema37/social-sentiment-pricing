@@ -4,6 +4,8 @@ What the application reads of a request's body, and what it says about one it re
 Until 2026-12-24 nothing bounded a body, and a 422 sent every rejected value back. 256 KiB of zeros as the ids of
 POST /products/sync/bulk took 9 seconds of computing, during which the process answers nobody else, and became an
 answer of 16 MiB. A body with NaN, Infinity or half of a character pair in a wrong place was answered with a 500.
+A form of 57 KB with nothing but short fields took 17 seconds until 2026-12-29 (TestAForm), and an address or headers
+with thousands of names took seconds as well (TestAnAddressAndHeaders).
 
 The application is main.py's, built from the real modules (conftest.py), its database replaced by SQLite.
 """
@@ -32,14 +34,18 @@ MIB = 1024 * 1024
 BACKEND = "https://api.actualprice.test"
 JSON = {"Content-Type": "application/json"}
 FORM = {"Content-Type": "multipart/form-data; boundary=x"}
+URLENCODED = {"Content-Type": "application/x-www-form-urlencoded"}
 
 LOGIN = "/api/v1/auth/login"
+LOGIN_FORM = "/api/v1/auth/login/oauth"
 LOGOUT = "/api/v1/auth/logout"
 EVENT = "/api/v1/prospect/analytics/event"  # public
 PRODUCTS = "/api/v1/products"
 BULK_SYNC = "/api/v1/products/sync/bulk"
 SHOPIFY_WEBHOOK = f"/api/v1/webhooks/shopify/{uuid4()}"
+WITH_IMAGE = "/api/v1/trends-visual/analyze/with-image"
 
+FORM_TOO_LARGE = "This form is too large or has too many fields."
 IMAGE_TOO_LARGE = "Image too large. Maximum size is 10MB."
 IMPORT_TOO_LARGE = (
     "These products are too large to import at once: 5 MB is the most. Split the file and import it in parts."
@@ -218,6 +224,30 @@ class TestATooLargeBody:
 
         assert b"".join(message.get("body", b"") for message in answers) == b"firstlast"
 
+    @pytest.mark.parametrize("says_its_size", [True, False])
+    async def test_does_not_keep_an_answer_from_beginning(self, real_application_modules, says_its_size):
+        """A streaming answer begins to listen for the client's leaving a moment before it sends anything."""
+        limit = importlib.import_module("core.request_body").BodyLimitMiddleware
+        body, answers = iter([] if says_its_size else [b"x" * (MIB + 1)]), []
+        headers = [(b"content-length", b"%d" % (MIB + 1))] if says_its_size else []
+
+        async def events():
+            yield "first"
+            yield "last"
+
+        async def receive():
+            for piece in body:
+                return {"type": "http.request", "body": piece, "more_body": True}
+            await asyncio.Event().wait()  # still there, and silent
+
+        async def send(message):
+            answers.append(message)
+
+        await limit(StreamingResponse(events()))(httpx_scope("GET", "/", headers), receive, send)
+
+        assert answers[0]["status"] == 200
+        assert b"".join(message.get("body", b"") for message in answers) == b"firstlast"
+
 
 def httpx_scope(method: str, path: str, headers: list[tuple[bytes, bytes]]) -> dict:
     """What a server hands the application for a request."""
@@ -277,8 +307,8 @@ class TestARouteThatTakesMore:
         assert marked == {path.replace(path[-36:], "ID") if "/webhooks/" in path else path for path in self.ROUTES}
 
     def test_the_largest_image_fits_with_the_other_fields(self):
-        """visual pricing's form has the longest fields: features of 5,000 characters."""
-        fields = {"product_name": "é" * 200, "product_price": "99999999.99", "product_features": "é" * 5000}
+        """visual pricing's form has the longest fields: features of 2,000 characters."""
+        fields = {"product_name": "é" * 200, "product_price": "99999999.99", "product_features": "é" * 2000}
 
         request = httpx.Request("POST", BACKEND, data=fields, files={"screenshot": ("a.png", b"x" * 10 * MIB)})
 
@@ -292,6 +322,218 @@ class TestARouteThatTakesMore:
 
         assert int(response.request.headers["content-length"]) > 1.5 * MIB
         assert response.status_code == 404  # read; there is no such store here
+
+
+class TestAnAddressAndHeaders:
+    """FastAPI goes through all of them once for each name it does not know: 4,000 names took over a second."""
+
+    INSTALL = "/api/v1/integrations/shopify/install"  # public, and refuses what has no shop (422)
+
+    async def test_have_two_hundred_parameters_at_most(self, production, api):
+        origin = importlib.import_module("core.config").settings.cors_origins_list[0]
+        names = [f"n{number}=1" for number in range(201)]
+
+        most = await api.get(f"{self.INSTALL}?{'&'.join(names[:200])}")
+        more = await api.get(f"{self.INSTALL}?{'&'.join(names)}", headers={"Origin": origin})
+
+        assert most.status_code == 422
+        assert more.status_code == 414
+        assert more.json() == {
+            "detail": "This address has too many parameters: 200 is the most.",
+            "error": "This address has too many parameters: 200 is the most.",
+            "status_code": 414,
+            "correlation_id": more.headers["x-correlation-id"],
+        }
+        assert more.headers["access-control-allow-origin"] == origin
+
+    async def test_have_two_hundred_headers_at_most(self, api):
+        own = len(api.build_request("GET", self.INSTALL).headers.raw)
+        headers = [(f"X-{number}", "1") for number in range(201 - own)]
+
+        most = await api.get(self.INSTALL, headers=headers[1:])
+        more = await api.get(self.INSTALL, headers=headers)
+
+        assert most.status_code == 422
+        assert more.status_code == 431
+        assert more.json()["detail"] == "This request has too many headers: 200 is the most."
+
+    @pytest.mark.parametrize(
+        ("kind", "answer"),
+        [("http", ["http.response.start", "http.response.body"]), ("websocket", ["websocket.close"])],
+    )
+    async def test_are_counted_before_the_application_is_asked(self, real_application_modules, kind, answer):
+        async def application(scope, receive, send):
+            raise AssertionError("the application was asked")
+
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+
+        middleware = importlib.import_module("core.request_body").BodyLimitMiddleware(application)
+        await middleware({**httpx_scope("GET", LOGIN, []), "type": kind, "query_string": b"a&" * 4000}, None, send)
+
+        assert [message["type"] for message in sent] == answer
+        assert sent[0].get("status", 414) == 414
+
+    @pytest.mark.parametrize("kind", ["websocket", "lifespan"])
+    async def test_leave_a_websocket_and_the_start_of_the_application_alone(self, real_application_modules, kind):
+        scope = {**httpx_scope("GET", LOGIN, []), "query_string": b"token=1"} if kind == "websocket" else {}
+        seen = []
+
+        async def application(*handed_on):
+            seen.append(handed_on)
+
+        middleware = importlib.import_module("core.request_body").BodyLimitMiddleware(application)
+        await middleware({**scope, "type": kind}, "receive", "send")
+
+        assert seen == [({**scope, "type": kind}, "receive", "send")]
+
+    @pytest.mark.parametrize(
+        "content_type", ["application/json", "text/plain", "", "application/x-www-form-urlencoded"]
+    )
+    async def test_of_the_content_type_only_the_type_is_handed_on(self, real_application_modules, content_type):
+        """
+        The framework parses the Content-Type of whatever is sent to a form's route, also without a body: 60,000
+        semicolons behind "application/json" took it four seconds. A form with files keeps its boundary (TestAForm).
+        """
+        headers = [(b"Content-Type", content_type.encode() + b"; charset=utf-8;;;"), (b"accept", b"*/*;q=0.8")]
+        seen = []
+
+        async def application(scope, receive, send):
+            seen.extend(scope["headers"])
+
+        middleware = importlib.import_module("core.request_body").BodyLimitMiddleware(application)
+        await middleware(httpx_scope("POST", LOGIN_FORM, headers), None, None)
+
+        assert seen[1:] == [(b"Content-Type", content_type.encode()), (b"accept", b"*/*;q=0.8")]
+
+
+class TestAForm:
+    """
+    A form is read before the rate limit and the sign-in are looked at. Its parsers take their time for each field and
+    each byte of a part's headers, so all of that has 4 KiB; what a part holds goes by the route's limit.
+    """
+
+    PART = b'--x\r\nContent-Disposition: form-data; name="product"'
+    MADE_OF = {
+        "names": (URLENCODED, b"&".join(b"%x" % n for n in range(1500))),
+        "nothing": (URLENCODED, b"&;" * 2500),
+        "one long value": (URLENCODED, b"username=" + b"%41" * 1500),
+        "a long header": (FORM, PART + b";" * 5000 + b"\r\n\r\nshirt\r\n--x--\r\n"),
+        "short headers": (FORM, PART + b"\r\na:b" * 1000 + b"\r\n\r\nshirt\r\n--x--\r\n"),
+        "headers that do not end": (FORM, PART + b"\r\na:b" * 1000),
+        "parts": (FORM, (PART + b"\r\n\r\nshirt\r\n") * 100 + b"--x--\r\n"),
+        "line breaks before the first part": (FORM, b"\r\n" * 2500 + PART + b"\r\n\r\nshirt\r\n--x--\r\n"),
+        "line breaks after the last part": (FORM, PART + b"\r\n\r\nshirt\r\n--x--" + b"\r\n" * 2500),
+        "the boundary with something behind it": (FORM, PART + b"\r\n\r\n" + b"\r\n--xy" * 1000 + b"\r\n--x--\r\n"),
+    }
+
+    @pytest.mark.parametrize("path", [LOGIN_FORM, WITH_IMAGE])
+    @pytest.mark.parametrize("made_of", MADE_OF)
+    async def test_of_more_than_that_is_refused(self, api, path, made_of):
+        headers, body = self.MADE_OF[made_of]
+
+        async def in_pieces():
+            for start in range(0, len(body), 77):
+                yield body[start : start + 77]
+
+        whole, pieces = [await api.post(path, content=content, headers=headers) for content in (body, in_pieces())]
+
+        assert (whole.status_code, whole.json()["detail"]) == (413, FORM_TOO_LARGE)
+        assert (pieces.status_code, pieces.json()["detail"]) == (413, FORM_TOO_LARGE)
+
+    @pytest.mark.parametrize(
+        "content_types",
+        [["Application/X-WWW-Form-Urlencoded"], ["application/x-www-form-urlencoded", "application/json"]],
+    )
+    async def test_is_one_whenever_the_framework_takes_it_for_one(self, api, content_types):
+        headers = [("Content-Type", content_type) for content_type in content_types]
+
+        response = await api.post(LOGIN_FORM, content=self.MADE_OF["names"][1], headers=headers)
+
+        assert (response.status_code, response.json()["detail"]) == (413, FORM_TOO_LARGE)
+
+    async def test_that_is_too_large_for_the_route_is_refused_with_the_routes_reason(self, api):
+        body = self.PART + b'; filename="a.png"\r\n\r\n' + bytes(11 * MIB)
+
+        response = await api.post(WITH_IMAGE, content=body, headers=FORM)
+
+        assert (response.status_code, response.json()["detail"]) == (413, IMAGE_TOO_LARGE)
+
+    async def test_that_begins_with_a_line_break_is_read(self, api):
+        """As the parser does, which skips it. Upload code written by hand sends one before each boundary."""
+        body = b"\r\n" + self.PART + b'; filename="a.png"\r\n\r\n' + bytes(MIB) + b"\r\n--x--\r\n"
+
+        response = await api.post(WITH_IMAGE, content=body, headers=FORM)
+
+        assert (response.status_code, response.json()["detail"]) == (401, "Could not validate credentials")
+
+    async def test_with_every_field_and_a_long_file_name_is_read(self, signed_in):
+        fields = {
+            "product": "é" * 200,
+            "category": "é" * 200,
+            "sentiment_score": "-0.123456789",
+            "volume_24h": "9" * 15,
+        }
+        fields |= dict.fromkeys(["sentiment_trend", "volume_trend", "social_trend", "competitor_activity"], "stable")
+        fields |= dict.fromkeys(["market_position", "seasonality"], "normal")
+        fields |= dict.fromkeys(["price_change_7d", "price_change_30d"], "-12.5") | {"social_mentions": "123456"}
+        file = ("図" * 255, bytes(range(256)) * 4096 * 9, "image/tiff")  # 9 MiB, and no image
+
+        response = await signed_in.post(WITH_IMAGE, data=fields, files={"image": file})
+
+        assert (response.status_code, response.json()["detail"]) == (
+            400,
+            "File must be an image (PNG, JPEG, WebP, or GIF)",
+        )
+
+    @pytest.mark.parametrize("kind", ["application/x-www-form-urlencoded; charset=UTF-8", "multipart/form-data"])
+    async def test_to_sign_in_with_is_read(self, api, kind):
+        fields = {"grant_type": "password", "username": "a" * 300 + "@example.com", "password": "pä55 &;=%" * 12}
+        request = httpx.Request("POST", BACKEND, data=fields, files=[] if "x-www" in kind else [("x", b"")])
+        content_type = kind if "x-www" in kind else request.headers["content-type"]
+
+        response = await api.post(LOGIN_FORM, content=request.read(), headers={"Content-Type": content_type})
+
+        assert (response.status_code, response.json()["detail"]) == (401, "Incorrect email or password")
+
+    @pytest.mark.parametrize(
+        "parameters", ["; boundary=x; charset=punycode", '; boundary=x; boundary="y"', ";" * 30_000]
+    )
+    async def test_with_an_odd_content_type_loses_its_parameters(self, api, parameters):
+        """The parser works through a long one as slowly as through a header, and "punycode" takes long to decode."""
+        body = self.PART + b"\r\n\r\nshirt\r\n--x--\r\n"
+
+        response = await api.post(
+            WITH_IMAGE, content=body, headers={"Content-Type": f"multipart/form-data{parameters}"}
+        )
+
+        assert (response.status_code, response.json()["detail"]) == (400, "Missing boundary in multipart.")
+
+    @pytest.mark.parametrize("boundary", ["x", "----WebKitFormBoundaryAbC123", "a'b(c)d+e_f,g-h.i/j:k=l?m", "b" * 70])
+    @pytest.mark.parametrize("quote", ["", '"'])
+    def test_is_split_where_the_parser_splits_it(self, real_application_modules, boundary, quote):
+        module = importlib.import_module("core.request_body")
+        parse = importlib.import_module("python_multipart.multipart").parse_options_header
+        content_type = f"multipart/form-data; boundary={quote}{boundary}{quote}".encode()
+
+        assert module._MULTIPART.fullmatch(content_type)[2] == parse(content_type)[1][b"boundary"] == boundary.encode()
+
+    def test_is_counted_the_same_wherever_it_is_cut(self, real_application_modules):
+        module = importlib.import_module("core.request_body")
+        headers = [b'--x\r\nContent-Disposition: form-data; name="a"', b"--x\r\nA: b\r\nC: d", b"--x"]
+        contents = [b"--x\r\n\r\n--\r\n--y\r\n\r\n-x", b"", b"-" * 40]  # no boundary: one has a line break before it
+        body = b"".join(h + b"\r\n\r\n" + c + b"\r\n" for h, c in zip(headers, contents, strict=True)) + b"--x--\r\n"
+        body = b"\r\n\r\n" + body  # what comes before the first part is counted, and does not hide it
+        counts = set()
+
+        for first in range(len(body) + 1):
+            for second in range(first, len(body) + 1):
+                parts = module._FormParts(b"x")
+                counts.add([parts.count(piece) for piece in (body[:first], body[first:second], body[second:])][-1])
+
+        assert counts == {len(b"\r\n\r\n") + sum(map(len, headers)) + len(b"--x--\r\n")}
 
 
 class TestARefusedValue:
