@@ -55,6 +55,10 @@ describe('middleware: a signed-out user', () => {
     expect(location(response)).toBeNull();
   });
 
+  it('can open the link that confirms an email address (BUG-914)', () => {
+    expect(location(visit('/confirm-email?token=header.payload.signature', { signedIn: false }))).toBeNull();
+  });
+
   it('can open the login page', () => {
     expect(location(visit(`/login?redirect=${encodeURIComponent(CLAIM)}`, { signedIn: false }))).toBeNull();
   });

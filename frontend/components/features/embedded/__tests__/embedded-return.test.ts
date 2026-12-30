@@ -48,7 +48,7 @@ describe('embeddedReturnPath', () => {
     }
   );
 
-  it.each(['/login', '/register?x=1', '/forgot-password', '/reset-password', '/login/'])(
+  it.each(['/login', '/register?x=1', '/forgot-password', '/reset-password', '/confirm-email', '/login/'])(
     'never sends the visitor to a sign-in page (%s)',
     (target) => {
       expect(embeddedReturnPath(params(`redirect=${encodeURIComponent(target)}`), SHOP)).toBe(

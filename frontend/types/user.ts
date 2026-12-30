@@ -27,6 +27,11 @@ export interface User {
   role?: string;
   is_active: boolean;
   /**
+   * Whether the address was confirmed with the link sent to it: alert emails go out only then
+   * (BUG-914). Optional because an older backend does not send it, which is not "no".
+   */
+  email_verified?: boolean;
+  /**
    * @deprecated The backend has no such field and never sends it: an admin is role "ADMIN".
    * Optional only so that User objects written with it still type-check.
    */

@@ -18,17 +18,24 @@ POST /auth/reset-password.
 
 SECURITY (2026-12-23, BUG-590): POST /me/change-password ends the account's other sessions, as
 POST /auth/reset-password does, and signs its caller in anew.
+
+NEW (2026-12-29, BUG-914): alert e-mails go to a confirmed address only. PATCH /me sends a new
+address the link that confirms it, POST /me/email-confirmation sends another one, and the answers
+say whether the address is confirmed (email_verified).
 """
 
 import logging
 import re
 import time
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, EmailStr, Field, SecretStr, field_validator
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
 
 from api.v1.routes.auth import (
@@ -38,8 +45,8 @@ from api.v1.routes.auth import (
     start_session,
     store_new_password,
 )
-from core.deps import get_current_user
-from core.rate_limit import AUTH_RATE_LIMIT, WRITE_RATE_LIMIT, limiter
+from core.deps import get_current_user, get_user_and_release_connection
+from core.rate_limit import AUTH_RATE_LIMIT, WRITE_RATE_LIMIT, get_client_key, limiter
 from core.routing import NoInputInErrorsRoute
 from core.security import hash_password, verify_password
 from db.session import get_session
@@ -48,6 +55,7 @@ from schemas.auth import StorableText
 from schemas.common import PaginatedResponse, PaginationParams
 from services.integration.account_closing import clean_up_stores, disconnect_stores
 from services.notification.email_change_notice import send_email_change_notice
+from services.notification.email_confirmation import Sending, send_confirmation_email
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +64,8 @@ router = APIRouter(prefix="/users", tags=["users"], route_class=NoInputInErrorsR
 _PASSWORD_INCORRECT = "Current password is incorrect"
 _PASSWORD_NEEDED_FOR_EMAIL = "Enter your current password to change your e-mail address."
 _PASSWORD_NEEDED_TO_DEACTIVATE = "Enter your current password to deactivate your account."
+_TOO_MANY_CONFIRMATIONS = "Too many confirmation e-mails were requested. Please try again later."
+_CONFIRMATION_NOT_SENT = "The confirmation e-mail could not be sent. Please try again later."
 
 # As schemas/auth.py ResetPasswordRequest: bcrypt reads the first 72 bytes only.
 _NEW_PASSWORD_MAX_LENGTH = 128
@@ -118,11 +128,16 @@ class UserDetailResponse(BaseModel):
     full_name: str | None
     role: str
     is_active: bool
+    email_verified: bool
     eth_wallet_address: str | None
     bsv_wallet_address: str | None
 
     class Config:
         from_attributes = True
+
+
+class EmailConfirmationResponse(BaseModel):
+    status: Literal["sent", "already_confirmed"]
 
 
 class WalletResponse(BaseModel):
@@ -158,6 +173,17 @@ async def get_my_profile(
     return current_user
 
 
+async def _refuse_if_taken(session: AsyncSession, account_id: UUID, email: str | None, username: str | None) -> None:
+    """400 when another account has the address or the user name. None: not asked for."""
+    wanted = ((User.email, email, "Email already in use"), (User.username, username, "Username already in use"))
+    for column, value, detail in wanted:
+        if value is None:
+            continue
+        others = await session.execute(select(User.id).where(column == value, User.id != account_id))
+        if others.scalars().first() is not None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+
 @router.patch("/me", response_model=UserDetailResponse)
 @limiter.limit(AUTH_RATE_LIMIT)
 async def update_my_profile(
@@ -171,7 +197,8 @@ async def update_my_profile(
     Update current user's profile (username, full name, email).
 
     A new e-mail address needs `current_password`; the stored one, in any case, is no change
-    and needs none. A refusal changes nothing. After a change the old address gets a notice.
+    and needs none. A refusal changes nothing. After a change the old address gets a notice, and
+    the new one, which is not confirmed, a link that confirms it.
     """
     old_email = current_user.email
     email = payload.email.lower() if payload.email is not None else None
@@ -180,27 +207,15 @@ async def update_my_profile(
     if email_changes:
         # Before the lookup below, whose answer says which addresses have an account.
         _require_current_password(current_user, payload.current_password, _PASSWORD_NEEDED_FOR_EMAIL)
-        stmt = select(User).where(User.email == email, User.id != current_user.id)
-        result = await session.execute(stmt)
-        existing = result.scalars().first()
-        if existing:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Email already in use",
-            )
-
-    if payload.username is not None:
-        stmt = select(User).where(User.username == payload.username, User.id != current_user.id)
-        result = await session.execute(stmt)
-        existing = result.scalars().first()
-        if existing:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Username already in use",
-            )
+    unique = (current_user.id, email if email_changes else None, payload.username)
+    await _refuse_if_taken(session, *unique)
 
     if email_changes:
         current_user.email = email
+        current_user.email_verified_at = None
+        # Written even if it was NULL when it was read: a link to the old address may have been
+        # opened since (BUG-914).
+        flag_modified(current_user, "email_verified_at")
     if payload.username is not None:
         current_user.username = payload.username
     if payload.full_name is not None:
@@ -208,14 +223,43 @@ async def update_my_profile(
 
     session.add(current_user)
     # Not refreshed afterwards: the row holds what was just set (expire_on_commit is off), and a
-    # read would open a transaction that stays open until the notice below has been sent.
-    await session.commit()
+    # read would open a transaction that stays open until the e-mails below have been sent.
+    try:
+        await session.commit()
+    except IntegrityError:  # another account has taken the address since the lookup
+        await session.rollback()
+        await _refuse_if_taken(session, *unique)
+        raise
 
     if email_changes:
         logger.info("E-mail address of user %s changed", current_user.id)
-        background_tasks.add_task(send_email_change_notice, old_email)
+        background_tasks.add_task(send_email_change_notice, current_user.id, old_email)
+        background_tasks.add_task(send_confirmation_email, current_user.id, email, get_client_key(request))
 
     return current_user
+
+
+@router.post("/me/email-confirmation", response_model=EmailConfirmationResponse)
+@limiter.limit(AUTH_RATE_LIMIT)
+async def send_my_email_confirmation(
+    request: Request,
+    current_user: User = Depends(get_user_and_release_connection),
+):
+    """
+    Send the account's address the link that confirms it (POST /auth/confirm-email), unless it is
+    confirmed already.
+
+    429 when too many of these e-mails were asked for, 503 when none can be sent.
+    """
+    if current_user.email_verified:
+        return {"status": "already_confirmed"}
+
+    outcome = await send_confirmation_email(current_user.id, current_user.email, get_client_key(request))
+    if outcome is Sending.TOO_MANY:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=_TOO_MANY_CONFIRMATIONS)
+    if outcome is not Sending.SENT:
+        return service_unavailable(_CONFIRMATION_NOT_SENT)
+    return {"status": "sent"}
 
 
 @router.put("/me/wallet", response_model=WalletResponse)

@@ -7,18 +7,17 @@
  * briefly see the dashboard before the client-side redirect kicks in.
  *
  * How it works:
- * - On login, token.ts sets a cookie flag `ssp_auth=1` alongside the
- *   localStorage JWT. This cookie contains no sensitive data — it's just
- *   a hint that the user has logged in.
+ * - On login, token.ts sets a cookie flag `ssp_auth=1`. This cookie contains
+ *   no sensitive data — it's just a hint that the user has logged in. The JWTs
+ *   are in httpOnly cookies that the backend sets.
  * - This middleware runs server-side before any page renders. It checks
  *   for the cookie and redirects to /login if missing.
- * - The actual JWT validation still happens client-side in the Zustand
- *   auth store (layout.tsx DashboardAuthGate). If someone fakes the
- *   cookie, they'll pass middleware but fail client-side auth.
+ * - The JWT itself is checked by the backend: the dashboard's gate
+ *   (app/(dashboard)/layout.tsx) asks it through the auth store. If someone
+ *   fakes the cookie, they'll pass middleware but not that gate.
  *
- * Shopify embedded apps skip this entirely — they use App Bridge session
- * tokens, not cookies or localStorage. The matcher config below excludes
- * the Shopify auth callback routes.
+ * The app inside the Shopify admin signs in with App Bridge's ID token, not with
+ * cookies (lib/hooks/use-embedded-session.ts). Its requests come here too.
  *
  * 2026-12-21 (R10-E, design R9 4.3): the app inside the Shopify admin has no
  * cookie, so a request that may be it passes without one (isEmbeddedRequest:
@@ -26,8 +25,9 @@
  * top-level install request at "/" goes on to the backend's install route with
  * its query unchanged.
  *
- * FIXED (2026-03-08): /integrations/claim is a public route — it handles
- * its own auth after the Shopify install flow. Middleware must not block it.
+ * FIXED (2026-03-08): /integrations/claim is a public route — the OAuth
+ * callback sends browsers there that may not be signed in, and the dashboard's
+ * gate asks for the sign-in. Middleware must not block it.
  *
  * FIXED (2026-12-11, BUG-373): every response from here also carries the
  * Content-Security-Policy, with `frame-ancestors` for the shop in ?shop= and the
@@ -50,10 +50,11 @@ const PUBLIC_ROUTES = [
   '/register',
   '/forgot-password',
   '/reset-password',
+  '/confirm-email',
   '/auth/callback',
   '/api/shopify',
   '/api/auth',
-  '/integrations/claim', // Shopify post-install claim flow — handles own auth
+  '/integrations/claim', // the dashboard's gate asks for the sign-in
 ];
 
 function isPublicRoute(pathname: string): boolean {
@@ -69,10 +70,10 @@ function isPublicRoute(pathname: string): boolean {
 // page, and fails Shopify's app review (STATIC_FRAME_ANCESTORS). See
 // https://shopify.dev/docs/apps/build/security/app-server/set-up-iframe-protection
 //
-// The shop comes from ?shop=, which Shopify and our OAuth callback put on the URL that
-// opens the app. It is used only if it is a plain <name>.myshopify.com host; anything
-// else (another domain, a second source, quotes, ";", whitespace, a port) gets the
-// admin alone, which is all the admin at admin.shopify.com needs.
+// The shop comes from ?shop=, which Shopify and the backend's install route put on the
+// URL that opens the app. It is used only if it is a plain <name>.myshopify.com host;
+// anything else (another domain, a second source, quotes, ";", whitespace, a port) gets
+// the admin alone, which is all the admin at admin.shopify.com needs.
 //
 // next.config.ts sends this same policy, with the admin alone, on every path, so the
 // paths this middleware does not run on (see `config.matcher`) are covered too. Next.js
@@ -124,9 +125,9 @@ function authGuard(request: NextRequest): NextResponse {
   // Skip middleware for public routes
   if (isPublicRoute(pathname)) {
     // A signed-in user who opens /login goes where ?redirect= asks (a path on this
-    // site only), otherwise to the dashboard. The Shopify install flow sends signed-in
-    // browsers to /login?redirect=/integrations/claim?integration_id=xxx, and
-    // dropping the redirect here would leave the store unlinked.
+    // site only), otherwise to the dashboard. The OAuth callback sends browsers to
+    // /login?redirect=/integrations/claim?integration_id=xxx whether they are signed
+    // in or not, and dropping the redirect here would leave the store unlinked.
     const hasAuth = request.cookies.get('ssp_auth')?.value === '1';
     if (hasAuth && pathname === '/login') {
       const target = afterLoginPath(request.nextUrl.searchParams.get('redirect'));

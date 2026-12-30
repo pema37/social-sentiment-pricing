@@ -87,6 +87,17 @@ describe('ProfileForm', () => {
     expect(screen.getByRole('button', { name: 'Save Changes' })).toHaveProperty('disabled', true);
   });
 
+  it('has nothing to save for an account without a name either, until one is typed', () => {
+    useAuthStore.setState({ user: { ...merchant, full_name: null } });
+    renderForm();
+
+    expect(nameField().value).toBe('');
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toHaveProperty('disabled', true);
+
+    type(nameField(), 'Mia');
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toHaveProperty('disabled', false);
+  });
+
   it('saves a name without asking for the password', async () => {
     api({ account: { ...merchant, full_name: 'Mia M.' } });
     renderForm();
@@ -156,6 +167,50 @@ describe('ProfileForm', () => {
 
     type(emailField(), 'third@example.net');
     expect(passwordField()?.value).toBe('');
+  });
+
+  it('says that a confirmation link is on its way to the new address (BUG-914)', async () => {
+    const account = { ...merchant, email: 'new@example.net', email_verified: false };
+    api({ account });
+    renderForm();
+
+    type(emailField(), 'New@example.net');
+    type(passwordField(), PASSWORD);
+    save();
+
+    expect((await screen.findByRole('status')).textContent).toBe(
+      'We are sending a confirmation link to new@example.net. Alert emails can be sent there once you have confirmed it. ' +
+        'No email after a few minutes? Send it again from Settings → Notifications.'
+    );
+    expect(screen.getByRole('link', { name: 'Settings → Notifications' }).getAttribute('href')).toBe('/settings/notifications');
+
+    // The next change is another matter.
+    await screen.findByRole('button', { name: 'Save Changes' });
+    api({ account: { ...account, full_name: 'Mia M.' } });
+    type(nameField(), 'Mia M.');
+    save();
+    await waitFor(() => expect(sent).toHaveLength(2));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save Changes' })).toHaveProperty('disabled', true));
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it.each<[string, Partial<User>]>([
+    ['a new name, though the address is not confirmed', { full_name: 'Mia M.', email_verified: false }],
+    ['a new address when an older backend does not say', { email: 'new@example.net' }],
+  ])('says nothing of a confirmation link after %s', async (_what, changes) => {
+    api({ account: { ...merchant, ...changes } });
+    renderForm();
+
+    if (changes.full_name) type(nameField(), changes.full_name);
+    if (changes.email) {
+      type(emailField(), changes.email);
+      type(passwordField(), PASSWORD);
+    }
+    save();
+
+    await waitFor(() => expect(toasts()).toHaveLength(1));
+    await screen.findByRole('button', { name: 'Save Changes' });
+    expect(screen.queryByRole('status')).toBeNull();
   });
 
   it('is saving, with the password still in its field, until the account has been read again', async () => {

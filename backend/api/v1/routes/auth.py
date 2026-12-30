@@ -35,6 +35,10 @@ no UTF-8 form) made /login and /login/oauth answer 500, only for an address that
 it is a wrong password (_password_matches). /register and /reset-password refuse it
 (_password_hash). A 422 of these routes no longer repeats the input, which may be a password or a
 token (core.routing.NoInputInErrorsRoute).
+
+NEW (2026-12-29, BUG-914): an address is confirmed with a link before alert e-mails go to it.
+POST /register sends one, POST /confirm-email takes its token, and a reset confirms the address its
+link went to (services/notification/email_confirmation.py).
 """
 
 import json
@@ -50,6 +54,7 @@ from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Re
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
 from jose import JWTError, jwt
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -61,6 +66,7 @@ from core.rate_limit import (
     AUTH_RATE_LIMIT,
     PASSWORD_RESET_RATE_LIMIT,
     REGISTER_RATE_LIMIT,
+    get_client_key,
     limiter,
     reset_mail_quota_ok,
 )
@@ -90,6 +96,7 @@ from core.token_revocation import (
 from db.session import get_session
 from models import User
 from schemas.auth import (
+    ConfirmEmailRequest,
     ForgotPasswordRequest,
     LoginRequest,
     RefreshRequest,
@@ -97,6 +104,13 @@ from schemas.auth import (
     ResetPasswordRequest,
     TokenResponse,
     UserResponse,
+)
+from services.notification.email_confirmation import (
+    address_key_of,
+    confirm_address,
+    decode_confirmation_token,
+    for_address,
+    send_confirmation_email,
 )
 from services.notification.password_reset_email import reset_mail_available, send_password_reset_email
 
@@ -418,9 +432,10 @@ def require_role(min_role: str) -> Callable[[User], User]:
 async def register(
     request: Request,
     payload: RegisterRequest,
+    background_tasks: BackgroundTasks,
     session: AsyncSession = Depends(get_session),
 ):
-    """Create a new user account."""
+    """Create a new user account. Its address gets a link that confirms it."""
     email = payload.email.lower()
 
     result = await session.execute(select(User).where(User.email == email))
@@ -445,8 +460,15 @@ async def register(
     )
 
     session.add(user)
-    await session.commit()
-    await session.refresh(user)
+    # Not refreshed afterwards: the row holds what was just set (expire_on_commit is off), and a
+    # read would open a transaction that stays open until the e-mail below has been sent.
+    try:
+        await session.commit()
+    except IntegrityError:  # another request has registered the address since the lookup
+        await session.rollback()
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="User already exists") from None
+
+    background_tasks.add_task(send_confirmation_email, user.id, user.email, get_client_key(request))
 
     return user
 
@@ -706,6 +728,39 @@ async def get_admin_data(current_user: User = Depends(require_role("ADMIN"))):
     return {"message": f"Hello {current_user.email}! You have ADMIN access."}
 
 
+# ───────────────────────────── The e-mail address ───────────────────────────── #
+
+# Every refusal of a token by POST /confirm-email: a 400, never a 401, for the reason of _RESET_REFUSED.
+_CONFIRMATION_REFUSED = "This confirmation link is not valid any more"
+
+
+@router.post("/confirm-email", status_code=status.HTTP_200_OK)
+@limiter.limit(AUTH_RATE_LIMIT)
+async def confirm_email(
+    request: Request,
+    payload: ConfirmEmailRequest,
+    session: AsyncSession = Depends(get_session),
+):
+    """
+    Confirm an account's e-mail address with the token of a confirmation link: alert e-mails go to
+    it from then on (BUG-914). Needs no session: the link may be opened on another device.
+
+    The link may be used again, for as long as it is valid and the account has the address.
+    """
+    link = _decoded(decode_confirmation_token, payload.token, "confirmation")
+    user = await session.get(User, link[0]) if link else None
+
+    if user is None or not await confirm_address(session, user, link[1]):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_CONFIRMATION_REFUSED,
+        )
+    await session.commit()
+    logger.info("E-mail address of user %s confirmed", user.id)
+
+    return {"message": "E-mail address confirmed"}
+
+
 # ───────────────────────────── Password Reset ───────────────────────────── #
 
 # Who a reset token is signed for when the address has no active account.
@@ -765,7 +820,7 @@ async def forgot_password(
     # credential for the account: never print or log it, or the link that holds it.
     account_id = str(user.id if active else _NO_ACCOUNT)
     requested_for = f"user {account_id}" if active else "an address with no active account"
-    token = create_reset_token(account_id)
+    token = for_address(create_reset_token(account_id), email)
     within_quota = reset_mail_quota_ok(email)
     recipient = user.email if active and within_quota else None
     logger.info(
@@ -825,6 +880,8 @@ async def reset_password(
     (60 minutes). When the sessions cannot be ended (Redis down), 503 PASSWORD_NOT_CHANGED: the
     password stays as it was, and the token can be used again.
 
+    It also confirms the account's address, which the link went to (BUG-914).
+
     FIXED (2026-12-11, BUG-352): an inactive account could set a new password, and a token
     without iat skipped the check that it had not been used.
     FIXED (2026-12-21): a token python-jose cannot parse (no UTF-8 form, a header of JSON nested
@@ -871,6 +928,15 @@ async def reset_password(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="New password has characters that cannot be used",
+        )
+
+    # A link to an address the account no longer has is refused here as well: users.updated_at is
+    # taken before a change is stored, and a link asked for in between is newer than it.
+    address_key = address_key_of(payload.token)  # None: sent before links named their address
+    if address_key is not None and not await confirm_address(session, user, address_key):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_RESET_REFUSED,
         )
 
     if not await store_new_password(session, user, hashed_password, _RESET_REFUSED):

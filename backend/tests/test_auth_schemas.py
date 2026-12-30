@@ -14,6 +14,7 @@ import pytest
 from pydantic import ValidationError
 
 from schemas.auth import (
+    ConfirmEmailRequest,
     ForgotPasswordRequest,
     LoginRequest,
     RefreshRequest,
@@ -90,6 +91,7 @@ class TestRegisterRequest:
         LoginRequest(email="user@example.com", password="s3cret-typed"),
         RefreshRequest(refresh_token="s3cret-typed"),
         ResetPasswordRequest(token="s3cret-typed", new_password="s3cret-typed"),
+        ConfirmEmailRequest(token="s3cret-typed"),
     ],
     ids=lambda request_body: type(request_body).__name__,
 )
@@ -189,6 +191,7 @@ class TestUserResponse:
             "email": "test@example.com",
             "role": "USER",
             "is_active": True,
+            "email_verified": False,
             "created_at": datetime.now(UTC),
         }
 
@@ -249,6 +252,7 @@ class TestUserResponse:
             email="t@t.com",
             role="USER",
             is_active=True,
+            email_verified=False,
             created_at=datetime.now(UTC),
         )
         assert isinstance(resp.id, uuid.UUID)

@@ -28,6 +28,11 @@ export interface MessageResponse {
   message: string;
 }
 
+/** The answer to a request for the confirmation email: it went out, or there is nothing to confirm. */
+export interface EmailConfirmationResponse {
+  status: 'sent' | 'already_confirmed';
+}
+
 export const authApi = {
   // Authentication
   login: (email: string, password: string) =>
@@ -67,6 +72,15 @@ export const authApi = {
   // The token goes in the body, never in a URL. Every refusal of the token is a 400.
   resetPassword: (token: string, newPassword: string) =>
     api.post<MessageResponse>('/api/v1/auth/reset-password', { token, new_password: newPassword }),
+
+  // Confirming the email address (BUG-914). As above: the token goes in the body, and every
+  // refusal of it is a 400. It needs no session.
+  confirmEmail: (token: string) =>
+    api.post<MessageResponse>('/api/v1/auth/confirm-email', { token }),
+
+  // Emails the signed-in account the link that confirms its address.
+  sendEmailConfirmation: () =>
+    api.post<EmailConfirmationResponse>('/api/v1/users/me/email-confirmation'),
 
   // Profile management
   updateProfile: (data: UpdateProfileRequest) =>

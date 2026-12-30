@@ -332,6 +332,122 @@ def reset_mail_quota_ok(email: str) -> bool:
         return False
 
 
+# ───────────────────── E-mails that confirm an address (BUG-914) ───────────────────── #
+
+# What a confirmation e-mail is counted against, in this order: what one limit refuses does not use up
+# the ones after it.
+CONFIRMATION_MAIL_LIMIT: str = "3/hour;5/day"  # one account to one mailbox: nobody else can use these up
+CONFIRMATION_MAILBOX_LIMIT: str = "10/day"  # to one mailbox, whoever asks
+CONFIRMATION_ACCOUNT_LIMIT: str = "10/day"  # of one account, whatever addresses it takes
+CONFIRMATION_CLIENT_LIMIT: str = "10/hour"  # at the request of one client
+# All together. The SendGrid plan sends 100 e-mails a day (services/notification/email_service.py), and
+# password resets and alerts need room too. To be raised with the plan.
+CONFIRMATION_MAILS_PER_DAY: str = "60/day"
+# Per account: the confirmation e-mail that goes out in place of an alert e-mail.
+CONFIRMATION_REMINDER_LIMIT: str = "1 per 7 day"
+# The notice to the old address after a change: to one address, and of one account.
+CHANGE_NOTICE_LIMIT: str = "3/hour;5/day"
+CHANGE_NOTICE_ACCOUNT_LIMIT: str = "5/day"
+
+_CONFIRMATION_MAIL_SCOPE = "confirm-mail"
+_CONFIRMATION_REMINDER_SCOPE = "confirm-reminder"
+_CHANGE_NOTICE_SCOPE = "change-notice"
+
+
+def mailbox_of(address: str) -> str:
+    """The mailbox behind an address, for counting only: a "+tag", and at Gmail a dot, changes nothing."""
+    name, _, domain = address.lower().rpartition("@")
+    name = name.partition("+")[0] or name
+    if domain in ("gmail.com", "googlemail.com"):
+        name, domain = name.replace(".", ""), "gmail.com"
+    return f"{name}@{domain}"
+
+
+def _mail_key(purpose: bytes, address: str) -> str:
+    """An address as a counter names it: see reset_mail_quota_ok."""
+    message = purpose + b"\x00" + address.encode()
+    return hmac.new(settings.JWT_SECRET_KEY.encode(), message, hashlib.sha256).hexdigest()[:32]
+
+
+def _count_mail(*counts: tuple[str, str, str]) -> bool:
+    """Count one e-mail under each (limits, scope, key), up to the first that has no room for it."""
+    counter = _budget_counter()
+    return all(counter.hit(window, scope, key) for limits, scope, key in counts for window in parse_limits(limits))
+
+
+def _account_and_mailbox(account_id: UUID, address: str) -> tuple[str, str]:
+    """The scope and the key of CONFIRMATION_MAIL_LIMIT."""
+    return _CONFIRMATION_MAIL_SCOPE, f"{account_id}-{_mail_key(b'confirmation-mail', mailbox_of(address))}"
+
+
+def confirmation_mail_quota_ok(account_id: UUID, address: str, client: str | None = None) -> bool:
+    """
+    Count one confirmation e-mail and say whether it is within every limit above. `client` is the
+    visitor who asked for it (get_client_key), None when the app sends it by itself.
+
+    As reset_mail_quota_ok (a keyed hash of the address, fails closed), but in moving windows, like
+    the AI budgets: a fixed hour lets three out at its end and three more at the start of the next.
+    """
+    try:
+        mailbox = _mail_key(b"confirmation-mail", mailbox_of(address))
+        return _count_mail(
+            (CONFIRMATION_MAIL_LIMIT, *_account_and_mailbox(account_id, address)),
+            (CONFIRMATION_MAILBOX_LIMIT, f"{_CONFIRMATION_MAIL_SCOPE}-mailbox", mailbox),
+            (CONFIRMATION_ACCOUNT_LIMIT, f"{_CONFIRMATION_MAIL_SCOPE}-account", str(account_id)),
+            *([(CONFIRMATION_CLIENT_LIMIT, f"{_CONFIRMATION_MAIL_SCOPE}-client", client)] if client else []),
+            (CONFIRMATION_MAILS_PER_DAY, f"{_CONFIRMATION_MAIL_SCOPE}-all", "all"),
+        )
+    except Exception as exc:
+        logger.warning("Confirmation e-mail quota could not be checked (%s): no e-mail is sent", type(exc).__name__)
+        return False
+
+
+def take_back_confirmation_mail(account_id: UUID, address: str) -> None:
+    """The e-mail counted last never left: the account may ask for one to this mailbox again."""
+    try:
+        for window in parse_limits(CONFIRMATION_MAIL_LIMIT):
+            _budget_counter().clear(window, *_account_and_mailbox(account_id, address))
+    except Exception as exc:
+        logger.warning("Confirmation e-mail could not be taken back (%s)", type(exc).__name__)
+
+
+def change_notice_quota_ok(account_id: UUID, old_address: str) -> bool:
+    """
+    Count one notice to the old address of an account and say whether it may go out.
+
+    The notice that matters is the one to the owner of an account somebody else has taken over. So the
+    count is of the address as it is written: only the account that holds it can have used it up,
+    where another spelling of the mailbox would do for any account. And it fails open.
+    """
+    try:
+        return _count_mail(
+            (CHANGE_NOTICE_LIMIT, _CHANGE_NOTICE_SCOPE, _mail_key(b"change-notice", old_address.lower())),
+            (CHANGE_NOTICE_ACCOUNT_LIMIT, f"{_CHANGE_NOTICE_SCOPE}-account", str(account_id)),
+        )
+    except Exception as exc:
+        logger.warning("E-mail change notice could not be counted (%s): it is sent", type(exc).__name__)
+        return True
+
+
+def confirmation_reminder_ok(account_id: UUID) -> bool:
+    """Count one reminder for the account and say whether it is within CONFIRMATION_REMINDER_LIMIT. Fails closed."""
+    try:
+        limit = parse_limit(CONFIRMATION_REMINDER_LIMIT)
+        return _budget_counter().hit(limit, _CONFIRMATION_REMINDER_SCOPE, str(account_id))
+    except Exception as exc:
+        logger.warning("Confirmation reminder could not be counted (%s): none is sent", type(exc).__name__)
+        return False
+
+
+def take_back_confirmation_reminder(account_id: UUID) -> None:
+    """The reminder counted last was not sent: the account may get one again."""
+    try:
+        limit = parse_limit(CONFIRMATION_REMINDER_LIMIT)
+        _budget_counter().clear(limit, _CONFIRMATION_REMINDER_SCOPE, str(account_id))
+    except Exception as exc:
+        logger.warning("Confirmation reminder could not be taken back (%s)", type(exc).__name__)
+
+
 # ───────────────────── AI budgets per signed-in user ───────────────────── #
 
 # What one signed-in user can make the AI providers do, from any address and through any
@@ -348,6 +464,8 @@ def reset_mail_quota_ok(email: str) -> bool:
 #                                429 when the call budget is spent, counting nothing: for a
 #                                route that reads data before it knows whether it will ask the
 #                                model, and counts the call (charge_ai_call) only then
+# A counted call can become two paid ones: Gemini gives an answer that cannot be used, and OpenAI is
+# asked. services/ai_generator.py then counts the second for the same user (core/ai_payer.py).
 # A budget bounds one account. Nothing here bounds what many accounts spend together.
 
 # A multi-agent run: three or more model calls for one request, some with an image, tools or
@@ -481,9 +599,17 @@ def ai_pipeline_allowed(user_id: UUID | str) -> bool:
     return _grant(AI_PIPELINE_RATE_LIMIT, _AI_PIPELINE_SCOPE, user_id, 1)[0] == 1
 
 
+def _set_payer(user_id: UUID | str) -> None:
+    """A second paid call of this request, should one follow, counts for the same user (BUG-710)."""
+    from core.ai_payer import set_ai_payer
+
+    set_ai_payer(lambda: grant_ai_calls(user_id) == 1)
+
+
 def charge_ai_call(user_id: UUID | str) -> None:
     """Count one single model call for the user: 429 when AI_CALL_RATE_LIMIT is spent."""
     _charge(AI_CALL_RATE_LIMIT, _AI_CALL_SCOPE, user_id)
+    _set_payer(user_id)
 
 
 def charge_competitor_search(user_id: UUID | str) -> None:
@@ -510,4 +636,5 @@ def grant_ai_calls(user_id: UUID | str, wanted: int = 1) -> int:
     counted against AI_CALL_RATE_LIMIT. For a route that has an answer without the model (a
     rule-based summary, VADER) for the calls that are not granted.
     """
+    _set_payer(user_id)
     return _grant(AI_CALL_RATE_LIMIT, _AI_CALL_SCOPE, user_id, wanted)[0]

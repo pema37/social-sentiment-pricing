@@ -9,11 +9,14 @@ not make the change can learn of it.
 
 A fixed text: it names neither address (whoever reads the old mailbox need not learn the new
 one) and holds no link. Nothing here raises or logs an address: the change is made already and
-stays, whatever becomes of the notice. Without SendGrid configured nothing is sent.
+stays, whatever becomes of the notice. Without SendGrid configured nothing is sent, and no more than
+core/rate_limit.py allows: an account can take the address of somebody who has none, and leave it again.
 """
 
 import logging
+from uuid import UUID
 
+from core.rate_limit import change_notice_quota_ok
 from services.notification import sendgrid_client
 
 logger = logging.getLogger(__name__)
@@ -28,20 +31,23 @@ _CHANGED = (
     "The e-mail address of your ActualPrice account was changed. "
     "E-mails that reset its password now go to the new address."
 )
-_NOTHING_TO_DO = "If you changed it, there is nothing to do."
+_YOU = "If you changed it, confirm the new address with the link we sent there."
 _ACT = f"If you did not change it, contact support right away: {SUPPORT_EMAIL}"
 
-_TEXT = f"Hello,\n\n{_CHANGED}\n\n{_NOTHING_TO_DO}\n\n{_ACT}\n\nActualPrice\n"
+_TEXT = f"Hello,\n\n{_CHANGED}\n\n{_YOU}\n\n{_ACT}\n\nActualPrice\n"
 _HTML = (
     "<div style=\"font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; "
     'max-width: 560px; color: #1f2937; line-height: 1.5;">'
-    f"<p>Hello,</p><p>{_CHANGED}</p><p>{_NOTHING_TO_DO}</p><p>{_ACT}</p><p>ActualPrice</p>"
+    f"<p>Hello,</p><p>{_CHANGED}</p><p>{_YOU}</p><p>{_ACT}</p><p>ActualPrice</p>"
     "</div>"
 )
 
 
-async def send_email_change_notice(old_address: str) -> None:
+async def send_email_change_notice(account_id: UUID, old_address: str) -> None:
     """Tell `old_address` that the account's e-mail address was changed. Never raises."""
+    if not change_notice_quota_ok(account_id, old_address):
+        logger.warning("E-mail change notice of user %s not sent: too many were sent already", account_id)
+        return
     try:
         result = await sendgrid_client.send_mail(
             to=old_address,

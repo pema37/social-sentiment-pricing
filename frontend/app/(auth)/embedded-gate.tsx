@@ -1,10 +1,8 @@
 'use client';
 
-export const dynamic = 'force-dynamic';
-
 // frontend/app/(auth)/embedded-gate.tsx
 //
-// The gate of the sign-in pages (/login, /register, /forgot-password, /reset-password).
+// The gate of the sign-in pages (/login, /register, /forgot-password, /reset-password, /confirm-email).
 // Inside the Shopify admin there is no sign-in page: the app signs in with Shopify's ID token on
 // the dashboard (its embedded gate, components/features/embedded).
 //
@@ -26,9 +24,9 @@ export const dynamic = 'force-dynamic';
 // renders as before.
 
 import { useSearchParams, useRouter } from 'next/navigation';
-import { Suspense, useEffect, useSyncExternalStore } from 'react';
-import { documentMode, type DocumentMode } from '@/lib/domain/embedded';
+import { Suspense, useEffect } from 'react';
 import { DEFAULT_AFTER_LOGIN } from '@/lib/domain/redirects';
+import { useDocumentMode } from '@/lib/hooks/use-document-mode';
 import {
   EmbeddedReturning,
   EmbeddedSignInPageNotice,
@@ -36,20 +34,10 @@ import {
   embeddedShopOf,
 } from '@/components/features/embedded';
 
-/** Nothing to subscribe to: a document keeps its mode for its whole life. */
-function subscribeToNothing(): () => void {
-  return () => {};
-}
-
-function clientDocumentMode(): DocumentMode {
-  return documentMode(window);
-}
-
-function serverDocumentMode(): DocumentMode {
-  return 'unknown';
-}
-
-/** The shop App Bridge names, once its script has loaded (only read inside Shopify). */
+/**
+ * The shop App Bridge names (only read inside Shopify). The page waits for its script (app/layout.tsx),
+ * so the shop is known at the first render, unless the script could not be loaded or refused to start.
+ */
 function appBridgeShop(): unknown {
   return typeof window !== 'undefined' ? window.shopify?.config?.shop : undefined;
 }
@@ -57,7 +45,7 @@ function appBridgeShop(): unknown {
 function Gate({ children }: { children: React.ReactNode }) {
   const searchParams = useSearchParams();
   const router = useRouter();
-  const mode = useSyncExternalStore(subscribeToNothing, clientDocumentMode, serverDocumentMode);
+  const mode = useDocumentMode();
   const insideShopify = mode === 'embedded';
   const returnPath = insideShopify ? embeddedReturnPath(searchParams, embeddedShopOf(searchParams, appBridgeShop())) : null;
 

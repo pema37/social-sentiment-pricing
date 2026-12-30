@@ -8,11 +8,13 @@
 // only.
 
 import { useState } from 'react';
+import Link from 'next/link';
 import { Card, CardTitle } from '@/components/ui';
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
 import { User, Mail, Lock, Save } from 'lucide-react';
 import { useAuthStore } from '@/lib/stores/auth-store';
+import { NOTIFICATION_SETTINGS_PATH, unconfirmedAddress } from '@/lib/domain/email-confirmation';
 import { useUpdateProfile } from '@/lib/hooks/use-user';
 import type { UpdateProfileRequest } from '@/types';
 
@@ -28,8 +30,10 @@ export function ProfileForm() {
   const [fullName, setFullName] = useState(user?.full_name || '');
   const [email, setEmail] = useState(user?.email || '');
   const [currentPassword, setCurrentPassword] = useState('');
+  // The new address a confirmation link goes to, after a change of address (BUG-914).
+  const [linkGoesTo, setLinkGoesTo] = useState<string | null>(null);
 
-  const nameChanges = fullName !== user?.full_name;
+  const nameChanges = fullName !== (user?.full_name ?? '');
   const emailChanges = isAnotherAddress(email, user?.email);
 
   const handleEmailChange = (value: string) => {
@@ -50,9 +54,11 @@ export function ProfileForm() {
     }
 
     if (Object.keys(updates).length > 0) {
+      setLinkGoesTo(null);
       updateProfile.mutate(updates, {
-        onSuccess: () => {
+        onSuccess: (account) => {
           setCurrentPassword('');
+          if (updates.email) setLinkGoesTo(unconfirmedAddress(account));
           updateProfile.reset(); // drops the request, which holds the password
         },
       });
@@ -127,6 +133,17 @@ export function ProfileForm() {
               Needed to change your email address, which is where password resets are sent
             </p>
           </div>
+        )}
+
+        {linkGoesTo && (
+          <p role="status" className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-sm text-blue-700">
+            We are sending a confirmation link to <strong className="break-all">{linkGoesTo}</strong>. Alert emails
+            can be sent there once you have confirmed it. No email after a few minutes? Send it again from{' '}
+            <Link href={NOTIFICATION_SETTINGS_PATH} className="font-medium underline">
+              Settings → Notifications
+            </Link>
+            .
+          </p>
         )}
 
         <div className="pt-4">

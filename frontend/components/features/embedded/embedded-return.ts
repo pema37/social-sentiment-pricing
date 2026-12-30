@@ -1,9 +1,9 @@
 // frontend/components/features/embedded/embedded-return.ts
 //
-// Where a framed visitor of a sign-in page (/login, /register, /forgot-password, /reset-password)
-// is sent back into the app (design R9 4.7). Inside the Shopify admin there is no sign-in page:
-// the app signs in with Shopify's ID token (the dashboard's embedded gate). Pure: no React, no
-// window.
+// Where a framed visitor of a sign-in page (/login, /register, /forgot-password, /reset-password,
+// /confirm-email) is sent back into the app (design R9 4.7). Inside the Shopify admin there is no
+// sign-in page: the app signs in with Shopify's ID token (the dashboard's embedded gate). Pure: no
+// React, no window.
 
 import { DEFAULT_AFTER_LOGIN, safeRedirectPath } from '@/lib/domain/redirects';
 import { shopDomainOrNull } from '@/lib/domain/embedded';
@@ -12,7 +12,7 @@ import { shopDomainOrNull } from '@/lib/domain/embedded';
 const SITE = 'https://site.invalid';
 
 // Sending a framed visitor to one of these would only bring them back to this gate.
-const SIGN_IN_PAGES = ['/login', '/register', '/forgot-password', '/reset-password'];
+const SIGN_IN_PAGES = ['/login', '/register', '/forgot-password', '/reset-password', '/confirm-email'];
 
 function isSignInPage(pathname: string): boolean {
   return SIGN_IN_PAGES.some((page) => pathname === page || pathname.startsWith(`${page}/`));

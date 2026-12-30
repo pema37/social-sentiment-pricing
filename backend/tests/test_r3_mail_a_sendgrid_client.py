@@ -267,8 +267,11 @@ async def test_an_error_answer_is_a_failure_that_names_the_status_only(configure
     assert [record.levelno for record in logs.records() if record.name == sendgrid_client.__name__] == [logging.WARNING]
 
 
-@pytest.mark.parametrize("exception", [httpx.ReadTimeout, httpx.ConnectTimeout, httpx.WriteTimeout, httpx.PoolTimeout])
-async def test_a_timeout_is_a_failure_and_does_not_raise(configured, provider, logs, exception):
+@pytest.mark.parametrize(
+    ("exception", "may_have_gone_out"),
+    [(httpx.ReadTimeout, True), (httpx.WriteTimeout, True), (httpx.ConnectTimeout, False), (httpx.PoolTimeout, False)],
+)
+async def test_a_timeout_is_a_failure_and_does_not_raise(configured, provider, logs, exception, may_have_gone_out):
     def answer(request):
         raise exception(f"timed out sending to {RECIPIENT}", request=request)
 
@@ -276,14 +279,21 @@ async def test_a_timeout_is_a_failure_and_does_not_raise(configured, provider, l
 
     result = await _send()
 
-    assert result == sendgrid_client.SendResult(success=False, error="Email provider timed out")
+    assert result == sendgrid_client.SendResult(
+        success=False, error="Email provider timed out", may_have_gone_out=may_have_gone_out
+    )
     logged = logs.text()
     assert exception.__name__ in logged
     _assert_nothing_secret_in(logged)
 
 
-@pytest.mark.parametrize("exception", [httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError])
-async def test_an_unreachable_provider_is_a_failure_and_does_not_raise(configured, provider, logs, exception):
+@pytest.mark.parametrize(
+    ("exception", "may_have_gone_out"),
+    [(httpx.ConnectError, False), (httpx.ReadError, True), (httpx.RemoteProtocolError, True)],
+)
+async def test_an_unreachable_provider_is_a_failure_and_does_not_raise(
+    configured, provider, logs, exception, may_have_gone_out
+):
     def answer(request):
         raise exception(f"cannot reach the provider for {RECIPIENT}", request=request)
 
@@ -291,7 +301,9 @@ async def test_an_unreachable_provider_is_a_failure_and_does_not_raise(configure
 
     result = await _send()
 
-    assert result == sendgrid_client.SendResult(success=False, error="Email provider unreachable")
+    assert result == sendgrid_client.SendResult(
+        success=False, error="Email provider unreachable", may_have_gone_out=may_have_gone_out
+    )
     logged = logs.text()
     assert exception.__name__ in logged
     _assert_nothing_secret_in(logged)
@@ -305,7 +317,7 @@ async def test_an_unexpected_error_is_a_failure_and_does_not_raise(configured, p
 
     result = await _send()
 
-    assert result == sendgrid_client.SendResult(success=False, error="Email could not be sent")
+    assert result == sendgrid_client.SendResult(success=False, error="Email could not be sent", may_have_gone_out=True)
     logged = logs.text()
     assert "RuntimeError" in logged
     _assert_nothing_secret_in(logged)

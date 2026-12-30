@@ -325,8 +325,13 @@ class StoppedClock(datetime):
         return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
 
 
-async def merchant(db, *, active=True, name="Widget", email=None):
-    owner = User(email=email or f"merchant-{uuid4().hex[:12]}@example.com", hashed_password="x", is_active=active)
+async def merchant(db, *, active=True, name="Widget", email=None, confirmed=True):
+    owner = User(
+        email=email or f"merchant-{uuid4().hex[:12]}@example.com",
+        hashed_password="x",
+        is_active=active,
+        email_verified_at=NOW - timedelta(days=30) if confirmed else None,
+    )
     product = Product(user_id=owner.id, name=name, current_price=Decimal("20.00"), base_price=Decimal("20.00"))
     competitor = Competitor(user_id=owner.id, name="Acme")
     listing = CompetitorProduct(
@@ -724,6 +729,19 @@ class TestLimits:
         assert len(await alerts_of(db, fine.user)) == 1
         assert await alerts_of(db, broken.user) == []
 
+    async def test_a_run_in_which_every_configuration_fails_has_failed(self, db, evaluator, monkeypatch):
+        """BUG-940: it ended normally, a success for whoever watches the schedule."""
+        for _ in range(2):
+            await add(db, configuration((await merchant(db)).user))
+
+        async def fails(*_):
+            raise RuntimeError("the database went away")
+
+        monkeypatch.setitem(evaluator.tasks._PRODUCERS, "competitor_price_change", fails)
+
+        with pytest.raises(RuntimeError, match="went away"):
+            await evaluator.run(NOW)
+
 
 class TestRecommendationsAndAppliedPrices:
     async def test_a_new_pending_recommendation(self, db, evaluator):
@@ -1032,6 +1050,37 @@ class TestDispatch:
         assert email["to_email"] == "owner@shop.example"
         assert email["subject"] == "[ActualPrice] Competitor price increase: Acme on Widget"
         assert "event_keys" not in (email["alert_data"] or {})
+
+    @pytest.mark.parametrize("without_celery", [False, True], ids=["task", "fallback"])
+    async def test_no_alert_e_mail_to_an_address_nobody_confirmed(
+        self, db, outbox, generator, monkeypatch, without_celery
+    ):
+        """BUG-914. The confirmation itself: integration_security/test_email_confirmation.py."""
+        reminded = []
+
+        async def remind_to_confirm(account_id, address):
+            reminded.append((account_id, address))
+
+        name = "services.notification.email_confirmation"
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace(remind_to_confirm=remind_to_confirm))
+        shop = await merchant(db, email="somebody-else@elsewhere.example", confirmed=False)
+        config, alert = await alert_to_send(
+            db, shop, ["email", "in_app", "webhook"], channel_settings={"webhook_url": "https://hooks.shop.example/a"}
+        )
+
+        if without_celery:
+            async with db.sessions() as session:
+                mine, rule = await session.get(Alert, alert.id), await session.get(AlertConfiguration, config.id)
+                await generator.AlertGenerator(session, use_celery=False)._dispatch_alert(mine, rule)
+        else:
+            result = await notification_tasks._dispatch_alert_async(alert.id)
+            assert "not confirmed" in result["errors"]["email"]
+
+        sent = await stored(db, Alert, alert.id)
+        assert outbox.emails == []
+        assert (sent.channels_sent, sent.channels_failed) == (["in_app", "webhook"], ["email"])
+        assert len(outbox.webhooks) == 1
+        assert reminded == [(shop.user.id, "somebody-else@elsewhere.example")]
 
     async def test_twenty_alert_e_mails_a_day_per_merchant(self, db, outbox, generator):
         shop = await merchant(db)

@@ -301,9 +301,15 @@ def test_every_request_schedules_the_same_background_task_with_only_the_values_d
     for number, address in enumerate((UNKNOWN, INACTIVE, ACTIVE), start=1):
         assert (_ask(client, address, number).status_code) == 200
 
-    # one task per request, with the token the request signed; a recipient for the active account only
-    assert scheduled == [(None, signed[0][1]), (None, signed[1][1]), (ACTIVE, signed[2][1])]
-    assert [user_id for user_id, _token in signed] == [NOBODY, NOBODY, str(users.by_email[ACTIVE].id)]
+    # one task per request, with a token for who the request signed for; a recipient for the active account only
+    assert [recipient for recipient, _token in scheduled] == [None, None, ACTIVE]
+    accounts = [NOBODY, NOBODY, str(users.by_email[ACTIVE].id)]
+    assert [user_id for user_id, _token in signed] == accounts
+    assert [auth_routes.decode_reset_token(token) for _recipient, token in scheduled] == accounts
+    # each token names the address asked for (BUG-914), a hash of it, whether it has an account or not
+    claims = [importlib.import_module("core.security").jwt.get_unverified_claims(token) for _, token in scheduled]
+    assert [sorted(names) for names in claims] == [["adr", "exp", "iat", "sub", "type"]] * 3
+    assert len({names["adr"] for names in claims}) == 3
 
 
 async def test_the_answer_is_complete_before_the_email_goes_out(auth_routes, users, mail_settings, monkeypatch):

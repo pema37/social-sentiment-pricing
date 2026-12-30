@@ -19,16 +19,17 @@ import {
 } from '@/lib/auth/token';
 import { AFTER_RESET_PATH } from '@/lib/domain/password-reset';
 import { safeRedirectPath } from '@/lib/domain/redirects';
+import { toast } from '@/lib/hooks/use-toast';
 import { onSignedInUserChange, useAuthStore } from '@/lib/stores/auth-store';
 import { useRouter } from 'next/navigation';
 
 // Get current user
-export function useUser() {
+export function useUser({ staleTime = 5 * 60 * 1000 /* 5 minutes */ } = {}) {
   return useQuery({
     queryKey: authKeys.user(),
     queryFn: () => authApi.me(),
     enabled: isAuthenticated(),
-    staleTime: 5 * 60 * 1000, // 5 minutes
+    staleTime,
     retry: false,
   });
 }
@@ -104,6 +105,36 @@ export function useResetPassword() {
       authApi.resetPassword(token, newPassword),
     onSuccess: () => {
       router.replace(AFTER_RESET_PATH);
+    },
+  });
+}
+
+/**
+ * Confirm an email address with the token of the link sent to it (BUG-914). The visitor may be
+ * signed out, or signed in to another account than the link's: the signed-in account is read
+ * again, never marked as confirmed here.
+ */
+export function useConfirmEmail() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (token: string) => authApi.confirmEmail(token),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: authKeys.user() });
+    },
+  });
+}
+
+/** Email the signed-in account the link that confirms its address (BUG-914). */
+export function useSendEmailConfirmation() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: () => authApi.sendEmailConfirmation(),
+    onSuccess: async ({ status }) => {
+      if (status !== 'already_confirmed') return;
+      toast.success('Your email address is already confirmed');
+      await queryClient.invalidateQueries({ queryKey: authKeys.user() });
     },
   });
 }

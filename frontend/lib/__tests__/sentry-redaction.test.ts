@@ -64,6 +64,9 @@ describe('redact', () => {
   it.each([
     [`/reset-password?token=${TOKEN}`, '/reset-password?token=[REDACTED_TOKEN]'],
     ['/reset-password?token=not-a-jwt-at-all&x=1', '/reset-password?token=[REDACTED_TOKEN]&x=1'],
+    // The link that confirms an email address (BUG-914)
+    [`/confirm-email?token=${TOKEN}`, '/confirm-email?token=[REDACTED_TOKEN]'],
+    ['/confirm-email?token=not-a-jwt-at-all', '/confirm-email?token=[REDACTED_TOKEN]'],
     ['token=abc123&x=1', 'token=[REDACTED_TOKEN]&x=1'],
     ['/oauth#access_token=abc123', '/oauth#access_token=[REDACTED_TOKEN]'],
     ['/x?reset_token=abc&TOKEN=def', '/x?reset_token=[REDACTED_TOKEN]&TOKEN=[REDACTED_TOKEN]'],

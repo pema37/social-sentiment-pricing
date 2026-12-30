@@ -31,6 +31,7 @@ import json
 import logging
 import time
 from types import SimpleNamespace
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -64,6 +65,7 @@ ASK_FOR_DEACTIVATION = "Enter your current password to deactivate your account."
 INCORRECT = "Current password is incorrect"
 
 NOTICE_CATEGORY = "email_change_notice"
+CONFIRMATION_CATEGORY = "email_confirmation"  # to the new address: test_email_confirmation.py
 RESET_CATEGORY = "password_reset"
 
 
@@ -429,12 +431,13 @@ class TestWithThePassword:
             "full_name",
             "role",
             "is_active",
+            "email_verified",
             "eth_wallet_address",
             "bsv_wallet_address",
         }
         assert response.json()["email"] == "new.address@example.net"
         assert (await stored(signed_in.user_id))[:3] == ("new.address@example.net", None, "Mia M.")
-        assert outbox.sent == [(NOTICE_CATEGORY, OLD)]
+        assert outbox.sent == [(NOTICE_CATEGORY, OLD), (CONFIRMATION_CATEGORY, "new.address@example.net")]
 
         login = await site.browser().post(LOGIN, json={"email": "new.address@example.net", "password": PASSWORD})
         assert login.status_code == 200
@@ -511,7 +514,7 @@ class TestWithThePassword:
 
         await signed_in.client.patch(USERS_ME, json={"email": NEW, "current_password": PASSWORD})
 
-        assert seen == [0]
+        assert seen == [0, 0]  # the notice, and the confirmation to the new address
 
 
 # ---------------------------------------------------------------------------
@@ -522,10 +525,12 @@ class TestWithThePassword:
 class TestTheNotice:
     @pytest.fixture
     def notice(self, real_application_modules, outbox):
+        # The notices to one address are counted, also over the tests.
+        importlib.import_module("core.rate_limit").limiter.reset()
         return importlib.import_module("services.notification.email_change_notice")
 
     async def test_what_it_says(self, notice, outbox):
-        await notice.send_email_change_notice(OLD)
+        await notice.send_email_change_notice(uuid4(), OLD)
 
         (message,) = outbox.messages
         assert message["personalizations"] == [{"to": [{"email": OLD}]}]
@@ -544,14 +549,14 @@ class TestTheNotice:
     async def test_the_new_address_is_in_no_part_of_it(self, signed_in, outbox):
         await signed_in.client.patch(USERS_ME, json={"email": NEW, "current_password": PASSWORD})
 
-        (message,) = outbox.messages
-        assert NEW not in json.dumps(message)
+        assert [category for category, _ in outbox.sent] == [NOTICE_CATEGORY, CONFIRMATION_CATEGORY]
+        assert NEW not in json.dumps(outbox.messages[0])
 
     async def test_nothing_without_a_configured_provider(self, notice, outbox, settings, monkeypatch, caplog):
         monkeypatch.setattr(settings, "SENDGRID_FROM_EMAIL", None)
         caplog.set_level(logging.DEBUG)
 
-        await notice.send_email_change_notice(OLD)
+        await notice.send_email_change_notice(uuid4(), OLD)
 
         assert outbox.messages == []
         assert "SendGrid is not configured" in caplog.text
@@ -573,7 +578,7 @@ class TestTheNotice:
             monkeypatch.setattr(notice.sendgrid_client, "send_mail", explode)
         caplog.set_level(logging.INFO)
 
-        await notice.send_email_change_notice(OLD)
+        await notice.send_email_change_notice(uuid4(), OLD)
 
         assert "E-mail change notice not sent" in caplog.text
         assert OLD not in caplog.text

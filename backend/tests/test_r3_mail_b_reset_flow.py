@@ -14,7 +14,8 @@ And POST /reset-password on its own:
   * every refusal is a 400, never a 401: a 401 would send the browser through the API client's
     session refresh and on to the login page as an expired session;
   * the new password is 8 to 128 characters (a longer one made the password hasher answer 500
-    past 4096 characters, and bcrypt reads only the first 72 bytes anyway).
+    past 4096 characters, and bcrypt reads only the first 72 bytes anyway);
+  * a reset confirms the address the link went to (BUG-914), and only that one.
 
 The application modules are imported from the real settings, like tests/test_api_health.py
 does: run with test values in the environment and without backend/.env, as CI does.
@@ -410,6 +411,65 @@ async def test_an_inactive_account_cannot_reset_its_password(api, accounts, app_
 
     assert (response.status_code, response.json()) == (400, REFUSED)
     assert await accounts.password_is(user_id, OLD_PASSWORD)
+
+
+async def _emailed_token(api, provider) -> str:
+    """The token of the link that POST /forgot-password sends to EMAIL."""
+    assert (await api.post(FORGOT, {"email": EMAIL})).status_code == 200
+    return _link_and_token(provider.payloads()[-1])[1]
+
+
+async def test_a_reset_confirms_the_address(api, accounts, provider):
+    user_id = await accounts.add()
+    token = await _emailed_token(api, provider)
+    assert (await accounts.get(user_id)).email_verified_at is None
+
+    response = await api.post(RESET, {"token": token, "new_password": NEW_PASSWORD})
+
+    assert response.status_code == 200
+    confirmed = (await accounts.get(user_id)).email_verified_at
+    assert timedelta(0) <= datetime.now(UTC) - confirmed < timedelta(minutes=5)
+
+
+async def test_a_link_to_an_address_the_account_no_longer_has(api, accounts, app_modules, database, provider):
+    """
+    users.updated_at is taken before the change of the address is stored, which may wait for a lock.
+    A link sent to the old address meanwhile is newer than it, and passed for one to the new address.
+    """
+    user_id = await accounts.add()
+    token = await _emailed_token(api, provider)
+    change = {"email": "another.mailbox@example.net", "updated_at": AN_HOUR_AGO}
+    async with database() as session:
+        await session.execute(update(app_modules.User).where(app_modules.User.id == user_id).values(**change))
+        await session.commit()
+
+    response = await api.post(RESET, {"token": token, "new_password": NEW_PASSWORD})
+
+    assert (response.status_code, response.json()) == (400, REFUSED)
+    assert await accounts.password_is(user_id, OLD_PASSWORD)
+    assert (await accounts.get(user_id)).email_verified_at is None
+
+
+async def test_a_reset_that_cannot_be_made_confirms_nothing(api, accounts, provider, session_store, monkeypatch):
+    user_id = await accounts.add()
+    token = await _emailed_token(api, provider)
+
+    async def unreachable(*_args, **_kwargs):
+        raise ConnectionError("no Redis")
+
+    monkeypatch.setattr(session_store, "set", unreachable)
+    assert (await api.post(RESET, {"token": token, "new_password": NEW_PASSWORD})).status_code == 503
+
+    assert (await accounts.get(user_id)).email_verified_at is None
+
+
+async def test_a_link_sent_before_it_named_the_address_still_resets(api, accounts, app_modules):
+    user_id = await accounts.add()
+
+    response = await api.post(RESET, {"token": _reset_token(app_modules, user_id), "new_password": NEW_PASSWORD})
+
+    assert response.status_code == 200
+    assert (await accounts.get(user_id)).email_verified_at is None
 
 
 def _tokens_that_are_refused(modules, user_id) -> dict[str, str]:

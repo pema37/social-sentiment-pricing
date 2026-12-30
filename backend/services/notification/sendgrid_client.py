@@ -64,12 +64,16 @@ class MailAttachment:
 
 @dataclass(frozen=True)
 class SendResult:
-    """What became of one message. `error` is one of the fixed texts of this module."""
+    """
+    What became of one message. `error` is one of the fixed texts of this module. A failure with
+    `may_have_gone_out` is one after the request was sent, or perhaps sent: nobody knows.
+    """
 
     success: bool
     message_id: str | None = None
     error: str | None = None
     status_code: int | None = None
+    may_have_gone_out: bool = False
 
 
 def is_configured() -> bool:
@@ -201,14 +205,16 @@ async def send_mail(
             )
     except httpx.TimeoutException as exc:
         logger.warning("E-mail not sent: SendGrid did not answer in time (%s)", type(exc).__name__)
-        return SendResult(success=False, error=TIMED_OUT)
+        no_connection = isinstance(exc, httpx.ConnectTimeout | httpx.PoolTimeout)
+        return SendResult(success=False, error=TIMED_OUT, may_have_gone_out=not no_connection)
     except httpx.HTTPError as exc:
         logger.warning("E-mail not sent: SendGrid could not be reached (%s)", type(exc).__name__)
-        return SendResult(success=False, error=UNREACHABLE)
+        no_connection = isinstance(exc, httpx.ConnectError)
+        return SendResult(success=False, error=UNREACHABLE, may_have_gone_out=not no_connection)
     except Exception as exc:  # never into the caller: an alert or a route waits on this
         # The class name only: the message of an exception may quote the address or the key.
         logger.error("E-mail not sent: unexpected %s", type(exc).__name__)
-        return SendResult(success=False, error=NOT_SENT)
+        return SendResult(success=False, error=NOT_SENT, may_have_gone_out=True)
 
     if response.is_success:
         return SendResult(

@@ -18,7 +18,8 @@ CHANGED (2026-12-16, BUG-390): alerts are opt-in and limited, and sent once.
   * deliver_alert() sends an alert to its configuration's channels, once (it claims the alert
     by setting sent_at first) and never changes its status: an alert stays PENDING until the
     merchant acknowledges or resolves it. E-mail goes only to the account's own address
-    (never channel_settings["email"]), at most MAX_ALERT_EMAILS_PER_USER_PER_DAY a day; Slack
+    (never channel_settings["email"]), once that is confirmed (BUG-914: until then the account
+    gets a reminder to confirm it), at most MAX_ALERT_EMAILS_PER_USER_PER_DAY a day; Slack
     and webhooks only to the merchant's own URLs (never the application's Slack webhook).
     Both the dispatch task (notifications.dispatch_alert) and the fallback without Celery use it.
   * create_digest() reports at most MAX_EVENTS_PER_ALERT events; given more new ones, the alert
@@ -66,6 +67,11 @@ REPORTED_EVENTS_WINDOW = timedelta(hours=24)
 # the alert can say there are more).
 MAX_EVENTS_PER_ALERT = 500
 _DEFAULT_MAX_PER_DAY = 10
+
+EMAIL_NOT_CONFIRMED = (
+    "The e-mail address is not confirmed. Open the link in the confirmation e-mail; "
+    "Settings, Notifications sends a new one."
+)
 
 
 def _value(member: object) -> str:
@@ -154,11 +160,19 @@ async def deliver_alert(
                 address = getattr(user, "email", None) if user is not None else None
                 if not address:
                     error = "No e-mail address on the account"
+                elif getattr(user, "email_verified_at", None) is None:
+                    error = EMAIL_NOT_CONFIRMED
+                    # Imported here: core.rate_limit looks for Redis once, when it is imported.
+                    from services.notification.email_confirmation import remind_to_confirm
+
+                    await remind_to_confirm(alert.user_id, address)
                 elif await _alert_emails_sent_today(session, alert.user_id, alert_id, now) >= (
                     MAX_ALERT_EMAILS_PER_USER_PER_DAY
                 ):
                     error = "Daily alert e-mail limit reached"
                 else:
+                    # Ends the transaction of the count: while SendGrid answers, no connection is held.
+                    await session.commit()
                     result = await dispatcher.email_service.send_alert_email(
                         to_email=address,
                         subject=alert_rules.email_subject(alert.title),
@@ -231,7 +245,7 @@ async def _broadcast_new_alert(alert: Alert) -> None:
         async with asyncio.timeout(_BROADCAST_TIMEOUT_SECONDS):
             await broadcast_alert(data, str(alert.user_id))
     except Exception as e:
-        logger.warning(f"new_alert event not sent for alert {alert.id}: {e!r}")
+        logger.warning(f"new_alert event not sent for alert {alert.id}: {type(e).__name__}")
 
 
 class AlertGenerator:

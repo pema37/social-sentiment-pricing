@@ -46,6 +46,7 @@ class UserResponse(BaseModel):
     full_name: str | None = None
     role: str
     is_active: bool
+    email_verified: bool
     created_at: datetime
     updated_at: datetime | None = None
 
@@ -58,6 +59,10 @@ class TokenResponse(BaseModel):
 
 class ForgotPasswordRequest(BaseModel):
     email: EmailStr
+
+
+class ConfirmEmailRequest(BaseModel):
+    token: str = Field(..., repr=False)
 
 
 class ResetPasswordRequest(BaseModel):
