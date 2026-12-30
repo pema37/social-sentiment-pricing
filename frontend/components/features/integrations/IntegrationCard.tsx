@@ -145,8 +145,7 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
 
   // Reconnect (BUG-493, BUG-503): an OAuth platform (Shopify) starts its OAuth again; an API-key
   // platform (WooCommerce) asks for new keys in WooCommerceConnectModal, which stores them on
-  // this integration. /oauth/init would set a WooCommerce integration to "disconnected" and send
-  // the browser to the store's WP admin, with no way back to the app.
+  // this integration. /oauth/init refuses WooCommerce (BUG-621).
   //
   // Inside the Shopify admin, the store the app is open in is connected by the embedded sign-in
   // (as the Reconnect banner does it): Shopify then sends the merchant back into the admin.

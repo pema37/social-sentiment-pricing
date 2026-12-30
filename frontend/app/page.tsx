@@ -30,7 +30,7 @@ export default async function Home({
   if (isShopifyInstallRequest(params)) {
     const target = shopifyInstallUrl(process.env.NEXT_PUBLIC_API_URL, params.toString());
     if (!target) {
-      throw new Error('NEXT_PUBLIC_API_URL environment variable is not set');
+      throw new Error('NEXT_PUBLIC_API_URL environment variable is not set, or not an http(s) address');
     }
     redirect(target);
   }

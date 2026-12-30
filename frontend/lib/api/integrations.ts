@@ -22,8 +22,6 @@ import type {
   ProductLinkListResponse,
   PricePushRequest,
   PricePushResponse,
-  BulkPricePushRequest,
-  BulkPricePushResponse,
   IntegrationHealthResponse,
   SyncType,
 } from '@/types/integration';
@@ -220,16 +218,6 @@ export async function pushPrice(
   data: PricePushRequest
 ): Promise<PricePushResponse> {
   return api.post<PricePushResponse>(`${BASE}/${integrationId}/push-price`, data);
-}
-
-/**
- * Push multiple price updates
- */
-export async function pushPricesBulk(
-  integrationId: string,
-  data: BulkPricePushRequest
-): Promise<BulkPricePushResponse> {
-  return api.post<BulkPricePushResponse>(`${BASE}/${integrationId}/push-price/bulk`, data);
 }
 
 // ==================== Health Check ====================

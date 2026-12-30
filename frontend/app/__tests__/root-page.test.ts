@@ -75,10 +75,12 @@ describe('root page: Shopify’s top-level install request', () => {
     ]);
   });
 
-  it('fails loudly when NEXT_PUBLIC_API_URL is not set, as before', async () => {
-    vi.stubEnv('NEXT_PUBLIC_API_URL', '');
+  it.each(['', 'api.example'])('fails loudly when NEXT_PUBLIC_API_URL is not an address: "%s"', async (value) => {
+    vi.stubEnv('NEXT_PUBLIC_API_URL', value);
 
-    await expect(targetOf(SIGNED)).rejects.toThrow('NEXT_PUBLIC_API_URL environment variable is not set');
+    await expect(targetOf(SIGNED)).rejects.toThrow(
+      'NEXT_PUBLIC_API_URL environment variable is not set, or not an http(s) address'
+    );
   });
 });
 

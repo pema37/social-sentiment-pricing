@@ -54,8 +54,8 @@ export function shopDomainOrNull(value: unknown): string | null {
  * - `embedded`: the document runs in a frame (the Shopify admin, or a page of a shop), or as the
  *   top-level document of the web view in which Shopify's mobile app shows an app without a frame;
  * - `standalone`: any other top-level document, whatever its URL says (`?embedded=1` included);
- * - `unknown`: there is no window (the server render). The provider starts here, so the
- *   server and the first client render agree, and sets the mode in an effect.
+ * - `unknown`: there is no window (the server render). The first render of a hydration has it too,
+ *   so that both render the same (useDocumentMode, lib/hooks/use-document-mode.ts).
  */
 export type DocumentMode = 'embedded' | 'standalone' | 'unknown';
 

@@ -107,7 +107,7 @@ export interface IntegrationUpdate {
  * Matches: components["schemas"]["SyncTriggerRequest"]
  */
 export interface SyncTriggerRequest {
-  sync_type?: SyncType;  // Default: "incremental"
+  sync_type?: SyncType;  // Default: "full"
   confirm_missing?: number;  // How many linked products the merchant says are gone from the store
 }
 
@@ -217,24 +217,6 @@ export interface PricePushResponse {
   old_price: number | null;
   new_price: number;
   error: string | null;
-}
-
-/**
- * Bulk price push request
- * Matches: components["schemas"]["BulkPricePushRequest"]
- */
-export interface BulkPricePushRequest {
-  updates: PricePushRequest[];
-}
-
-/**
- * Bulk price push response
- * Matches: components["schemas"]["BulkPricePushResponse"]
- */
-export interface BulkPricePushResponse {
-  results: PricePushResponse[];
-  success_count: number;
-  failure_count: number;
 }
 
 // ============================================

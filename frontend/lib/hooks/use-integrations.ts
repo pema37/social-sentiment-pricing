@@ -362,21 +362,6 @@ export function usePushPrice() {
   });
 }
 
-/**
- * Push multiple price updates
- */
-export function usePushPricesBulk() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    mutationFn: ({ integrationId, updates }: { integrationId: string; updates: PricePushRequest[] }) =>
-      integrationsApi.pushPricesBulk(integrationId, { updates }),
-    onSuccess: (_, variables) => {
-      queryClient.invalidateQueries({ queryKey: integrationKeys.linkedProducts(variables.integrationId) });
-    },
-  });
-}
-
 // ==================== Polling Helper Hook ====================
 
 // ========== PATCHED: useSyncPolling with timeout protection (Bug #6) ==========

@@ -140,7 +140,7 @@ const FIELD_NAMES: Record<AutonomousInputField, string> = {
 
 /**
  * What the backend says of inputs it still refuses (422), each text with the name of its field:
- * "Input should be less than or equal to 50" alone does not say which one.
+ * "Input should be less than or equal to 1000000000" can be the price or the cost.
  */
 export function refusedInputsText(fieldErrors: Record<string, string[]>): string {
   return Object.entries(fieldErrors)
