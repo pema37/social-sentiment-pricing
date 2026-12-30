@@ -24,7 +24,9 @@ import type {
   PaginatedRecommendations,
   PaginatedResponse,
   SentimentAnalyzer,
+  SentimentSummary,
   ShopifyBillingStatusResponse,
+  SocialMention,
   SyncLogsResponse,
 } from '@/types';
 import type { useRealtimePrices, useRealtimeSentiment } from '@/lib/ws/hooks';
@@ -102,6 +104,19 @@ describe('the billing status says where the plan is paid as the backend does (BU
     expectTypeOf<Pick<ShopifyBillingStatusResponse, WhereThePlanIsPaid>>().toEqualTypeOf<
       Pick<Backend, WhereThePlanIsPaid>
     >();
+  });
+});
+
+describe('the sentiment types match the backend schemas (schemas/sentiment.py)', () => {
+  it('SocialMention names what the API sends, and no sentiment (BUG-1121)', () => {
+    type Backend = components['schemas']['SocialMentionResponse'];
+    expectTypeOf<keyof SocialMention>().toEqualTypeOf<keyof Backend>();
+    // The generated schema calls the fields that can be null optional; the backend always sends them.
+    expectTypeOf<SocialMention>().toEqualTypeOf<Required<Backend>>();
+  });
+
+  it('SentimentSummary is the answer of GET /api/v1/sentiment/product/{product_id}/summary', () => {
+    expectTypeOf<SentimentSummary>().toEqualTypeOf<GetOk<'/api/v1/sentiment/product/{product_id}/summary'>>();
   });
 });
 

@@ -539,8 +539,9 @@ export const APP_BRIDGE_MAX_POLL_MS = 500;
 
 /**
  * How long one call of the sign-in may take before it counts as failed, so that its card gets a
- * button: the install start, and reading the account after the exchange. (The exchange has the
- * renewal's own limit, lib/auth/embedded-session.ts.)
+ * button: the install start, reading the account after the exchange, and the calls that link the
+ * store to an account (lib/auth/sign-in-call.ts). (The exchange has the renewal's own limit,
+ * lib/auth/embedded-session.ts.)
  */
 export const SIGN_IN_CALL_TIMEOUT_MS = 30_000;
 

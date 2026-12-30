@@ -4,9 +4,9 @@
  * What a recommendation's status, reviewer and dates say to the merchant. Pure functions.
  *
  * Who decided (review F6, 2026-12-23): the backend stores the merchant as reviewed_by, and the time
- * as reviewed_at, when the merchant approves, applies or rejects a recommendation, and neither when
- * the automation applies it (approval_service.py _mark_applied). From 2026-02-21 to that day, an apply
- * stored a time and nobody, for the merchant's own Approve and the automation alike. Before that, an
+ * as reviewed_at, when the merchant approves, applies or rejects a recommendation; an automatic apply
+ * leaves neither (approval_service.py _mark_applied). From 2026-02-21 on an apply stored a time and
+ * nobody: the merchant's own until 2026-12-16, an automatic one until 2026-12-23. Before that, an
  * automatic apply stored the merchant too.
  *
  * Whether the price is applied is the status's word alone: applied_at is also set while an apply
@@ -25,7 +25,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * A price applied before this day may name the merchant although the automation applied it: the code
- * did that until 2026-02-21 (2fb0083). Later versions named nobody until 2026-12-23, so no approval
+ * did that until 2026-02-21 (2fb0083). Later versions named nobody until 2026-12-16, so no approval
  * by the merchant is hidden, whenever they were deployed. The date never needs to change.
  */
 const REVIEWER_OF_AN_APPLY_IS_SURE_FROM = Date.UTC(2026, 11, 1);

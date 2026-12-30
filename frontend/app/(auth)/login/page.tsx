@@ -1,6 +1,5 @@
 'use client';
 
-export const dynamic = 'force-dynamic';
 // Login Page
 
 import { Suspense, useState } from 'react';

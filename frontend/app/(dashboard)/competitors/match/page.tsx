@@ -1,6 +1,5 @@
 'use client';
 
-export const dynamic = 'force-dynamic';
 // frontend/app/(dashboard)/competitors/match/page.tsx
 
 import { Suspense, useState } from 'react';
