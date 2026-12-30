@@ -11,7 +11,8 @@ config = context.config
 
 # Override sqlalchemy.url using DATABASE_URL from .env
 if settings.DATABASE_URL:
-    config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+    # A percent sign is doubled: this parser takes one for a placeholder, and its error prints the whole address.
+    config.set_main_option("sqlalchemy.url", settings.DATABASE_URL.replace("%", "%%"))
 
 # Logging
 if config.config_file_name is not None:
