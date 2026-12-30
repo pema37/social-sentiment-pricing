@@ -40,12 +40,11 @@ function namesOf(recommendations: PriceRecommendation[]): Record<string, string>
 let stored: PriceRecommendation[];
 let asked: URLSearchParams[];
 
-/** The list as the pricing page shows it: the page gives it the newest 50 and holds the tab. */
+/** The list as the pricing page shows it: the page holds the tab. */
 function Queue({ names }: { names: Record<string, string> }) {
   const [status, setStatus] = useState<RecommendationStatus | 'all'>('pending');
   return (
     <RecommendationsList
-      recommendations={stored.slice(0, 50)}
       productNames={names}
       filterStatus={status}
       onFilterChange={setStatus}

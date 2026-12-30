@@ -52,12 +52,11 @@ export function usePricingRules(params?: { rule_type?: string; is_active?: boole
 /**
  * Get single pricing rule, for the form that edits or copies it.
  *
- * The form takes its values once, and a save sends the whole rule. So every visit loads the rule
- * anew (gcTime). FIXED (2026-12-24): a visit started from the copy of the one before, and saving a
- * new name switched a rule on again that had been switched off in the list since.
+ * The form takes its values once, and a save sends what differs from them. So every visit loads the
+ * rule anew (gcTime). FIXED (2026-12-24): a visit started from the copy of the one before, and saving
+ * a new name switched a rule on again that had been switched off in the list since.
  *
- * While the form is open, the rule is not loaded again by itself (staleTime): the form would not
- * take it, and when that fails the page shows its error in place of the form and of what was typed.
+ * While the form is open, the rule is not loaded again by itself (staleTime): the form would not take it.
  */
 export function usePricingRule(id: string | null) {
   return useQuery({
@@ -214,6 +213,7 @@ export interface RecommendationQueue {
  * last one, on a fresh answer only, as in the alerts inbox (useAlertsPage says why).
  */
 export function useRecommendationQueue(status: RecommendationStatus | 'all', pageSize = 20): RecommendationQueue {
+  const queryClient = useQueryClient();
   const [shown, setShown] = useState({ status, page: 1 });
   // A tab starts at its first page, also one the merchant comes back to.
   if (shown.status !== status) setShown({ status, page: 1 });
@@ -244,7 +244,8 @@ export function useRecommendationQueue(status: RecommendationStatus | 'all', pag
     pageSize,
     setPage: (next) => setShown({ status, page: next }),
     error,
-    retry: () => void refetch(),
+    // The page's other recommendation queries too: what failed this one has mostly failed them.
+    retry: () => void queryClient.invalidateQueries({ queryKey: pricingKeys.recommendations() }),
   };
 }
 
@@ -270,9 +271,7 @@ export function usePricingRecommendationStats() {
 /**
  * After a failed approve, reject or apply: when the server refused it, the recommendation may not
  * be pending any more (applied elsewhere, expired), so ask where it stands. Without such an
- * answer (the backend cannot be reached) nothing says that it changed, and asking would fail
- * too: the pricing pages then show their error screen in place of everything, a reason being
- * typed included.
+ * answer (the backend cannot be reached) nothing says that it changed, and asking would fail too.
  */
 function refreshAfterRefusal(queryClient: QueryClient, error: Error) {
   if (error instanceof ApprovalError) {

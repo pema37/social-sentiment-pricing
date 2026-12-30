@@ -41,8 +41,8 @@ export function apiRecommendation(fields: Partial<ApiRecommendation> = {}): Pric
     created_at: '2026-12-23T10:00:00Z',
     ...fields,
   };
-  // The app's type still calls change_percent a number (see types/pricing.ts).
-  return sent as unknown as PriceRecommendation;
+  // The generated schema calls factors optional; the backend always sends it.
+  return sent as PriceRecommendation;
 }
 
 /** Serves GET /pricing/recommendations from `stored()` (newest first). Returns the queries asked, as they come. */

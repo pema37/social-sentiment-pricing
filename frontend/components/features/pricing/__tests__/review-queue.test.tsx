@@ -5,8 +5,11 @@
  * answers shaped like the API's (fe-c, 2026-12-23).
  *
  * Review F3: the queue asks the API for the pending recommendations itself, while the page keeps
- * its own query (the newest 50, any status). The page's Refresh button and its Generate action
+ * its own query (is there any, of any status). The page's Refresh button and its Generate action
  * only refetch the page's query, so useRecommendations' refetch refreshes the queue's too.
+ *
+ * BUG-1132: the page's query brought 50 recommendations that nothing showed, and when it failed,
+ * an error took the place of the queue.
  *
  * An approval that is refused shows the server's message, and the queue then shows where the
  * recommendation stands. One that gets no answer leaves the queue on the screen.
@@ -38,6 +41,9 @@ let productsAsked: string[];
 
 /** How often the review queue asked for the pending recommendations. */
 const queueRequests = () => asked.filter((query) => query.get('status') === 'pending').length;
+
+const NONE_YET = 'No Recommendations Yet';
+const LOAD_ERROR = 'Error Loading Recommendations';
 
 function showPage(): QueryClient {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -96,12 +102,12 @@ describe('the pricing page', () => {
     expect(approved).toEqual(['rec-old']);
   });
 
-  it('asks for the queue again on Refresh, also when the newest 50 have not changed', async () => {
+  it("asks for the queue again on Refresh, also when the page's own answer has not changed", async () => {
     showPage();
     await screen.findByRole('heading', { name: 'Walnut Desk' });
     const before = queueRequests();
 
-    // Expired on the server meanwhile: nothing changes among the newest 50, which the page asks for.
+    // Expired on the server meanwhile: there are as many recommendations as before.
     stored = stored.map((item) => (item.id === 'rec-old' ? { ...item, status: 'expired' } : item));
     fireEvent.click(screen.getByRole('button', { name: /refresh/i }));
 
@@ -123,6 +129,61 @@ describe('the pricing page', () => {
 
     expect(await screen.findByRole('heading', { name: 'Blue Mug' })).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'Walnut Desk' })).toBeTruthy();
+  });
+});
+
+describe("the pricing page's own request (BUG-1132)", () => {
+  /** Answers 500 to the requests that `fails` names; the others get what is stored. */
+  function failRequests(fails: (query: URLSearchParams) => boolean) {
+    server.use(
+      http.get(`${API}/api/v1/pricing/recommendations`, ({ request }) =>
+        fails(new URL(request.url).searchParams)
+          ? HttpResponse.json({ detail: 'Something went wrong' }, { status: 500 })
+          : undefined
+      )
+    );
+  }
+
+  it('asks whether there is any recommendation, and brings no list that nothing shows', async () => {
+    showPage();
+    await screen.findByRole('heading', { name: 'Walnut Desk' });
+
+    const own = asked.filter((query) => !query.has('status'));
+    expect(own.map((query) => query.get('page_size'))).toEqual(['1']);
+    expect(screen.queryByText(NONE_YET)).toBeNull();
+  });
+
+  it('leaves the queue on the screen when it fails, and does not say that there are none yet', async () => {
+    failRequests((query) => !query.has('status'));
+    showPage();
+
+    expect(await screen.findByRole('heading', { name: 'Walnut Desk' })).toBeTruthy();
+    expect(screen.queryByText(LOAD_ERROR)).toBeNull();
+    expect(screen.queryByText(NONE_YET)).toBeNull();
+  });
+
+  it('says what a recommendation needs when there are none yet', async () => {
+    stored = [];
+    showPage();
+
+    expect(await screen.findByText(NONE_YET)).toBeTruthy();
+    expect(await screen.findByText(/No pending recommendations/)).toBeTruthy();
+  });
+
+  it("is asked again with the queue's on Try Again, when both have failed", async () => {
+    stored = [];
+    let down = true;
+    failRequests(() => down);
+    showPage();
+    const retry = await screen.findByRole('button', { name: 'Try Again' });
+    expect(screen.getAllByText(LOAD_ERROR)).toHaveLength(1);
+    expect(screen.queryByText(NONE_YET)).toBeNull();
+
+    down = false;
+    fireEvent.click(retry);
+
+    expect(await screen.findByText(NONE_YET)).toBeTruthy();
+    expect(screen.queryByText(LOAD_ERROR)).toBeNull();
   });
 });
 
@@ -198,7 +259,7 @@ describe('an approval that is refused', () => {
 });
 
 describe('an approval that gets no answer', () => {
-  it('leaves the queue on the screen, not the error screen of the page', async () => {
+  it('leaves the queue on the screen, not an error in its place', async () => {
     const client = showPage();
     const approve = await screen.findByRole('button', { name: 'Approve' });
     server.use(

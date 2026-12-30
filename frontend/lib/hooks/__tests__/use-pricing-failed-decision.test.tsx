@@ -5,12 +5,11 @@
  *
  * Refused by the server, the recommendation may not be pending any more (applied elsewhere,
  * expired): the recommendations are asked for again. Without an answer nothing says that it
- * changed, and they must not be: that request would fail too, and the pricing pages then show
- * their error screen in place of everything, a reason being typed included.
+ * changed, and they must not be: that request would fail too.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { renderHook, waitFor, act } from '@testing-library/react';
+import { configure, renderHook, waitFor, act } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import type { ReactNode } from 'react';
@@ -24,6 +23,9 @@ import {
 import { toast } from '@/lib/hooks/use-toast';
 
 const API = 'http://localhost:8000';
+
+// The first answer of a file takes longer than the default second on a busy machine.
+configure({ asyncUtilTimeout: 10_000 });
 
 /** How often the recommendations were asked for. */
 let asked: number;

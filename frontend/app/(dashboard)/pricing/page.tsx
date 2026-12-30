@@ -61,14 +61,10 @@ export default function PricingPage() {
   const [rejectReason, setRejectReason] = useState('');
   const [rejectError, setRejectError] = useState('');
 
-  // Fetch recommendations
-  const {
-    data: recommendationsData,
-    isLoading: isLoadingRecommendations,
-    isError: isRecommendationsError,
-    refetch: refetchRecommendations,
-  } = useRecommendations({
-    page_size: 50,
+  // Is there any recommendation at all? The list below asks for the ones it shows itself, and says
+  // so when it cannot load them.
+  const { data: anyRecommendation, refetch: refetchRecommendations } = useRecommendations({
+    page_size: 1,
   });
 
   // Fetch stats
@@ -200,26 +196,6 @@ export default function PricingPage() {
     setFilterStatus(status);
   }, []);
 
-  // Loading state
-  const isLoading = isLoadingRecommendations || isLoadingProducts;
-
-  // Error state. Not when a reload in the background fails: the page keeps what was typed.
-  if (isRecommendationsError && !recommendationsData) {
-    return (
-      <div className="p-6">
-        <Card padding="md" className="bg-red-50 border-red-200">
-          <h3 className="text-red-800 font-medium mb-2">Error Loading Recommendations</h3>
-          <p className="text-red-600 text-sm mb-4">
-            Something went wrong while fetching recommendations.
-          </p>
-          <Button variant="secondary" size="sm" onClick={() => refetchRecommendations()}>
-            Try Again
-          </Button>
-        </Card>
-      </div>
-    );
-  }
-
   return (
     <div className="p-4 sm:p-6 max-w-6xl mx-auto">
       {/* Page Header - Responsive */}
@@ -242,9 +218,9 @@ export default function PricingPage() {
             variant="secondary"
             size="sm"
             onClick={() => refetchRecommendations()}
-            disabled={isLoading}
+            disabled={isLoadingProducts}
           >
-            <RefreshCw className={`h-4 w-4 mr-1.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-4 w-4 mr-1.5 ${isLoadingProducts ? 'animate-spin' : ''}`} />
             Refresh
           </Button>
 
@@ -291,7 +267,7 @@ export default function PricingPage() {
       </div>
 
       {/* Info banner when no recommendations */}
-      {!isLoading && (!recommendationsData?.items || recommendationsData.items.length === 0) && (
+      {anyRecommendation?.total === 0 && (
         <Card padding="md" className="mb-6 bg-blue-50 border-blue-200">
           <h3 className="text-blue-800 font-medium mb-2">No Recommendations Yet</h3>
           <p className="text-blue-700 text-sm mb-3">
@@ -315,11 +291,10 @@ export default function PricingPage() {
       )}
 
       {/* Recommendations List */}
-      {isLoading ? (
+      {isLoadingProducts ? (
         <RecommendationsListSkeleton count={3} />
       ) : (
         <RecommendationsList
-          recommendations={recommendationsData?.items ?? []}
           productNames={productNames}
           productSkus={productSkus}
           filterStatus={filterStatus}

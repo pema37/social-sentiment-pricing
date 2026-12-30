@@ -12,18 +12,13 @@ import { usePricingSettings, useRecommendationQueue } from '@/lib/hooks/use-pric
 import { useProductLabels } from '@/lib/hooks/use-products';
 import { RecommendationCard } from './RecommendationCard';
 import { cn } from '@/lib/utils';
-import type { PriceRecommendation, RecommendationStatus } from '@/types';
+import type { RecommendationStatus } from '@/types';
 
 // ============================================
 // TYPES
 // ============================================
 
 interface RecommendationsListProps {
-  /**
-   * Not read (review F3): the list asks the API for the tab shown. The pricing page still passes
-   * its newest 50.
-   */
-  recommendations?: PriceRecommendation[];
   /** Map of product IDs to product names, for the products the page has loaded; the rest are fetched */
   productNames: Record<string, string>;
   /** Map of product IDs to SKUs */
