@@ -14,9 +14,9 @@ PATCHED (2025-01-08): Fixed 3 critical bugs causing price suggestion failures:
   - FIX: Now calculates aggregate directly from Sentiment records
 FIX (2026-12-11, audit-v-1): update() refuses a change of current_price of a product whose
 price comes from a connected store (StoreManagedPriceError, answered 409). The change stayed
-local: the store kept its price, and the next store sync put it back. A store in ERROR or
-PAUSED counts as connected: its links stay, and the sync puts the store's price back once
-the store is active again.
+local: the store kept its price, and PriceSyncService, which reads it before a recommendation is
+made, put it back. A store in ERROR or PAUSED counts as connected: its links stay, and its price
+is put back once the store is active again.
 FIX (2026-12-23, BUG-921): _fetch_competitor_prices read CompetitorProduct.last_checked_at, which
 the model does not have, so the price suggestion of every product with a priced, active competitor
 failed. It reads last_price_update.
@@ -32,7 +32,8 @@ Best Practices Applied:
 
 import builtins
 import logging
-from datetime import UTC, datetime
+from collections.abc import Collection
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal
 from uuid import UUID
@@ -42,6 +43,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
 
 from models.competitor import Competitor
+from models.competitor_price_history import CompetitorPriceHistory
 from models.competitor_product import CompetitorProduct
 from models.product import Product
 from models.sentiment import Sentiment
@@ -60,6 +62,13 @@ ProductPlatform = Literal["shopify", "woocommerce", "unlinked"]
 
 # What list() can order the products by; "status" has the active ones first.
 ProductOrder = Literal["name", "category", "base_price", "current_price", "status"]
+
+# A competitor's price counts as a promotion once its page shows less than this part of the old price ...
+# (PricingEngine._generate_reasoning tells the merchant both numbers.)
+PROMOTION_BELOW = Decimal("0.9")
+# ... and for how long at most. A price that stays low gets no new entry in the history, so nothing says
+# when it has become the normal one.
+PROMOTION_LASTS = timedelta(days=30)
 
 # What the merchant is told when update() refuses a price the store owns (audit-v-1).
 STORE_MANAGED_PRICE_MESSAGE = "This product's price comes from your store. Change the price in your store."
@@ -269,10 +278,10 @@ class ProductService:
         and is committed with its PriceHistory row, reason MANUAL (2026-12-11).
 
         audit-v-1 (2026-12-11): a product whose price comes from a store (see
-        _price_comes_from_a_store) keeps it. Such a change stayed local, and the next sync put
-        the store's price back. A change of current_price (to the cent) of such a product
-        raises StoreManagedPriceError before anything is applied; the price it already has,
-        and updates without a price, go through.
+        _price_comes_from_a_store) keeps it. Such a change stayed local, and PriceSyncService put
+        the store's price back when the next recommendation was made. A change of current_price (to
+        the cent) of such a product raises StoreManagedPriceError before anything is applied; the
+        price it already has, and updates without a price, go through.
 
         Returns:
             Updated product or None if not found / not authorized
@@ -331,14 +340,14 @@ class ProductService:
 
     async def _price_comes_from_a_store(self, product: Product) -> bool:
         """
-        Whether the store sync owns the product's price: the product has a link with sync
+        Whether a store owns the product's price: the product has a link with sync
         enabled to an integration of its owner that is not disconnected.
 
         With an ACTIVE integration these are the links PriceSyncService._get_active_link reads,
-        whose store price the sync writes back. An integration in ERROR (the store refused the
+        whose store price it writes back. An integration in ERROR (the store refused the
         stored token) or PAUSED keeps its links, and becomes ACTIVE again (OAuth reconnects the
         same integration, SyncService resets ERROR when a sync starts, the merchant unpauses
-        it): the sync then writes the store's price back over a price changed here meanwhile.
+        it): PriceSyncService then writes the store's price over a price changed here meanwhile.
         A DISCONNECTED integration (the merchant disconnected the store) does not count.
         """
         # Deferred import: tests import this module on stand-in models (test_product_service.py).
@@ -379,6 +388,12 @@ class ProductService:
             return False
 
         try:
+            # Locked as a push and an apply lock it, and before its related records. They write some of
+            # those at their end, so the other way round each could wait for the other.
+            locked = {"populate_existing": True, "with_for_update": {"key_share": True}}
+            if not await self.session.get(Product, product_id, **locked):
+                return False  # deleted meanwhile
+
             # Delete all related records first (FK constraints)
             deleted_counts = await cascade_delete_product(self.session, product_id)
 
@@ -391,7 +406,7 @@ class ProductService:
 
         except Exception as e:
             await self.session.rollback()
-            logger.error(f"Failed to delete product {product_id}: {e}")
+            logger.error(f"Failed to delete product {product_id}: {type(e).__name__}")
             raise
 
     # ═══════════════════════════════════════════════════════════════════════
@@ -419,6 +434,7 @@ class ProductService:
         rows = result.all()
         # Without those in another currency than the merchant's store (BUG-625).
         comparable = {cp.id for cp in await comparable_prices(self.session, [cp for cp, _ in rows])}
+        on_promotion = await self._on_promotion([cp for cp, _ in rows if cp.id in comparable])
 
         competitor_prices = []
         for cp, competitor in rows:
@@ -443,11 +459,48 @@ class ProductService:
                     price_difference_percent=Decimal("0"),
                     # None until the scraper has stored a price itself.
                     last_updated=cp.last_price_update or datetime.now(UTC),
-                    is_promotion=getattr(cp, "is_promotion", False),
+                    is_promotion=cp.id in on_promotion,
                 )
             )
 
         return competitor_prices
+
+    async def _on_promotion(self, competitor_products: Collection[CompetitorProduct]) -> set[UUID]:
+        """
+        The ids of those whose price is a promotion (BUG-1040): their page showed a drop of more than ten
+        percent at most PROMOTION_LASTS ago, and no price near the old one since.
+        """
+        prices = {cp.id: cp.current_price for cp in competitor_products}
+        if not prices:
+            return set()
+        entry = CompetitorPriceHistory
+        recent = entry.observed_at >= datetime.now(UTC) - PROMOTION_LASTS
+        stmt = (
+            select(entry.competitor_product_id, entry.scraped_url, entry.old_price, entry.new_price, recent)
+            .where(entry.competitor_product_id.in_(prices))
+            # The newest last. The id decides between two of the same time.
+            .order_by(entry.observed_at, entry.id)
+        )
+        shown: dict[UUID, tuple[str | None, Decimal]] = {}  # the page that was read last, and its price
+        drops: dict[UUID, list[tuple[Decimal, bool]]] = {}  # the price before each drop, and whether it is recent
+        for cp_id, page, old_price, price, is_recent in await self.session.execute(stmt):
+            last_page, before = shown.get(cp_id, (None, None))
+            shown[cp_id] = page, price
+            # Not a drop from old_price: that can be a price that was entered or found by a search. Without
+            # one the history starts afresh (another currency), as it does with another page.
+            if before is None or old_price is None or page != last_page:
+                drops[cp_id] = []
+                continue
+            # A price near the one before a drop ends it. The one before an earlier drop can still be far.
+            drops[cp_id] = [drop for drop in drops[cp_id] if price < drop[0] * PROMOTION_BELOW]
+            if price < before * PROMOTION_BELOW:
+                drops[cp_id].append((before, is_recent))
+        # A price that was entered, or found by a search, since then has no entry.
+        return {
+            cp_id
+            for cp_id, open_drops in drops.items()
+            if any(is_recent for _, is_recent in open_drops) and shown[cp_id][1] == prices[cp_id]
+        }
 
     async def get_price_suggestion(
         self,
@@ -461,7 +514,7 @@ class ProductService:
         - Bug 1: Was missing await on async method
         - Bug 2: Was using wrong key name (average_compound vs average_score)
         - Bug 3: Was passing wrong data format to calculate_aggregate
-        - FIX: Now calculates aggregate directly from Sentiment records
+        - FIX: Now calculates aggregate directly from Sentiment records (in the database, BUG-838)
 
         Returns:
             Price suggestion dict or None if product not found
@@ -472,30 +525,14 @@ class ProductService:
             return None
 
         # ════════════════════════════════════════════════════════════════════
-        # STEP 1: Fetch sentiment data
+        # STEP 1: The average of the product's sentiment records
         # ════════════════════════════════════════════════════════════════════
-        stmt = select(Sentiment).where(Sentiment.product_id == product_id)
-        result = await self.session.execute(stmt)
-        sentiments = result.scalars().all()
-
-        # ════════════════════════════════════════════════════════════════════
-        # FIXED: Calculate aggregate directly from Sentiment records
-        # Don't use sentiment_analyzer.calculate_aggregate - it expects
-        # SentimentResult objects, not dicts or Sentiment models
-        # ════════════════════════════════════════════════════════════════════
-        if sentiments:
-            total = len(sentiments)
-            # Sum all compound scores and calculate average
-            score_sum = sum(float(s.compound_score) for s in sentiments)
-            avg_score = score_sum / total if total > 0 else 0.0
-            sentiment_score = Decimal(str(round(avg_score, 3)))
-            mention_volume = total
-
-            logger.debug(f"Product {product_id}: calculated sentiment from {total} records, avg_score={avg_score:.3f}")
-        else:
-            sentiment_score = Decimal("0")
-            mention_volume = 0
-            logger.debug(f"Product {product_id}: no sentiment records found")
+        # The database adds them up: a product can have tens of thousands, and reading them
+        # here held up every other request (BUG-838).
+        stmt = select(func.count(), func.sum(Sentiment.compound_score)).where(Sentiment.product_id == product_id)
+        mention_volume, score_sum = (await self.session.execute(stmt)).one()
+        average = float(score_sum) / mention_volume if mention_volume else 0.0
+        sentiment_score = Decimal(str(round(average, 3)))
 
         # ════════════════════════════════════════════════════════════════════
         # STEP 2: Fetch competitor prices

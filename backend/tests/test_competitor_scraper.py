@@ -1012,6 +1012,14 @@ class TestCreatePriceHistoryRecord:
         assert record.change_amount is None
         assert record.change_percent is None
 
+    @pytest.mark.parametrize("linked_at", ["45.00", "30.00"])
+    def test_the_first_price_a_page_shows_begins_its_history(self, linked_at):
+        # Linked at a price from a search, a page that never changed its own read "promotion" (BUG-1040).
+        cp = make_competitor_product(current_price=Decimal(linked_at))
+        cp.last_price_update = None
+        record = self.svc.create_price_history_record(cp, ScrapeResult(success=True, price=Decimal("30.00")))
+        assert (record.old_price, record.new_price, record.change_type) == (None, Decimal("30.00"), "initial")
+
     def test_restock_detected(self):
         cp = make_competitor_product(current_price=Decimal("39.99"), price_available=False)
         sr = ScrapeResult(success=True, price=Decimal("42.00"), is_available=True)

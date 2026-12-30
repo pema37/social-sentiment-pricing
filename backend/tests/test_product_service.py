@@ -126,10 +126,7 @@ class _FakeUser:
 
 class _FakeSentiment:
     product_id = MagicMock()
-
-    def __init__(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
+    compound_score = MagicMock()
 
 
 class _FakeCompetitor:
@@ -700,6 +697,13 @@ class TestFetchCompetitorPrices:
         assert len(prices) == 0
 
 
+def _analyses(*scores: str) -> AsyncMock:
+    """A session's execute(): how many analyses the product has, and the sum of their scores (None without one)."""
+    result = MagicMock()
+    result.one.return_value = (len(scores), sum(map(Decimal, scores)) if scores else None)
+    return AsyncMock(return_value=result)
+
+
 class TestGetPriceSuggestion:
     @pytest.mark.asyncio
     async def test_product_not_found(self):
@@ -719,17 +723,7 @@ class TestGetPriceSuggestion:
         session.get = AsyncMock(return_value=prod)
         svc = ProductService(session)
 
-        # Sentiment query
-        sentiments = [
-            _FakeSentiment(compound_score=0.8),
-            _FakeSentiment(compound_score=0.6),
-        ]
-        sent_scalars = MagicMock()
-        sent_scalars.all.return_value = sentiments
-        sent_result = MagicMock()
-        sent_result.scalars.return_value = sent_scalars
-
-        session.execute = AsyncMock(return_value=sent_result)
+        session.execute = _analyses("0.8", "0.6")
 
         # Mock competitor fetch and pricing engine
         fake_comp_prices = [MagicMock(competitor_name="Amazon")]
@@ -754,12 +748,7 @@ class TestGetPriceSuggestion:
         session.get = AsyncMock(return_value=prod)
         svc = ProductService(session)
 
-        sentiments = [_FakeSentiment(compound_score=0.5)]
-        sent_scalars = MagicMock()
-        sent_scalars.all.return_value = sentiments
-        sent_result = MagicMock()
-        sent_result.scalars.return_value = sent_scalars
-        session.execute = AsyncMock(return_value=sent_result)
+        session.execute = _analyses("0.5")
 
         svc._fetch_competitor_prices = AsyncMock(return_value=[])
 
@@ -781,11 +770,7 @@ class TestGetPriceSuggestion:
         session.get = AsyncMock(return_value=prod)
         svc = ProductService(session)
 
-        sent_scalars = MagicMock()
-        sent_scalars.all.return_value = []
-        sent_result = MagicMock()
-        sent_result.scalars.return_value = sent_scalars
-        session.execute = AsyncMock(return_value=sent_result)
+        session.execute = _analyses()
 
         svc._fetch_competitor_prices = AsyncMock(return_value=[MagicMock()])
 
@@ -807,11 +792,7 @@ class TestGetPriceSuggestion:
         session.get = AsyncMock(return_value=prod)
         svc = ProductService(session)
 
-        sent_scalars = MagicMock()
-        sent_scalars.all.return_value = []
-        sent_result = MagicMock()
-        sent_result.scalars.return_value = sent_scalars
-        session.execute = AsyncMock(return_value=sent_result)
+        session.execute = _analyses()
 
         svc._fetch_competitor_prices = AsyncMock(return_value=[])
 
@@ -835,16 +816,7 @@ class TestGetPriceSuggestion:
         session.get = AsyncMock(return_value=prod)
         svc = ProductService(session)
 
-        sentiments = [
-            _FakeSentiment(compound_score=0.9),
-            _FakeSentiment(compound_score=0.3),
-            _FakeSentiment(compound_score=0.6),
-        ]
-        sent_scalars = MagicMock()
-        sent_scalars.all.return_value = sentiments
-        sent_result = MagicMock()
-        sent_result.scalars.return_value = sent_scalars
-        session.execute = AsyncMock(return_value=sent_result)
+        session.execute = _analyses("0.9", "0.3", "0.6")
 
         svc._fetch_competitor_prices = AsyncMock(return_value=[])
 

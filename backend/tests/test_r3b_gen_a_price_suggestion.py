@@ -10,6 +10,8 @@ use_ai=true (round 3b, step gen-a; 2026-12-23).
            model fails, it answers with ai_generated False. The model was not told the competitors'
            prices either. The route passes them now, and takes the explanation over only when the
            model wrote one.
+  BUG-1040 The suggestion read is_promotion of CompetitorProduct, which has no such field: no
+           competitor ever had a promotion. It reads the price history that the scraper stores.
 
 The real route, ProductService and pricing engine on a real AsyncSession (in-memory SQLite through
 aiosqlite), on the real core.config, as in tests/test_r3b_gen_a_pricing_routes.py. The explanation
@@ -21,7 +23,7 @@ import importlib
 import importlib.machinery
 import importlib.util
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,14 +35,16 @@ import pytest
 import pytest_asyncio
 from fastapi import Depends, FastAPI
 from slowapi.errors import RateLimitExceeded
+from sqlalchemy import event
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import StaticPool
-from sqlmodel import SQLModel
+from sqlmodel import SQLModel, select
 
 from models.competitor import Competitor
+from models.competitor_price_history import CompetitorPriceHistory
 from models.competitor_product import CompetitorProduct
 from models.integration import Integration, ProductIntegrationLink
 from models.product import Product
@@ -60,7 +64,16 @@ ROUTES = Path(__file__).resolve().parents[1] / "api" / "v1" / "routes"
 ROUTES_PACKAGE = "r3b_gen_a_price_suggestion_tests_routes"
 
 # The two of the stores say in which currency the product is sold (BUG-625).
-_MODELS = (User, Product, Sentiment, Competitor, CompetitorProduct, Integration, ProductIntegrationLink)
+_MODELS = (
+    User,
+    Product,
+    Sentiment,
+    Competitor,
+    CompetitorProduct,
+    CompetitorPriceHistory,
+    Integration,
+    ProductIntegrationLink,
+)
 TABLES = [model.__table__ for model in _MODELS]
 
 
@@ -119,6 +132,7 @@ def app():
             session=importlib.import_module("db.session"),
             products=importlib.import_module(f"{ROUTES_PACKAGE}.products"),
             ai_generator=importlib.import_module("services.ai_generator").ai_generator,
+            scraper=importlib.import_module("services.competitor_scraper"),
         )
     finally:
         for name in [n for n in sys.modules if n == ROUTES_PACKAGE or n.startswith(ROUTES_PACKAGE + ".")]:
@@ -139,7 +153,10 @@ async def session_factory():
 
 @pytest_asyncio.fixture
 async def shop(app, session_factory):
-    """A merchant, signed in, with a product at 40.00: .suggestion() asks the route for its price."""
+    """
+    A merchant, signed in, with a product at 40.00: .suggestion() asks the route for its price,
+    .on_promotion() the service which of the competitors have a promotion.
+    """
 
     async def request_session():
         async with session_factory() as session:
@@ -178,10 +195,15 @@ async def shop(app, session_factory):
         assert response.status_code == 200, response.text
         return response.json()
 
-    async def add_competitor(name: str, price: str | None, **fields) -> UUID:
+    async def on_promotion() -> dict[str, bool]:
+        async with session_factory() as db:
+            found = await app.products.ProductService(db).get_price_suggestion(product_id, merchant_id)
+        return {rival["name"]: rival["is_promotion"] for rival in found["competitor_analysis"]["competitors"]}
+
+    async def add_competitor(name: str, price: str | None, history=(), of=product_id, **fields) -> UUID:
         competitor = Competitor(id=uuid4(), user_id=merchant_id, name=name)
         listing = CompetitorProduct(
-            product_id=product_id,
+            product_id=of,
             competitor_id=competitor.id,
             competitor_product_name=f"{name} serum",
             competitor_product_url="https://rival.example/serum",
@@ -192,13 +214,43 @@ async def shop(app, session_factory):
             db.add(competitor)
             await db.flush()
             db.add(listing)
+            for entry in history:  # one after the other, in this order
+                await db.flush()
+                entry.competitor_product_id = listing.id
+                db.add(entry)
             await db.commit()
         return competitor.id
 
     transport = httpx.ASGITransport(app=application, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="https://api.actualprice.test") as client:
-        yield SimpleNamespace(suggestion=suggestion, add_competitor=add_competitor)
+        yield SimpleNamespace(suggestion=suggestion, on_promotion=on_promotion, add_competitor=add_competitor)
     app.rate_limit.limiter.reset()
+
+
+@pytest.fixture
+def read(app):
+    """
+    read((20, "45.00"), (5, "30.00")): a competitor whose page had these prices so many days ago, as
+    the scrape route stores it (arguments for add_competitor). A dict after a price has more of what
+    was read, as fields of ScrapeResult. linked_at: the price that was typed in or found by a search
+    when the page was linked.
+    """
+
+    def pages(*visits, linked_at: str | None = None) -> dict:
+        listing, history = CompetitorProduct(competitor_product_url="https://rival.example/serum"), []
+        listing.current_price = linked_at and Decimal(linked_at)
+        for days_ago, price, *more in visits:
+            seen = datetime.now(UTC) - timedelta(days=days_ago)
+            found = app.scraper.ScrapeResult(success=True, price=Decimal(price), scraped_at=seen, **dict(*more))
+            entry = app.scraper.competitor_scraper.create_price_history_record(listing, found)
+            if entry:
+                history.append(entry)
+                listing.current_price = found.price
+            listing.currency = found.currency or listing.currency
+            listing.price_available, listing.last_price_update = found.is_available, seen
+        return {"price": str(listing.current_price), "history": history}
+
+    return pages
 
 
 @pytest.fixture
@@ -262,6 +314,36 @@ async def test_a_product_with_a_priced_competitor_gets_its_suggestion(shop, stor
     assert "ai_powered" not in body["factors"]
 
 
+async def test_the_average_of_the_products_analyses_counts(shop, session_factory):
+    """The database adds them up: a product can have tens of thousands of them (BUG-838)."""
+    async with session_factory() as db:
+        product_id = (await db.execute(select(Product.id))).scalar_one()
+        for of, score in ((product_id, "0.900"), (product_id, "0.300"), (product_id, "0.601"), (uuid4(), "-1.000")):
+            db.add(
+                Sentiment(
+                    product_id=of,
+                    source="reddit",
+                    raw_text="A text that nobody needs for an average",
+                    compound_score=Decimal(score),
+                    positive_score=Decimal("0.4"),
+                    negative_score=Decimal("0.1"),
+                    neutral_score=Decimal("0.5"),
+                )
+            )
+        await db.commit()
+    asked = []
+    event.listen(session_factory.kw["bind"].sync_engine, "before_cursor_execute", lambda *call: asked.append(call[2]))
+
+    factors = (await shop.suggestion())["factors"]
+
+    assert (factors["data_source"], factors["mention_volume"], float(factors["sentiment_score"])) == (
+        "sentiment_only",
+        3,
+        0.6,
+    )
+    assert not [statement for statement in asked if "raw_text" in statement]
+
+
 async def test_a_competitor_without_a_price_does_not_count(shop):
     await shop.add_competitor("Unpriced", None)
 
@@ -279,6 +361,88 @@ async def test_the_product_page_gets_the_competitors_average_price(shop):
     body = await shop.suggestion()
 
     assert body["factors"]["competitor_avg_price"] == "32.50"  # 32.505
+
+
+# ---------------------------------------------------------------------------
+# Competitors that have a promotion (BUG-1040)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("dropped", "steady", "suggested"),
+    [(2, 0, "37.88"), (2, 1, "37.88"), (1, 1, "35.76")],
+    ids=["both", "two of three", "one of two"],
+)
+async def test_the_change_is_halved_when_more_than_half_of_the_competitors_have_a_promotion(
+    shop, read, dropped, steady, suggested
+):
+    for number in range(dropped):
+        await shop.add_competitor(f"Dropped {number}", **read((20, "45.00"), (5, "30.00")))
+    for number in range(steady):
+        await shop.add_competitor(f"Steady {number}", **read((20, "30.00")))
+
+    body = await shop.suggestion()
+
+    # Towards 29.40, as with one competitor above: 10.60 * 0.4, or half of it.
+    assert body["suggested_price"] == suggested
+    assert f"{dropped} of {dropped + steady} competitor prices fell by more than 10%" in body["reasoning"]
+    assert ("goes only half as far" in body["reasoning"]) is (suggested == "37.88")
+
+
+async def test_the_price_history_says_which_competitors_have_a_promotion(shop, read, session_factory):
+    dropped = [(40, "45.00", {"currency": "USD"}), (29, "30.00")]
+    first_read, another_page = read(*dropped), read(*dropped)
+    del first_read["history"][0]  # nobody saw the 45.00 on the page: entered, or found by a search
+    another_page["history"][1].scraped_url = "https://rival.example/small-serum"
+    competitors = {
+        "dropped": (read(*dropped), True),
+        "the same since": (read(*dropped, (1, "30.00")), True),
+        "a cent less since": (read(*dropped, (1, "29.99")), True),
+        "back in stock at that price": (read(*dropped, (9, "30.00", {"is_available": False}), (1, "30.00")), True),
+        "back in stock for less": (read((40, "45.00"), (9, "45.00", {"is_available": False}), (1, "30.00")), True),
+        "back at the old price": (read(*dropped, (1, "45.00")), False),
+        "cheaper still for some days": (read(*dropped, (9, "26.00"), (1, "30.00")), True),
+        "back at a price of over a month": (read((70, "45.00"), (60, "30.00"), (9, "26.00"), (1, "30.00")), False),
+        "less than what was entered": (first_read, False),
+        "less than what was entered, at the first read": (read((5, "30.00"), linked_at="45.00"), False),
+        "entered at the price the page had": (read((20, "45.00"), (5, "30.00"), linked_at="45.00"), True),
+        "another page now": (another_page, False),
+        "that number of euros": (read(*dropped, (1, "30.00", {"currency": "EUR"})), False),
+        "at that price for over a month": (read((40, "45.00"), (31, "30.00"), (1, "30.00")), False),
+        "another price entered since": ({**read(*dropped), "price": "44.00"}, False),
+        "a little cheaper": (read((40, "45.00"), (29, "42.00")), False),
+        "read once": (read((29, "30.00")), False),
+        "never read": ({"price": "30.00"}, False),
+    }
+    for name, (stored, _) in competitors.items():
+        await shop.add_competitor(name, **stored)
+    asked = []
+    event.listen(session_factory.kw["bind"].sync_engine, "before_cursor_execute", lambda *call: asked.append(call[2]))
+
+    assert await shop.on_promotion() == {name: promotion for name, (_, promotion) in competitors.items()}
+    assert len([statement for statement in asked if "FROM competitor_price_history" in statement]) == 1
+
+
+@pytest.mark.parametrize("last", [0, 1], ids=["the promotion stored first", "the promotion stored last"])
+async def test_two_entries_of_the_same_time_have_one_answer(shop, last):
+    now = datetime.now(UTC)
+
+    def entry(number: int, days_ago: int, old_price: str | None, new_price: str) -> CompetitorPriceHistory:
+        prices = {"old_price": old_price and Decimal(old_price), "new_price": Decimal(new_price)}
+        return CompetitorPriceHistory(id=UUID(int=number), observed_at=now - timedelta(days=days_ago), **prices)
+
+    same_time = [entry(3, 5, "44.00", "30.00"), entry(2, 5, "45.00", "44.00")]
+    history = [entry(1, 20, None, "45.00"), *(same_time[::-1] if last else same_time)]
+    await shop.add_competitor("Rival", "30.00", history=history)
+
+    assert await shop.on_promotion() == {"Rival": True}
+
+
+async def test_only_the_history_of_the_products_own_competitors_is_read(shop, read):
+    await shop.add_competitor("Steady", **read((20, "30.00")))
+    await shop.add_competitor("Another product's", **read((20, "45.00"), (5, "30.00")), of=uuid4())
+
+    assert await shop.on_promotion() == {"Steady": False}
 
 
 # ---------------------------------------------------------------------------

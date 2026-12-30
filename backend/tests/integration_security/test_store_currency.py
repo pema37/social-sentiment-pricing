@@ -38,6 +38,7 @@ async def sqlite(sqlite):
     names = (
         "price_history.PriceHistory",
         "competitor.Competitor",
+        "competitor_price_history.CompetitorPriceHistory",
         "competitor_product.CompetitorProduct",
         "pricing_rule.PricingRule",
     )
@@ -601,8 +602,11 @@ async def test_a_search_changes_the_currency_only_when_it_names_one(merchant, tr
 
 @pytest.mark.parametrize(("own", "said"), [("CAD", 1), (None, 0)])
 async def test_the_diagnosis_names_a_price_in_another_currency(
-    make_app, generation, merchant, competitor_price, own, said
+    make_app, generation, merchant, competitor_price, monkeypatch, own, said
 ):
+    # The diagnosis generates too, and that starts by reading the product's price from its store.
+    price_sync = importlib.import_module("services.pricing.price_sync_service").PriceSyncService
+    monkeypatch.setattr(price_sync, "get_live_price", AsyncMock(return_value=None))
     product = await merchant.product(await merchant.store(own))
     for price, currency in (("8.00", "CAD"), ("9.00", "EUR")):
         await competitor_price(product, price, currency)
@@ -625,6 +629,7 @@ async def test_the_hourly_check_sees_no_difference_between_two_currencies(mercha
     queued = MagicMock()
     monkeypatch.setattr(tasks, "get_task_session_maker", lambda: merchant.sessions)
     monkeypatch.setattr(tasks.generate_recommendation_for_product, "delay", queued)
+    await merchant._add(merchant.tables.User(id=merchant.id, email="merchant@example.com", hashed_password="x"))
     store = await merchant.store("CAD")
     in_euros, in_dollars = await merchant.product(store), await merchant.product(store)
     await competitor_price(in_euros, "7.00", "EUR")

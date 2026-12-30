@@ -350,22 +350,25 @@ class PricingEngine:
         if competitor_analysis:
             position = competitor_analysis["your_position"]
             gap = competitor_analysis["price_gap_percent"]
+            count = competitor_analysis["competitor_count"]
+            competitors = "1 competitor" if count == 1 else f"{count} competitors"
 
             if position == "highest":
-                parts.append(
-                    f"Currently priced highest among {competitor_analysis['competitor_count']} competitors ({gap:+.1f}% vs average)."
-                )
+                parts.append(f"Currently priced highest among {competitors} ({gap:+.1f}% vs average).")
             elif position == "lowest":
-                parts.append(
-                    f"Currently priced lowest among {competitor_analysis['competitor_count']} competitors ({gap:+.1f}% vs average)."
-                )
+                parts.append(f"Currently priced lowest among {competitors} ({gap:+.1f}% vs average).")
             else:
-                parts.append(
-                    f"Competitively positioned ({gap:+.1f}% vs {competitor_analysis['competitor_count']} competitors)."
-                )
+                parts.append(f"Competitively positioned ({gap:+.1f}% vs {competitors}).")
 
-            if competitor_analysis["active_promotions"] > 0:
-                parts.append(f"Note: {competitor_analysis['active_promotions']} competitor(s) running promotions.")
+            dropped = competitor_analysis["active_promotions"]
+            if dropped > 0:
+                # What was seen (the numbers of ProductService._on_promotion), and what was done about it.
+                prices = "The competitor's price" if count == 1 else f"{dropped} of {count} competitor prices"
+                parts.append(f"{prices} fell by more than 10% in the last 30 days.")
+                if dropped * 2 > count:  # as in _calculate_competitor_adjustment
+                    parts.append("That may be a promotion, so this suggestion goes only half as far.")
+                else:
+                    parts.append("That may be a promotion.")
 
         # Recommendation part
         if change_percent == 0:

@@ -32,6 +32,7 @@ import importlib.util
 import socket
 import sys
 import uuid
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -213,6 +214,7 @@ def stored(route):
         competitor_product_name="Widget",
         competitor_product_url="https://shop.example/products/widget",
         current_price=Decimal("39.99"),
+        last_price_update=datetime(2026, 12, 1, tzinfo=UTC),  # the page has shown it before
         price_available=True,
     )
     return SimpleNamespace(user=SimpleNamespace(id=user_id), competitor=competitor, link=link)

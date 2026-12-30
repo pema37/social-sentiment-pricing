@@ -32,6 +32,8 @@ if "models.product" not in sys.modules:
 from datetime import UTC, datetime
 from decimal import Decimal
 
+import pytest
+
 # Now safe to import
 from services.pricing_engine import (
     CompetitorPriceData,
@@ -712,12 +714,20 @@ class TestGenerateReasoning:
         )
         assert "Competitively positioned" in reasoning
 
-    def test_promotion_note(self):
+    @pytest.mark.parametrize(
+        ("dropped", "count", "note"),
+        [
+            (2, 3, "2 of 3 competitor prices fell by more than 10% in the last 30 days."),
+            (2, 4, "2 of 4 competitor prices fell by more than 10% in the last 30 days."),
+            (1, 1, "The competitor's price fell by more than 10% in the last 30 days."),
+        ],
+    )
+    def test_promotion_note(self, dropped, count, note):
         analysis = {
             "your_position": "middle",
-            "competitor_count": 3,
+            "competitor_count": count,
             "price_gap_percent": Decimal("5.00"),
-            "active_promotions": 2,
+            "active_promotions": dropped,
         }
         reasoning = self.engine._generate_reasoning(
             sentiment_score=Decimal("0.3"),
@@ -725,7 +735,9 @@ class TestGenerateReasoning:
             change_percent=Decimal("1.5"),
             competitor_analysis=analysis,
         )
-        assert "2 competitor(s) running promotions" in reasoning
+        done = "." if dropped * 2 <= count else ", so this suggestion goes only half as far."
+        assert f"{note} That may be a promotion{done}" in reasoning
+        assert ("vs 1 competitor)" if count == 1 else f"vs {count} competitors)") in reasoning
 
     def test_increase_direction(self):
         reasoning = self.engine._generate_reasoning(

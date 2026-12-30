@@ -2017,6 +2017,9 @@ class CompetitorScraperService:
         new_price = scrape_result.price
         if not can_be_compared(scrape_result.currency, competitor_product.currency):
             old_price = None
+        # Typed in, or found by a search: the page has not shown it. Its own first price begins the history (BUG-1040).
+        if competitor_product.last_price_update is None:
+            old_price = None
         restocked = not competitor_product.price_available and scrape_result.is_available
 
         # Skip if price hasn't changed (within small tolerance)
