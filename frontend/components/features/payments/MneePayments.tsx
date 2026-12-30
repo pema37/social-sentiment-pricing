@@ -9,6 +9,7 @@ import { EthWalletCard } from './EthWalletCard';
 import { PaymentHistory } from './PaymentHistory';
 import { SubscriptionPlans } from './SubscriptionPlans';
 import { getMneeContractAddress, getNetworkName } from '@/lib/web3/config';
+import { Web3Provider } from '@/lib/web3/Web3Provider';
 
 /**
  * The MNEE payments of a merchant outside Shopify (inside Shopify, Shopify bills the plan):
@@ -20,6 +21,14 @@ import { getMneeContractAddress, getNetworkName } from '@/lib/web3/config';
  * refuses BSV payments (BUG-337), so that choice could only fail.
  */
 export function MneePayments() {
+  return (
+    <Web3Provider>
+      <WalletPlansAndPayments />
+    </Web3Provider>
+  );
+}
+
+function WalletPlansAndPayments() {
   // Payments go to this contract, whatever chain the wallet is on.
   const mneeContract = getMneeContractAddress(mainnet.id);
   const networkName = getNetworkName(mainnet.id);

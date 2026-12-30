@@ -1,9 +1,15 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import { useRouter } from 'next/navigation';
 import { SectionHeader } from '@/components/ui/SectionHeader';
-import { MneePayments } from '@/components/features/payments/MneePayments';
 import { useShopifyEmbedded } from '@/lib/context/shopify-embedded';
+
+// Loaded only when it is shown: its wallet package reports the page's address to WalletConnect (BUG-835).
+const MneePayments = dynamic(
+  () => import('@/components/features/payments/MneePayments').then((payments) => payments.MneePayments),
+  { ssr: false, loading: () => <p role="status" className="text-sm text-gray-500">Loading payments…</p> },
+);
 
 export default function PaymentsPage() {
   const { isEmbedded } = useShopifyEmbedded();

@@ -2,9 +2,6 @@
 import { useState, ReactNode } from 'react'
 import { QueryClient, QueryClientProvider, QueryCache, MutationCache } from '@tanstack/react-query'
 import { ReactQueryDevtools } from '@tanstack/react-query-devtools'
-import { WagmiProvider } from 'wagmi'
-import { RainbowKitProvider, darkTheme } from '@rainbow-me/rainbowkit'
-import { wagmiConfig } from '@/lib/web3/config'
 import { Toaster } from '@/components/ui/Toaster'
 import { loginPathFor } from '@/lib/domain/redirects'
 import { isEmbeddedSession } from '@/lib/auth/embedded-session'
@@ -17,8 +14,6 @@ import {
   getErrorMessage,
   parseApiError,
 } from '@/lib/api/errors'
-
-import '@rainbow-me/rainbowkit/styles.css'
 
 interface ProvidersProps {
   children: ReactNode
@@ -128,6 +123,11 @@ function shouldRetry(failureCount: number, error: unknown): boolean {
   return failureCount < 2
 }
 
+/**
+ * What every page needs. The wallet's providers are not among them (BUG-835): their package tells
+ * WalletConnect the full address of each page that loads it, a reset link's token included. Only
+ * the payments page loads them (lib/web3/Web3Provider.tsx).
+ */
 export function Providers({ children }: ProvidersProps) {
   const [queryClient] = useState(() => new QueryClient({
     queryCache: new QueryCache({
@@ -154,42 +154,27 @@ export function Providers({ children }: ProvidersProps) {
   useClearQueryCacheOnUserChange(queryClient)
 
   return (
-    <WagmiProvider config={wagmiConfig}>
-      <QueryClientProvider client={queryClient}>
-        <RainbowKitProvider
-          theme={darkTheme({
-            accentColor: '#10b981',
-            accentColorForeground: 'white',
-            borderRadius: 'medium',
-            fontStack: 'system',
-          })}
-          modalSize="compact"
-          appInfo={{
-            appName: 'ActualPrice',
-          }}
-        >
-          {children}
-          {/* Two toast systems, each mounted once (BUG-498): the store toasts of
-              lib/hooks/use-toast (bottom right), and sonner's, which the app-wide mutation
-              toast and a dozen screens use (top right, so that the two never cover each
-              other). app/layout.tsx mounted the store Toaster a second time. */}
-          <Toaster />
-          <SonnerToaster
-            position="top-right"
-            closeButton
-            containerAriaLabel="Alerts"
-            toastOptions={{
-              style: {
-                background: colors.background.white,
-                color: colors.text.title,
-                borderColor: colors.border.default,
-              },
-            }}
-          />
-          <ReactQueryDevtools initialIsOpen={false} />
-        </RainbowKitProvider>
-      </QueryClientProvider>
-    </WagmiProvider>
+    <QueryClientProvider client={queryClient}>
+      {children}
+      {/* Two toast systems, each mounted once (BUG-498): the store toasts of
+          lib/hooks/use-toast (bottom right), and sonner's, which the app-wide mutation
+          toast and a dozen screens use (top right, so that the two never cover each
+          other). app/layout.tsx mounted the store Toaster a second time. */}
+      <Toaster />
+      <SonnerToaster
+        position="top-right"
+        closeButton
+        containerAriaLabel="Alerts"
+        toastOptions={{
+          style: {
+            background: colors.background.white,
+            color: colors.text.title,
+            borderColor: colors.border.default,
+          },
+        }}
+      />
+      <ReactQueryDevtools initialIsOpen={false} />
+    </QueryClientProvider>
   )
 }
 

@@ -20,7 +20,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import type { ReactNode } from 'react';
 import { ApiError } from '@/lib/api/client';
 import { ErrorCodes } from '@/lib/api/errors';
 
@@ -44,16 +43,7 @@ vi.mock('sonner', () => ({
 vi.mock('@/components/ui/Toaster', () => ({
   Toaster: () => <div data-testid="store-toaster" />,
 }));
-vi.mock('wagmi', () => ({
-  WagmiProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
-}));
-vi.mock('@rainbow-me/rainbowkit', () => ({
-  RainbowKitProvider: ({ children }: { children: ReactNode }) => <>{children}</>,
-  darkTheme: () => ({}),
-}));
-vi.mock('@rainbow-me/rainbowkit/styles.css', () => ({}));
 vi.mock('@tanstack/react-query-devtools', () => ({ ReactQueryDevtools: () => null }));
-vi.mock('@/lib/web3/config', () => ({ wagmiConfig: {} }));
 vi.mock('@/lib/hooks/use-auth', () => ({ useClearQueryCacheOnUserChange: () => undefined }));
 
 import { Providers, shouldToastMutationError, TOAST_ERRORS_META } from '../providers';
