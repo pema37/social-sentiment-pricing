@@ -141,7 +141,7 @@ class ShopifyBillingCallbackResponse(BaseModel):
     """Response after Shopify billing callback (merchant approved/declined)."""
 
     success: bool
-    status: str  # "active", "declined", "expired", "pending"
+    status: str  # "active", "declined", "expired", "pending", "error"
     tier: str | None = None
     message: str
 

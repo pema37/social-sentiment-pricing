@@ -37,6 +37,8 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from sqlalchemy import event
+from sqlalchemy.dialects import postgresql
 
 BILLING = "/api/v1/integrations/shopify/billing"
 CALLBACK = f"{BILLING}/callback"
@@ -829,3 +831,74 @@ class TestTheReturnGoesBackIntoTheAdmin:
 
         assert (response.status_code, response.json()) == (400, {"detail": "Invalid shop domain format"})
         assert "location" not in response.headers
+
+
+# ---------------------------------------------------------------------------
+# What else is noted on the store
+# ---------------------------------------------------------------------------
+
+# What a product sync, an unlink and a merchant who replaces the products keep in the same `settings`.
+NOTES = {"store_currency": "CAD", "unlinked_items": [["1", None, "a product"]], "replacing_products": True}
+STARTED = {"pending_shopify_subscription_id": CHARGE_GID, "pending_tier": "starter"}
+
+
+class TestTheStoresOtherNotes:
+    """
+    BUG-1133: the charge a store started is noted in its `settings`, which were written as they had
+    been before Shopify answered. What another job had noted there meanwhile was gone.
+    """
+
+    @pytest.fixture
+    def sent(self, world, sqlite, session_factory, tables, monkeypatch):
+        """
+        Another session notes NOTES on Victor's store while Shopify answers. What the database is
+        sent after that, as PostgreSQL would get it (SQLite leaves row locks out).
+        """
+        shopify = importlib.import_module("services.integration.shopify_service").ShopifyService
+        ask = shopify._graphql
+        statements: list[str] = []
+
+        async def ask_while_another_job_notes(self, *args, **kwargs):
+            answer = await ask(self, *args, **kwargs)
+            async with session_factory() as another_session:
+                store = await another_session.get(tables.Integration, world.victor_integration.id)
+                store.settings = {**(store.settings or {}), **NOTES}
+                await another_session.commit()
+            statements.clear()
+            return answer
+
+        def record(_conn, statement, _multiparams, _params, _options):
+            statements.append(" ".join(str(statement.compile(dialect=postgresql.dialect())).split()))
+
+        monkeypatch.setattr(shopify, "_graphql", ask_while_another_job_notes)
+        event.listen(sqlite.engine.sync_engine, "before_execute", record)
+        yield statements
+        event.remove(sqlite.engine.sync_engine, "before_execute", record)
+
+    @staticmethod
+    def assert_the_store_is_locked_first(sent):
+        """
+        With the lock an UPDATE takes: the links a running sync inserts are not waited for. Before the
+        plan is written: an uninstall writes the store and then the plan too.
+        """
+        assert "FROM integrations" in sent[0], sent
+        assert sent[0].endswith("FOR NO KEY UPDATE"), sent
+
+    async def test_outlast_the_start_of_a_charge(self, world, sent):
+        await subscribe_as_victor(world)
+
+        await world.reload()
+        assert world.victor_integration.settings == {**NOTES, **STARTED}
+        self.assert_the_store_is_locked_first(sent)
+
+    async def test_outlast_its_activation(self, world, db, sent):
+        world.victor_integration.settings = STARTED
+        await db.commit()
+
+        response = await world.as_victor.post(f"{BILLING}/verify", json={"charge_id": CHARGE})
+
+        assert (response.status_code, response.json()["status"]) == (200, "active"), response.text
+        await world.reload()
+        assert world.victor_subscription.tier == "starter"
+        assert world.victor_integration.settings == NOTES
+        self.assert_the_store_is_locked_first(sent)

@@ -949,8 +949,9 @@ class ShopifyBillingService:
         Shopify refuses a returnUrl longer than SHOPIFY_RETURN_URL_MAX_LENGTH. If the state
         would make it longer (a BACKEND_URL longer than the hosts in shopify.app.toml), it
         is left out, with a warning: that is the returnUrl from before the state, which
-        Shopify takes, and the callback then forwards the merchant to the billing page,
-        where a signed-in page completes the plan (POST /verify).
+        Shopify takes. The callback then activates nothing and sends the merchant back into
+        the Shopify admin (its route's _billing_return_target): the app_subscriptions/update
+        webhook or the billing status records the charge.
         """
         callback = f"{settings.BACKEND_URL}/api/v1/integrations/shopify/billing/callback"
         without_state = f"{callback}?{urlencode({'shop': shop_domain})}"
@@ -962,7 +963,7 @@ class ShopifyBillingService:
             return with_state
         logger.warning(
             "Billing returnUrl for %s sent without its state: %d characters with it, over Shopify's %d "
-            "(BACKEND_URL is %d characters). The merchant's return completes only on a signed-in billing page.",
+            "(BACKEND_URL is %d characters). The return activates nothing: the webhook or the billing status does.",
             shop_domain,
             len(with_state),
             SHOPIFY_RETURN_URL_MAX_LENGTH,
@@ -1151,7 +1152,7 @@ class ShopifyBillingService:
 
             if user_errors:
                 error_msgs = "; ".join(e.get("message", "") for e in user_errors)
-                logger.error(f"Shopify billing error for {shop}: {error_msgs}")
+                logger.error(f"Shopify billing error for {shop}: {len(user_errors)} userErrors in the answer")
                 return ShopifySubscribeResponse(
                     success=False,
                     tier=tier,
@@ -1172,6 +1173,7 @@ class ShopifyBillingService:
                 )
 
             # Store pending subscription info in integration settings
+            await self._read_settings_again(integration)
             integration.settings = {
                 **(integration.settings or {}),
                 "pending_shopify_subscription_id": shopify_sub_id,
@@ -1838,6 +1840,14 @@ class ShopifyBillingService:
     # LOCAL SUBSCRIPTION MANAGEMENT
     # =========================================================================
 
+    async def _read_settings_again(self, integration: Integration) -> None:
+        """
+        The store's `settings` as they are by now, its row locked until the commit. They are written
+        whole: what a sync or an unlink noted there while Shopify answered went with the old ones
+        (BUG-1133). The lock is the one an UPDATE takes, which does not wait for the links a sync inserts.
+        """
+        await self.session.refresh(integration, attribute_names=["settings"], with_for_update={"key_share": True})
+
     async def _activate_local_subscription(
         self,
         integration: Integration,
@@ -1858,6 +1868,10 @@ class ShopifyBillingService:
 
         plan_config = SHOPIFY_PLANS.get(tier)
         price = plan_config.price_amount if plan_config else "0.00"
+
+        # Before the plan is changed: an uninstall writes the store and then the plan too, so the two
+        # cannot wait for each other.
+        await self._read_settings_again(integration)
 
         # Find or create subscription
         result = await self.session.execute(select(Subscription).where(Subscription.user_id == user_id))
