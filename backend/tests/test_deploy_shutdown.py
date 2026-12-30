@@ -96,13 +96,16 @@ class Container:
         return {"PATH": path, "PORT": "8123", **dict([self.mark.split("=")]), **more}
 
     def start(self, reaper=False, **more):
-        # A process that is no container's first one gets the orphans of its descendants only when it asks
         libc = ctypes.CDLL(None)
+
+        def as_in_a_container():
+            # A shell starts what it runs in the background with SIGINT ignored, and that goes on to all below
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+            if reaper:  # a process that is no container's first one gets its descendants' orphans only when it asks
+                libc.prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+
         self.script = subprocess.Popen(
-            [SH, "start.sh"],
-            cwd=self.folder,
-            env=self.environment(**more),
-            preexec_fn=(lambda: libc.prctl(36, 1, 0, 0, 0)) if reaper else None,  # PR_SET_CHILD_SUBREAPER
+            [SH, "start.sh"], cwd=self.folder, env=self.environment(**more), preexec_fn=as_in_a_container
         )
         return self.script
 
@@ -210,6 +213,24 @@ def test_a_signal_during_the_migrations_ends_the_script(container):
     assert script.wait(5) == 0
     assert container.notes() == ["step init_db.py"]
     assert list(container.running()) == []
+
+
+@pytest.mark.parametrize(
+    "failures, last_line", [(0, "Migrations complete."), (2, "Migrations complete."), (9, "WARNING: Migration failed")]
+)
+def test_a_failed_migration_is_tried_three_times(container, capfd, failures, last_line):
+    container.command("sleep", 'echo "pause $1" >> notes')
+    count = '$(grep -c "step -m alembic" notes)'
+    container.command("python", f'echo "step $*" >> notes\n[ "$2" != alembic ] || [ "{count}" -gt {failures} ]')
+    script = container.start(UVICORN="0 7 0")
+
+    assert script.wait(20) == 7  # the API starts in every case
+    runs = min(failures, 2) + 1
+    migrations = ["step -m alembic upgrade head", "pause 5"] * runs
+    assert container.notes()[:-2] == ["step init_db.py", *migrations[:-1]]
+    said = [line for line in capfd.readouterr().out.splitlines() if "igration" in line]
+    assert len(said) == min(failures, 3) + 2
+    assert said[-1].startswith(last_line)
 
 
 def test_a_signal_before_the_api_starts_ends_the_supervisor_too(container):

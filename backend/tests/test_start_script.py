@@ -315,8 +315,9 @@ def test_the_api_starts_although_the_database_does_not_answer(run, tmp_path):
 
     output, calls = run(PORT="8123")
 
-    assert [call.split()[0] for call in calls] == ["python", "python", "uvicorn"]
-    assert output.count("WARNING: ") == 3  # the check, the migrations, no Redis
+    # The check of the database, and the migrations, which it tries three times (BUG-1116)
+    assert [call.split()[0] for call in calls] == ["python", *["python", "sleep"] * 2, "python", "uvicorn"]
+    assert output.count("WARNING: ") == 6  # the check, each attempt, the migrations, no Redis
 
 
 def test_docker_compose_sets_up_a_new_volume_and_starts_the_api_alone():

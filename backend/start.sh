@@ -73,10 +73,17 @@ echo "==============================="
 # Every other database is left as it is.
 cd /app && step python init_db.py || echo "WARNING: Database check failed, continuing with the migrations..."
 
-# Run database migrations
+# Run database migrations. A run that fails is tried again: the version that still runs may have held a
+# table just then, and without its new columns this one cannot even sign anybody in (BUG-1116).
 echo "Running Alembic migrations..."
-cd /app && step python -m alembic upgrade head || echo "WARNING: Migration failed, continuing startup..."
-echo "Migrations complete."
+MIGRATED=""
+for attempt in 1 2 3; do
+    cd /app && step python -m alembic upgrade head && MIGRATED="yes" && break
+    echo "WARNING: Migration attempt $attempt failed"
+    [ "$attempt" = 3 ] || step sleep 5
+done
+[ -n "$MIGRATED" ] && echo "Migrations complete." || echo "WARNING: Migration failed, continuing startup..."
+
 # Clear stale Celery beat schedule
 echo "Clearing stale celerybeat-schedule files..."
 rm -f celerybeat-schedule /app/celerybeat-schedule 2>/dev/null || true
