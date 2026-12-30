@@ -39,7 +39,7 @@ class PaginationParams:
 
     def __init__(
         self,
-        page: int = Query(1, ge=1, description="Page number"),
+        page: int = Query(1, ge=1, le=1_000_000, description="Page number"),
         page_size: int = Query(20, ge=1, le=100, description="Items per page"),
     ):
         self.page = page

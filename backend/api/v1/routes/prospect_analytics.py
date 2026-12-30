@@ -51,14 +51,16 @@ VALID_EVENTS = {
 
 
 class TrackEventRequest(BaseModel):
+    """The limits are those of the columns (models/prospect_audit_event.py). The e-mail address is stored as a hash."""
+
     event_type: str = Field(
         description="One of: page_view, audit_started, audit_completed, email_submitted, pdf_downloaded, demo_clicked"
     )
-    store_url: str | None = None
-    email: str | None = None
-    input_mode: str | None = Field(default=None, description="'url' or 'csv'")
-    products_found: int | None = None
-    estimated_impact: str | None = None
+    store_url: str | None = Field(default=None, max_length=500)
+    email: str | None = Field(default=None, max_length=320)
+    input_mode: str | None = Field(default=None, max_length=10, description="'url' or 'csv'")
+    products_found: int | None = Field(default=None, ge=0, le=2_147_483_647)
+    estimated_impact: str | None = Field(default=None, max_length=50)
 
 
 class TrackEventResponse(BaseModel):

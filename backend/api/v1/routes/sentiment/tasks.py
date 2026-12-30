@@ -20,7 +20,7 @@ from datetime import timedelta
 from uuid import UUID, uuid4
 
 from celery.result import AsyncResult
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -134,7 +134,7 @@ async def fetch_product_mentions(
 @limiter.limit(BULK_RATE_LIMIT)
 async def process_mentions(
     request: Request,
-    batch_size: int = 100,
+    batch_size: int = Query(default=100, ge=1, le=1000),
     current_user: User = Depends(get_current_user),
 ):
     """

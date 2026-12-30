@@ -110,7 +110,7 @@ async def get_latest_audit(
 @router.get("/retrospective/history", response_model=AuditListResponse)
 async def list_past_audits(
     limit: int = Query(default=20, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
     session: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
