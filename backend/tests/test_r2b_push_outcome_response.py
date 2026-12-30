@@ -61,8 +61,9 @@ OUTCOMES_MODULE = "r2b_push_outcome_response_outcomes"
 
 TABLES = [model.__table__ for model in (User, Product, PricingRule, PriceRecommendation, RecommendationOutcome)]
 
-# Every column of the stored outcome: what the frontend's RecommendationOutcome type reads.
-COLUMNS = {column.key for column in RecommendationOutcome.__table__.columns}
+# Every column of the stored outcome: what the frontend's RecommendationOutcome type reads. Not
+# price_applied_in, which only its measurement reads (BUG-1003).
+COLUMNS = {column.key for column in RecommendationOutcome.__table__.columns} - {"price_applied_in"}
 
 # The fields OutcomeResponse sent before 2026-12-11: it keeps all of them.
 FIELDS_BEFORE = {

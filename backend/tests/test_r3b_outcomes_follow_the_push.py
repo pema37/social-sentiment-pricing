@@ -24,6 +24,10 @@ And, found by the review of that fix the same day:
     since, the outcome waited for it and was marked failed three days after its window, though
     the shop's other connection could be asked (BUG-618's fix asked it). It is asked now.
 
+BUG-1003 (fixed 2026-12-29): the links' push times change after the apply, and the stores with them.
+The stores that took the price are stored with the outcome (price_applied_in, the last section here).
+Outcomes without them, from before that, are measured by the push times: the tests above that section.
+
 The database, the store and its fixtures are those of tests/test_r3_learning_a_outcome_labels.py.
 They are imported from there, so the tests' parameters of the same names are no redefinition.
 """
@@ -32,6 +36,7 @@ They are imported from there, so the tests' parameters of the same names are no 
 
 from datetime import timedelta
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import delete
@@ -570,3 +575,144 @@ async def test_a_later_window_is_not_read_without_a_store_of_the_baseline(sessio
     # The 7-day figures and the label stay as they were.
     assert (row.revenue_before, row.revenue_7d_after) == (Decimal("6000.00"), Decimal("6900.00"))
     assert (row.outcome_label, row.outcome_score) == (OutcomeLabel.POSITIVE, Decimal("0.15"))
+
+
+# ---------------------------------------------------------------------------
+# The stores that took the price are stored with the outcome (BUG-1003)
+# ---------------------------------------------------------------------------
+
+
+def applied_in(**stores) -> dict:
+    """price_applied_in of a price that the product took under these ids: product id in the store -> store id."""
+    return {str(integration_id): [product] for product, integration_id in stores.items()}
+
+
+async def measured_after_7_days(store, weekly: str, **stores):
+    """An outcome of `stores` whose product sold for `weekly` in the week before its price and in the one after."""
+    return await store(
+        "first",
+        applied_days_ago=15,
+        measurement_status="measured_7d",
+        measurement_window_hours=168,
+        revenue_before=Decimal(weekly),
+        units_sold_before=20,
+        revenue_7d_after=Decimal(weekly),
+        price_applied_in=applied_in(**stores),
+    )
+
+
+async def test_a_store_that_took_only_a_later_price_does_not_count(sessions, shop, store, asked, links):
+    """It was paused when the price was applied, and took the next one. Before the fix it counted from then
+    on: 0% after 7 days, from one store, and +100% after 14, from two."""
+    first_id, second_id = await first_store(sessions), await add_store(sessions)
+    outcome_id = await measured_after_7_days(store, "1000.00", first=first_id)
+    await links(outcome_id, (first_id, "first", AT_THE_APPLY), (second_id, "second", timedelta(days=10)))
+    shop.sales[("first", "14d")] = Sales("2000.00", 40)
+    shop.sales[("second", "14d")] = Sales("2000.00", 40)
+
+    assert (await tasks._measure_outcomes("14d"))["measured"] == 1
+
+    assert asked == [(FIRST_STORE, "first")]
+    row = await stored(sessions, outcome_id)
+    assert (row.revenue_14d_after, row.revenue_lift_14d) == (Decimal("2000.00"), 0.0)
+
+
+async def test_nor_does_one_that_took_only_the_price_before(sessions, shop, store, asked, links):
+    """Five minutes before the apply: by its link's push time it could be this price (APPLY_CLAIM_LEASE)."""
+    first_id, second_id = await first_store(sessions), await add_store(sessions)
+    outcome_id = await store("first", applied_days_ago=DUE, price_applied_in=applied_in(first=first_id))
+    await links(outcome_id, (first_id, "first", AT_THE_APPLY), (second_id, "second", timedelta(minutes=-5)))
+    two_stores_sell(shop)
+
+    assert (await tasks._measure_outcomes("7d"))["measured"] == 1
+
+    assert asked == [(FIRST_STORE, "first")] * 2
+    assert (await stored(sessions, outcome_id)).revenue_lift_7d == -10.0
+
+
+@pytest.mark.parametrize(
+    "link_now",
+    [
+        pytest.param(None, id="the store was deleted from the app"),
+        pytest.param(("second-again", NEVER), id="the product was deleted there and pushed again"),
+        pytest.param(("second-again", timedelta(days=10)), id="and has taken a later price since"),
+    ],
+)
+async def test_an_outcome_is_not_measured_without_a_store_its_price_was_applied_in(
+    sessions, shop, store, asked, links, link_now
+):
+    """Before the fix the 14 days were those of the first store alone: -50%. The product that was pushed
+    again is a new one in the store, and the orders of the deleted one no longer name it."""
+    first_id, second_id = await first_store(sessions), await add_store(sessions)
+    outcome_id = await measured_after_7_days(store, "2000.00", first=first_id, second=second_id)
+    await links(outcome_id, (first_id, "first", AT_THE_APPLY), *([(second_id, *link_now)] if link_now else []))
+    if link_now is None:
+        async with sessions() as db:
+            await db.execute(delete(Integration).where(Integration.id == second_id))
+            await db.commit()
+    shop.sales[("first", "14d")] = Sales("2000.00", 40)
+    shop.sales[("second-again", "14d")] = Sales("100.00", 2)
+
+    result = await tasks._measure_outcomes("14d")
+
+    assert (result["measured"], result["failed"], asked) == (0, 1, [])
+    row = await stored(sessions, outcome_id)
+    assert (row.measurement_status, row.revenue_14d_after, row.revenue_lift_14d) == ("measurement_failed", None, None)
+    assert (row.revenue_before, row.revenue_7d_after) == (Decimal("2000.00"), Decimal("2000.00"))
+
+
+async def test_nor_without_one_whose_data_shopify_had_us_erase(sessions, shop, store, asked, links):
+    """shop/redact took its connection, its link and the product's ids there: only our id of it is left."""
+    first_id = await first_store(sessions)
+    stores = applied_in(first=first_id) | {str(uuid4()): []}
+    outcome_id = await store("first", applied_days_ago=DUE, price_applied_in=stores)
+    await links(outcome_id, (first_id, "first", AT_THE_APPLY))
+    sells(shop, "first")
+
+    assert (await tasks._measure_outcomes("7d"))["failed"] == 1
+
+    assert asked == []
+
+
+async def test_a_store_its_price_was_applied_in_is_waited_for(sessions, shop, store, asked, links):
+    """Disconnected since, as above without the stored stores. Its link has no push time (BUG-930: a write
+    that failed after the push), so the first store was measured alone before the fix."""
+    first_id, second_id = await first_store(sessions), await add_store(sessions)
+    stores = applied_in(first=first_id, second=second_id)
+    outcome_id = await store("first", applied_days_ago=DUE, price_applied_in=stores)
+    await links(outcome_id, (first_id, "first", AT_THE_APPLY), (second_id, "second", NEVER))
+    await set_status(sessions, second_id, IntegrationStatus.DISCONNECTED)
+    two_stores_sell(shop)
+
+    assert (await tasks._measure_outcomes("7d"))["skipped"] == 1
+
+    assert (await stored(sessions, outcome_id)).measurement_status == "decision_recorded"
+    await set_status(sessions, second_id, IntegrationStatus.ACTIVE)
+    assert (await tasks._measure_outcomes("7d"))["measured"] == 1
+    assert (await stored(sessions, outcome_id)).revenue_7d_after == Decimal("6900.00")
+
+
+async def test_a_shopify_store_deleted_and_connected_again_is_the_same_store(sessions, shop, store, asked, links):
+    """The app gives it a new id, and the product's id in it is Shopify's: no other store has one like it."""
+    first_id, again = await first_store(sessions), await add_store(sessions)
+    stores = applied_in(first=first_id, second=uuid4())
+    outcome_id = await store("first", applied_days_ago=DUE, price_applied_in=stores)
+    await links(outcome_id, (first_id, "first", AT_THE_APPLY), (again, "second", NEVER))
+    two_stores_sell(shop)
+
+    assert (await tasks._measure_outcomes("7d"))["measured"] == 1
+
+    assert sorted(set(asked)) == [(FIRST_STORE, "first"), (SECOND_STORE, "second")]
+    assert (await stored(sessions, outcome_id)).revenue_7d_after == Decimal("6900.00")
+
+
+async def test_a_woocommerce_store_is_not_taken_for_a_deleted_one(sessions, shop, store, asked, links):
+    """Every WooCommerce store counts its products from 1: product 17 of another store is another product."""
+    outcome_id = await store("17", applied_days_ago=DUE, price_applied_in=applied_in(**{"17": uuid4()}))
+    woo = await add_store(sessions, WOO_STORE, platform=EcommercePlatform.WOOCOMMERCE)
+    await links(outcome_id, (woo, "17", NEVER))
+    sells(shop, "17")
+
+    assert (await tasks._measure_outcomes("7d"))["failed"] == 1
+
+    assert asked == []

@@ -77,10 +77,12 @@ from core.logging import get_logger
 from models.integration import EcommercePlatform, Integration, IntegrationStatus, ProductIntegrationLink
 from models.product import Product
 from models.recommendation_outcome import OutcomeLabel, RecommendationOutcome
+from services.integration.exceptions import CredentialsInvalidError
 from services.integration.shopify_orders import MAX_SALES_FETCH_SECONDS, SalesDataUnavailableError
 from services.integration.shopify_service import ShopifyService
 from services.integration.store_address import store_address_identity
 from services.integration.store_currency import store_currency
+from services.integration.stored_credentials import credential_reader, record_reconnect_required
 from services.integration.token_manager import get_access_token
 from services.integration.woocommerce_service import WooCommerceService
 from services.pricing.approval_service import APPLY_CLAIM_LEASE
@@ -248,20 +250,21 @@ async def _measure_outcomes(window: str):
                         if store.integration.id in unavailable:
                             raise _StoreUnavailableError(store.integration.id, "its store could not answer earlier")
 
-                    # Read before the baseline is set: a query then would write it, and lock the row while
-                    # the store is asked for the window.
                     cost = await _product_cost(db, outcome)
                     baseline = None
                     if outcome.measurement_window_hours <= 0:
                         baseline = await _fetch_baseline(db, stores, outcome, started)
-                        if baseline is not None:
-                            outcome_service.record_baseline(
-                                outcome, baseline["revenue"], baseline["units"], hours=BASELINE_DAYS * 24
-                            )
+                    sales_data = await _fetch_sales_data(db, stores, outcome, window, started)
+
+                    # Set once no store is asked any more. A query meanwhile would write the baseline and lock
+                    # the row, and the commit for a lost credential would save it without its window.
+                    if baseline is not None:
+                        outcome_service.record_baseline(
+                            outcome, baseline["revenue"], baseline["units"], hours=BASELINE_DAYS * 24
+                        )
                     if outcome.margin_before is None:
                         outcome.margin_before = _margin(outcome.revenue_before, outcome.units_sold_before, cost)
 
-                    sales_data = await _fetch_sales_data(db, stores, outcome, window, started)
                     # Where no sync noted the store's currency, only the orders say that they differ.
                     if baseline and sales_data and len({baseline["currency"], sales_data["currency"]} - {None}) > 1:
                         sales_data = None
@@ -359,13 +362,17 @@ async def _linked_stores(db: AsyncSession, outcome: RecommendationOutcome) -> li
     Empty when its product is linked to none, or no longer to one of them.
 
     A price is pushed to every ACTIVE store its product is linked to (EcommercePushService), and
-    each link keeps when it last took one. All of them count, however they are connected now: the
-    baseline and every window are then the sales of the same stores. When no link says it took
-    the price (its links are new since a reconnect), one store stands for them: see _preference.
+    its outcome names them (price_applied_in). All of them count, however they are connected now:
+    the baseline and every window are then the sales of the same stores.
 
-    A store that took the price and no longer has the product (its link is turned off: the
-    product was deleted there, or a sync no longer found it) leaves the outcome unmeasured: the
-    other stores' sales are part of the outcome's, and its own cannot be read.
+    An outcome from before BUG-1003 names none. Each link keeps when it last took a price, and
+    those that did at the apply or later count. When no link says it took the price (its links are
+    new since a reconnect), one store stands for them: see _preference.
+
+    A store that took the price and was deleted from the app, or no longer has the product (its
+    link is turned off: the product was deleted there, or a sync no longer found it; or it points
+    to the product that was pushed there anew), leaves the outcome unmeasured: the other stores'
+    sales are part of the outcome's, and its own cannot be read.
 
     One shop can be connected twice (its address typed another way): a product of it is read
     once (_product_in_its_shop), through the shop's connection that still has the product and can
@@ -401,13 +408,20 @@ async def _linked_stores(db: AsyncSession, outcome: RecommendationOutcome) -> li
         )
         for row in (await db.execute(statement)).all()
     ]
-    takers = [link for link in links if link.took_the_price]
-    if not takers:
-        return sorted((link.store for link in links if link.enabled), key=_preference)[:1]
+    if outcome.price_applied_in:
+        takers = _links_it_was_applied_through(outcome.price_applied_in, links)
+    else:
+        takers = [link for link in links if link.took_the_price]
+        if not takers:
+            return sorted((link.store for link in links if link.enabled), key=_preference)[:1]
 
     products = {_product_in_its_shop(link.store) for link in takers}
-    if products != {_product_in_its_shop(link.store) for link in takers if link.enabled}:
-        logger.info("A store that took the price of outcome %s no longer has its product: not measured", outcome.id)
+    if not products or products != {_product_in_its_shop(link.store) for link in takers if link.enabled}:
+        logger.info(
+            "A store that took the price of outcome %s was deleted from the app, or no longer has its product: "
+            "not measured",
+            outcome.id,
+        )
         return []
 
     # Each product of a shop once: it has a link per variant, and its shop can be connected twice.
@@ -416,6 +430,30 @@ async def _linked_stores(db: AsyncSession, outcome: RecommendationOutcome) -> li
     for link in sorted(candidates, key=_stand_in_order):
         stores.setdefault(_product_in_its_shop(link.store), link.store)
     return list(stores.values())
+
+
+def _links_it_was_applied_through(stores: dict[str, list[str]], links: list[_Link]) -> list[_Link]:
+    """
+    The product's links to the `stores` that took the price (price_applied_in), under the ids it had
+    there. Empty when one of them is left without, also one whose data Shopify had us erase: no ids are
+    left of it (services/integration/shop_erasure.py).
+
+    A store without any link may have been deleted from the app and connected again. A Shopify store is
+    recognised by the product's id, which no other store has; a WooCommerce store is not.
+    """
+    takers = []
+    for integration_id, external_product_ids in stores.items():
+        if not external_product_ids:
+            return []
+        its_links = [link for link in links if str(link.store.integration.id) == integration_id]
+        if not its_links:
+            its_links = [link for link in links if link.store.integration.platform == EcommercePlatform.SHOPIFY]
+        for external_product_id in external_product_ids:
+            found = [link for link in its_links if link.store.external_product_id == external_product_id]
+            if not found:
+                return []
+            takers += found
+    return takers
 
 
 def _product_in_its_shop(store: _Store) -> tuple:
@@ -578,12 +616,16 @@ async def _fetch_store_sales(
     integration_id = integration.id
     access_token = None
     try:
-        access_token = await get_access_token(db, integration, decrypt=decrypt_token)
+        access_token = await get_access_token(db, integration, decrypt=credential_reader(integration, decrypt_token))
     except SoftTimeLimitExceeded:
         raise
     except Exception as e:
         # The type only. Not every reason passes by itself, but a reconnect ends each of them.
         logger.warning("The access token of integration %s cannot be used: %s", integration_id, type(e).__name__)
+        if isinstance(e, CredentialsInvalidError):
+            # This one does not pass, and the merchant can reconnect only a store in ERROR (BUG-012).
+            await record_reconnect_required(db, integration)
+            await db.commit()  # the store's row is locked until then
     if access_token is None:
         raise SalesDataUnavailableError(SalesDataUnavailableError.TOKEN_UNUSABLE)
 

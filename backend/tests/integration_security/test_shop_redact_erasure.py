@@ -24,11 +24,11 @@ import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, text
+from sqlalchemy import event, select, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.compiler import compiles
@@ -628,6 +628,37 @@ async def test_rules_that_apply_elsewhere_are_kept_without_the_erased_product(wo
     assert recommendation.triggered_rule_id == world.used_rule
 
 
+async def test_a_rule_whose_list_names_only_the_shops_products_goes_with_them(full_db, db, models, post):
+    """
+    With a product_id or without. A product that stays keeps the rule, but the shop's leave its list,
+    the one too whose row is kept for its audit rows.
+    """
+    w = World(db, models)
+    owner = await w.user(settings=False)
+    shop = await w.store(owner, SHOP)
+    first, second = [await w.product(owner, links=[shop], audited=audited) for audited in (False, True)]
+    by_hand = await w.product(owner)
+    lists = {"shop": [str(first.id), str(second.id)], "mixed": [str(second.id), str(by_hand.id)]}
+    rules = {
+        (name, own): (await w.rule(owner, own, applies_to_products=ids)).id
+        for name, ids in lists.items()
+        for own in (first.id, None)
+    }
+    await db.commit()
+    before = await snapshot(db)
+
+    await post()
+
+    after = await snapshot(db)
+    own_rules = union(first.rows, second.rows)["pricing_rules"]
+    of_the_shop, mixed = [{key(rule) for (name, _), rule in rules.items() if name == kind} for kind in lists]
+    assert deleted(before, after)["pricing_rules"] == own_rules | of_the_shop
+    assert changed(before, after) == {"products": {key(second.id)}, "pricing_rules": mixed}
+    for own in (first.id, None):
+        kept = await db.get(models.PricingRule, rules["mixed", own])
+        assert (kept.product_id, kept.applies_to_products) == (None, [str(by_hand.id)])
+
+
 async def test_products_of_the_account_that_are_not_only_the_shops_keep_their_data(world, db, post):
     """Linked to another store too, made by hand, or of another store: only the shop link goes."""
     before = await snapshot(db)
@@ -644,6 +675,38 @@ async def test_products_of_the_account_that_are_not_only_the_shops_keep_their_da
     assert union(world.both.rows)["product_integration_links"] - world.shop_link_of_both <= set(
         after["product_integration_links"]
     )
+
+
+async def test_a_kept_outcome_loses_the_ids_its_product_had_in_the_shop(world, db, post, models):
+    """
+    The stores that took its price are stored with an outcome, with the product's ids there (price_applied_in).
+    The product is in the other store too, or its link was deleted: the outcome stays, and of the shop our own id.
+    Its ids go too where an earlier connection of the shop holds them, which the merchant has deleted.
+    """
+    outcomes, link = models.RecommendationOutcome, models.ProductIntegrationLink
+    shop, woo, other, before_it = str(world.shop), str(world.woo), str(world.other), str(uuid4())
+    of_both = link.product_id == world.both.id
+    in_the_shop = (
+        await db.execute(select(link.external_product_id).where(of_both, link.integration_id == world.shop))
+    ).scalar_one()
+    stores_of = {
+        world.both.id: {before_it: [in_the_shop], shop: ["gid://shopify/Product/3"], woo: ["17"]},
+        world.by_hand.id: {shop: ["gid://shopify/Product/4", "gid://shopify/Product/5"]},
+        world.woo_product.id: {woo: ["18"]},
+        world.b_products[0].id: {other: ["gid://shopify/Product/6"]},
+    }
+    for product_id, stores in stores_of.items():
+        await db.execute(update(outcomes).where(outcomes.product_id == product_id).values(price_applied_in=stores))
+    await db.commit()
+
+    await post()
+
+    kept = (await db.execute(select(outcomes.product_id, outcomes.price_applied_in))).all()
+    assert {product_id: stores for product_id, stores in kept if product_id in stores_of} == {
+        **stores_of,
+        world.both.id: {before_it: [], shop: [], woo: ["17"]},
+        world.by_hand.id: {shop: []},
+    }
 
 
 async def test_another_users_stores_and_the_accounts_own_rows_are_untouched(world, db, post):
@@ -737,6 +800,12 @@ async def test_a_product_of_another_account_linked_to_the_shop_only_loses_that_l
     owner = await w.user(settings=False)
     stub = await w.store(None, SHOP)
     product = await w.product(owner, links=[stub])
+    link, outcome = models.ProductIntegrationLink, models.RecommendationOutcome
+    of_the_product = select(link.external_product_id).where(link.product_id == product.id)
+    in_the_shop = (await db.execute(of_the_product)).scalar_one()
+    await db.execute(
+        update(outcome).where(outcome.product_id == product.id).values(price_applied_in={str(stub): [in_the_shop]})
+    )
     await db.commit()
     before = await snapshot(db)
 
@@ -749,7 +818,9 @@ async def test_a_product_of_another_account_linked_to_the_shop_only_loses_that_l
         "integration_sync_logs": set(before["integration_sync_logs"]),
         "product_integration_links": product.rows["product_integration_links"],
     }
-    assert changed(before, after) == {}
+    assert changed(before, after) == {"recommendation_outcomes": product.rows["recommendation_outcomes"]}
+    applied_in = await db.execute(select(outcome.price_applied_in).where(outcome.product_id == product.id))
+    assert applied_in.scalar_one() == {str(stub): []}
 
 
 async def test_many_products_are_erased_in_chunks(full_db, db, models, post, monkeypatch, routes):
@@ -759,13 +830,17 @@ async def test_many_products_are_erased_in_chunks(full_db, db, models, post, mon
     owner = await w.user(settings=False)
     shop = await w.store(owner, SHOP)
     products = [await w.product(owner, links=[shop], audited=n % 2 == 0) for n in range(5)]
+    listed = [str(product.id) for product in [*products, *[await w.product(owner) for _ in range(3)]]]
+    wider_rules = [await w.rule(owner, product.id, applies_to_categories=["Shoes"]) for product in products]
+    wider_rules.append(await w.rule(owner, None, applies_to_products=listed))
+    wider = {key(rule.id) for rule in wider_rules}
     await db.commit()
     before = await snapshot(db)
     full_db.statements.clear()
 
     response = await post()
 
-    # No list of ids is longer than ID_CHUNK, the five products' five pricing rules included.
+    # No list of ids is longer than ID_CHUNK, those of the pricing rules and of their products included.
     in_lists = [found.count("?") for s in full_db.statements for found in re.findall(r"IN \(([?, ]+)\)", s)]
     assert in_lists and max(in_lists) <= 2, in_lists
     after = await snapshot(db)
@@ -774,7 +849,8 @@ async def test_many_products_are_erased_in_chunks(full_db, db, models, post, mon
     gone = deleted(before, after)
     assert gone["products"] == {key(product.id) for product in products if product not in audited}
     assert gone["sentiments"] == union(*(product.rows for product in products))["sentiments"]
-    assert changed(before, after) == {"products": {key(product.id) for product in audited}}
+    assert gone["pricing_rules"] == union(*(product.rows for product in products))["pricing_rules"]
+    assert changed(before, after) == {"products": {key(product.id) for product in audited}, "pricing_rules": wider}
 
 
 # ---------------------------------------------------------------------------
@@ -865,5 +941,7 @@ async def test_the_log_names_integration_ids_and_counts_only(world, db, post, ca
     text_logged = "\n".join(record.getMessage() for record in caplog.records)
     assert key(world.shop) in text_logged.replace("-", "")
     assert "'products': 1" in text_logged and "products_kept_for_audit=1" in text_logged
+    # One rule of each of the two products; the two that also apply elsewhere are not deleted.
+    assert "'pricing_rules': 2" in text_logged and "rules_unscoped=2" in text_logged
     for secret in (SHOP, "my-store", "Shop item", "SKU-", "described by the shop", "a post about"):
         assert secret not in text_logged, secret

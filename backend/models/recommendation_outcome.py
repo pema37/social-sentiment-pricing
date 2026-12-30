@@ -203,6 +203,12 @@ class RecommendationOutcome(SQLModel, table=True):
         max_length=30,
     )
 
+    # ── The stores that took the price ──
+    # They measure every window (BUG-1003): {integration id: [the product's ids in that store]}. Plain
+    # values, so they outlive a link that is replaced and a store that is deleted from the app.
+    # NULL: not known, as for every outcome from before this column.
+    price_applied_in: dict | None = Field(default=None, sa_column=Column(JSONB(none_as_null=True), nullable=True))
+
     # ── Timestamps (existing) ──
     price_applied_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False, index=True))
     measurement_window_hours: int = Field(default=48)

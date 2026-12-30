@@ -20,6 +20,7 @@ session cannot show the difference, because a MagicMock accepts both spellings.
 import base64
 import hashlib
 import hmac
+import importlib
 import inspect
 import json
 import warnings
@@ -27,6 +28,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+import pytest_asyncio
 from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -194,6 +196,14 @@ def signed_webhook(payload: dict, secret: str) -> tuple[bytes, dict[str, str]]:
 
 
 class TestShopRedactWebhook:
+    @pytest_asyncio.fixture(autouse=True)
+    async def outcomes(self, sqlite):
+        """The erasure looks through the outcomes that the shop's owners keep, too (BUG-1003)."""
+        outcome = importlib.import_module("models.recommendation_outcome").RecommendationOutcome
+        importlib.import_module("models.price_recommendation")  # it has a foreign key to these
+        async with sqlite.engine.begin() as connection:
+            await connection.run_sync(outcome.__table__.create)
+
     @pytest.fixture
     def client(self, make_app, routes, network, session_factory):
         return make_app(routes.shopify_gdpr, session=session_factory)
