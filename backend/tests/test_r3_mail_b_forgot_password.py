@@ -16,7 +16,7 @@ place of SendGrid (no e-mail is sent):
   * when no reset e-mail can be sent (SendGrid not configured, or no usable FRONTEND_URL), every
     address gets the same 503, before the address is even looked up, instead of a claim that a
     link was sent;
-  * at most three e-mails an hour per address, silently: the fourth request gets the same answer
+  * at most three e-mails in half an hour per address, silently: the fourth request gets the same answer
     and no e-mail; and none at all when the quota cannot be checked;
   * a failed send changes nothing in the answer.
 
@@ -397,7 +397,7 @@ def test_without_an_email_service_every_address_gets_the_same_503_before_any_loo
 
 
 # ---------------------------------------------------------------------------
-# The quota: three e-mails an hour per address, silently
+# The quota: three e-mails in half an hour per address, silently
 # ---------------------------------------------------------------------------
 
 

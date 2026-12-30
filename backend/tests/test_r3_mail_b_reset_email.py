@@ -5,7 +5,7 @@ POST /api/v1/auth/forgot-password signed a reset token and threw it away: no e-m
 sent, so a user who had forgotten their password could not get back into the account. The link
 now goes out by e-mail through services/notification/password_reset_email.py, on the one
 SendGrid client (services/notification/sendgrid_client.py, BUG-353), and each address gets at
-most three such e-mails an hour (core.rate_limit.reset_mail_quota_ok).
+most three such e-mails in half an hour (core.rate_limit.reset_mail_quota_ok).
 
 Checked here, with an httpx.MockTransport in place of the network (no e-mail is sent):
 
@@ -18,7 +18,7 @@ Checked here, with an httpx.MockTransport in place of the network (no e-mail is 
   * a failure (an error answer, a timeout, the provider unreachable, anything unexpected) raises
     nothing and logs one warning, with neither the address nor the token nor the link: an
     exception raised in a background task reaches Sentry with its frames' local variables;
-  * the quota: three an hour per address, kept under a keyed hash of the address (never the
+  * the quota: three in half an hour per address, kept under a keyed hash of the address (never the
     address itself), and no e-mail when its store cannot be reached.
 """
 
@@ -316,7 +316,7 @@ async def test_a_sent_message_is_logged_without_address_or_token(settings, provi
 
 
 # ---------------------------------------------------------------------------
-# The quota: three e-mails an hour per address
+# The quota: three e-mails in half an hour per address
 # ---------------------------------------------------------------------------
 
 SECRET = "test-jwt-secret-key-minimum-32-chars-quota"
@@ -331,8 +331,14 @@ def quota(monkeypatch):
     return SimpleNamespace(limiter=limiter, keys=lambda: list(limiter._storage.storage))
 
 
-def test_three_emails_an_hour_per_address(quota):
-    assert rate_limit.PASSWORD_RESET_MAIL_LIMIT == "3/hour"
+def test_three_emails_per_address_for_as_long_as_a_link_lives(quota):
+    """
+    So the owner's inbox has a link that works whenever somebody else has used up the three (BUG-728):
+    in an hour's window it had none from the 30th minute on, and no other could be asked for.
+    """
+    from core.security import RESET_TOKEN_EXPIRE_MINUTES
+
+    assert rate_limit.PASSWORD_RESET_MAIL_LIMIT == f"3 per {RESET_TOKEN_EXPIRE_MINUTES} minute"
 
     assert [rate_limit.reset_mail_quota_ok(RECIPIENT) for _ in range(5)] == [True, True, True, False, False]
     # another address has its own three

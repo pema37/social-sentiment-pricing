@@ -72,6 +72,8 @@ LOCAL_BACKEND = "http://localhost:8000"
 ATTACKER_SITE = "https://evil.example"
 
 SESSION_COOKIES = {"ssp_access_token", "ssp_refresh_token"}
+# By this one the account knows the browser again (test_wrong_passwords_per_account.py). It is no session.
+BROWSER_COOKIE = "ssp_browser"
 PASSWORD = "Correct-Horse-7"
 
 # The attributes of both session cookies (expiry aside), as set and as deleted. Outside
@@ -531,13 +533,14 @@ class TestTheFrontendStillSignsIn:
 
         assert login.status_code == 200, login.text
         cookies = set_cookies(login)
-        assert set(cookies) == SESSION_COOKIES
+        assert set(cookies) == SESSION_COOKIES | {BROWSER_COOKIE}
         for header in cookies.values():
             assert "HttpOnly" in header and "Secure" in header and "samesite=none" in header.lower()
-        assert {name: lasting(header) for name, header in cookies.items()} == dict.fromkeys(
-            SESSION_COOKIES, CROSS_SITE_COOKIE
-        )
-        assert set(browser.cookies.keys()) == SESSION_COOKIES
+        assert {name: lasting(header) for name, header in cookies.items()} == {
+            **dict.fromkeys(SESSION_COOKIES, CROSS_SITE_COOKIE),
+            BROWSER_COOKIE: {**CROSS_SITE_COOKIE, "path": LOGIN},
+        }
+        assert set(browser.cookies.keys()) == SESSION_COOKIES | {BROWSER_COOKIE}
 
         refreshed = await browser.post(REFRESH)  # with the refresh cookie, as lib/api/client.ts does
 
@@ -556,7 +559,7 @@ class TestTheFrontendStillSignsIn:
         assert {name: lasting(header) for name, header in set_cookies(logout).items()} == dict.fromkeys(
             SESSION_COOKIES, CROSS_SITE_COOKIE
         )
-        assert dict(browser.cookies) == {}
+        assert set(browser.cookies.keys()) == {BROWSER_COOKIE}
 
     async def test_a_client_without_an_origin_signs_in_and_refreshes(self, site, people):
         """curl, a server, a script: no Origin header, as before."""
@@ -567,7 +570,7 @@ class TestTheFrontendStillSignsIn:
         logout = await site.browser().post(LOGOUT)
 
         assert (login.status_code, refreshed.status_code, logout.status_code) == (200, 200, 200)
-        assert set(set_cookies(login)) == set(set_cookies(refreshed)) == SESSION_COOKIES
+        assert set(set_cookies(login)) - {BROWSER_COOKIE} == set(set_cookies(refreshed)) == SESSION_COOKIES
 
     @pytest.mark.parametrize("origin", [None, FRONTEND])
     async def test_register(self, site, origin):
@@ -739,15 +742,16 @@ class TestTheSessionCookiesAreDeletedAsTheyWereSet:
         )
 
         assert (login.status_code, logout.status_code, dead.status_code) == (200, 200, 401), login.text
-        assert {name: lasting(header) for name, header in set_cookies(login).items()} == dict.fromkeys(
-            SESSION_COOKIES, DEVELOPMENT_COOKIE
-        )
+        assert {name: lasting(header) for name, header in set_cookies(login).items()} == {
+            **dict.fromkeys(SESSION_COOKIES, DEVELOPMENT_COOKIE),
+            BROWSER_COOKIE: {**DEVELOPMENT_COOKIE, "path": LOGIN},
+        }
         for response in (logout, dead):
             assert deleted(response) == dict.fromkeys(SESSION_COOKIES, "0")
             assert {name: lasting(header) for name, header in set_cookies(response).items()} == dict.fromkeys(
                 SESSION_COOKIES, DEVELOPMENT_COOKIE
             )
-        assert dict(browser.cookies) == {}
+        assert set(browser.cookies.keys()) == {BROWSER_COOKIE}
 
 
 # ---------------------------------------------------------------------------
@@ -891,7 +895,7 @@ class TestWhatACrossSiteRequestCanSendToTheJsonLogin:
         response = await browser.post(LOGIN, content=untyped(credentials(people.attacker)))
 
         assert response.status_code == 200, response.text
-        assert set(set_cookies(response)) == SESSION_COOKIES
+        assert set(set_cookies(response)) == SESSION_COOKIES | {BROWSER_COOKIE}
 
 
 # ---------------------------------------------------------------------------

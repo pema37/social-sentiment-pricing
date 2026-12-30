@@ -6,7 +6,7 @@ FIXED (2026-12-11, BUG-352): POST /api/v1/auth/forgot-password signed a reset to
 away, and said a link had been sent: no e-mail was ever sent, so a forgotten password could not
 be reset. The route now schedules send_password_reset_email() as a background task for every
 request, whatever the address (BUG-127): `recipient` is None when the address has no active
-account or its e-mails for the hour are used up, and nothing is sent then. The answer is complete
+account or its e-mails for the half hour are used up, and nothing is sent then. The answer is complete
 before the task runs, so the provider's latency tells a caller nothing.
 
 The link goes to settings.FRONTEND_URL + /reset-password?token=<token> (never to a host taken from
@@ -112,7 +112,7 @@ async def send_password_reset_email(recipient: str | None, token: str) -> None:
     E-mail `recipient` a link that resets their password with `token`. Never raises.
 
     Nothing is sent when `recipient` is None: no active account for the address, or its reset
-    e-mails for the hour are used up. A failure is logged as a warning, without the address, the
+    e-mails for the half hour are used up. A failure is logged as a warning, without the address, the
     token or the link.
     """
     if recipient is None:

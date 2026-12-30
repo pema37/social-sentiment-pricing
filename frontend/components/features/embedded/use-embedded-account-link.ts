@@ -91,7 +91,7 @@ function signInRefusal(error: unknown): string {
     case 403:
       return ACCOUNT_LINK_TEXTS.accountInactive;
     case 429:
-      return ACCOUNT_LINK_TEXTS.tooManyAttempts;
+      return ACCOUNT_LINK_TEXTS.signInTooMany;
     default:
       return ACCOUNT_LINK_TEXTS.signInFailed;
   }

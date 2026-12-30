@@ -8,8 +8,9 @@ FIX (2026-03-29): AP-033 — Close Redis test connection after ping.
 Previously the test Redis client `r` was created, pinged, and then abandoned
 without calling r.close(). Each app startup leaked one connection from the
 connection pool. Fixed: call r.close() in a finally block after the ping.
-NEW (2026-12-11, BUG-352): reset_mail_quota_ok, at most three password-reset e-mails an
-hour per address, counted in the limiter's storage under a keyed hash of the address.
+NEW (2026-12-11, BUG-352): reset_mail_quota_ok, at most three password-reset e-mails in
+half an hour per address (an hour until 2026-12-30), counted in the limiter's storage under a
+keyed hash of the address.
 NEW (2026-12-15): AI budgets per signed-in user (charge_ai_pipeline, charge_ai_call,
 grant_ai_calls), counted in the limiter's storage under the user's id. See the section below.
 FIX (2026-12-21): the AI budgets count moving windows. As fixed windows, which start at a
@@ -282,7 +283,7 @@ AUTH_RATE_LIMIT: str = "5/minute"
 REGISTER_RATE_LIMIT: str = "3/minute"
 PASSWORD_RESET_RATE_LIMIT: str = "3/minute"
 # Per address, not per client: see reset_mail_quota_ok.
-PASSWORD_RESET_MAIL_LIMIT: str = "3/hour"
+PASSWORD_RESET_MAIL_LIMIT: str = "3 per 30 minute"
 
 WRITE_RATE_LIMIT: str = "30/minute"
 BULK_RATE_LIMIT: str = "10/minute"
@@ -307,9 +308,10 @@ _RESET_MAIL_SCOPE = "pwreset-mail"
 def reset_mail_quota_ok(email: str) -> bool:
     """
     Count one password-reset e-mail for `email` (lower-cased by the caller) and say whether it
-    is within PASSWORD_RESET_MAIL_LIMIT: three an hour per address, whichever clients ask. The
-    IP limit of POST /auth/forgot-password alone would let a caller with many addresses flood
-    one inbox.
+    is within PASSWORD_RESET_MAIL_LIMIT: three in half an hour per address, whichever clients ask.
+    The IP limit of POST /auth/forgot-password alone would let a caller with many addresses flood
+    one inbox. As long as a link lives (30 minutes), so that somebody else cannot keep the owner from
+    a reset: whoever has used up the three has put a link that works in the owner's inbox.
 
     The counter lives in the limiter's storage (Redis when it is reachable, so shared by every
     worker), under an HMAC-SHA256 of the address keyed with the JWT secret: never the address

@@ -327,7 +327,7 @@ describe('needs_account: sign in, confirm, claim with the linking token, exchang
 
   it.each([
     [403, ACCOUNT_LINK_TEXTS.accountInactive],
-    [429, ACCOUNT_LINK_TEXTS.tooManyAttempts],
+    [429, 'Too many attempts. Try again in a few minutes, or reset your password.'],
     [500, ACCOUNT_LINK_TEXTS.signInFailed],
   ])('a sign-in answered %s shows its fixed text', async (status, text) => {
     answer('POST', LOGIN, () => jsonAnswer(status, { detail: 'server words' }));

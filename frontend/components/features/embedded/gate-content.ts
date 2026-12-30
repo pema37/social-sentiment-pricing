@@ -150,6 +150,8 @@ export const ACCOUNT_LINK_TEXTS = {
   accountInactive: 'This ActualPrice account has been deactivated. Please contact support.',
   adminAccount: 'Administrator accounts cannot be used inside Shopify. Sign in with another account, or create one.',
   tooManyAttempts: 'Too many attempts. Wait a minute, then try again.',
+  /** The sign-in's 429: a minute's limit for this network, or up to 15 minutes after wrong passwords. */
+  signInTooMany: 'Too many attempts. Try again in a few minutes, or reset your password.',
   signInFailed: 'Signing in did not work. Check your connection and try again.',
   emailTaken: 'An account with this email already exists. Sign in instead.',
   registerInvalid: 'Check the email address and the password.',

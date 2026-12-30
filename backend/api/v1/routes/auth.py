@@ -39,10 +39,15 @@ token (core.routing.NoInputInErrorsRoute).
 NEW (2026-12-29, BUG-914): an address is confirmed with a link before alert e-mails go to it.
 POST /register sends one, POST /confirm-email takes its token, and a reset confirms the address its
 link went to (services/notification/email_confirmation.py).
+
+SECURITY (2026-12-30, BUG-728): wrong passwords are counted per account too, whatever address they come
+from (core/password_attempts.py). A browser or a network that signed in to the account before has a
+count of its own: a stranger's guesses do not lock the merchant out there.
 """
 
 import json
 import logging
+import math
 import secrets
 import time
 from collections.abc import Callable, Mapping
@@ -62,6 +67,14 @@ from core.config import settings
 from core.deps import get_current_user, refuse_cross_site_origin
 from core.exception_handlers import http_exception_handler
 from core.logging import get_correlation_id
+from core.password_attempts import (
+    BROWSER_KNOWN_SECONDS,
+    browser_cookie,
+    count_wrong_password,
+    counts_for,
+    remember_network,
+    seconds_to_wait,
+)
 from core.rate_limit import (
     AUTH_RATE_LIMIT,
     PASSWORD_RESET_RATE_LIMIT,
@@ -161,6 +174,23 @@ def _clear_auth_cookies(response: Response) -> None:
         response.delete_cookie(key, path="/", secure=_COOKIE_SECURE, httponly=True, samesite=_COOKIE_SAMESITE)
 
 
+# By this one the account that signed in last knows the browser again (core.password_attempts). It opens
+# no session, goes to the sign-in only, and stays after Sign Out.
+_BROWSER_COOKIE = "ssp_browser"
+
+
+def _set_browser_cookie(response: Response, user: User) -> None:
+    response.set_cookie(
+        key=_BROWSER_COOKIE,
+        value=browser_cookie(user),
+        httponly=True,
+        secure=_COOKIE_SECURE,
+        samesite=_COOKIE_SAMESITE,
+        max_age=BROWSER_KNOWN_SECONDS,
+        path="/api/v1/auth/login",
+    )
+
+
 async def _refuse_refresh(request: Request, status_code: int, detail: str) -> JSONResponse:
     """
     The answer to a refresh token that cannot renew the session: the error body main.py's
@@ -227,10 +257,15 @@ def _issue_tokens(
     return access_token, refresh_token
 
 
-def start_session(response: Response, user: User, issued_at: float) -> tuple[str, str]:
-    """Sign `user` in: tokens of a new session (_issue_tokens), set as the session cookies of `response`."""
+def start_session(request: Request, response: Response, user: User, issued_at: float) -> tuple[str, str]:
+    """
+    Sign `user` in: tokens of a new session (_issue_tokens), set as the session cookies of `response`.
+    The account knows the browser and its network from now on (core.password_attempts).
+    """
     access_token, refresh_token = _issue_tokens(user, new_family_id(), issued_at)
     _set_auth_cookies(response, access_token, refresh_token)
+    _set_browser_cookie(response, user)
+    remember_network(user, get_client_key(request))
     return access_token, refresh_token
 
 
@@ -245,6 +280,51 @@ def _password_matches(user: User, password: str) -> bool:
     except ValueError as exc:
         logger.warning("The password of user %s could not be checked: %s", user.id, type(exc).__name__)
         return False
+
+
+def _too_many_wrong_passwords(seconds: int) -> HTTPException:
+    """The refusal for `seconds`, the same for an address without an account."""
+    minutes = math.ceil(seconds / 60)
+    wait = "1 minute" if minutes == 1 else f"{minutes} minutes"
+    # The new password starts the counts anew, and the account knows the network it came from.
+    way_in = ", or reset your password and open the emailed link on this device" if reset_mail_available() else ""
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=f"Too many wrong passwords for this email address. Try again in {wait}{way_in}.",
+        headers={"Retry-After": str(seconds)},
+    )
+
+
+async def _user_signing_in(
+    session: AsyncSession, email: str, password: str, network: str, cookie: str | None = None
+) -> User:
+    """
+    The active account of `email` (lower-cased by the caller) with this password. Otherwise a 401, a 403
+    for a deactivated account, or a 429 after too many wrong passwords (core.password_attempts.counts_for,
+    which tells the clients the account knows from strangers by `network` and `cookie`).
+    """
+    user = None
+    if "\x00" not in email:  # any text gets to /login/oauth, and the database's driver raises for a NUL
+        result = await session.execute(select(User).where(User.email == email))
+        user = result.scalars().first()
+
+    # No await from here to count_wrong_password: requests sent at once cannot pass a count together.
+    counts = counts_for(email, user, network, cookie)
+    if seconds := seconds_to_wait(counts):
+        raise _too_many_wrong_passwords(seconds)
+    if not user or not _password_matches(user, password):
+        count_wrong_password(counts, user)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password",
+        )
+
+    if not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User account is deactivated",
+        )
+    return user
 
 
 def _password_hash(password: str) -> str | None:
@@ -483,23 +563,10 @@ async def login(
 ):
     """Login and receive JWT tokens (JSON body + httpOnly cookies)."""
     issued_at = time.time()  # before the password is read (_issue_tokens)
-    email = payload.email.lower()
-    result = await session.execute(select(User).where(User.email == email))
-    user = result.scalars().first()
+    cookie = request.cookies.get(_BROWSER_COOKIE, "")
+    user = await _user_signing_in(session, payload.email.lower(), payload.password, get_client_key(request), cookie)
 
-    if not user or not _password_matches(user, payload.password):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect email or password",
-        )
-
-    if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="User account is deactivated",
-        )
-
-    access_token, refresh_token = start_session(response, user, issued_at)
+    access_token, refresh_token = start_session(request, response, user, issued_at)
 
     return TokenResponse(
         access_token=access_token,
@@ -520,26 +587,11 @@ async def login_oauth(
     Swagger UI sends the access token it gets here as a bearer token. The frontend signs
     in with POST /login. A form can be submitted from any site without a CORS preflight,
     so a cookie set here would let any page sign its visitors in to an account of its
-    choosing (see the module docstring).
+    choosing (see the module docstring). For the same reason every caller is a stranger to the
+    account here (BUG-728): such a page could use up the wrong passwords of a visitor it knows.
     """
     issued_at = time.time()  # before the password is read (_issue_tokens)
-    email = form_data.username.lower()
-    user = None
-    if "\x00" not in email:  # any text gets here, and the database's driver raises for a NUL
-        result = await session.execute(select(User).where(User.email == email))
-        user = result.scalars().first()
-
-    if not user or not _password_matches(user, form_data.password):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect email or password",
-        )
-
-    if not user.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="User account is deactivated",
-        )
+    user = await _user_signing_in(session, form_data.username.lower(), form_data.password, get_client_key(request))
 
     access_token, refresh_token = _issue_tokens(user, new_family_id(), issued_at)
 
@@ -792,7 +844,7 @@ async def forgot_password(
     inactive one or to nobody, and so is the work done before it: one token signed, one
     per-address quota counted, one line logged and one e-mail task scheduled. The e-mail
     goes out after the answer (a background task), and only to an active account that
-    has not had three of them in the last hour.
+    has not had three of them in the last half hour.
 
     503 for every address, before the address is looked at, when no e-mail can be sent
     (SendGrid not configured, or no usable FRONTEND_URL to link to).
@@ -880,7 +932,8 @@ async def reset_password(
     (60 minutes). When the sessions cannot be ended (Redis down), 503 PASSWORD_NOT_CHANGED: the
     password stays as it was, and the token can be used again.
 
-    It also confirms the account's address, which the link went to (BUG-914).
+    It also confirms the account's address, which the link went to (BUG-914). And whoever had to wait
+    after too many wrong passwords can sign in with the new one at once (BUG-728).
 
     FIXED (2026-12-11, BUG-352): an inactive account could set a new password, and a token
     without iat skipped the check that it had not been used.
@@ -941,6 +994,7 @@ async def reset_password(
 
     if not await store_new_password(session, user, hashed_password, _RESET_REFUSED):
         return service_unavailable(PASSWORD_NOT_CHANGED)
+    remember_network(user, get_client_key(request), always=True)
     logger.info("Password reset for user %s", user.id)
 
     return {"message": "Password reset successfully"}

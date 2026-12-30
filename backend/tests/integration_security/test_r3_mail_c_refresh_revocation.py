@@ -613,7 +613,7 @@ class TestWhenTheDenylistCannotBeAsked:
 
         assert api_error(response) == UNAVAILABLE
         assert response.headers.get_list("set-cookie") == []
-        assert set(browser.cookies.keys()) == SESSION_COOKIES
+        assert set(browser.cookies.keys()) >= SESSION_COOKIES
         warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
         assert len(warnings) == 1 and "503" in warnings[0].getMessage(), logged(caplog)
         assert [record for record in caplog.records if record.levelno >= logging.ERROR] == []
@@ -641,7 +641,7 @@ class TestWhenTheDenylistCannotBeAsked:
 
         assert (response.status_code, response.json()) == (200, {"message": "Logged out"})
         assert deleted_as_set(response)
-        assert dict(browser.cookies) == {}
+        assert not SESSION_COOKIES & set(browser.cookies.keys())
         warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
         assert len(warnings) == 1, logged(caplog)
         assert [record for record in caplog.records if record.levelno >= logging.ERROR] == []

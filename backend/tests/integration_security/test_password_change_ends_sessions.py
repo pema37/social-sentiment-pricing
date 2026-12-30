@@ -162,7 +162,7 @@ class TestTheOtherSessionsEnd:
         assert changed.status_code == 200, changed.text
         assert api_error(refreshed) == REFUSED
         assert deleted_as_set(refreshed)
-        assert dict(thief.cookies) == {}
+        assert not SESSION_COOKIES & set(thief.cookies.keys())
 
     @BOTH
     async def test_nor_can_one_renewed_before(self, site, people, clock, new_password_by, route):
@@ -268,8 +268,12 @@ class TestTheCallerOfAChange:
 
         assert (changed.status_code, changed.json()) == (200, {"message": "Password changed successfully"})
         assert {name: cookie_attributes(header) for name, header in set_cookies(changed).items()} == {
-            name: {"httponly": "", "path": "/", "samesite": "none", "secure": "", "max-age": age}
-            for name, age in (("ssp_access_token", "3600"), ("ssp_refresh_token", str(7 * 24 * 60 * 60)))
+            name: {"httponly": "", "path": path, "samesite": "none", "secure": "", "max-age": str(age)}
+            for name, path, age in (
+                ("ssp_access_token", "/", 60 * 60),
+                ("ssp_refresh_token", "/", 7 * 24 * 60 * 60),
+                ("ssp_browser", LOGIN, 180 * 24 * 60 * 60),
+            )
         }
         assert [response.status_code for response in renewed] == [200, 200], renewed[0].text
         assert claims(renewed[0].json()["refresh_token"])["fid"] != claims(login["refresh_token"])["fid"]
@@ -357,7 +361,7 @@ class TestWhenTheStoreCannotBeAsked:
 
         assert api_error(response) == UNAVAILABLE
         assert set_cookies(response) == {}
-        assert set(browser.cookies.keys()) == SESSION_COOKIES
+        assert set(browser.cookies.keys()) >= SESSION_COOKIES
 
     @BOTH
     async def test_a_second_record_that_cannot_be_written(
@@ -473,7 +477,7 @@ class TestAtTheSameMoment:
         changed = await new_password_by(route, caller)
 
         assert changed.status_code == 200, changed.text
-        assert set(thief.cookies.keys()) == SESSION_COOKIES
+        assert set(thief.cookies.keys()) >= SESSION_COOKIES
         assert api_error(await thief.post(REFRESH)) == REFUSED
 
     async def test_a_sign_in_that_read_the_old_password_before(

@@ -350,7 +350,7 @@ async def change_my_password(
     if not await store_new_password(session, current_user, hashed_password, _PASSWORD_INCORRECT):
         return service_unavailable(PASSWORD_NOT_CHANGED)
     # Dated now, after the time from which the account's refresh tokens are accepted.
-    start_session(response, current_user, time.time())
+    start_session(request, response, current_user, time.time())
 
     return {"message": "Password changed successfully"}
 
