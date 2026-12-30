@@ -21,7 +21,6 @@ import importlib
 import sys
 import time
 from decimal import Decimal
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
@@ -205,8 +204,8 @@ def push(mock_core_config, monkeypatch):
     """push_price_to_platform(new_price, product, result) -> (outcome, session, events in order with the commits).
 
     The store accepts the price (result "success") or refuses it; the session hands out the
-    variant link and `product` (None: no product row) and logs its commits, from the moment
-    the store was asked: the one before gives the connection back while it answers (BUG-726).
+    variant link and `product` (None: no product row) and logs its commits. The last one ends the
+    product's lock (BUG-1005), which the commit of a price has done already.
 
     The service is a copy imported for the test, and the cached one is put back afterwards:
     a test file collected earlier may hold one bound to its stand-ins in sys.modules
@@ -223,18 +222,18 @@ def push(mock_core_config, monkeypatch):
     async def call(new_price, product, result="success"):
         session = AsyncMock()
         session.add = MagicMock()
-        session.commit = AsyncMock(side_effect=lambda: log.append("commit") if store.update_price.called else None)
+        session.commit = AsyncMock(side_effect=lambda: log.append("commit"))
+        session.get = AsyncMock(return_value=product)
         link = MagicMock(external_product_id="ext-1", external_variant_id="var-1")
         session.execute = AsyncMock(
-            side_effect=[
-                MagicMock(scalars=MagicMock(return_value=MagicMock(first=MagicMock(return_value=link)))),
-                MagicMock(scalars=MagicMock(return_value=MagicMock(first=MagicMock(return_value=product)))),
-            ]
+            return_value=MagicMock(scalars=MagicMock(return_value=MagicMock(first=MagicMock(return_value=link))))
         )
         store = MagicMock()
         store.update_price = AsyncMock(
-            return_value=SimpleNamespace(
-                result=schemas.PriceUpdateResult(result), old_price=None, error=None if result == "success" else "no"
+            return_value=schemas.PriceUpdateResponse(
+                result=schemas.PriceUpdateResult(result),
+                external_product_id="ext-1",
+                error=None if result == "success" else "no",
             )
         )
         integration = MagicMock(store_url="test-store.myshopify.com", access_token_encrypted="enc")
@@ -270,6 +269,7 @@ async def test_a_pushed_price_sends_one_price_update_after_the_commit(push):
             owner,
             {"current_price": 17.99, "previous_price": 19.99, "change_percent": -10.01, "recommendation_id": None},
         ),
+        "commit",
     ]
 
 
@@ -279,7 +279,7 @@ async def test_a_pushed_price_that_is_the_products_price_already_sends_nothing(p
     outcome, _session, log = await push(17.99, product)
 
     assert outcome["success"] is True
-    assert log == ["commit"]
+    assert log == ["commit", "commit"]
 
 
 async def test_a_price_the_store_refused_sends_nothing(push):
@@ -288,11 +288,11 @@ async def test_a_price_the_store_refused_sends_nothing(push):
     outcome, _session, log = await push(17.99, product, result="failed")
 
     assert outcome["success"] is False
-    assert log == []
+    assert log == ["commit"]
 
 
 async def test_a_push_for_a_product_without_a_row_sends_nothing(push):
     outcome, _session, log = await push(17.99, None)
 
     assert outcome["success"] is True
-    assert log == ["commit"]
+    assert log == ["commit", "commit"]

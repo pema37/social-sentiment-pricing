@@ -28,15 +28,17 @@ PATCHED (2026-12-11):
 - A store that did not take the price is answered with a fixed text per error_code
   (_PUSH_FAILURE_TEXT): the store client's own text (an exception's, such as a connection
   error's, or the store's answer) reached the merchant through POST /integrations/{id}/push-prices.
-  It is logged only.
 - The variant check of push_all_pending_prices chooses the store's products by a subquery: one
   bind parameter per product broke a store with more than about 32,766 linked products
   (asyncpg takes at most 32767).
 """
 
 import asyncio
+import contextlib
 import logging
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
+from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,6 +56,7 @@ from services.integration.stored_credentials import credential_reader, record_re
 from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 
 from .schemas import PriceUpdateRequest, PriceUpdateResult
+from .store_turns import store_turn
 from .sync_service import SyncService  # Reuse get_service()
 
 logger = logging.getLogger(__name__)
@@ -73,6 +76,37 @@ def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _same_price(price: Decimal | float | None, store_price: float | None) -> bool:
+    """Whether they differ by less than one cent. No price counts as 0."""
+    # As decimals: as floats, 40.00 - 39.99 is just below one cent.
+    return abs(Decimal(str(price or 0)) - Decimal(str(store_price or 0))) < Decimal("0.01")
+
+
+def _variants_differ_answer() -> dict:
+    """The answer for each link of a product whose active links do not share one store price."""
+    # Deferred import: importing this module stays free of services.pricing.
+    from services.pricing.ecommerce_push_service import VARIANT_PRICES_DIFFER, VARIANT_PRICES_DIFFER_MESSAGE
+
+    return {"success": False, "error": VARIANT_PRICES_DIFFER_MESSAGE, "error_code": VARIANT_PRICES_DIFFER}
+
+
+def _no_price_answer() -> dict:
+    """The answer for each link of a product whose price is 0, which no other push takes either."""
+    return {"success": False, "error": "This product has no price.", "error_code": "NO_PRICE"}
+
+
+def _unexpected_error_answer(product_id: UUID, error: Exception) -> dict:
+    """The answer for a link whose push raised `error`, which is logged."""
+    # The type only: the text of an exception (SQL and its parameters, a store's
+    # answer) is neither logged here nor returned.
+    logger.error(f"Failed to push price for product {product_id}: {type(error).__name__}")
+    return {
+        "success": False,
+        "error": "Unexpected error while pushing the price to the store",
+        "error_code": "UNKNOWN_ERROR",
+    }
+
+
 class PricePushService:
     """
     Pushes price changes to e-commerce platforms.
@@ -90,7 +124,8 @@ class PricePushService:
 
     async def _get_integration(self, integration_id: UUID, user_id: UUID | None) -> Integration:
         """Fetch and validate integration."""
-        query = select(Integration).where(Integration.id == integration_id)
+        # As it is now: a bulk push asks again for each link, minutes after it began.
+        query = select(Integration).where(Integration.id == integration_id).execution_options(populate_existing=True)
         if user_id:
             query = query.where(Integration.user_id == user_id)
 
@@ -103,6 +138,25 @@ class PricePushService:
             raise ValueError("Integration is not active")
 
         return integration
+
+    @contextlib.asynccontextmanager
+    async def _locked_product(self, product_id: UUID) -> AsyncIterator[Product | None]:
+        """
+        The product as it is now, its row locked as an apply locks it (approval_service._hold_price)
+        while its price is pushed, in a turn (store_turns.py). Of a push and an apply the later one
+        waits, and starts from the price that the first one set (BUG-1005). The lock ends with this,
+        also when the push failed or was not needed.
+        """
+        async with store_turn(self.db):
+            try:
+                yield await self.db.get(
+                    Product, product_id, populate_existing=True, with_for_update={"key_share": True}
+                )
+                await self.db.commit()
+            except Exception:
+                with contextlib.suppress(Exception):  # raises on a connection that was lost
+                    await self.db.rollback()
+                raise
 
     async def push_price_to_platform(
         self,
@@ -125,6 +179,28 @@ class PricePushService:
 
         Returns:
             dict with result details including error_code for frontend
+        """
+        async with self._locked_product(product_id) as product:
+            answer = await self._send_price(
+                integration_id, product_id, new_price, user_id, external_variant_id=external_variant_id
+            )
+            if answer["success"]:
+                await self._record_push(product_id, product, [answer.pop("link_id")], new_price)
+        return answer
+
+    async def _send_price(
+        self,
+        integration_id: UUID,
+        product_id: UUID,
+        new_price: float,
+        user_id: UUID | None,
+        *,
+        external_variant_id: str | None = None,
+        link_id: UUID | None = None,
+    ) -> dict:
+        """
+        Ask the store to take the price for one link of the product, which is locked: link_id, else
+        the link push_price_to_platform would choose. Its answer; _record_push writes what the store took.
         """
         try:
             integration = await self._get_integration(integration_id, user_id)
@@ -156,6 +232,8 @@ class PricePushService:
         )
         if external_variant_id is not None:
             stmt = stmt.where(ProductIntegrationLink.external_variant_id == external_variant_id)
+        if link_id is not None:
+            stmt = stmt.where(ProductIntegrationLink.id == link_id)
 
         result = await self.db.execute(stmt)
         link = result.scalars().first()
@@ -168,6 +246,8 @@ class PricePushService:
             )
             if external_variant_id is not None:
                 stmt_check = stmt_check.where(ProductIntegrationLink.external_variant_id == external_variant_id)
+            if link_id is not None:
+                stmt_check = stmt_check.where(ProductIntegrationLink.id == link_id)
             result_check = await self.db.execute(stmt_check)
             link_disabled = result_check.scalars().first()
 
@@ -185,14 +265,16 @@ class PricePushService:
             return {
                 "success": False,
                 "product_id": str(product_id),
-                "error": "Product not linked to store. Please sync your products first.",
+                # A bulk push names a link: it was there when the push began.
+                "error": "This product is no longer linked to your store."
+                if link_id
+                else "Product not linked to store. Please sync your products first.",
                 "error_code": "MISSING_INTEGRATION_LINK",
                 "suggestion": "Go to Integrations → Your Store → Sync Products",
             }
 
         service = SyncService.get_service(integration.platform)
 
-        await self.db.commit()  # the connection goes back to the pool while the store answers (BUG-726)
         try:
             access_token = await get_access_token(
                 self.db, integration, decrypt=credential_reader(integration, decrypt_token)
@@ -210,13 +292,13 @@ class PricePushService:
             }
         except CredentialsInvalidError:
             # Only a reconnect helps, and only a store in ERROR can be reconnected (BUG-012).
+            # The caller commits. The store's row is locked after the product's, as in a sync.
             await record_reconnect_required(self.db, integration)
-            await self.db.commit()
             logger.warning(f"The store credentials of integration {integration_id} cannot be used: reconnect required")
             return {
                 "success": False,
                 "product_id": str(product_id),
-                "error": "Failed to decrypt store credentials",
+                "error": "The store's saved credentials can't be used any more. Reconnect the store.",
                 "error_code": CredentialsInvalidError.DEFAULT_MESSAGE,
                 "suggestion": "Reconnect your store to refresh credentials.",
             }
@@ -257,67 +339,16 @@ class PricePushService:
             }
 
         if response.result == PriceUpdateResult.SUCCESS:
-            # Deferred import: importing this module stays free of services.pricing.
-            from services.pricing.ecommerce_push_service import record_links_after_commit, write_push_to_links
-
-            now = utc_now()
-            link_id, variant_id = link.id, link.external_variant_id
-            store_product_id, platform = link.external_product_id, integration.platform.value
-
-            # Also update the product's current_price (pricing engine owns this)
-            stmt = select(Product).where(Product.id == product_id)
-            result = await self.db.execute(stmt)
-            product = result.scalars().first()
-            price_change = None  # (owner, old price) when the product's price is set here
-            if product:
-                price_change = (product.user_id, product.current_price)
-                product.current_price = new_price
-                product.updated_at = now
-                self.db.add(product)
-                # Deferred imports: importing this module stays free of services.pricing.
-                from models.price_history import ChangeReason
-                from services.pricing.price_audit import record_price_change
-
-                # A price chosen by the merchant, not by a recommendation. Nothing is recorded
-                # when it is the product's price already (what push_all_pending_prices pushes).
-                record_price_change(
-                    self.db,
-                    product_id=product.id,
-                    user_id=price_change[0],
-                    old_price=price_change[1],
-                    new_price=new_price,
-                    reason=ChangeReason.MANUAL,
-                )
-
-            # BUG-930: the store has the price. When the link's push data cannot be written, the
-            # product's price and its history row are committed without it.
-            push = {
-                "unrecorded_links": {
-                    "product_id": product_id,
-                    "link_ids": [link_id],
-                    "values": {"last_price_push_at": now, "external_price": new_price, "updated_at": now},
-                }
-            }
-            await self.db.flush()  # the price first: only the link's write may fail without a word
-            recorded = await write_push_to_links(self.db, **push["unrecorded_links"])
-            await self.db.commit()
-            if not recorded:
-                await record_links_after_commit(self.db, push)
-
-            logger.info(f"Price pushed to {platform}: product={product_id}, variant={variant_id}, price={new_price}")
-
-            if price_change is not None:
-                # Deferred import: importing this module stays free of services.pricing.
-                from services.pricing.price_events import emit_price_changed
-
-                owner_id, old_price = price_change
-                await emit_price_changed(product_id, owner_id, old_price, new_price)
-
+            logger.info(
+                f"Price pushed to {integration.platform.value}: product={product_id}, "
+                f"variant={link.external_variant_id}, price={new_price}"
+            )
             return {
                 "success": True,
                 "product_id": str(product_id),
-                "external_product_id": store_product_id,
-                "external_variant_id": variant_id,
+                "link_id": link.id,
+                "external_product_id": link.external_product_id,
+                "external_variant_id": link.external_variant_id,
                 "old_price": float(response.old_price) if response.old_price else None,
                 "new_price": new_price,
             }
@@ -335,8 +366,11 @@ class PricePushService:
                 error_code = "RATE_LIMITED"
                 suggestion = "Too many requests to your store. Please wait a few minutes."
 
-            # The store client's text (an exception's, or the store's answer) is logged, not returned.
-            logger.error(f"Price push failed for product {product_id}: {response.error} (code: {error_code})")
+            # The store client's text is not returned, and logged without what the store said (logged_as).
+            logger.error(
+                f"Price push failed for product {product_id}: {response.logged_as or response.error} "
+                f"(code: {error_code})"
+            )
 
             return {
                 "success": False,
@@ -347,6 +381,59 @@ class PricePushService:
                 "error_code": error_code,
                 "suggestion": suggestion,
             }
+
+    async def _record_push(
+        self, product_id: UUID, product: Product | None, link_ids: list[UUID], new_price: float
+    ) -> None:
+        """Commit the price that the stores of these links took, which ends the product's lock, and send its event."""
+        # Deferred import: importing this module stays free of services.pricing.
+        from services.pricing.ecommerce_push_service import record_links_after_commit, write_push_to_links
+
+        now = utc_now()
+
+        # Also update the product's current_price (pricing engine owns this)
+        price_change = None  # (owner, old price) when the product's price is set here
+        if product:
+            price_change = (product.user_id, product.current_price)
+            product.current_price = new_price
+            product.updated_at = now
+            self.db.add(product)
+            # Deferred imports: importing this module stays free of services.pricing.
+            from models.price_history import ChangeReason
+            from services.pricing.price_audit import record_price_change
+
+            # A price chosen by the merchant, not by a recommendation. Nothing is recorded
+            # when it is the product's price already (what push_all_pending_prices pushes).
+            record_price_change(
+                self.db,
+                product_id=product.id,
+                user_id=price_change[0],
+                old_price=price_change[1],
+                new_price=new_price,
+                reason=ChangeReason.MANUAL,
+            )
+
+        # BUG-930: the store has the price. When the links' push data cannot be written, the
+        # product's price and its history row are committed without it.
+        push = {
+            "unrecorded_links": {
+                "product_id": product_id,
+                "link_ids": link_ids,
+                "values": {"last_price_push_at": now, "external_price": new_price, "updated_at": now},
+            }
+        }
+        await self.db.flush()  # the price first: only the links' write may fail without a word
+        recorded = await write_push_to_links(self.db, **push["unrecorded_links"])
+        await self.db.commit()
+        if not recorded:
+            await record_links_after_commit(self.db, push)
+
+        if price_change is not None:
+            # Deferred import: importing this module stays free of services.pricing.
+            from services.pricing.price_events import emit_price_changed
+
+            owner_id, old_price = price_change
+            await emit_price_changed(product_id, owner_id, old_price, new_price)
 
     async def push_all_pending_prices(
         self,
@@ -363,19 +450,32 @@ class PricePushService:
         price is pushed to none of them: its links that need a push are counted as failed,
         with error_code VARIANT_PRICES_DIFFER.
 
+        What is read at the start only says which products to look at: each is read again, locked,
+        when it comes to it (_push_pending_links).
+
         Returns:
             dict with summary of results
         """
         integration = await self._get_integration(integration_id, user_id)
+        store_url = integration.store_url  # a value, as in the rows below: a rollback expires the instances
 
         stmt = (
-            select(ProductIntegrationLink, Product)
+            select(
+                ProductIntegrationLink.id,
+                ProductIntegrationLink.external_variant_id,
+                ProductIntegrationLink.external_price,
+                Product.id.label("product_id"),
+                Product.name,
+                Product.current_price,
+            )
             .join(Product, ProductIntegrationLink.product_id == Product.id)
             .where(ProductIntegrationLink.integration_id == integration_id)
             .where(ProductIntegrationLink.sync_enabled)
         )
         result = await self.db.execute(stmt)
-        links_with_products = result.all()
+        links_of: dict[UUID, list] = {}
+        for link in result.all():
+            links_of.setdefault(link.product_id, []).append(link)
 
         # Decided before any store is called, from the store prices as they are now.
         variants_differ = await self._products_whose_variant_prices_differ(integration_id)
@@ -386,87 +486,99 @@ class PricePushService:
         errors: list[dict] = []
         reconnect: dict | None = None  # the answer for every product, once the credentials cannot be used
 
-        for link, product in links_with_products:
-            local_price = float(product.current_price) if product.current_price else 0
-            external_price = float(link.external_price) if link.external_price else 0
+        for product_id, links in links_of.items():
+            pending = [link.id for link in links if not _same_price(link.current_price, link.external_price)]
+            answers: dict[UUID, dict] = {}  # none for a link that has nothing to push
+            if product_id in variants_differ:
+                answers = dict.fromkeys(pending, _variants_differ_answer())
+            elif reconnect:
+                answers = dict.fromkeys(pending, reconnect)
+            elif pending:
+                try:
+                    answers = await self._push_pending_links(
+                        integration_id, product_id, [link.id for link in links], user_id
+                    )
+                except Exception as e:
+                    answers = dict.fromkeys(pending, _unexpected_error_answer(product_id, e))
 
-            # Skip if prices match (within $0.01)
-            if abs(local_price - external_price) < 0.01:
-                skipped += 1
-                continue
-
-            if product.id in variants_differ:
-                from services.pricing.ecommerce_push_service import (
-                    VARIANT_PRICES_DIFFER,
-                    VARIANT_PRICES_DIFFER_MESSAGE,
-                )
-
-                failed += 1
-                errors.append(
-                    {
-                        "product_id": str(product.id),
-                        "product_name": product.name,
-                        "external_variant_id": link.external_variant_id,
-                        "error": VARIANT_PRICES_DIFFER_MESSAGE,
-                        "error_code": VARIANT_PRICES_DIFFER,
-                    }
-                )
-                continue
-
-            try:
-                # FIX: Pass external_variant_id so each variant link is targeted correctly
-                push_result = reconnect or await self.push_price_to_platform(
-                    integration_id=integration_id,
-                    product_id=product.id,
-                    new_price=local_price,
-                    user_id=user_id,
-                    external_variant_id=link.external_variant_id,
-                )
-                if push_result.get("error_code") == CredentialsInvalidError.DEFAULT_MESSAGE:
-                    reconnect = push_result
-
-                if push_result["success"]:
+            for link in links:
+                answer = answers.get(link.id)
+                if answer is None:
+                    skipped += 1
+                elif answer["success"]:
                     pushed += 1
                 else:
                     failed += 1
                     errors.append(
                         {
-                            "product_id": str(product.id),
-                            "product_name": product.name,
+                            "product_id": str(product_id),
+                            "product_name": link.name,
                             "external_variant_id": link.external_variant_id,
-                            "error": push_result.get("error"),
-                            "error_code": push_result.get("error_code"),
+                            "error": answer.get("error"),
+                            "error_code": answer.get("error_code"),
                         }
                     )
+                    if answer.get("error_code") == CredentialsInvalidError.DEFAULT_MESSAGE:
+                        reconnect = answer
 
-            except Exception as e:
-                # The type only: the text of an exception (SQL and its parameters, a store's
-                # answer) is neither logged here nor returned.
-                logger.error(f"Failed to push price for product {product.id}: {type(e).__name__}")
-                failed += 1
-                errors.append(
-                    {
-                        "product_id": str(product.id),
-                        "product_name": product.name,
-                        "external_variant_id": link.external_variant_id,
-                        "error": "Unexpected error while pushing the price to the store",
-                        "error_code": "UNKNOWN_ERROR",
-                    }
-                )
-
-        logger.info(
-            f"Price push completed for {integration.store_url}: pushed={pushed}, failed={failed}, skipped={skipped}"
-        )
+        logger.info(f"Price push completed for {store_url}: pushed={pushed}, failed={failed}, skipped={skipped}")
 
         return {
-            "total": len(links_with_products),
+            "total": pushed + failed + skipped,
             "pushed": pushed,
             "failed": failed,
             "skipped": skipped,
             "errors": errors[:10],
         }
 
-    async def _products_whose_variant_prices_differ(self, integration_id: UUID) -> set[UUID]:
+    async def _push_pending_links(
+        self, integration_id: UUID, product_id: UUID, link_ids: list[UUID], user_id: UUID | None
+    ) -> dict[UUID, dict]:
+        """
+        Push one product's price, as it is now, to those of the links whose store has another. The
+        answer for each of them; none for a link whose store has the price by now.
+
+        All of them under one lock and in one commit: an apply that came between two links would find
+        two store prices there, and refuse (VARIANT_PRICES_DIFFER).
+        """
+        answers: dict[UUID, dict] = {}
+        async with self._locked_product(product_id) as product:
+            price = float(product.current_price or 0) if product else 0.0
+            stmt = select(ProductIntegrationLink.id, ProductIntegrationLink.external_price).where(
+                ProductIntegrationLink.integration_id == integration_id,
+                ProductIntegrationLink.product_id == product_id,
+            )
+            store_prices = dict((await self.db.execute(stmt)).tuples().all())
+            pending = [
+                link_id
+                for link_id in link_ids
+                if link_id not in store_prices or not _same_price(price, store_prices[link_id])
+            ]
+            if product and price <= 0:
+                return dict.fromkeys(pending, _no_price_answer())
+            if pending and await self._products_whose_variant_prices_differ(integration_id, product_id):
+                return dict.fromkeys(pending, _variants_differ_answer())
+
+            answer: dict = {}
+            for link_id in pending:
+                # Once the credentials cannot be used, that is the answer for the other links too.
+                if answer.get("error_code") != CredentialsInvalidError.DEFAULT_MESSAGE:
+                    try:
+                        answer = await self._send_price(integration_id, product_id, price, user_id, link_id=link_id)
+                    except Exception as e:  # what the links before it took is recorded all the same
+                        answer = _unexpected_error_answer(product_id, e)
+                answers[link_id] = answer
+
+            # Recorded once all of them took it, as by the other pushes. Links with two store prices
+            # would have every later push of the product refused (VARIANT_PRICES_DIFFER).
+            taken = [link_id for link_id, answer in answers.items() if answer["success"]]
+            if taken and len(taken) == len(pending):
+                await self._record_push(product_id, product, taken, price)
+        return answers
+
+    async def _products_whose_variant_prices_differ(
+        self, integration_id: UUID, only_product: UUID | None = None
+    ) -> set[UUID]:
         """
         pricing-r3-2 / audit-r2-1: the products linked to this integration (by a sync-enabled
         link: those push_all_pending_prices pushes) whose active links (sync enabled, on an active
@@ -485,6 +597,8 @@ class PricePushService:
             .where(ProductIntegrationLink.integration_id == integration_id)
             .where(ProductIntegrationLink.sync_enabled)
         )
+        if only_product is not None:
+            products_of_this_store = products_of_this_store.where(ProductIntegrationLink.product_id == only_product)
         stmt = (
             select(ProductIntegrationLink.product_id, ProductIntegrationLink.external_price)
             .join(Integration, ProductIntegrationLink.integration_id == Integration.id)

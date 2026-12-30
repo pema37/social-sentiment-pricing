@@ -551,6 +551,7 @@ class TestPhase3OutcomeExtractsEvidence:
             side_effect=lambda cls, pk: rec if pk == rec_id else _make_rule() if str(pk) == str(rule.id) else product
         )
         db.add = MagicMock()
+        db.begin_nested = MagicMock()  # not a coroutine
         db.commit = AsyncMock()
         db.refresh = AsyncMock()
 
@@ -609,6 +610,7 @@ class TestPhase3OutcomeExtractsEvidence:
         db = AsyncMock()
         db.get = AsyncMock(side_effect=lambda cls, pk: rec if pk == rec_id else product)
         db.add = MagicMock()
+        db.begin_nested = MagicMock()  # not a coroutine
         db.commit = AsyncMock()
         db.refresh = AsyncMock()
 
@@ -644,6 +646,7 @@ class TestPhase3OutcomeExtractsEvidence:
         db = AsyncMock()
         db.get = AsyncMock(side_effect=lambda cls, pk: rec if pk == rec_id else product)
         db.add = MagicMock()
+        db.begin_nested = MagicMock()  # not a coroutine
         db.commit = AsyncMock()
         db.refresh = AsyncMock()
 
@@ -790,6 +793,7 @@ class TestPhase5FullChain:
             side_effect=lambda cls, pk: rec if pk == rec_id else _make_rule() if str(pk) == str(rule.id) else product
         )
         db.add = MagicMock()
+        db.begin_nested = MagicMock()  # not a coroutine
         db.commit = AsyncMock()
         db.refresh = AsyncMock()
 

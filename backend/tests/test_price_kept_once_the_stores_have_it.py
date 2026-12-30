@@ -14,6 +14,9 @@ the old price back, and the merchant read a generic error. Now it has a savepoin
 
 And an apply that claims a recommendation while expire_old_recommendations() runs keeps it.
 
+And PricePushService beside an apply (BUG-1005): it pushes what a product's price is once it has the
+product locked, so the store and ActualPrice end up with one price, whichever of the two comes first.
+
 On a real AsyncSession: SQLite, and the PostgreSQL of DATABASE_URL when that is a local one (CI's),
 in a schema of its own. A failed statement ends a transaction on PostgreSQL only, and only it has
 row locks. The services and the shop are those of tests/test_r3b_guards_cooldown.py.
@@ -34,18 +37,19 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 from sqlalchemy import DateTime, event, text
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel, select
 
 import models  # noqa: F401  every table: PostgreSQL checks what a foreign key refers to
-from models.integration import IntegrationStatus, ProductIntegrationLink
+from models.integration import Integration, IntegrationStatus, ProductIntegrationLink
 from models.price_history import PriceHistory
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.product import Product
 from models.recommendation_outcome import RecommendationOutcome
-from tests.test_r3b_cross_automatic_applies import APPLY, APPROVE, EVERY_PATH, apply_through
+from tests.test_r3b_cross_automatic_applies import APPLY, APPROVE, EVERY_PATH, another_product, apply_through
 from tests.test_r3b_cross_outcome_stores import FIRST, SECOND, link_another_store
 from tests.test_r3b_guards_cooldown import (  # noqa: F401  fixtures and helpers
     TABLES,
@@ -124,19 +128,21 @@ def sessions(request, database):
 
 @pytest.fixture
 def stores(app):
-    """The stores' API clients: .took lists the products whose store took the price; .refuses
-    (product id -> result) those whose store does not; .then runs once a store answered."""
-    record = SimpleNamespace(took=[], refuses={}, then=None)
+    """The stores' API clients: .took lists the products whose store took the price, .sent these
+    prices too; .refuses (product id -> result) those whose store does not; .then runs once a store
+    answered."""
+    record = SimpleNamespace(took=[], sent=[], refuses={}, then=None)
     results = app.ecommerce_push.PriceUpdateResult
 
     async def update_price(*, store_url, access_token, request):
         refusal = record.refuses.get(request.external_product_id)
         if not refusal:
             record.took.append(request.external_product_id)
+            record.sent.append((request.external_product_id, request.new_price))
         if record.then:
             await record.then()
         if refusal:
-            return SimpleNamespace(result=results[refusal], old_price=None, error="REMOTE TEXT")
+            return SimpleNamespace(result=results[refusal], old_price=None, error="REMOTE TEXT", logged_as="")
         return SimpleNamespace(result=results.SUCCESS, old_price=40.0, error=None)
 
     with (
@@ -160,19 +166,26 @@ async def a_shop_with_two_stores(sessions) -> Shop:
 
 
 @pytest.fixture
-def push_data_fails(sessions):
-    """push_data_fails(times): the database refuses that many writes of the links' push data."""
-    engine, left = sessions.kw["bind"].sync_engine, [0]
+def write_fails(sessions):
+    """write_fails(table, times): the database refuses that many updates of the table."""
+    engine, left = sessions.kw["bind"].sync_engine, {}
 
     def refuse(_connection, _cursor, statement, parameters, _context, _executemany):
-        if left[0] and statement.startswith("UPDATE product_integration_links"):
-            left[0] -= 1
+        table = statement.split()[1] if statement.startswith("UPDATE ") else None
+        if left.get(table):
+            left[table] -= 1
             return "UPDATE no_such_table SET id = 1", ()
         return statement, parameters
 
     event.listen(engine, "before_cursor_execute", refuse, retval=True)
-    yield lambda times: left.__setitem__(0, times)
+    yield left.__setitem__
     event.remove(engine, "before_cursor_execute", refuse)
+
+
+@pytest.fixture
+def push_data_fails(write_fails):
+    """push_data_fails(times): the database refuses that many writes of the links' push data."""
+    return lambda times: write_fails("product_integration_links", times)
 
 
 @pytest_asyncio.fixture
@@ -528,6 +541,401 @@ async def test_a_pushed_price_is_kept_by_the_price_push_service_too(app, session
         assert (await db.get(Product, shop.product_id)).current_price == NEW
         assert len((await db.execute(select(PriceHistory))).scalars().all()) == 1
     assert await links_of(sessions) == {FIRST: (39.2, True) if times == 1 else (None, False)}
+
+
+# ---------------------------------------------------------------------------
+# PricePushService beside an apply (BUG-1005)
+# ---------------------------------------------------------------------------
+
+THIRD, FOURTH, FIFTH = (f"gid://shopify/Product/{number}" for number in (3, 4, 5))
+
+
+@pytest.fixture
+def price_push(app, stores):
+    """PricePushService, with the stand-ins of `stores`."""
+    module = importlib.import_module("services.integration.price_push_service")
+    client = app.ecommerce_push.EcommercePushService(None)._get_service(None)
+    with (
+        patch.object(module.SyncService, "get_service", return_value=client),
+        patch.object(module, "get_access_token", AsyncMock(return_value="shpua_fake_token")),
+    ):
+        yield module.PricePushService
+
+
+async def the_store(shop: Shop):
+    async with shop.sessions() as db:
+        return (await db.execute(select(Integration.id))).scalars().one()
+
+
+async def another_product_sold_as(shop: Shop, *items: str):
+    """A product at 40.00 that the shop's store sells as these items, for 41.00 each: its id."""
+    product_id, integration_id = await another_product(shop), await the_store(shop)
+    await shop.add(
+        *(
+            ProductIntegrationLink(
+                product_id=product_id, integration_id=integration_id, external_product_id=item, external_price=41.0
+            )
+            for item in items
+        )
+    )
+    return product_id
+
+
+async def push_all(price_push, shop: Shop):
+    """A bulk push to the shop's store: ((pushed, failed, skipped), the error codes)."""
+    integration_id = await the_store(shop)
+    async with shop.sessions() as db:
+        answer = await price_push(db).push_all_pending_prices(integration_id, shop.user_id)
+        assert not db.in_transaction()
+    counts = answer["pushed"], answer["failed"], answer["skipped"]
+    assert sum(counts) == answer["total"]
+    return counts, [error["error_code"] for error in answer["errors"]]
+
+
+async def push_one(price_push, shop: Shop, price: float) -> dict:
+    """A push of this price of the shop's first product."""
+    integration_id = await the_store(shop)
+    async with shop.sessions() as db:
+        answer = await price_push(db).push_price_to_platform(integration_id, shop.product_id, price, shop.user_id)
+        assert not db.in_transaction()
+    return answer
+
+
+async def prices_of(shop: Shop) -> dict:
+    async with shop.sessions() as db:
+        return dict((await db.execute(select(Product.id, Product.current_price))).all())
+
+
+@pytest.mark.parametrize("meanwhile", ["a recommendation is applied", "the merchant changes the price"])
+async def test_a_bulk_push_sends_the_price_a_product_has_when_it_comes_to_it(
+    app, sessions, stores, price_push, meanwhile
+):
+    """It sent the prices of its start: the store got the one from before the apply once more, and the
+    answer counted it as pushed."""
+    shop = await a_shop(sessions)
+    products = {FIRST: shop.product_id, SECOND: await another_product_sold_as(shop, SECOND)}
+    recommendations = {item: await shop.recommendation(product_id=id_) for item, id_ in products.items()}
+    applied = meanwhile == "a recommendation is applied"
+
+    async def change_the_other():
+        stores.then = None
+        [other] = products.keys() - stores.took
+        if applied:
+            async with asyncio.timeout(30):  # that product is free
+                await press(app, sessions, shop, APPROVE, recommendations[other])
+        else:
+            async with sessions() as db:
+                (await db.get(Product, products[other])).current_price = Decimal("45.00")
+                await db.commit()
+
+    stores.then = change_the_other
+    counts, errors = await push_all(price_push, shop)
+
+    first, other, price = stores.took[0], stores.took[-1], 39.2 if applied else 45.0
+    assert stores.sent == [(first, 40.0), (other, price)]
+    assert (counts, errors) == ((1, 0, 1) if applied else (2, 0, 0), [])
+    assert await links_of(sessions) == {first: (40.0, True), other: (price, True)}
+    assert await prices_of(shop) == {products[first]: OLD, products[other]: Decimal(str(price))}
+
+
+async def test_nothing_more_is_pushed_to_a_store_paused_meanwhile(sessions, stores, price_push):
+    shop = await a_shop(sessions)
+    await another_product_sold_as(shop, SECOND)
+
+    async def pause():
+        async with sessions() as db:
+            (await db.execute(select(Integration))).scalars().one().status = IntegrationStatus.PAUSED
+            await db.commit()
+
+    stores.then = pause
+
+    assert await push_all(price_push, shop) == ((1, 1, 0), ["INTEGRATION_INACTIVE"])
+    assert len(stores.took) == 1
+
+
+@pytest.mark.parametrize(
+    ("meanwhile", "code"), [("removed", "MISSING_INTEGRATION_LINK"), ("switched off", "SYNC_DISABLED")]
+)
+async def test_nothing_is_pushed_to_an_item_whose_link_is_gone_by_then(sessions, stores, price_push, meanwhile, code):
+    shop = await a_shop(sessions)
+    await another_product_sold_as(shop, SECOND)
+
+    async def end_the_other_link():
+        async with sessions() as db:
+            links = (await db.execute(select(ProductIntegrationLink))).scalars().all()
+            [other] = [link for link in links if link.external_product_id not in stores.took]
+            if meanwhile == "removed":
+                await db.delete(other)
+            else:
+                other.sync_enabled = False
+            await db.commit()
+
+    stores.then = end_the_other_link
+
+    assert await push_all(price_push, shop) == ((1, 1, 0), [code])
+    assert len(stores.took) == 1
+
+
+async def test_a_product_whose_items_have_two_prices_by_then_is_not_pushed(sessions, stores, price_push):
+    """The merchant changed one of them in the store, and a sync read it: the push would overwrite it."""
+    shop = await a_shop(sessions)
+    products = [(SECOND, THIRD), (FOURTH, FIFTH)]
+    for items in products:
+        await another_product_sold_as(shop, *items)
+
+    async def a_sync_reads(prices: dict):
+        async with sessions() as db:
+            for link in (await db.execute(select(ProductIntegrationLink))).scalars():
+                link.external_price = prices.get(link.external_product_id, link.external_price)
+            await db.commit()
+
+    async def one_item_of_the_other_product_changes():
+        stores.then = None
+        [other] = [items for items in products if stores.took[0] not in items]
+        await a_sync_reads({other[1]: 50.0})
+
+    await a_sync_reads({FIRST: 40.0})  # nothing to push there
+    stores.then = one_item_of_the_other_product_changes
+
+    assert await push_all(price_push, shop) == ((2, 2, 1), ["VARIANT_PRICES_DIFFER"] * 2)
+    assert tuple(sorted(stores.took)) in products
+
+
+async def test_each_item_of_a_product_is_pushed_and_counted_by_itself(sessions, stores, price_push):
+    """Items without a variant id: the first of them was pushed once for each. When one of them does not
+    take the price, none is recorded: with two store prices, every later push of the product was refused
+    (VARIANT_PRICES_DIFFER) until the merchant changed one in the store."""
+    shop = await a_shop(sessions)
+    await another_product_sold_as(shop, SECOND, THIRD, FOURTH)
+    stores.refuses[THIRD] = "FAILED"
+
+    assert await push_all(price_push, shop) == ((3, 1, 0), ["UPDATE_FAILED"])
+    assert sorted(stores.sent) == [(FIRST, 40.0), (SECOND, 40.0), (FOURTH, 40.0)]
+    taken, as_before = (40.0, True), (41.0, False)
+    assert await links_of(sessions) == {FIRST: taken, SECOND: as_before, THIRD: as_before, FOURTH: as_before}
+
+    stores.refuses.clear()
+    assert await push_all(price_push, shop) == ((3, 0, 1), [])
+    assert await links_of(sessions) == dict.fromkeys((FIRST, SECOND, THIRD, FOURTH), taken)
+
+
+async def test_a_price_one_cent_from_the_stores_is_pushed(sessions, stores, price_push):
+    """As floats, 40.00 - 39.99 is less than 0.01: the push counted it as the store's price."""
+    shop = await a_shop(sessions)
+    async with sessions() as db:
+        (await db.execute(select(ProductIntegrationLink))).scalars().one().external_price = 39.99
+        await db.commit()
+
+    assert await push_all(price_push, shop) == ((1, 0, 0), [])
+    assert stores.sent == [(FIRST, 40.0)]
+    assert await links_of(sessions) == {FIRST: (40.0, True)}
+
+
+async def test_a_product_without_a_price_is_not_pushed(sessions, stores, price_push):
+    """The store had a price, and got 0.00."""
+    shop = await a_shop(sessions)
+    async with sessions() as db:
+        (await db.get(Product, shop.product_id)).current_price = 0
+        (await db.execute(select(ProductIntegrationLink))).scalars().one().external_price = 40.0
+        await db.commit()
+
+    assert await push_all(price_push, shop) == ((0, 1, 0), ["NO_PRICE"])
+    assert stores.sent == []
+    assert await links_of(sessions) == {FIRST: (40.0, False)}
+
+
+@pytest.fixture
+def steps(sessions, stores):
+    """What the database, as PostgreSQL gets it, and the stores are asked, in order: "lock" (a product's
+    row, as an apply locks it), "store", "end" (of the transaction)."""
+    asked, engine = [], sessions.kw["bind"].sync_engine
+
+    def executed(_connection, statement, *_):
+        sql = " ".join(str(statement.compile(dialect=postgresql.dialect())).split())
+        if "FROM products" in sql and sql.endswith("FOR NO KEY UPDATE"):
+            asked.append("lock")
+
+    def ended(_connection):
+        asked.append("end")
+
+    async def answered():
+        asked.append("store")
+
+    stores.then = answered
+    listeners = {"before_execute": executed, "commit": ended, "rollback": ended}
+    for name, listener in listeners.items():
+        event.listen(engine, name, listener)
+    yield asked
+    for name, listener in listeners.items():
+        event.remove(engine, name, listener)
+
+
+@pytest.mark.parametrize("refusal", [None, "FAILED"], ids=["taken", "refused"])
+async def test_a_push_has_its_product_locked_from_before_the_store_is_asked(
+    sessions, stores, price_push, steps, refusal
+):
+    """SQLite has no row locks: this pins what PostgreSQL is asked."""
+    shop = await a_shop(sessions)
+    stores.refuses[FIRST] = refusal
+
+    answer = await push_one(price_push, shop, 45.0)
+
+    assert steps[-3:] == ["lock", "store", "end"]
+    assert answer["success"] is (refusal is None)
+    assert await prices_of(shop) == {shop.product_id: OLD if refusal else Decimal("45.00")}
+
+
+async def test_a_bulk_push_has_one_product_locked_at_a_time(sessions, stores, price_push, steps, write_fails):
+    """Whether the store takes the price (the first and the last), refuses it (the second), or the
+    database does not take it (the third), which ended the whole run. One in step is not locked at all."""
+    shop = await a_shop(sessions)
+    for item in (SECOND, THIRD, FOURTH):
+        await another_product_sold_as(shop, item)
+    in_step = await another_product_sold_as(shop, FIFTH)
+    async with sessions() as db:
+        (await db.get(Product, in_step)).current_price = Decimal("41.00")
+        await db.commit()
+    note = stores.then
+
+    async def answered():
+        await note()
+        asked = steps.count("store")
+        stores.refuses.update(dict.fromkeys((FIRST, SECOND, THIRD, FOURTH), "FAILED" if asked == 1 else None))
+        write_fails("products", int(asked == 3))
+
+    stores.then = answered
+    counts, errors = await push_all(price_push, shop)
+
+    assert (steps[-12:], steps.count("lock")) == (["lock", "store", "end"] * 4, 4)
+    assert (counts, sorted(errors)) == ((2, 2, 1), ["UNKNOWN_ERROR", "UPDATE_FAILED"])
+    assert len(stores.took) == 3
+
+
+async def waits(sessions, task) -> bool:
+    """True once a transaction waits for a row that another one has locked; False when the task ends first."""
+    waiting = text(
+        "SELECT count(*) FROM pg_stat_activity WHERE application_name = current_schema() AND wait_event_type = 'Lock'"
+    )
+    while not task.done():
+        async with sessions() as db:
+            if (await db.execute(waiting)).scalar_one():
+                return True
+        await asyncio.sleep(0.02)
+    return False
+
+
+async def locked_products(sessions) -> set:
+    async with sessions() as db:
+        every = set((await db.execute(select(Product.id))).scalars())
+        free = await db.execute(select(Product.id).with_for_update(key_share=True, skip_locked=True))
+        return every - set(free.scalars())
+
+
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+async def test_an_apply_waits_for_the_bulk_push_of_its_product_and_goes_through(app, sessions, stores, price_push):
+    """The product is two items in the store, which one lock covers: an apply that came between them
+    would find two prices there, and refuse (VARIANT_PRICES_DIFFER). The other product stays free."""
+    shop = await a_shop(sessions)
+    product_id = await another_product_sold_as(shop, SECOND, THIRD)
+    products = {FIRST: shop.product_id, SECOND: product_id, THIRD: product_id}
+    recommendation_id = await shop.recommendation(product_id=product_id)
+    applies, waited, locked = [], [], []
+
+    async def the_merchant_approves():
+        locked.append(await locked_products(sessions) == {products[stores.took[-1]]})
+        if not applies and stores.took[-1] != FIRST:
+            applies.append(asyncio.create_task(press(app, sessions, shop, APPROVE, recommendation_id)))
+            waited.append(await waits(sessions, applies[0]))
+
+    stores.then = the_merchant_approves
+    pushed = await push_all(price_push, shop)
+    [apply] = applies
+
+    assert (waited, await apply) == ([True], None)
+    assert pushed == ((3, 0, 0), [])
+    assert dict(stores.sent) == {FIRST: 40.0, SECOND: 39.2, THIRD: 39.2}  # the last price of each
+    assert await links_of(sessions) == {FIRST: (40.0, True), SECOND: (39.2, True), THIRD: (39.2, True)}
+    assert await prices_of(shop) == {shop.product_id: OLD, product_id: NEW}
+    assert locked == [True] * 5
+
+
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+async def test_a_bulk_push_that_waited_for_an_apply_has_nothing_left_to_push(app, sessions, stores, price_push):
+    shop = await a_shop(sessions)
+    recommendation_id = await shop.recommendation()
+    pushes, waited = [], []
+
+    async def the_bulk_push_comes():
+        if not pushes:
+            pushes.append(asyncio.create_task(push_all(price_push, shop)))
+            waited.append(await waits(sessions, pushes[0]))
+
+    stores.then = the_bulk_push_comes
+    assert await press(app, sessions, shop, APPROVE, recommendation_id) is None
+    [push] = pushes
+
+    assert await push == ((0, 0, 1), [])
+    assert (waited, stores.sent) == ([True], [(FIRST, 39.2)])
+    assert await links_of(sessions) == {FIRST: (39.2, True)}
+    assert await prices_of(shop) == {shop.product_id: NEW}
+
+
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+@pytest.mark.parametrize("first", ["the push", "the apply"])
+async def test_a_push_and_an_apply_of_one_product_follow_each_other(app, sessions, stores, price_push, first):
+    """The last of them has its price in the store and in ActualPrice, and its history row names the
+    price it replaced."""
+    shop = await a_shop(sessions)
+    recommendation_id = await shop.recommendation()
+    actions = {
+        "the push": (lambda: push_one(price_push, shop, 45.0), 45.0),
+        "the apply": (lambda: press(app, sessions, shop, APPROVE, recommendation_id), 39.2),
+    }
+    act, price = actions.pop(first)
+    [(act_too, last_price)] = actions.values()
+    others, waited = [], []
+
+    async def the_other_comes():
+        if not others:
+            others.append(asyncio.create_task(act_too()))
+            waited.append(await waits(sessions, others[0]))
+
+    stores.then = the_other_comes
+    await act()
+    await others[0]
+
+    assert (waited, stores.sent) == ([True], [(FIRST, price), (FIRST, last_price)])
+    assert await links_of(sessions) == {FIRST: (last_price, True)}
+    assert await prices_of(shop) == {shop.product_id: Decimal(str(last_price))}
+    async with sessions() as db:
+        rows = (await db.execute(select(PriceHistory).order_by(PriceHistory.created_at))).scalars().all()
+    first_price = Decimal(str(price))
+    assert [(row.old_price, row.new_price) for row in rows] == [
+        (OLD, first_price),
+        (first_price, Decimal(str(last_price))),
+    ]
+
+
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+async def test_an_apply_stands_when_the_product_is_deleted_right_after_it(app, sessions, stores, price_events):
+    """The deletion waited for the apply, and took the recommendation along before the apply had recorded
+    its outcome: the merchant read "A database error occurred" for a price the store has."""
+    shop = await a_shop(sessions)
+    recommendation_id = await shop.recommendation()
+    products = importlib.import_module("services.products.product_service")
+
+    async def the_deletion_goes_on(*_args, **_kwargs):
+        async with sessions() as db:
+            assert await products.ProductService(db).delete(shop.product_id, shop.user_id)
+
+    price_events.side_effect = the_deletion_goes_on
+    async with sessions() as db:
+        service = app.approval.ApprovalService(db)
+        applied = await service.auto_approve_and_apply(recommendation_id, shop.user_id, automatic=False)
+
+        assert (applied.status, applied.reviewed_by) == (APPLIED, shop.user_id)
+        assert await db.get(PriceRecommendation, recommendation_id, populate_existing=True) is None
+    assert await prices_of(shop) == {}
 
 
 # ---------------------------------------------------------------------------

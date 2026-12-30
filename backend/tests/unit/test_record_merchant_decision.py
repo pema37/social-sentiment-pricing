@@ -96,8 +96,9 @@ def _make_db(existing_outcome=None, rule=None, product=None):
     mock_result.scalars.return_value = mock_scalars
     db.execute = AsyncMock(return_value=mock_result)
 
-    # db.add / commit / refresh are no-ops
+    # db.add / begin_nested / commit / refresh are no-ops
     db.add = MagicMock()
+    db.begin_nested = MagicMock()
     db.commit = AsyncMock()
     db.refresh = AsyncMock()
 

@@ -40,8 +40,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
-from cryptography.fernet import InvalidToken
-from sqlalchemy import DateTime, event, select
+from sqlalchemy import DateTime, event, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.dialects.sqlite import DATETIME as SQLITE_DATETIME
@@ -435,6 +434,21 @@ class TestVariantsWithDifferentPrices:
         assert result["error_code"] == "VARIANT_PRICES_DIFFER"
         assert push.sent == []
 
+    async def test_the_prices_of_now_decide_and_not_those_loaded_before(self, sessions, push):
+        """POST /push-price loads a link and then waits, while another push gives every link a new price."""
+        seeded = await seed(sessions, [Variant("shopify", 10.0), Variant("shopify", 10.0)])
+        async with sessions() as db:
+            product = await db.get(Product, seeded.product_id)
+            link = await db.get(ProductIntegrationLink, seeded.link_ids[0])
+            behind_its_back = update(ProductIntegrationLink).execution_options(synchronize_session=False)
+            await db.execute(behind_its_back.values(external_price=12.0))
+            assert link.external_price == 10.0
+
+            result = await push.module.EcommercePushService(db).push_price(product)
+
+        assert result["success"] is True, result
+        assert len(push.sent) == 2
+
     async def test_two_stores_with_different_prices_are_refused(self, sessions, push):
         seeded = await seed(sessions, [Variant("shopify", 10.0), Variant("woocommerce", 12.0)])
 
@@ -465,12 +479,8 @@ class TestVariantsWithDifferentPrices:
 class TestTokenThatCannotBeDecrypted:
     """pricing-r3-10 (Bug 313.01): reconnecting the store stores a token under the current key."""
 
-    @pytest.mark.parametrize(
-        "failure",
-        [InvalidToken(), ValueError("Token decryption failed — reconnect required.")],
-        ids=["InvalidToken", "decrypt_token's ValueError"],
-    )
-    async def test_is_a_credentials_failure_and_logs_no_token(self, sessions, push, caplog, failure):
+    async def test_is_a_credentials_failure_and_logs_no_token(self, sessions, push, caplog):
+        failure = ValueError("Token decryption failed — reconnect required.")  # decrypt_token's
         seeded = await seed(sessions, [Variant("shopify", 10.0)])
         caplog.set_level(logging.DEBUG, logger="services")  # the application's loggers
 
@@ -482,7 +492,7 @@ class TestTokenThatCannotBeDecrypted:
         [detail] = result["details"]
         assert detail["error_code"] == "INVALID_CREDENTIALS"
         assert push.sent == []
-        assert "Could not decrypt the token of integration" in caplog.text  # logged...
+        assert "Could not use the saved credentials of integration" in caplog.text  # logged...
         assert STORED_CIPHERTEXT.decode() not in caplog.text  # ...without the stored token
         assert STORE_TOKEN not in caplog.text
 
@@ -528,15 +538,18 @@ def push_pending(fresh):
     """
     push_pending(sessions, seeded, platform="shopify") -> push_all_pending_prices' summary for
     that store. .sent lists what the store was sent: (variant id, price). The store takes every
-    price unless .answer = (PriceUpdateResult name, the store client's error text).
+    price unless .answer = (PriceUpdateResult name, the store client's error text); its client raises
+    .raises[variant id].
     """
     module = fresh("services.integration.price_push_service")
     schemas = importlib.import_module("services.integration.schemas")
-    record = SimpleNamespace(call=None, sent=[], module=module, answer=("SUCCESS", None))
+    record = SimpleNamespace(call=None, sent=[], module=module, answer=("SUCCESS", None), raises={})
     store = MagicMock()
 
     async def update_price(store_url, access_token, request):
         record.sent.append((request.external_variant_id, request.new_price))
+        if request.external_variant_id in record.raises:
+            raise record.raises[request.external_variant_id]
         result, error = record.answer
         return schemas.PriceUpdateResponse(
             result=schemas.PriceUpdateResult[result], external_product_id=request.external_product_id, error=error
@@ -664,18 +677,18 @@ class TestPushAllPendingPrices:
         assert summary["failed"] == 1
 
     async def test_an_unexpected_error_is_reported_without_its_text(self, sessions, push_pending):
-        seeded = await seed(sessions, [Variant("shopify", 10.0)], current_price="12.00")
+        """And it is that variant's alone: the others are pushed and counted. The links keep the old price until
+        every one of them took the new one: two prices would have every later push refused (BUG-1005)."""
+        seeded = await seed(sessions, [Variant("shopify", 10.0)] * 3, current_price="12.00")
+        push_pending.raises["variant-1"] = RuntimeError("postgresql://app:secret@db/prod refused")
 
-        with patch.object(
-            push_pending.module.PricePushService,
-            "push_price_to_platform",
-            AsyncMock(side_effect=RuntimeError("postgresql://app:secret@db/prod refused")),
-        ):
-            summary = await push_pending.call(sessions, seeded)
+        summary = await push_pending.call(sessions, seeded)
 
         [error] = summary["errors"]
         assert "secret" not in error["error"]
-        assert error["error_code"] == "UNKNOWN_ERROR"
+        assert (error["error_code"], error["external_variant_id"]) == ("UNKNOWN_ERROR", "variant-1")
+        assert (summary["pushed"], summary["failed"], summary["skipped"]) == (2, 1, 0)
+        assert await link_prices(sessions, seeded) == [10.0, 10.0, 10.0]
 
     @pytest.mark.parametrize(
         ("result", "code", "text"),

@@ -89,6 +89,7 @@ def delivery(payload, secret, **headers):
 
 BILLING = "/api/v1/integrations/shopify/billing"
 RECOMMENDATIONS = "/api/v1/pricing/recommendations"
+PENDING_PRICES = "/api/v1/integrations/{integration_id}/push-prices"
 
 # Every request that waits for something outside and holds no lock: the method, the path as the
 # application has it, what is sent.
@@ -98,10 +99,10 @@ WAITS = [
     ("POST", "/api/v1/competitors/match/bulk", {"json": {"product_ids": [str(PRODUCT), str(UNLINKED)]}}),
     ("POST", "/api/v1/competitors/products/{competitor_product_id}/scrape", {}),
     ("GET", "/api/v1/diagnostic/integration-health", {}),
+    ("GET", "/api/v1/diagnostic/product/{product_id}/push-status", {}),
     ("GET", "/api/v1/integrations/{integration_id}/health", {}),
     ("PATCH", "/api/v1/integrations/{integration_id}", {"json": KEYS}),
     ("DELETE", "/api/v1/integrations/{integration_id}", {}),
-    ("POST", "/api/v1/integrations/{integration_id}/push-prices", {}),
     ("POST", "/api/v1/integrations/woocommerce/connect", {"json": {"store_url": NEW_STORE, **KEYS}}),
     ("GET", "/api/v1/integrations/oauth/callback", {}),
     ("POST", "/api/v1/integrations/{integration_id}/claim", {}),
@@ -140,6 +141,7 @@ WAITS = [
     ("GET", "/api/v1/payments/balance/{address}", {}),
     ("POST", "/api/v1/payments/{payment_id}/confirm", {"json": {"transaction_hash": TX}}),
     ("DELETE", "/api/v1/users/me", {}),
+    ("POST", "/api/v1/users/me/email-confirmation", {}),
     ("PATCH", "/api/v1/users/{user_id}/deactivate", {}),
     ("POST", "/api/v1/audit/retrospective/email", {"json": {"to_email": "prospect@example.com"}}),
 ]
@@ -158,6 +160,7 @@ PUSHES = [
     ("POST", "/api/v1/products/{product_id}/sync", {}),
     ("POST", "/api/v1/products/sync/bulk", {}),
     ("POST", "/api/v1/integrations/{integration_id}/push-price", {"json": {"product_link_id": "", "new_price": "41"}}),
+    ("POST", PENDING_PRICES, {}),
     ("POST", RECOMMENDATIONS + "/{recommendation_id}/approve", {}),
     ("POST", RECOMMENDATIONS + "/{recommendation_id}/apply", {}),
     ("POST", RECOMMENDATIONS + "/process-auto-approvals", {}),
@@ -168,10 +171,12 @@ TO_WOO = {"json": {"integration_id": str(WOO)}}
 # What the source of a handler names when it asks something outside other than an AI model.
 _ASKS_OUTSIDE = re.compile(
     r"\b(find_competitors|scrape_price|_get_live_external_price_for_link|get_access_token|verify_credentials"
+    r"|_check_saved_credentials"
     r"|register_webhooks|unregister_webhooks|register_if_active|sync_single_product|push_all_pending_prices"
     r"|ShopifyBillingService|_activate_an_approved_charge|get_mnee_service|clean_up_stores|send_audit_pdf"
     r"|PriceSyncService|generate_recommendation\w*|push_product_to_store|bulk_push_products|store_turn"
-    r"|auto_approve_and_apply|apply_price|process_auto_approvals|confirm_payment|exchange_code)\("
+    r"|auto_approve_and_apply|apply_price|process_auto_approvals|confirm_payment|exchange_code"
+    r"|send_confirmation_email)\("
 )
 
 
@@ -229,6 +234,11 @@ class Outside:
         self.answers.set()
         self.created: list[dict] = []  # what WooCommerce was asked to create
         self._product = dict(WOO_PRODUCT)
+
+    @property
+    def store_price(self) -> str:
+        """What the WooCommerce store asks for its product."""
+        return self._product["price"]
 
     async def ask(self, request: httpx.Request) -> httpx.Response:
         for_tokens = request.url.path == "/admin/oauth/access_token"
@@ -455,6 +465,10 @@ async def merchant(engine, tables, account, api, signed_by_shopify):
                     metadata_json=json.dumps({"tier": "starter", "billing_cycle": "monthly", "network": "ethereum"}),
                 )
             )
+        elif path.endswith("/push-status"):  # a store whose token has to be renewed has the product too
+            await add(
+                tables.ProductIntegrationLink(product_id=PRODUCT, integration_id=SHOPIFY, external_product_id="1")
+            )
         elif path.endswith("/push-price"):
             sent["json"] = {**sent["json"], "product_link_id": str(link.id)}
         elif path.endswith("/apply"):
@@ -632,6 +646,17 @@ async def test_a_product_is_pushed_as_it_is_stored_when_its_turn_comes(merchant,
     assert result["success"] is True, result
     [created] = outside.created
     assert (created["name"], Decimal(created["regular_price"])) == ("Night Cream", 25)
+
+
+async def test_the_pending_prices_are_read_again_when_their_turn_comes(merchant, outside, tables, turns):
+    """BUG-1005: the store got the price that the product had when the request came."""
+    push = await turns.let_wait(merchant.sends("POST", PENDING_PRICES, {}))
+    await merchant.change(tables.Product, PRODUCT, current_price=Decimal(43))
+    turns.release()
+    answer = (await push).json()
+
+    assert (answer["pushed"], answer["failed"], answer["skipped"]) == (1, 0, 0)
+    assert Decimal(outside.store_price) == 43
 
 
 async def test_a_rejection_stands_that_was_made_while_an_automatic_apply_waited(merchant, outside, turns):

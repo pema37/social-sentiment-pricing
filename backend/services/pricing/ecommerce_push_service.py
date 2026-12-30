@@ -32,7 +32,7 @@ FIXED (2026-12-11): BUG-323 — push_price() decided "reconnect required" from t
   result of an UNAUTHORIZED answer now carries error_code INVALID_CREDENTIALS
   (as price_push_service gives it), and push_price() decides from that code.
 FIXED (2026-12-11): pricing-r2-5 — the text of an unexpected exception (a
-  database error carries SQL and its parameters) is logged, no longer returned:
+  database error carries SQL and its parameters) is no longer returned:
   the result's error reaches the merchant through the API and the failure note.
 FIXED (2026-12-11): pricing-r3-1 — the result's platform named the platform once per
   variant link ("shopify, shopify, ..."): 6 Shopify variants overflowed
@@ -64,7 +64,11 @@ FIXED (2026-12-24): BUG-930 — once every store has the price, a failed write o
   data no longer undoes it. The write has a savepoint of its own, after the pushes. When only that
   write fails, the push is a success, and its caller writes the data after its commit
   (record_links_after_commit). METADATA_FLUSH_FAILED is left for a transaction that is lost.
-FIXED (2026-12-24): BUG-913 — each link's detail names its store (store_url), and
+FIXED (2026-12-29): BUG-012 — no store is called when the access token of a linked store cannot be
+  had: the others got a price it could not take. One whose saved credentials only a reconnect replaces
+  is set to ERROR (record_stores_to_reconnect, after the caller's rollback), as only then the merchant
+  can reconnect it. Any other failure to get a token no longer asks for a reconnect.
+FIXED (2026-12-24): BUG-913 — the detail of each link that took the price names its store (store_url), and
   name_stores_that_took_the_price() puts those that took the price into every failure's text.
 """
 
@@ -92,7 +96,13 @@ from services.integration.base import (
     PriceUpdateRequest,
     PriceUpdateResult,
 )
+from services.integration.exceptions import CredentialsInvalidError
 from services.integration.shopify_service import ShopifyService
+from services.integration.stored_credentials import (
+    LostCredentials,
+    credential_reader,
+    record_reconnect_required,
+)
 from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 from services.integration.woocommerce_service import WooCommerceService
 
@@ -102,7 +112,7 @@ logger = logging.getLogger(__name__)
 # a token rejected, or a missing write scope). Same code as price_push_service.
 INVALID_CREDENTIALS = "INVALID_CREDENTIALS"
 
-# What a result says in place of an unexpected exception's own text, which is logged.
+# What a result says in place of an unexpected exception's own text.
 _UNEXPECTED_ERROR = "Unexpected error while pushing the price to the store"
 
 # push-a (2026-12-16): the per-link error_code of a store that refused the update for its
@@ -175,6 +185,16 @@ def variant_prices_differ(store_prices: Iterable) -> bool:
     return max(prices) - min(prices) > _SAME_PRICE_TOLERANCE
 
 
+def _products_by_store(links: list[ProductIntegrationLink]) -> dict[str, list[str]]:
+    """{integration id: [the product's ids in that store]}: one id for all the variants of a product there."""
+    stores: dict[str, list[str]] = {}
+    for link in links:
+        products = stores.setdefault(str(link.integration_id), [])
+        if link.external_product_id not in products:
+            products.append(link.external_product_id)
+    return stores
+
+
 def name_stores_that_took_the_price(message: str, push: dict) -> str:
     """
     `message`, what the merchant is told of the failed `push`, and the stores (their addresses, in
@@ -218,10 +238,9 @@ async def write_push_to_links(
 async def record_links_after_commit(db: AsyncSession, push: dict) -> bool:
     """
     Write the push data a successful push_price() could not write (its "unrecorded_links"), once its
-    caller has committed the price: an outcome is measured in the stores whose links have it
-    (workers/tasks/outcome_measurement_tasks._linked_stores). Best effort, in a transaction of its
-    own. False when it failed again; the session may need a rollback then. The product is no longer
-    locked, so another push may have written its data by now: that stays.
+    caller has committed the price. Best effort, in a transaction of its own. False when it failed
+    again; the session may need a rollback then. The product is no longer locked, so another push may
+    have written its data by now: that stays.
     """
     unrecorded = push.get("unrecorded_links")
     if not unrecorded:
@@ -234,6 +253,25 @@ async def record_links_after_commit(db: AsyncSession, push: dict) -> bool:
         logger.warning(f"The push data of the links could not be committed: {type(e).__name__}")
         return False
     return written
+
+
+async def record_stores_to_reconnect(db: AsyncSession, push: dict) -> None:
+    """
+    Set the stores a failed push_price() names in "reconnect" to ERROR, once its caller has rolled the
+    new price back (BUG-012): the merchant is asked to reconnect them, and only a store in ERROR can
+    be reconnected. Commits. Never raises: the health poll finds what could not be recorded.
+    """
+    lost = push.get("reconnect")
+    if not lost:
+        return
+    try:
+        for store in lost:
+            await record_reconnect_required(db, store)
+        await db.commit()
+    except Exception as e:
+        logger.warning(f"Could not record that {len(lost)} store(s) have to be reconnected: {type(e).__name__}")
+        with contextlib.suppress(Exception):
+            await db.rollback()
 
 
 class EcommercePushService:
@@ -272,11 +310,14 @@ class EcommercePushService:
         (INTEGRATION_NOT_ACTIVE): its last check failed, so it may well refuse the price. A store
         that is paused or disconnected is left out, and the others take the price.
 
+        BUG-012: nor is a store called when the access token of a linked store cannot be had. The
+        stores that only a reconnect helps are in "reconnect", for record_stores_to_reconnect().
+
         A failed push's error_code: CREDENTIALS_INVALID_RECONNECT_REQUIRED when a store refused
-        the credentials, else STORE_RATE_LIMITED (its error STORE_RATE_LIMITED_MESSAGE, a fixed
-        text) when every link was refused for the store's rate limit, so no store took the price
-        (push-a), else ALL_PLATFORMS_FAILED (a link that took the price and another rate limited
-        included).
+        the credentials or its saved ones cannot be read, else STORE_RATE_LIMITED (its error
+        STORE_RATE_LIMITED_MESSAGE, a fixed text) when every link was refused for the store's rate
+        limit, so no store took the price (push-a), else ALL_PLATFORMS_FAILED (a link that took the
+        price and another rate limited included).
 
         BUG-930: when every store took the price and only the links' push data could not be
         written, the push is a success and carries "unrecorded_links", for
@@ -287,7 +328,8 @@ class EcommercePushService:
             compare_at_price: optional compare-at price sent with the price to every link.
 
         Returns:
-            dict with success status, platforms pushed (each platform named once), and details
+            dict with success status, platforms pushed (each platform named once), and details; of a
+            success also "applied_in", the stores that took the price (_products_by_store), for its outcome
         """
         product_id = product.id  # read now: a lost transaction expires the instance
         try:
@@ -302,6 +344,8 @@ class EcommercePushService:
                 .where(ProductIntegrationLink.sync_enabled)
                 .where(Integration.status.in_((IntegrationStatus.ACTIVE, IntegrationStatus.ERROR)))
                 .order_by(ProductIntegrationLink.created_at.asc(), ProductIntegrationLink.id.asc())
+                # The caller may have loaded one before it waited for another push of this product.
+                .execution_options(populate_existing=True)
             )
             result = await self.db.execute(stmt)
             links = list(result.scalars().all())
@@ -318,7 +362,8 @@ class EcommercePushService:
             # BUG-824: every linked store has to take the price (AP-003), and one whose last check
             # failed may well not. Decided before any store is called: a price that only some of
             # them took makes the next push end in VARIANT_PRICES_DIFFER.
-            in_error = await self._stores_in_error(links)
+            stores = await self._linked_stores(links)
+            in_error = [store.id for store in stores if store.status == IntegrationStatus.ERROR]
             if in_error:
                 logger.warning(
                     f"Product {product_id}: nothing pushed, the connection of a linked store is in error "
@@ -331,6 +376,28 @@ class EcommercePushService:
                     "error_code": INTEGRATION_NOT_ACTIVE,
                     "platforms_pushed": 0,
                     "platforms_failed": 0,
+                }
+
+            # BUG-012: the same for a store whose access token cannot be had.
+            without_token, reconnect = [], []
+            for store in stores:
+                try:
+                    await self._access_token(store)
+                except Exception as e:
+                    without_token.append(self._no_token(store, e))
+                    if isinstance(e, CredentialsInvalidError):
+                        reconnect.append(LostCredentials(store.id, store.access_token_encrypted))
+            if without_token:
+                why = "; ".join(f"{detail['platform']}: {detail['error']}" for detail in without_token)
+                return {
+                    "platform": None,
+                    "success": False,
+                    "error": f"Platform push failed: {why}",
+                    "error_code": "CREDENTIALS_INVALID_RECONNECT_REQUIRED" if reconnect else "ALL_PLATFORMS_FAILED",
+                    "platforms_pushed": 0,
+                    "platforms_failed": len(without_token),
+                    "details": without_token,
+                    "reconnect": reconnect,
                 }
 
             # pricing-r3-2 / audit-r2-1: the product's one price would overwrite the variants
@@ -352,6 +419,7 @@ class EcommercePushService:
             # when there is one: an applied recommendation's call stays (product, link).
             extra = {} if compare_at_price is None else {"compare_at_price": compare_at_price}
             link_ids, new_price = [link.id for link in links], float(product.current_price)
+            applied_in = _products_by_store(links)
             push_results = []
             for link in links:
                 single_result = await self._push_to_platform(product, link, **extra)
@@ -383,6 +451,7 @@ class EcommercePushService:
                     "platforms_pushed": len(successful),
                     "platforms_failed": 0,
                     "details": push_results,
+                    "applied_in": applied_in,
                 }
                 # Not committed here: the caller commits the price, its history row, the links'
                 # push data and the recommendation's status together. Written only now that every
@@ -442,14 +511,39 @@ class EcommercePushService:
                 "error_code": "EXCEPTION",
             }
 
-    async def _stores_in_error(self, links: list[ProductIntegrationLink]) -> list[UUID]:
-        """The integrations of these links whose connection is in ERROR by now. Read again, because the
-        caller may hold the row it loaded before (POST /integrations/{id}/push-price does)."""
+    async def _linked_stores(self, links: list[ProductIntegrationLink]) -> list[Integration]:
+        """The stores of these links as they are now. Read again, because the caller may hold the row it
+        loaded before (POST /integrations/{id}/push-price does)."""
         stores = [
             await self.db.get(Integration, integration_id, populate_existing=True)
             for integration_id in dict.fromkeys(link.integration_id for link in links)
         ]
-        return [store.id for store in stores if store is not None and store.status == IntegrationStatus.ERROR]
+        return [store for store in stores if store is not None]
+
+    async def _access_token(self, integration: Integration) -> str:
+        """The token to call this store with. CredentialsInvalidError: only a reconnect gives it one."""
+        return await get_access_token(self.db, integration, decrypt=credential_reader(integration, decrypt_token))
+
+    def _no_token(self, integration: Integration, error: Exception) -> dict:
+        """The detail of a push to a store whose access token cannot be had."""
+        # The exception's type only is logged, never a token.
+        if isinstance(error, TokenRefreshUnavailableError):
+            # FIXED (2026-12-15): the Shopify token expired and could not be refreshed
+            # just now. Transient, so not INVALID_CREDENTIALS: the push fails as
+            # ALL_PLATFORMS_FAILED and can be tried again, without a reconnect prompt.
+            logger.warning(f"The Shopify token of integration {integration.id} could not be refreshed yet")
+            text, code = "Could not refresh the store's access token just now", "TOKEN_REFRESH_UNAVAILABLE"
+        elif isinstance(error, CredentialsInvalidError):
+            # pricing-r3-10 (Bug 313.01): a token stored under another ENCRYPTION_KEY, or no
+            # token. Reconnecting the store stores one under the current key, so this is a
+            # credentials failure (until 2026-12-11: TOKEN_DECRYPT_FAILED, which made the push
+            # ALL_PLATFORMS_FAILED).
+            logger.error(f"Could not use the saved credentials of integration {integration.id}: reconnect required")
+            text, code = "Failed to decrypt store credentials", INVALID_CREDENTIALS
+        else:
+            logger.error(f"No access token for integration {integration.id}: {type(error).__name__}")
+            text, code = "Could not use the store's credentials just now", "CREDENTIAL_ERROR"
+        return {"platform": integration.platform.value, "success": False, "error": text, "error_code": code}
 
     async def _push_to_platform(
         self,
@@ -482,33 +576,9 @@ class EcommercePushService:
                 }
 
             try:
-                access_token = await get_access_token(self.db, integration, decrypt=decrypt_token)
-            except TokenRefreshUnavailableError:
-                # FIXED (2026-12-15): the Shopify token expired and could not be refreshed
-                # just now. Transient, so not INVALID_CREDENTIALS: the push fails as
-                # ALL_PLATFORMS_FAILED and can be tried again, without a reconnect prompt.
-                logger.warning(f"The Shopify token of integration {integration.id} could not be refreshed yet")
-                return {
-                    "platform": platform_name,
-                    "success": False,
-                    "error": "Could not refresh the store's access token just now",
-                    "error_code": "TOKEN_REFRESH_UNAVAILABLE",
-                }
+                access_token = await self._access_token(integration)
             except Exception as e:
-                # pricing-r3-10 (Bug 313.01): a token stored under another ENCRYPTION_KEY, or no
-                # token. Reconnecting the store stores one under the current key, so this is a
-                # credentials failure (until 2026-12-11: TOKEN_DECRYPT_FAILED, which made the push
-                # ALL_PLATFORMS_FAILED). Only the exception's type is logged, never a token.
-                logger.error(
-                    f"Could not decrypt the token of integration {integration.id}: {type(e).__name__} "
-                    "(reconnect required)"
-                )
-                return {
-                    "platform": platform_name,
-                    "success": False,
-                    "error": "Failed to decrypt store credentials",
-                    "error_code": INVALID_CREDENTIALS,
-                }
+                return self._no_token(integration, e)
 
             # Build price update request (includes variant_id for variant-level targeting)
             request = PriceUpdateRequest(
@@ -555,7 +625,7 @@ class EcommercePushService:
                 # the frontend renders the correct action for the merchant.
                 logger.warning(
                     f"Price push UNAUTHORIZED for integration {integration.id} "
-                    f"({platform_name}): {response.error}. "
+                    f"({platform_name}): {response.logged_as or response.error}. "
                     "Merchant may need to reconnect to grant write_products scope."
                 )
                 return {
@@ -571,7 +641,8 @@ class EcommercePushService:
                 # text; the store client's is logged. Nothing is recorded on the link.
                 logger.warning(
                     f"Price push RATE_LIMITED for integration {integration.id} ({platform_name}), "
-                    f"nothing changed in the store, it can be pushed again later: {response.error}"
+                    f"nothing changed in the store, it can be pushed again later: "
+                    f"{response.logged_as or response.error}"
                 )
                 return {
                     "platform": platform_name,
@@ -583,6 +654,10 @@ class EcommercePushService:
                 }
 
             else:
+                logger.warning(
+                    f"Price push failed for integration {integration.id} ({platform_name}): "
+                    f"{response.logged_as or response.error}"
+                )
                 return {
                     "platform": platform_name,
                     "success": False,

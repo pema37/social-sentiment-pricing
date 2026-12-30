@@ -253,13 +253,21 @@ class TestProductPush:
         assert network.requests == []
 
     async def test_a_refresh_shopify_cannot_answer_now_is_no_reason_to_reconnect(self, client, merchant, network):
+        """The merchant reads that a later try can work (BUG-1127), for one product and in a bulk push."""
         network.answer("POST", f"https://{SHOP}/admin/oauth/access_token", httpx.Response(503))
         store = await merchant.store("shopify", encrypted(SECRET), **expiring(encrypted("shprt_x")))
         product = await merchant.product()
 
-        response = await client.post(f"/api/v1/products/{product.id}/sync", json={"integration_id": str(store.id)})
+        one = await client.post(f"/api/v1/products/{product.id}/sync", json={"integration_id": str(store.id)})
+        bulk = await client.post("/api/v1/products/sync/bulk", json={"product_ids": [str(product.id)]})
 
-        assert response.json()["results"][0]["error_code"] == "UNKNOWN_ERROR"
+        assert (bulk.json()["pushed"], bulk.json()["failed"]) == (0, 1)
+        for result in (one.json()["results"][0], bulk.json()["details"][0]):
+            assert (result["success"], result["error_code"]) == (False, "TOKEN_REFRESH_UNAVAILABLE")
+            assert result["error"] == (
+                "The store's access could not be renewed just now. Nothing was created: try again in a few minutes."
+            )
+        assert {request.url.path for request in network.requests} == {"/admin/oauth/access_token"}
         assert await merchant.state(store) == UNTOUCHED
 
     async def test_another_value_error_is_no_reason_to_reconnect(self, client, merchant, monkeypatch):
@@ -442,16 +450,26 @@ class TestPendingPrices:
     @each_unreadable
     @each_platform
     async def test_every_product_says_reconnect_and_the_store_asks_for_it(
-        self, price_push, merchant, db, network, user_id, platform, stored, caplog
+        self, price_push, merchant, db, network, tables, user_id, platform, stored, caplog
     ):
         store = await merchant.store(platform, stored)
-        for _ in range(2):
-            await merchant.product(store)
+        products = [await merchant.product(store) for _ in range(2)]
+        for number, product in enumerate(products):  # each has a second variant in the store
+            db.add(
+                tables.ProductIntegrationLink(
+                    product_id=product.id,
+                    integration_id=store.id,
+                    external_product_id="101",
+                    external_variant_id=str(number),
+                    external_price=12.0,
+                )
+            )
+        await db.commit()
 
         result = await price_push(db).push_all_pending_prices(store.id, user_id)
 
-        assert (result["pushed"], result["failed"]) == (0, 2)
-        assert [error["error_code"] for error in result["errors"]] == [RECONNECT_CODE] * 2
+        assert (result["pushed"], result["failed"]) == (0, 4)
+        assert [error["error_code"] for error in result["errors"]] == [RECONNECT_CODE] * 4
         assert await merchant.state(store) == ASKS_TO_RECONNECT
         assert network.requests == []
         assert_no_secret_logged(caplog)
