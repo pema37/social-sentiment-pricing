@@ -40,6 +40,7 @@ import {
   initialEmbeddedSessionState,
   isSessionSettled,
 } from '@/lib/domain/embedded-session';
+import { useDocumentMode } from '@/lib/hooks/use-document-mode';
 import { useEmbeddedSession, type EmbeddedSession } from '@/lib/hooks/use-embedded-session';
 
 // ─── Types ───────────────────────────────────────────────────────────
@@ -103,7 +104,7 @@ interface Props {
 }
 
 export function ShopifyEmbeddedProvider({ children }: Props) {
-  const mode = useDocumentMode();
+  const mode = useSessionMode();
   const isEmbedded = mode === 'embedded';
   const urlShop = useSyncExternalStore(subscribeToNothing, readUrlShop, readNoShop);
 
@@ -132,21 +133,9 @@ export function ShopifyEmbeddedProvider({ children }: Props) {
 
 // ─── Helpers ─────────────────────────────────────────────────────────
 
-/**
- * Nothing to subscribe to: a document is framed or top-level for its whole life, and the mobile
- * web view has its user agent and `MobileWebView` before any script of the page runs (App Bridge,
- * the page's first script, reads them only once, as it loads).
- */
+/** Nothing to subscribe to: the shop is only shown while connecting. */
 function subscribeToNothing(): () => void {
   return doNothing;
-}
-
-function clientDocumentMode(): DocumentMode {
-  return documentMode(window);
-}
-
-function serverDocumentMode(): DocumentMode {
-  return 'unknown';
 }
 
 /** The URL's `shop`, if it is a shop host: shown while connecting, never trusted for anything. */
@@ -159,8 +148,7 @@ function readNoShop(): string | null {
 }
 
 /**
- * The mode of this document: 'unknown' on the server and in the first render of a hydration
- * (so that both render the same), then 'embedded' or 'standalone'.
+ * The mode of this document (useDocumentMode).
  *
  * Also sets the session mode of lib/auth/embedded-session.ts, which the API client and the token
  * module decide by, while this provider renders: a child's effect runs before this provider's
@@ -168,11 +156,11 @@ function readNoShop(): string | null {
  * gate's checkAuth, for example) would run as a standalone page: with the browser's cookies,
  * /auth/refresh, and /login on a refusal. Idempotent: the value never changes in one document.
  */
-function useDocumentMode(): DocumentMode {
+function useSessionMode(): DocumentMode {
   if (typeof window !== 'undefined') {
     const mode = documentMode(window);
     if (mode !== 'unknown') setSessionMode(mode);
   }
-  return useSyncExternalStore(subscribeToNothing, clientDocumentMode, serverDocumentMode);
+  return useDocumentMode();
 }
 

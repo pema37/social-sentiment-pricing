@@ -1,15 +1,21 @@
 'use client';
 
-export const dynamic = 'force-dynamic';
+import { useDocumentMode } from '@/lib/hooks/use-document-mode';
 
-import { useSearchParams } from 'next/navigation';
-import { Suspense } from 'react';
+/**
+ * Keeps the demo pages out of the app inside Shopify. It asks the document, as the gate of the
+ * sign-in pages does, not the address: `?embedded=1` can be missing in the admin's frame, and
+ * anybody can type it outside (BUG-1130).
+ */
+export function DemoEmbeddedGate({ children }: { children: React.ReactNode }) {
+  const mode = useDocumentMode();
 
-function Gate({ children }: { children: React.ReactNode }) {
-  const searchParams = useSearchParams();
-  const isEmbedded = searchParams.get('embedded') === '1';
+  // Neither the demo nor the notice until the browser has said where it runs.
+  if (mode === 'unknown') {
+    return <div className="min-h-screen" />;
+  }
 
-  if (isEmbedded) {
+  if (mode === 'embedded') {
     return (
       <div className="min-h-screen flex items-center justify-center bg-gray-50 p-8">
         <div className="text-center max-w-md">
@@ -17,7 +23,7 @@ function Gate({ children }: { children: React.ReactNode }) {
             Demo Not Available
           </h2>
           <p className="text-sm text-gray-500">
-            Demo pages are not available inside the Shopify app. 
+            Demo pages are not available inside the Shopify app.
             Access your pricing tools from the dashboard.
           </p>
         </div>
@@ -26,13 +32,5 @@ function Gate({ children }: { children: React.ReactNode }) {
   }
 
   return <>{children}</>;
-}
-
-export function DemoEmbeddedGate({ children }: { children: React.ReactNode }) {
-  return (
-    <Suspense fallback={<div className="min-h-screen" />}>
-      <Gate>{children}</Gate>
-    </Suspense>
-  );
 }
 
