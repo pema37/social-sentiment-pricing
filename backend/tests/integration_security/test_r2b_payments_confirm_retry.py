@@ -30,6 +30,7 @@ request (its amount, its time, its confirmations; since 2026-12-23) is tested in
 test_payments_one_transfer_one_request.py, with the fixtures and helpers of this file.
 """
 
+import asyncio
 import importlib
 import importlib.util
 import json
@@ -766,6 +767,164 @@ class TestRefusedTransactions:
 # ---------------------------------------------------------------------------
 
 
+class TestWhatChangesWhileEtherscanIsAsked:
+    """The payment is not locked meanwhile (BUG-727). What changed by then counts, as if it had been there before."""
+
+    @pytest.fixture
+    def meanwhile(self, network, monkeypatch):
+        """meanwhile(change): `change` is awaited once Etherscan is asked, before it answers."""
+        answer = network._answer
+
+        def set_change(change):
+            async def change_and_answer(request):
+                monkeypatch.setattr(network, "_answer", answer)
+                await change()
+                return await answer(request)
+
+            monkeypatch.setattr(network, "_answer", change_and_answer)
+
+        return set_change
+
+    @pytest.fixture
+    def store(self, db):
+        """store(payment, **fields): another request changes the payment."""
+
+        async def change(payment, **fields):
+            row = await db.get(type(payment), payment.id, populate_existing=True)
+            for name, value in fields.items():
+                setattr(row, name, value)
+            await db.commit()
+
+        return change
+
+    async def test_two_confirmations_at_once_activate_the_plan_once(
+        self, shop, db, payments, tables, network, meanwhile
+    ):
+        payment = await a_payment(db, payments, shop.merchant)
+        etherscan_answers(network, receipt())
+        first = {}
+
+        async def the_other_confirmation():
+            first["body"] = await confirm(shop, payment.id)
+            [plan] = await plans_of(db, tables, shop.merchant)
+            first["period"] = (plan.current_period_start, plan.current_period_end)
+
+        meanwhile(the_other_confirmation)
+
+        body = await confirm(shop, payment.id)
+
+        assert (first["body"]["success"], first["body"]["payment_status"]) == (True, "confirmed")
+        assert body == answer(True, ALREADY_CONFIRMED_WITH_IT, payment, "confirmed", "starter", "active")
+        [plan] = await plans_of(db, tables, shop.merchant)
+        assert (plan.current_period_start, plan.current_period_end) == first["period"]
+
+    @pytest.mark.parametrize(
+        ("shown", "how"),
+        [
+            pytest.param(receipt(), {}, id="paid"),
+            pytest.param(receipt(), {"confirmations": 3}, id="not final yet"),
+            pytest.param(receipt(), {"mined_at": datetime(2026, 1, 1, tzinfo=UTC)}, id="paid at another time"),
+            pytest.param(receipt(1), {}, id="another amount"),
+            pytest.param(NOT_SHOWN_YET, {}, id="not shown for 24 hours"),
+        ],
+    )
+    async def test_another_transaction_has_confirmed_the_payment(
+        self, shop, db, payments, tables, network, meanwhile, store, shown, how
+    ):
+        """Whatever Etherscan says about the transaction the payment waited for, it stays confirmed."""
+        payment = await a_payment(
+            db, payments, shop.merchant, status="processing", waiting=timedelta(hours=25), transaction_hash=TX
+        )
+        etherscan_answers(network, shown, **how)
+        meanwhile(lambda: store(payment, status="confirmed", txid=OTHER_TX))
+
+        body = await confirm(shop, payment.id)
+
+        assert body == answer(False, "Payment already confirmed", payment, "confirmed")
+        row = await stored(db, payments, payment.id)
+        assert (row.status, row.txid, row.error_message) == ("confirmed", OTHER_TX, None)
+        assert await plans_of(db, tables, shop.merchant) == []
+
+    async def test_the_transaction_has_confirmed_another_payment(
+        self, shop, db, payments, tables, network, meanwhile, store
+    ):
+        theirs = await a_payment(db, payments, shop.other)
+        payment = await a_payment(db, payments, shop.merchant)
+        etherscan_answers(network, receipt())
+        meanwhile(lambda: store(theirs, status="confirmed", txid=TX))
+
+        body = await confirm(shop, payment.id)
+
+        assert body == answer(False, ALREADY_USED, payment, "pending")
+        assert (await stored(db, payments, payment.id)).status == "pending"
+        assert await plans_of(db, tables, shop.merchant) == []
+
+    @pytest.mark.parametrize(("shown", "message"), [(NOT_SHOWN_YET, WAITS_FOR_ANOTHER), (receipt(1), WRONG_AMOUNT)])
+    async def test_the_payment_waits_for_another_transaction(
+        self, shop, db, payments, network, meanwhile, store, shown, message
+    ):
+        payment = await a_payment(db, payments, shop.merchant)
+        etherscan_answers(network, shown)
+        waiting = json.dumps({**payment.get_metadata(), "transaction_hash": OTHER_TX})
+        meanwhile(lambda: store(payment, status="processing", metadata_json=waiting))
+
+        body = await confirm(shop, payment.id)
+
+        assert body == answer(False, message, payment, "processing")
+        row = await stored(db, payments, payment.id)
+        assert (row.status, row.metadata_json) == ("processing", waiting)
+
+    async def test_an_answer_asked_for_before_the_24_hours_were_over_does_not_end_the_wait(
+        self, shop, db, payments, network, meanwhile, store
+    ):
+        """The transaction may be on Ethereum by the time the answer arrives. The next "not found" ends the wait."""
+        payment = await a_payment(db, payments, shop.merchant, status="processing", transaction_hash=TX)
+        etherscan_answers(network, NOT_SHOWN_YET)
+
+        async def the_24_hours_end():
+            since = datetime.now(UTC) - timedelta(hours=24) + timedelta(seconds=0.2)
+            waiting = {**payment.get_metadata(), "awaiting_since": since.isoformat()}
+            await store(payment, metadata_json=json.dumps(waiting))
+            await asyncio.sleep(0.25)
+
+        meanwhile(the_24_hours_end)
+
+        assert await confirm(shop, payment.id) == answer(False, PENDING, payment, "processing")
+        assert await confirm(shop, payment.id) == answer(False, NOT_VERIFIED_IN_TIME, payment, "failed")
+
+    async def test_a_slow_not_found_does_not_count_against_a_newer_answer(self, shop, db, payments, network, meanwhile):
+        """The job and the page ask at the same time, and only the page's answer shows the transaction."""
+        payment = await a_payment(
+            db, payments, shop.merchant, status="processing", waiting=timedelta(hours=25), transaction_hash=TX
+        )
+        etherscan_answers(network, receipt(), NOT_SHOWN_YET, confirmations=3)
+        newer = []
+
+        async def the_page():
+            newer.append(await confirm(shop, payment.id))
+
+        meanwhile(the_page)
+
+        assert await confirm(shop, payment.id) == answer(False, PENDING, payment, "processing")
+        assert newer == [answer(False, NOT_FINAL_YET, payment, "processing")]
+
+    async def test_the_payment_is_gone(self, shop, db, payments, tables, network, meanwhile):
+        """No code deletes a payment. One that was deleted by hand is not found, as at the first check."""
+        payment = await a_payment(db, payments, shop.merchant)
+        etherscan_answers(network, receipt())
+
+        async def delete():
+            await db.delete(await db.get(payments, payment.id))
+            await db.commit()
+
+        meanwhile(delete)
+
+        response = await shop.client.post(f"/api/v1/payments/{payment.id}/confirm", json={"transaction_hash": TX})
+
+        assert (response.status_code, response.json()["detail"]) == (404, "Payment not found")
+        assert await plans_of(db, tables, shop.merchant) == []
+
+
 class TestNetworks:
     async def test_confirm_without_a_network_uses_the_payments_own(self, shop, db, payments, tables, network):
         payment = await a_payment(db, payments, shop.merchant)
@@ -854,20 +1013,37 @@ class TestTheRoute:
         """PostgreSQL refuses a negative or too large LIMIT or OFFSET: that was a 500."""
         assert (await shop.client.get(f"/api/v1/payments/history?{asked}")).status_code == 422
 
-    async def test_the_payment_row_is_locked_while_it_is_confirmed(self, shop, session_factory):
-        """SELECT ... FOR UPDATE: a second confirmation of the payment waits for the first to finish."""
+    async def test_the_payment_is_locked_to_check_and_to_change_it_but_not_while_etherscan_is_asked(
+        self, shop, db, payments, network, session_factory, monkeypatch
+    ):
+        """
+        SELECT ... FOR UPDATE, so that two confirmations cannot both change the payment. Between the
+        two the transaction ends, and the lock and the connection with it (BUG-727).
+        """
+        payment = await a_payment(db, payments, shop.merchant)
+        etherscan_answers(network, receipt())
         service_module = importlib.import_module("services.payment.subscription_service")
-        statements = []
+        steps, etherscan_says = [], network._answer
+
+        async def asked(request):
+            steps.append("ask Etherscan")
+            return await etherscan_says(request)
+
+        monkeypatch.setattr(network, "_answer", asked)
         async with session_factory() as session:
-            real_execute = session.execute
+            execute, commit = session.execute, session.commit
 
             async def recording_execute(statement, *args, **kwargs):
-                statements.append(statement)
-                return await real_execute(statement, *args, **kwargs)
+                if str(statement.compile(dialect=postgresql.dialect())).rstrip().endswith("FOR UPDATE"):
+                    steps.append("lock")
+                return await execute(statement, *args, **kwargs)
 
-            session.execute = recording_execute
-            result = await service_module.SubscriptionService(session).confirm_payment(uuid4(), shop.merchant, TX)
+            async def recording_commit():
+                steps.append("commit")
+                await commit()
 
-        assert result.message == "Payment not found"
-        compiled = str(statements[0].compile(dialect=postgresql.dialect()))
-        assert compiled.rstrip().endswith("FOR UPDATE"), compiled
+            session.execute, session.commit = recording_execute, recording_commit
+            result = await service_module.SubscriptionService(session).confirm_payment(payment.id, shop.merchant, TX)
+
+        assert result.payment_status == "confirmed"
+        assert steps == ["lock", "commit", *["ask Etherscan"] * 3, "lock", "commit"]

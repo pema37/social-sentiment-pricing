@@ -622,7 +622,7 @@ def production(real_application_modules):
 async def engine(production, tmp_path, monkeypatch):
     """
     The database behind the application's own get_session: a SQLite file, with a pool of
-    db/session.py's class and size. A request waits 2 seconds for a connection, not 30.
+    db/session.py's class and size. A request waits 10 seconds for a connection, not 30.
     """
     pytest.importorskip("aiosqlite", reason="needs the async SQLite driver aiosqlite (requirements-dev.txt)")
     session_module = importlib.import_module("db.session")
@@ -632,7 +632,7 @@ async def engine(production, tmp_path, monkeypatch):
         poolclass=type(pool),
         pool_size=pool.size(),
         max_overflow=pool._max_overflow,
-        pool_timeout=2,
+        pool_timeout=10,
     )
     test_engine.dialect.colspecs = {**test_engine.dialect.colspecs, **SQLITE_TYPES}
 

@@ -1,5 +1,5 @@
 """
-BUG-726 (2026-12-24): a request that waits for a store, a search or another website holds no
+BUG-726 (2026-12-24), BUG-727: a request that waits for a store, a search or another website holds no
 database connection, and the pushes that have to keep one leave most of them to the others.
 
 The reason is that of test_ai_routes_hold_no_connection.py: the pool of db/session.py has 15, and
@@ -41,6 +41,7 @@ import pytest_asyncio
 from fastapi.routing import APIRoute
 
 from .conftest import CLIENT_SECRET
+from .test_r2b_payments_confirm_retry import BLOCK, KEY, SSP_ETH_ADDRESS, STARTER_PRICE, TX, receipt
 
 # The first test pays for importing the whole application.
 pytestmark = pytest.mark.timeout(300)
@@ -54,6 +55,7 @@ SHOPIFY = UUID("c85a13f7-0e2b-4d96-8f74-b6a9d1e3520c")
 UNCLAIMED = UUID("3eb06d94-a7c1-4f52-9d08-71e5fc2b8a6d")  # connected, and nobody's yet
 APPROVED = UUID("d41f9b68-25ac-4e07-b3d5-0c86a7f1e92b")
 PENDING = UUID("58a7c0d2-9f36-4b81-ae4c-d7130e6b2f95")
+PAYMENT = UUID("a90e5b17-c4d8-4f63-92e1-3b7f60d8a254")
 
 SHOP = "a-shop.myshopify.com"
 STORE = "https://store.example"
@@ -134,6 +136,7 @@ WAITS = [
     ("GET", "/api/v1/payments/wallet", {}),
     ("PUT", "/api/v1/payments/wallet", {"json": {"bsv_wallet_address": WALLET}}),
     ("GET", "/api/v1/payments/balance/{address}", {}),
+    ("POST", "/api/v1/payments/{payment_id}/confirm", {"json": {"transaction_hash": TX}}),
     ("DELETE", "/api/v1/users/me", {}),
     ("PATCH", "/api/v1/users/{user_id}/deactivate", {}),
     ("POST", "/api/v1/audit/retrospective/email", {"json": {"to_email": "prospect@example.com"}}),
@@ -150,9 +153,6 @@ PUSHES = [
 ]
 
 TO_WOO = {"json": {"integration_id": str(WOO)}}
-
-# This one still keeps a connection: it asks Etherscan while it has the payment locked (BUG-727).
-KEEP_THEIR_LOCK = {("POST", "/api/v1/payments/{payment_id}/confirm")}
 
 # What the source of a handler names when it asks something outside other than an AI model.
 _ASKS_OUTSIDE = re.compile(
@@ -226,11 +226,21 @@ class Outside:
             return httpx.Response(200, json=NEW_TOKENS)
         if request.url.host == SHOP:
             return httpx.Response(200, json={"data": SHOPIFY_ANSWER})
+        if request.url.host == "api.etherscan.io":
+            return httpx.Response(200, json=self._etherscan(request.url.params["action"]))
         if request.url.path == "/v2/balance":
             return httpx.Response(200, json=[{"address": WALLET, "amt": 100000, "precised": 1}])
         if "/wp-json/" in request.url.path:
             return self._woocommerce(request.method, request.url.path.partition("/wc/v3")[2], request.content)
         return httpx.Response(200, html='<html><span class="price">$36.00</span></html>')
+
+    def _etherscan(self, action: str) -> dict:
+        """TX has paid PAYMENT, a minute ago."""
+        if action == "eth_getTransactionReceipt":
+            return receipt()
+        if action == "eth_blockNumber":
+            return {"jsonrpc": "2.0", "id": 1, "result": hex(BLOCK + 12)}
+        return {"jsonrpc": "2.0", "id": 1, "result": {"timestamp": hex(int(time.time()) - 60)}}
 
     def _woocommerce(self, method: str, path: str, sent: bytes) -> httpx.Response:
         if method == "POST":
@@ -262,6 +272,10 @@ def outside(engine, network, settings, monkeypatch):
     importlib.import_module("services.competitor_matching.service").competitor_matching_service.clear_cache()
     monkeypatch.setattr(importlib.import_module("services.payment.mnee_service"), "_service_instance", None)
     monkeypatch.setattr(settings, "MNEE_API_KEY", "test-mnee-key", raising=False)
+    ethereum = importlib.import_module("services.payment.eth_service").ethereum_payment_service
+    monkeypatch.setattr(ethereum, "_client", None)
+    monkeypatch.setattr(ethereum, "api_key", KEY)
+    monkeypatch.setattr(settings, "SSP_ETH_WALLET_ADDRESS", SSP_ETH_ADDRESS)
     monkeypatch.setattr(settings, "SENDGRID_API_KEY", "test-sendgrid-key")
     monkeypatch.setattr(settings, "SENDGRID_FROM_EMAIL", "audit@actualprice.example")
     # An audit with something in it, which takes a longer history than the merchant below has.
@@ -395,6 +409,7 @@ async def merchant(engine, tables, account, api, signed_by_shopify):
             "user_id": own.id,
             "address": WALLET,
             "recommendation_id": PENDING,
+            "payment_id": PAYMENT,
         }
         if path.endswith("/webhooks/shopify/{integration_id}"):
             ids["integration_id"] = SHOPIFY
@@ -417,6 +432,17 @@ async def merchant(engine, tables, account, api, signed_by_shopify):
             ids["user_id"] = (await account()).id
             await change(tables.Integration, WOO, user_id=ids["user_id"])
             await change(tables.Integration, SHOPIFY, user_id=ids["user_id"])
+        elif path.endswith("/confirm"):
+            await add(
+                importlib.import_module("models.payment").Payment(
+                    id=PAYMENT,
+                    user_id=own.id,
+                    amount="29",
+                    amount_raw=STARTER_PRICE,
+                    payment_type="subscription",
+                    metadata_json=json.dumps({"tier": "starter", "billing_cycle": "monthly", "network": "ethereum"}),
+                )
+            )
         elif path.endswith("/push-price"):
             sent["json"] = {**sent["json"], "product_link_id": str(link.id)}
         elif path.endswith("/apply"):
@@ -443,7 +469,7 @@ async def test_the_webhooks_of_a_store_disconnected_meanwhile_go_without_a_conne
     outside.answers.clear()
     request = asyncio.create_task(merchant.sends("POST", "/api/v1/webhooks/{integration_id}/register", {}))
     async with asyncio.timeout(60):
-        while not outside.contacts:
+        while not any("https://" in where for where, _ in outside.contacts):  # its name is looked up first
             await asyncio.sleep(0.01)
     await merchant.change(tables.Integration, WOO, status=tables.IntegrationStatus.DISCONNECTED)
     outside.answers.set()
@@ -467,7 +493,7 @@ def test_every_route_that_asks_outside_is_in_a_list(production):
         for method in route.methods
     }
 
-    assert found == {(method, path) for method, path, _ in WAITS + PUSHES} | KEEP_THEIR_LOCK
+    assert found == {(method, path) for method, path, _ in WAITS + PUSHES}
 
 
 def names(requests):

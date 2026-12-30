@@ -8,7 +8,7 @@ blockchain verification, subscription activation.
 import json
 import sys
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import uuid4
 
 import pytest
@@ -591,8 +591,9 @@ class TestConfirmPayment:
     async def test_an_ethereum_payment_is_still_verified_and_activates_the_plan(self, network):
         """
         Verified on chain, then the plan of the payment is activated. Since 2026-12-11 (auth-rv-3)
-        the payment row is locked while it is confirmed, the hash must be a transaction hash
-        (lower-cased) and one no other payment holds ("0xhash" was accepted as one).
+        the payment row is locked when it is checked, the hash must be a transaction hash
+        (lower-cased) and one no other payment holds ("0xhash" was accepted as one). Both are
+        checked again once Etherscan has answered (BUG-727).
         """
         tx_hash = "0x" + "ab" * 32
         svc = _make_service()
@@ -608,8 +609,8 @@ class TestConfirmPayment:
 
         result = await svc.confirm_payment(payment.id, user, " 0x" + "AB" * 32 + " ", **network)
 
-        svc._get_user_payment.assert_awaited_once_with(payment.id, user.id, for_update=True)
-        svc._transaction_used_elsewhere.assert_awaited_once_with(tx_hash, payment.id)
+        assert svc._get_user_payment.await_args_list == [call(payment.id, user.id, for_update=True)] * 2
+        assert svc._transaction_used_elsewhere.await_args_list == [call(tx_hash, payment.id)] * 2
         svc._verify_blockchain_payment.assert_awaited_once_with(
             transaction_hash=tx_hash,
             network="ethereum",
@@ -621,7 +622,7 @@ class TestConfirmPayment:
         )
         assert (result.success, result.subscription_tier, result.verified_on_chain) == (True, "starter", True)
         assert (payment.status, payment.txid, payment.from_address) == ("confirmed", tx_hash, "0xpayer")
-        svc.session.commit.assert_awaited_once()
+        assert svc.session.commit.await_count == 2  # before Etherscan is asked, and the outcome
 
     @pytest.mark.asyncio
     async def test_a_transaction_whose_time_is_not_known_confirms_nothing(self):
