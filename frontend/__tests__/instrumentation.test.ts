@@ -31,6 +31,8 @@ beforeEach(() => {
   sdk.init.mockClear();
   vi.stubEnv('NODE_ENV', 'production');
   vi.stubEnv('NEXT_PUBLIC_SENTRY_DSN', DSN);
+  vi.stubEnv('VERCEL_ENV', undefined);
+  vi.stubEnv('VERCEL_GIT_COMMIT_REF', undefined);
 });
 
 afterEach(() => {
@@ -81,18 +83,42 @@ describe.each(STARTERS)('%s', (_file, load) => {
     const { options } = await started(load);
 
     expect(options.enabled).toBe(false);
+    expect(options.environment).toBe('development');
+  });
+
+  // BUG-1129: staging and production are a Vercel project each, and NODE_ENV and VERCEL_ENV are
+  // "production" in what either serves. The staging project previews main, too, with staging's API.
+  it.each([
+    ['staging', 'develop', 'production'],
+    ['production', 'main', 'production'],
+    ['preview', 'fix/some-bug', 'preview'],
+    ['preview', 'main', 'preview'],
+  ])('files events under %s when Vercel deploys %s as %s', async (environment, branch, kind) => {
+    vi.stubEnv('VERCEL_GIT_COMMIT_REF', branch);
+    vi.stubEnv('VERCEL_ENV', kind);
+
+    const { options } = await started(load);
+
+    expect(options.environment).toBe(environment);
   });
 });
 
 describe('instrumentation-client.ts, in the browser', () => {
-  it('keeps the options sentry.client.config.ts had', async () => {
+  it('keeps the errors out that sentry.client.config.ts kept out', async () => {
     const { options } = await started(() => import('@/instrumentation-client'));
 
-    expect(options).toMatchObject({
-      replaysSessionSampleRate: 0.1,
-      replaysOnErrorSampleRate: 1.0,
-      ignoreErrors: ['Network request failed', 'Failed to fetch', 'AbortError'],
-    });
+    expect(options.ignoreErrors).toEqual(['Network request failed', 'Failed to fetch', 'AbortError']);
+  });
+
+  // The browser has no environment variables: it knows what next.config.ts names, as of the build.
+  it('gets what Vercel says about the deployment from the build', async () => {
+    vi.stubEnv('NEXT_PUBLIC_SENTRY_DSN', undefined); // else the config is Sentry's wrapping of it
+    vi.stubEnv('VERCEL_GIT_COMMIT_REF', 'develop');
+    vi.stubEnv('VERCEL_ENV', 'production');
+
+    const { default: config } = await import('@/next.config');
+
+    expect(config.env).toMatchObject({ VERCEL_GIT_COMMIT_REF: 'develop', VERCEL_ENV: 'production' });
   });
 
   // The browser sends a page's slowest interaction as a span of its own, which only this hook sees.

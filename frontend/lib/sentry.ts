@@ -205,3 +205,14 @@ export function stripPiiFromBreadcrumb(breadcrumb: Sentry.Breadcrumb): Sentry.Br
   if (breadcrumb.data) cleanRecord(breadcrumb.data);
   return breadcrumb;
 }
+
+/**
+ * The environment Sentry files an event under, named as the backend names its own. Staging and
+ * production are two Vercel projects, and what they serve is "production" for Next.js and for Vercel
+ * alike: only the branch tells them apart (BUG-1129). Vercel's name is right for main and for the
+ * previews of other branches. next.config.ts builds both values in: a browser cannot look them up.
+ */
+export function sentryEnvironment(): string {
+  if (process.env.VERCEL_GIT_COMMIT_REF === "develop") return "staging";
+  return process.env.VERCEL_ENV || process.env.NODE_ENV;
+}

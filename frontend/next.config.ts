@@ -4,6 +4,13 @@ import { withSentryConfig } from "@sentry/nextjs";
 const nextConfig: NextConfig = {
   output: 'standalone',
   devIndicators: false,
+
+  // Vercel gives these to the build and to the server, not to the browser. Next.js builds what is
+  // named here into the browser's code as well, where lib/sentry.ts needs it (BUG-1129).
+  env: {
+    VERCEL_ENV: process.env.VERCEL_ENV,
+    VERCEL_GIT_COMMIT_REF: process.env.VERCEL_GIT_COMMIT_REF,
+  },
   
   images: {
     remotePatterns: [
