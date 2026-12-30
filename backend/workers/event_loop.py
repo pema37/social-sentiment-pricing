@@ -233,7 +233,7 @@ def _report_failure(task: asyncio.Task, what: str = "a task left behind failed w
     if task.done() and not task.cancelled():
         error = task.exception()
         if error is not None:
-            logger.warning("worker event loop: %s: %r", what, error)
+            logger.warning("worker event loop: %s: %s", what, type(error).__name__)
 
 
 def _abandon(loop: asyncio.AbstractEventLoop, reason: str) -> None:

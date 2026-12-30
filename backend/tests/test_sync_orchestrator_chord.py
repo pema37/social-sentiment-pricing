@@ -615,7 +615,11 @@ class TestTheChunks:
 
         def get_task_session_maker():
             opened.append("session")
-            return session_maker_for(StandInSession(SimpleNamespace(sync_status="syncing", error_message=None)))
+            return session_maker_for(
+                StandInSession(
+                    SimpleNamespace(status=IntegrationStatus.ACTIVE, sync_status="syncing", error_message=None)
+                )
+            )
 
         monkeypatch.setattr(sync_tasks, "get_task_session_maker", get_task_session_maker)
         chunk = sync_tasks.sync_integration_products_chunk
@@ -682,7 +686,7 @@ class TestTheChunks:
             queued.append(signature.options["countdown"])
             the_limit("while it is queued")
 
-        integration = SimpleNamespace(sync_status="syncing", error_message=None)
+        integration = SimpleNamespace(status=IntegrationStatus.ACTIVE, sync_status="syncing", error_message=None)
         monkeypatch.setattr(sync_tasks, "get_task_session_maker", lambda: session_maker_for(Session(integration)))
         monkeypatch.setattr(sync_tasks, "_access_token", refused)
         monkeypatch.setattr(Signature, "apply_async", apply_async)
@@ -831,7 +835,7 @@ class TestTriggerSync:
 
 @pytest.fixture
 def syncing_integration(sync_tasks, monkeypatch):
-    integration = SimpleNamespace(sync_status="syncing", error_message=None)
+    integration = SimpleNamespace(status=IntegrationStatus.ACTIVE, sync_status="syncing", error_message=None)
     session = StandInSession(integration)
     monkeypatch.setattr(sync_tasks, "get_task_session_maker", lambda: session_maker_for(session))
     return integration

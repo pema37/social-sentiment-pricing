@@ -70,7 +70,12 @@ from .circuit_breaker import CircuitOpenError
 from .exceptions import CredentialsInvalidError, ProductFetchError
 from .schemas import ExternalProduct
 from .shopify_service import ShopifyService
-from .stored_credentials import credential_reader, record_reconnect_required
+from .stored_credentials import (
+    asks_for_a_reconnect,
+    credential_reader,
+    is_still_synced,
+    record_reconnect_required,
+)
 from .woocommerce_service import WooCommerceService
 
 logger = logging.getLogger(__name__)
@@ -185,6 +190,9 @@ class SyncService:
         )
         if user_id:
             stmt = stmt.where(Integration.user_id == user_id)
+        # Locked until the commit, in the order of the ids, and read again: the text depends on what
+        # the store says by now
+        stmt = stmt.order_by(Integration.id).with_for_update(key_share=True).execution_options(populate_existing=True)
 
         result = await self.db.execute(stmt)
         integrations = result.scalars().all()
@@ -216,7 +224,8 @@ class SyncService:
                 self.db.add(stuck_log)
 
                 integration.sync_status = "error"
-                integration.error_message = "Sync was interrupted. Please try again."
+                if is_still_synced(integration) and not asks_for_a_reconnect(integration):
+                    integration.error_message = "Sync was interrupted. Please try again."
                 self.db.add(integration)
 
                 recovered += 1
@@ -239,7 +248,8 @@ class SyncService:
 
                 if not recent_log or (recent_log.completed_at is not None):
                     integration.sync_status = "error"
-                    integration.error_message = "Sync status was inconsistent. Please try again."
+                    if is_still_synced(integration) and not asks_for_a_reconnect(integration):
+                        integration.error_message = "Sync status was inconsistent. Please try again."
                     self.db.add(integration)
                     recovered += 1
                     logger.warning(
@@ -849,8 +859,11 @@ async def _record_unqueued_sync(db: AsyncSession, integration: Integration, sync
     card, which shows its reconnect button beside the message only, still offers it. (A sync that
     succeeds clears the text, and since 2026-12-23 sets the store ACTIVE again when it has a
     real token: workers/tasks/sync_tasks.py _reactivate_after_success.)
+
+    A store that is no longer synced keeps what it says, whatever that is (is_still_synced, BUG-1128):
+    the queue can take half a minute to refuse, and the app may be uninstalled meanwhile.
     """
-    from sqlalchemy import and_, case, update  # see start_integration_sync
+    from sqlalchemy import and_, case, or_, update  # see start_integration_sync
     from sqlalchemy.orm.attributes import set_committed_value
 
     now = utc_now()
@@ -863,10 +876,13 @@ async def _record_unqueued_sync(db: AsyncSession, integration: Integration, sync
             sync_status="error",
             error_message=case(
                 (
-                    and_(
-                        Integration.status == IntegrationStatus.ERROR,
-                        Integration.error_message.is_not(None),
-                        Integration.error_message != "",
+                    or_(
+                        Integration.status.not_in([IntegrationStatus.ACTIVE, IntegrationStatus.ERROR]),
+                        and_(
+                            Integration.status == IntegrationStatus.ERROR,
+                            Integration.error_message.is_not(None),
+                            Integration.error_message != "",
+                        ),
                     ),
                     Integration.error_message,
                 ),

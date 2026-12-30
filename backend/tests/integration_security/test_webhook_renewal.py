@@ -106,7 +106,8 @@ def ids_of(shop, *addresses):
 
 
 class TestTheDailyRun:
-    async def test_queues_a_job_for_every_store_in_use(self, tasks, add, monkeypatch):
+    async def test_queues_a_job_for_every_store_in_use(self, tasks, add, db, tables, user_id, monkeypatch):
+        db.add(tables.User(id=user_id, email="merchant@example.com", hashed_password="x"))
         queued = []
         monkeypatch.setattr(tasks.renew_webhooks_of_integration, "apply_async", lambda **job: queued.append(job))
         in_use = [(await add("SHOPIFY")).id, (await add("WOOCOMMERCE")).id]

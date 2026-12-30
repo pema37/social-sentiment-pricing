@@ -44,6 +44,10 @@ FIXED (2026-12-23, cross): check_competitor_prices queued a product's generation
 competitor whose price is far from it (the copies ran side by side, and each could make and
 apply a price), and for products the merchant had deactivated too. Now once per active product.
 
+FIXED (2026-12-24): the tasks worked on for a closed or deactivated account: a recommendation
+every hour, and its automatic applies. What belongs to one is left out in the queries (the other
+half of BUG-812, which disconnects its stores).
+
 Structure:
 - Helpers: Session management and async utilities
 - Async Implementations: Core business logic (prefixed with _)
@@ -66,6 +70,7 @@ from models.competitor_product import CompetitorProduct
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.pricing_rule import PricingRule
 from models.product import Product
+from models.user import User
 from services.integration.store_currency import comparable_prices
 from services.pricing.approval_service import ApprovalError, ApprovalService
 from services.pricing.recommendation_service import RecommendationService
@@ -121,7 +126,7 @@ async def _generate_all_recommendations():
     Generate recommendations for all products with active rules.
 
     Flow:
-    1. Get all active pricing rules
+    1. Get all active pricing rules of open accounts
     2. Get products for users with rules
     3. Generate recommendations for matching products
     4. Auto-apply eligible recommendations (push to e-commerce)
@@ -130,8 +135,12 @@ async def _generate_all_recommendations():
     session_maker = get_task_session_maker()
 
     async with session_maker() as db:
-        # Step 1: Get all active pricing rules
-        rules_stmt = select(PricingRule).where(PricingRule.is_active)
+        # Step 1: Get all active pricing rules, of open accounts: the steps below go by their owners
+        rules_stmt = (
+            select(PricingRule)
+            .join(User, User.id == PricingRule.user_id)
+            .where(PricingRule.is_active, User.is_active.is_(True))
+        )
         rules_result = await db.execute(rules_stmt)
         active_rules = list(rules_result.scalars().all())
 
@@ -239,13 +248,17 @@ async def _generate_recommendation_for_product(product_id: str, user_id: str):
     session_maker = get_task_session_maker()
 
     async with session_maker() as db:
-        # Get the product
-        stmt = select(Product).where(Product.id == UUID(product_id))
+        # Get the product, unless its owner's account was closed since this was queued
+        stmt = (
+            select(Product)
+            .join(User, User.id == Product.user_id)
+            .where(Product.id == UUID(product_id), User.is_active.is_(True))
+        )
         result = await db.execute(stmt)
         product = result.scalars().first()
 
         if not product:
-            logger.error(f"Product not found: {product_id}")
+            logger.warning(f"Product {product_id} not found, or its account is closed")
             return {"error": "Product not found"}
 
         try:
@@ -290,7 +303,7 @@ async def _check_competitor_prices():
 
     Flow:
     1. Get all active competitor products whose price is in the currency of the merchant's store
-    2. Compare with the prices of our active products
+    2. Compare with the prices of our active products of open accounts
     3. Trigger recommendation generation for significant changes (>5%), once per product: a
        generation reads the prices of all its competitors
     """
@@ -309,7 +322,9 @@ async def _check_competitor_prices():
         product_ids = {cp.product_id for cp in competitor_products if cp.product_id}
         if product_ids:
             products_result = await db.execute(
-                select(Product).where(Product.id.in_(product_ids)).where(Product.is_active)
+                select(Product)
+                .join(User, User.id == Product.user_id)
+                .where(Product.id.in_(product_ids), Product.is_active, User.is_active.is_(True))
             )
             products_map = {p.id: p for p in products_result.scalars().all()}
         else:
@@ -376,7 +391,7 @@ async def _apply_stuck_recommendations():
        opt-in, the price unchanged, the approval settings, price volatility), then the daily
        limit of price changes and the min/max bounds. Those refused there, and those whose
        push fails, go back to PENDING, for the merchant: no later run tries them again. At
-       most _STUCK_BATCH_LIMIT per run, oldest first.
+       most _STUCK_BATCH_LIMIT per run, oldest first. Those of a closed account are left alone.
 
     Until 2026-12-11 (pricing-r3-7) step 2 went through apply_price(id, owner): the
     merchant's path, without the automatic checks; step 1 did not exist; each failure was
@@ -401,8 +416,9 @@ async def _apply_stuck_recommendations():
         # expires every instance loaded in the session.
         stmt = (
             select(PriceRecommendation.id, PriceRecommendation.user_id)
+            .join(User, User.id == PriceRecommendation.user_id)
             .where(PriceRecommendation.status == RecommendationStatus.AUTO_APPROVED)
-            .where(PriceRecommendation.applied_at.is_(None))
+            .where(PriceRecommendation.applied_at.is_(None), User.is_active.is_(True))
             .order_by(PriceRecommendation.created_at)
             .limit(_STUCK_BATCH_LIMIT)
         )

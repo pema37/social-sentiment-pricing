@@ -31,7 +31,6 @@ import pytest_asyncio
 SHOP = "my-store.myshopify.com"
 GRAPHQL_URL = f"https://{SHOP}/admin/api/2025-10/graphql.json"
 RECONNECT = "CREDENTIALS_INVALID_RECONNECT_REQUIRED"
-INTERRUPTED = "Sync was interrupted. Please try again."  # recover_stuck_syncs'
 PAGES = 9
 FAILURES_THAT_OPEN_THE_BREAKER = 5
 
@@ -242,7 +241,7 @@ async def test_the_reconnect_text_outlives_recover_stuck_syncs(sync, shop):
     refused = await sync.chunk(cursors[1])
 
     await sync.verification._recover_stuck_syncs()
-    assert await sync.state() == ("error", INTERRUPTED, "error")
+    assert await sync.state() == ("error", RECONNECT, "error")
 
     await sync.chord_ends([{"success": True, "created": 100, "updated": 0}, refused])
     assert await sync.state() == ("error", RECONNECT, "error")

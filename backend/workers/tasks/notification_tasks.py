@@ -71,7 +71,7 @@ async def _dispatch_alert_async(alert_id: str | UUID) -> dict[str, Any]:
     the task's own (BUG-390, 2026-12-16).
 
     An alert is sent once (one whose sent_at is set is skipped) and keeps its status. One the
-    merchant has acknowledged or resolved already is not sent.
+    merchant has acknowledged or resolved already is not sent, nor one of a closed account.
     """
     from models.alert import Alert, AlertConfiguration, AlertStatus
     from models.user import User
@@ -100,6 +100,9 @@ async def _dispatch_alert_async(alert_id: str | UUID) -> dict[str, Any]:
         if user is None:
             logger.error(f"User not found for alert: {alert_uuid}")
             return {"error": "User not found"}
+        if not user.is_active:  # closed since the alert was made
+            logger.info(f"Alert {alert_uuid} not sent: the account is closed")
+            return {"alert_id": str(alert_uuid), "skipped": True, "reason": "The account is closed"}
 
         config = None
         if alert.configuration_id:
@@ -135,6 +138,6 @@ def dispatch_bulk_alerts_task(alert_ids: list[str]) -> dict[str, Any]:
             results["dispatched"] += 1
         except Exception as e:
             results["failed"] += 1
-            results["errors"].append({"alert_id": alert_id, "error": str(e)})
+            results["errors"].append({"alert_id": alert_id, "error": type(e).__name__})
 
     return results

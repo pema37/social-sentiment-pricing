@@ -11,7 +11,8 @@ link, and the push goes through that link's integration, product and variant.
 
 BUG-556 (2026-12-24): a product whose stores, or variants, do not share one price is skipped,
 as every other push skips it. The product has one price, and the auto-fix wrote it over the
-prices of the other variants. Decided from the prices the verification has just read.
+prices of the other variants. Decided from the prices the verification has just read. And the
+products of a store whose token cannot be had are named in the result, with the reason.
 
 The real task, the real model classes on SQLite, the real WooCommerce service; the stores
 behind an httpx.MockTransport (conftest.py) that remember the prices they are sent.
@@ -21,8 +22,10 @@ import asyncio
 import base64
 import importlib
 import json
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -35,6 +38,7 @@ RECONNECT = "CREDENTIALS_INVALID_RECONNECT_REQUIRED"
 STORE_A = "https://store-a.example"
 STORE_B = "https://store-b.example"
 KEYS = {STORE_A: "ck_aaaaaaaa:cs_aaaaaaaa", STORE_B: "ck_bbbbbbbb:cs_bbbbbbbb"}
+SHOP = "my-store.myshopify.com"
 
 
 class FakeStore:
@@ -262,10 +266,8 @@ async def test_a_store_keeps_its_price_when_another_has_or_may_have_a_different_
         assert {str(request.url.host) for request in network.requests} == {"store-a.example"}
 
 
-async def test_keys_that_cannot_be_read_ask_for_a_reconnect(task, network, db, tables, monkeypatch):
-    """BUG-012. Two mismatches of one store, whose keys changed after the verification read its prices."""
-    owner = uuid4()
-    integration = await store(db, tables, owner, STORE_A, keys=b"encrypted-under-another-key")
+async def two_mismatches(db, tables, owner, integration):
+    """What the verification reports of two products linked to this store."""
     mismatches = []
     for number in ("101", "102"):
         product = tables.Product(user_id=owner, name=number, current_price=Decimal("10.00"))
@@ -273,18 +275,61 @@ async def test_keys_that_cannot_be_read_ask_for_a_reconnect(task, network, db, t
         await db.commit()
         link_id = await link(db, tables, product.id, integration, number)
         mismatches.append({"product_id": str(product.id), "link_id": str(link_id), "variants_differ": False})
+    return mismatches
 
-    async def verification():
-        return {"mismatches": mismatches}
 
-    monkeypatch.setattr(task, "_verify_all_price_syncs", verification)
+async def test_keys_that_cannot_be_read_ask_for_a_reconnect(task, network, db, tables, monkeypatch):
+    """BUG-012. Two mismatches of one store, whose keys changed after the verification read its prices."""
+    owner = uuid4()
+    integration = await store(db, tables, owner, STORE_A, keys=b"encrypted-under-another-key")
+    mismatches = await two_mismatches(db, tables, owner, integration)
+    monkeypatch.setattr(task, "_verify_all_price_syncs", AsyncMock(return_value={"mismatches": mismatches}))
 
     results = await task._auto_fix_price_mismatches(dry_run=False)
 
     assert counts(results) == {"found": 2, "fixed": 0, "failed": 2, "skipped": 0}
+    assert results["details"] == [{**mismatch, "error_code": "CREDENTIALS_INVALID"} for mismatch in mismatches]
     assert network.requests == []
     row = await db.get(tables.Integration, integration, populate_existing=True)
     assert (row.status, row.error_message) == (tables.IntegrationStatus.ERROR, RECONNECT)
+
+
+@pytest.mark.parametrize(
+    ("answer", "sent", "error_code", "status"),
+    [
+        pytest.param(httpx.Response(503), 2, "TOKEN_REFRESH_UNAVAILABLE", "active", id="Shopify is busy"),
+        pytest.param(
+            httpx.Response(401, json={"error": "invalid_grant"}), 1, "CREDENTIALS_INVALID", "error", id="a dead token"
+        ),
+    ],
+)
+async def test_an_expired_token_is_refreshed_once_for_all_products_of_a_shop(
+    task, network, db, tables, monkeypatch, answer, sent, error_code, status
+):
+    """BUG-556: a dead refresh token went to Shopify again for every product, and the result named none of them."""
+    network.answer("POST", f"https://{SHOP}/admin/oauth/access_token", answer)
+    encrypt = importlib.import_module("core.encryption").encrypt_token
+    shop = tables.Integration(
+        user_id=uuid4(),
+        platform=tables.EcommercePlatform.SHOPIFY,
+        store_url=SHOP,
+        status=tables.IntegrationStatus.ACTIVE,
+        access_token_encrypted=encrypt("shpat_expired"),
+        refresh_token_encrypted=encrypt("shprt_the_refresh_token"),
+        token_expires_at=datetime.now(UTC) - timedelta(minutes=1),
+    )
+    db.add(shop)
+    await db.commit()
+    mismatches = await two_mismatches(db, tables, shop.user_id, shop.id)
+    monkeypatch.setattr(task, "_verify_all_price_syncs", AsyncMock(return_value={"mismatches": mismatches}))
+
+    results = await task._auto_fix_price_mismatches(dry_run=False)
+
+    assert counts(results) == {"found": 2, "fixed": 0, "failed": 2, "skipped": 0}
+    assert results["details"] == [{**mismatch, "error_code": error_code} for mismatch in mismatches]
+    assert len(network.requests) == sent  # one refresh, tried again when Shopify is busy
+    row = await db.get(tables.Integration, shop.id, populate_existing=True)
+    assert row.status == tables.IntegrationStatus(status)
 
 
 async def test_each_mismatch_names_its_link(task, network, db, tables):

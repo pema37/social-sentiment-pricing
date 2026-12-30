@@ -36,6 +36,7 @@ from decimal import Decimal
 from time import monotonic
 from uuid import UUID
 
+import redis
 from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import and_, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -56,7 +57,12 @@ from services.integration.connection_health import record_connection_status, rec
 from services.integration.exceptions import CredentialsInvalidError
 from services.integration.schemas import ConnectionStatus, ExternalProduct
 from services.integration.shopify_service import ShopifyService
-from services.integration.stored_credentials import credential_reader, record_reconnect_required
+from services.integration.stored_credentials import (
+    asks_for_a_reconnect,
+    credential_reader,
+    is_still_synced,
+    record_reconnect_required,
+)
 from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 from services.integration.woocommerce_service import WooCommerceService
 from services.pricing.ecommerce_push_service import VARIANT_PRICES_DIFFER, variant_prices_differ
@@ -90,6 +96,9 @@ LAST_ANSWER_SECONDS = 20
 MAX_SECONDS_WITHOUT_ANSWER = 20
 # A failure that took less is an answer: the product is gone (404), or the store refused the request.
 QUICK_FAILURE_SECONDS = 5
+
+# Why _store_token has none, when that may pass. For any other failure the store needs a look, mostly a reconnect.
+TOKEN_NOT_REFRESHED = "Store token could not be refreshed yet"
 
 # How old a sync can be before we force a re-check (hours)
 STALE_SYNC_HOURS = 24
@@ -287,8 +296,8 @@ async def _verify_all_price_syncs() -> dict:
             except Exception as e:
                 await db.rollback()
                 results["errors"] += unsettled
-                results["error_details"].extend({**named, "error": str(e)} for _ in range(unsettled))
-                logger.error(f"Error checking product {named['product_id']}: {e}")
+                results["error_details"].extend({**named, "error": type(e).__name__} for _ in range(unsettled))
+                logger.error(f"Error checking product {named['product_id']}: {type(e).__name__}")
 
     differing = {product_id for product_id, prices in store_prices.items() if variant_prices_differ(prices.values())}
     for mismatch in results["mismatches"]:
@@ -348,7 +357,8 @@ async def _store_token(db: AsyncSession, integration: Integration, failures: dic
 
     A store in `failures` is not asked for again: an expired Shopify token would otherwise be sent
     to Shopify for a refresh, under the shop's lock, for every one of its links. Credentials that
-    cannot be read, or that the store refused, set the store to ERROR: only a reconnect helps (BUG-012).
+    cannot be read, or whose renewal the store refused, set the store to ERROR: only a reconnect helps
+    (BUG-012).
     """
     if integration.id in failures:
         return None
@@ -356,14 +366,13 @@ async def _store_token(db: AsyncSession, integration: Integration, failures: dic
         return await get_access_token(db, integration, decrypt=credential_reader(integration, decrypt_token))
     except SoftTimeLimitExceeded:
         raise  # the task's time is up (BUG-819): an Exception, but not the token's
-    except TokenRefreshUnavailableError as e:
-        failures[integration.id] = f"Store token could not be refreshed yet: {e!s}"
-    except CredentialsInvalidError as e:
-        failures[integration.id] = str(e)
-        await record_reconnect_required(db, integration)
-        await db.commit()  # the store's row is locked until then
+    except TokenRefreshUnavailableError:
+        failures[integration.id] = TOKEN_NOT_REFRESHED
     except Exception as e:
         failures[integration.id] = f"Store token could not be had: {type(e).__name__}"
+        if isinstance(e, CredentialsInvalidError):
+            await record_reconnect_required(db, integration)
+            await db.commit()  # the store's row is locked until then
     return None
 
 
@@ -397,6 +406,8 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
 
     A product whose stores (or variants) do not share one price is skipped, as every other push
     skips it (VARIANT_PRICES_DIFFER): its one price would overwrite those of the others (BUG-556).
+    A store whose token cannot be had is asked for nothing; each of its products counts as failed and
+    has a detail with the reason (TOKEN_REFRESH_UNAVAILABLE or CREDENTIALS_INVALID).
 
     Args:
         dry_run: If True, only report what would be fixed without making changes
@@ -468,8 +479,11 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
             try:
                 access_token = await _store_token(db, integration, token_failures)
                 if access_token is None:
+                    why = token_failures[integration.id]
+                    error_code = "TOKEN_REFRESH_UNAVAILABLE" if why == TOKEN_NOT_REFRESHED else "CREDENTIALS_INVALID"
                     results["failed"] += 1
-                    logger.warning(f"{product.name} not fixed. {token_failures[integration.id]}")
+                    results["details"].append({**mismatch, "error_code": error_code})
+                    logger.warning(f"{product.name} not fixed. {why}")
                     continue
 
                 from services.integration.schemas import PriceUpdateRequest
@@ -503,14 +517,15 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
                     )
                 else:
                     results["failed"] += 1
-                    logger.error(f"Failed to auto-fix {product.name}: {response.error}")
+                    # Not response.error: it can quote the store's answer
+                    logger.error(f"Failed to auto-fix {product.name}: {response.result.value}")
 
             except SoftTimeLimitExceeded:
                 raise  # the task's time is up (BUG-819): an Exception, but not this product's error
             except Exception as e:
                 await db.rollback()
                 results["failed"] += 1
-                logger.error(f"Error fixing product {product_id}: {e}")
+                logger.error(f"Error fixing product {product_id}: {type(e).__name__}")
 
     return results
 
@@ -580,7 +595,13 @@ async def _recover_stuck_syncs() -> dict:
     cutoff = datetime.now(UTC) - timedelta(minutes=STUCK_SYNC_TIMEOUT_MINUTES)
 
     async with session_maker() as db:
-        stmt = select(Integration).where(Integration.sync_status == "syncing")
+        # Locked until the commit, in the order of the ids: the text depends on what the store says by now
+        stmt = (
+            select(Integration)
+            .where(Integration.sync_status == "syncing")
+            .order_by(Integration.id)
+            .with_for_update(key_share=True)
+        )
         result = await db.execute(stmt)
         integrations = result.scalars().all()
 
@@ -611,7 +632,8 @@ async def _recover_stuck_syncs() -> dict:
                 db.add(stuck_log)
 
                 integration.sync_status = "error"
-                integration.error_message = "Sync was interrupted. Please try again."
+                if is_still_synced(integration) and not asks_for_a_reconnect(integration):
+                    integration.error_message = "Sync was interrupted. Please try again."
                 db.add(integration)
 
                 results["recovered"] += 1
@@ -645,7 +667,8 @@ async def _recover_stuck_syncs() -> dict:
 
                 if not recent_log or (recent_log.completed_at is not None):
                     integration.sync_status = "error"
-                    integration.error_message = "Sync status was inconsistent. Please try again."
+                    if is_still_synced(integration) and not asks_for_a_reconnect(integration):
+                        integration.error_message = "Sync status was inconsistent. Please try again."
                     db.add(integration)
 
                     results["recovered"] += 1
@@ -852,7 +875,7 @@ async def _check_all_integration_health() -> dict:
             except SoftTimeLimitExceeded:
                 raise  # the task's time is up (BUG-819): an Exception, but not this store's error
             except Exception as exc:
-                logger.error(f"Health poll: unexpected error for integration {integration.id}: {exc}")
+                logger.error(f"Health poll: unexpected error for integration {integration.id}: {type(exc).__name__}")
                 results["errors"] += 1
                 results["details"].append(
                     {
@@ -860,7 +883,7 @@ async def _check_all_integration_health() -> dict:
                         "store_url": integration.store_url,
                         "platform": integration.platform.value,
                         "result": "exception",
-                        "error": str(exc),
+                        "error": type(exc).__name__,  # its text can hold a statement's values (BUG-711)
                     }
                 )
                 continue
@@ -1022,6 +1045,65 @@ MAX_REFUSED_TOKEN_MIGRATIONS = 3
 # head of the id order stop every run before the rest.
 MAX_FAILED_TOKEN_MIGRATIONS_IN_A_ROW = 10
 
+# After these outcomes the next attempt will most likely end the same way, so for a day the
+# integration comes after the others (BUG-808). Not "failed": Shopify may have processed that
+# exchange, and only the same integration can still get its pair.
+SET_ASIDE_AFTER = frozenset({"dead", "refused", "declined", "undecryptable", "contested", "superseded", "skipped"})
+SET_ASIDE_SECONDS = 24 * 3600
+# How long a run waits for Redis, all its answers together. After that it goes on without it.
+SET_ASIDE_REDIS_SECONDS = 5
+
+
+class _SetAside:
+    """
+    The integrations that earlier runs set aside, kept in Redis. A run that Redis does not answer, or
+    that has waited SET_ASIDE_REDIS_SECONDS for it, asks no more: it knows and keeps no others.
+    """
+
+    def __init__(self) -> None:
+        self._client: redis.Redis | None = None
+        self._seconds_left: float = SET_ASIDE_REDIS_SECONDS
+        self._marked: set[UUID] = set()
+
+    def among(self, integration_ids: list[UUID]) -> set[UUID]:
+        marks = integration_ids and self._ask("mget", [self._key(each) for each in integration_ids])
+        self._marked = {each for each, mark in zip(integration_ids, marks or [], strict=False) if mark}
+        return self._marked
+
+    def exchange_begins(self, integration_id: UUID) -> None:
+        """No mark from here on: an exchange that is lost has to be sent again first thing in the next run."""
+        if integration_id in self._marked:
+            self._ask("delete", self._key(integration_id))
+
+    def add(self, integration_id: UUID, outcome: str) -> None:
+        if outcome in SET_ASIDE_AFTER:
+            self._ask("set", self._key(integration_id), outcome, ex=SET_ASIDE_SECONDS)
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+
+    @staticmethod
+    def _key(integration_id: UUID) -> str:
+        return f"shopify:token_migration:set_aside:{integration_id}"
+
+    def _ask(self, command: str, *args, **kwargs):
+        if self._seconds_left <= 0:
+            return None
+        began = monotonic()
+        try:
+            if self._client is None:
+                self._client = redis.Redis.from_url(
+                    settings.REDIS_URL, socket_connect_timeout=2, socket_timeout=2, decode_responses=True
+                )
+            return getattr(self._client, command)(*args, **kwargs)
+        except (redis.RedisError, OSError, ValueError) as exc:  # ValueError: a REDIS_URL redis-py cannot read
+            logger.warning("Shopify token migration: Redis did not answer (%s)", type(exc).__name__)
+            self._seconds_left = 0
+            return None
+        finally:
+            self._seconds_left -= monotonic() - began
+
 
 async def _migrate_shopify_tokens_to_expiring() -> dict:
     """
@@ -1042,7 +1124,13 @@ async def _migrate_shopify_tokens_to_expiring() -> dict:
     answered "dead", until its merchant reconnects or disconnects it.
     Id order: an integration that failed is tried again first, at its place, so when
     every exchange fails the same way (an answer that cannot be read) each run stops on
-    the same ones instead of moving on to the next merchants.
+    the same ones instead of moving on to the next merchants. Those that ended in one of
+    SET_ASIDE_AFTER in the last day come after all others: 200 of them at the head of the
+    order kept the rest from ever being reached (BUG-808). Two effects: failures that such
+    integrations used to separate now follow each other, and a run that stops on them leaves
+    those set aside for later, for a day at most. And when the day of some that were
+    "refused" is over, such a run stops on them instead, at most
+    MAX_FAILED_TOKEN_MIGRATIONS_IN_A_ROW more.
     Not DISCONNECTED: nobody uses its token. Not an install nobody has claimed (FIXED
     2026-12-21, BUG-811: such rows were candidates, and the exchange of their old token
     retired the pair of the merchant's own integration): the integration that claims it
@@ -1069,9 +1157,10 @@ async def _migrate_shopify_tokens_to_expiring() -> dict:
                 Integration.status.in_([IntegrationStatus.ACTIVE, IntegrationStatus.PAUSED, IntegrationStatus.ERROR])
             )
             .order_by(Integration.id)
-            .limit(MAX_TOKEN_MIGRATIONS_PER_RUN + 1)
         )
         integration_ids = list(rows.scalars().all())
+    set_aside = _SetAside()
+    integration_ids.sort(key=set_aside.among(integration_ids).__contains__)  # stable: id order in both halves
     if len(integration_ids) > MAX_TOKEN_MIGRATIONS_PER_RUN:
         integration_ids = integration_ids[:MAX_TOKEN_MIGRATIONS_PER_RUN]
         logger.info(
@@ -1083,6 +1172,7 @@ async def _migrate_shopify_tokens_to_expiring() -> dict:
     stopped = None
     failed_in_a_row = 0
     for position, integration_id in enumerate(integration_ids):
+        set_aside.exchange_begins(integration_id)
         try:
             async with session_maker() as db:
                 result = await migrate_integration_token(db, integration_id)
@@ -1102,6 +1192,7 @@ async def _migrate_shopify_tokens_to_expiring() -> dict:
             logger.error("Token migration of integration %s failed: %s", integration_id, type(exc).__name__)
             outcome = "failed"
         counts[outcome] = counts.get(outcome, 0) + 1
+        set_aside.add(integration_id, outcome)
         failed_in_a_row = failed_in_a_row + 1 if outcome == "failed" else 0
 
         left = len(integration_ids) - position - 1
@@ -1124,6 +1215,7 @@ async def _migrate_shopify_tokens_to_expiring() -> dict:
             )
             break
 
+    set_aside.close()
     if counts:
         logger.info("Shopify token migration run: %s", counts)
     summary: dict = {"candidates": len(integration_ids), **counts}

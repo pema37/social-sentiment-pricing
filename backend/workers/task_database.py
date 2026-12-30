@@ -44,6 +44,9 @@ def get_task_session_maker():
         url,
         echo=False,
         poolclass=NullPool,
+        # The error of a failed statement does not repeat the statement's values: Celery keeps the
+        # traceback of a failed task in Redis for a day
+        hide_parameters=True,
         connect_args={"ssl": True} if use_ssl else {},
     )
     return sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)

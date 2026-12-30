@@ -129,7 +129,7 @@ async def test_a_store_whose_keys_cannot_be_read_has_to_be_reconnected(catalogue
     results = await tasks._verify_all_price_syncs()
 
     assert (results["checked"], results["errors"], results["mismatches"]) == (1, 1, [])
-    assert "cannot be decrypted" in results["error_details"][0]["error"]
+    assert results["error_details"][0]["error"] == "Store token could not be had: CredentialsInvalidError"
     assert network.requests == []
     await db.refresh(store)
     assert (store.status, store.error_message) == (

@@ -30,7 +30,7 @@ from services.integration.schemas import ConnectionStatus
 _WRITTEN_OVER = (IntegrationStatus.ACTIVE, IntegrationStatus.ERROR)
 
 # Change these texts together with their copies: the first one and CREDENTIALS_UNREADABLE in
-# workers/tasks/sync_tasks.py (RECONNECT_TEXTS), and all of them in the frontend's
+# services/integration/exceptions.py (RECONNECT_TEXTS), and all of them in the frontend's
 # lib/domain/integration-errors.ts, which shows a merchant no text that it does not know.
 _ERROR_TEXTS = {
     ConnectionStatus.UNAUTHORIZED: "Shopify access token was revoked. Reconnect your store.",

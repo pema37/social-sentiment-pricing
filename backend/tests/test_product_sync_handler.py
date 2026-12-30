@@ -118,6 +118,9 @@ def _make_handler(**kwargs):
     product_repo = create_autospec(ProductRepository, instance=True)
     link_repo = create_autospec(LinkRepository, instance=True)
     # Nothing found unless a test says otherwise (an autospec would hand back a MagicMock)
+    db.execute.return_value = MagicMock()  # a Result's methods are not coroutines
+    db.execute.return_value.scalar.return_value = None
+    db.execute.return_value.scalars.return_value.first.return_value = None
     product_repo.find_by_sku.return_value = None
     link_repo.find_active_by_integration.return_value = []
     link_repo.find_active_of_products.return_value = []

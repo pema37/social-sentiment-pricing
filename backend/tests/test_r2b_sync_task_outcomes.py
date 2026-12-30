@@ -606,6 +606,29 @@ class TestTheFailureHooks:
         assert (log.success, log.error_details) == (False, sync_tasks.SYNC_FAILED_MESSAGE)
         assert log.completed_at is not None
 
+    def test_a_hook_leaves_a_text_that_asks_for_a_reconnect(self, sync_tasks, database, tasks_use):
+        """A failure says nothing about the store's credentials (2026-12-29)."""
+        store = database.a_store()
+
+        async def refused():
+            async with database.sessions() as db:
+                integration = await db.get(Integration, UUID(store.integration))
+                integration.status = IntegrationStatus.ERROR
+                integration.error_message = "CREDENTIALS_INVALID_RECONNECT_REQUIRED"
+                await db.commit()
+
+        database.run(refused())
+        tasks_use(database)
+
+        sync_tasks.sync_integration_products.on_failure(
+            RuntimeError("boom"), "task-id", (store.integration, store.user), {"sync_log_id": store.log}, None
+        )
+
+        integration = database.get(Integration, store.integration)
+        assert (integration.status, integration.sync_status) == (IntegrationStatus.ERROR, "error")
+        assert integration.error_message == "CREDENTIALS_INVALID_RECONNECT_REQUIRED"
+        assert database.get(IntegrationSyncLog, store.log).error_details == sync_tasks.SYNC_FAILED_MESSAGE
+
 
 # =====================================================================
 # OQ5: the cursor enumeration fails

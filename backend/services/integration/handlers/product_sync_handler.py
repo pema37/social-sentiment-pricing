@@ -174,7 +174,7 @@ from ..repositories.product_repo import ProductRepository
 from ..schemas import ExternalProduct
 from ..shopify_service import ShopifyService
 from ..store_currency import currency_code, note_store_currency
-from ..stored_credentials import credential_reader
+from ..stored_credentials import credential_reader, take_back_an_earlier_reconnect
 from ..unlinked_items import UnlinkedItem, store_item, unlinked_store_items
 from ..woocommerce_service import ERROR_CREDENTIALS_UNREADABLE, WooCommerceService
 
@@ -440,6 +440,9 @@ class ProductSyncHandler:
         a link of a product without variants in the migrated (X, X) form included
         (2026-12-14). The soft time limit is not a product's error: it ends the sync.
 
+        Every answer of the store takes a reconnect back that was asked for before it
+        (take_back_an_earlier_reconnect): it stayed after a page that failed later on.
+
         Args:
             integration: The integration to sync
             sync_type: "full" or "incremental"
@@ -485,6 +488,8 @@ class ProductSyncHandler:
 
         cursor = integration.sync_cursor if sync_type == "incremental" else None
         currency = await self._ask_for_the_currency(service, integration, access_token)
+        if currency_code(currency):
+            await take_back_an_earlier_reconnect(self.db, integration.id, integration.access_token_encrypted)
 
         pages = 0
         has_more = True
@@ -498,6 +503,7 @@ class ProductSyncHandler:
 
             if not result.success:
                 self._raise_fetch_failure(integration, result.error)
+            await take_back_an_earlier_reconnect(self.db, integration.id, integration.access_token_encrypted)
 
             page_keys = self._link_keys(result.products)
             if page_keys and page_keys <= seen_link_keys:
@@ -648,6 +654,7 @@ class ProductSyncHandler:
         answer = await service.fetch_products_by_id(integration.store_url, access_token, product_ids)
         if not answer.success:
             self._raise_fetch_failure(integration, answer.error)
+        await take_back_an_earlier_reconnect(self.db, integration.id, integration.access_token_encrypted)
         return answer.products
 
     @staticmethod
@@ -916,10 +923,9 @@ class ProductSyncHandler:
                 self.skipped[SKIP_NOT_SAVED] += 1
                 self.skipped_store_ids.add(getattr(external_product, "id", None))
                 logger.error(
-                    "upsert_products: skipped product %s: %s: %s",
+                    "upsert_products: skipped product %s: %s",
                     getattr(external_product, "id", "unknown"),
                     type(exc).__name__,
-                    exc,
                 )
 
         # The currency of the store's prices (BUG-625), after the links: it locks the store's row.

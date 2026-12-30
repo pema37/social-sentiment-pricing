@@ -370,7 +370,7 @@ class TestTheWorkerLoop:
             with pytest.raises(KeyboardInterrupt):
                 event_loop.run_async(task())
 
-        assert any("connection reset while closing the session" in record.getMessage() for record in caplog.records)
+        assert any(record.getMessage().endswith(": ConnectionResetError") for record in caplog.records)
         assert pending_tasks(worker_thread) == set()
         assert not worker_thread.is_closed()
 
@@ -606,7 +606,8 @@ class TestTheSoftTimeLimit:
             event_loop.run_async(task())
 
         logged = [record.getMessage() for record in caplog.records]
-        assert [("connection reset" in message) for message in logged] == ([True] if ends_with == "an error" else [])
+        failed = "worker event loop: the task's own cleanup failed after it was interrupted: ConnectionResetError"
+        assert logged == ([failed] if ends_with == "an error" else [])
 
     def test_a_cancellation_that_gets_lost_is_repeated(self, time_limit, worker_thread, monkeypatch):
         """

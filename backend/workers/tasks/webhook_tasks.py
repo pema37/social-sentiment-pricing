@@ -25,6 +25,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 from sqlmodel import select
 
 from models.integration import Integration, IntegrationStatus
+from models.user import User
 from services.integration.webhook_registration import IntegrationNotActiveError, WebhookRegistrationService
 from workers.celery_app import celery_app
 from workers.event_loop import run_async
@@ -39,10 +40,11 @@ RENEWAL_EXPIRES_SECONDS = 82800
 
 async def _renew_all() -> dict:
     async with get_task_session_maker()() as db:
+        # The join leaves out a store without an owner too
         rows = await db.execute(
-            select(Integration.id).where(
-                Integration.status == IntegrationStatus.ACTIVE, Integration.user_id.is_not(None)
-            )
+            select(Integration.id)
+            .join(User, User.id == Integration.user_id)
+            .where(Integration.status == IntegrationStatus.ACTIVE, User.is_active.is_(True))
         )
         integration_ids = [str(integration_id) for integration_id in rows.scalars()]
     for integration_id in integration_ids:

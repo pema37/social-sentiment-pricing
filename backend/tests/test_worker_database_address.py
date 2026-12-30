@@ -7,6 +7,9 @@ db/session.py does. With the address Neon gives (...?sslmode=require&channel_bin
 the API worked, and every task asked for a database called "neondb&channel_binding=require".
 
 The tests look at what asyncpg.connect() is called with. Nothing is connected to.
+
+The last ones are about the engine itself: the error of a failed statement does not repeat the
+statement's values.
 """
 
 import importlib
@@ -17,6 +20,7 @@ from pathlib import Path
 import asyncpg
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 
 from core.config import settings
 
@@ -54,11 +58,16 @@ def asked(monkeypatch):
     return calls
 
 
-async def _first_query(module_name: str) -> None:
+def _sessions(module_name: str):
+    """The sessions of one run of a task of this module."""
     module = MODULES[module_name]
     maker = getattr(module, "get_task_session_maker", None) or module._get_task_session_maker
+    return maker()
+
+
+async def _first_query(module_name: str) -> None:
     with pytest.raises(_Asked):
-        async with maker()() as db:
+        async with _sessions(module_name)() as db:
             await db.execute(text("SELECT 1"))
 
 
@@ -107,7 +116,22 @@ async def test_tls_is_for_the_hosted_databases_only(address, expected, asked, mo
     assert asked == [expected]
 
 
+@pytest.mark.parametrize("module_name", MODULES)
+async def test_a_failed_statement_does_not_repeat_its_values(module_name, monkeypatch):
+    """Celery keeps the traceback of a failed task in Redis for a day, whatever the task itself logs."""
+    monkeypatch.setattr(settings, "DATABASE_URL", "sqlite+aiosqlite:///:memory:")
+    async with _sessions(module_name)() as db:
+        with pytest.raises(DBAPIError) as failed:
+            await db.execute(text("INSERT INTO no_such_table VALUES (:email)"), {"email": "merchant@shop.example"})
+    assert "no_such_table" in str(failed.value)
+    assert "merchant@shop.example" not in str(failed.value)
+
+
 def test_no_task_module_makes_an_engine_of_its_own():
-    """The copies are how the workers missed what db/session.py had learned about the address."""
+    """
+    The copies are how the workers missed what db/session.py had learned about the address. Nor does
+    one use the API's engines (db/session.py), whose errors carry the values.
+    """
     assert len(MODULES) >= 9
-    assert [name for name, source in SOURCES.items() if "create_async_engine" in source] == []
+    own = re.compile(r"\bcreate_(async_)?engine\b|^\s*(from|import) db\b", re.M)
+    assert [name for name, source in SOURCES.items() if own.search(source)] == []

@@ -47,6 +47,16 @@ class CredentialsInvalidError(IntegrationError):
         )
 
 
+# What a store in ERROR asks the merchant for a reconnect with: the code above, and the health
+# check's two texts for the same state, which it writes over the code (connection_health.py). A
+# change of them there fails tests/integration_security/test_r3b_sync_c_refused_store.py.
+RECONNECT_TEXTS = (
+    CredentialsInvalidError.DEFAULT_MESSAGE,
+    "Shopify access token was revoked. Reconnect your store.",
+    "Stored credentials are invalid. Please reconnect.",
+)
+
+
 class RateLimitedError(IntegrationError):
     """Raised when the platform returns HTTP 429. Caller should back off."""
 

@@ -149,15 +149,15 @@ Patch history:
       counts a refusal as a failure: after five in one worker process it answered the process's
       next chunks as it does for an outage. They were retried, and with nine refused pages the
       chord failed after nine minutes.
-    * A reconnect asked for before the sync is taken back once the store has taken its token for
-      the check and for every page listed (_take_back_an_earlier_reconnect). It would pass for a
-      refusal of this sync, and it outlived a chord that failed for any other reason.
+    * A reconnect asked for before the sync is taken back once the store has taken its token
+      (take_back_an_earlier_reconnect). It would pass for a refusal of this sync, and it outlived a
+      chord that failed for any other reason.
     * The health check's two texts for a refused token count as the reconnect state
       (RECONNECT_TEXTS): the chord's failure path wrote SYNC_FAILED_MESSAGE over them.
     * After a refused chunk the chord's body writes the reconnect text again when the store is
-      still in ERROR: recover_stuck_syncs writes "Sync was interrupted" over it in a sync that is
-      open for more than 15 minutes. A store that is ACTIVE again by then (reconnected, or paused
-      and resumed) reads FETCH_FAILED_MESSAGE; it had sync_status "error" without a reason.
+      still in ERROR: a health check that cannot reach the store writes that over it. A store that
+      is ACTIVE again by then (reconnected, or paused and resumed) reads FETCH_FAILED_MESSAGE; it
+      had sync_status "error" without a reason.
 
   2026-12-23, what the store no longer has:
     * BUG-655: a chunked sync unlinks it too. The listing of the pages names every product of the
@@ -166,6 +166,19 @@ Patch history:
     * BUG-574: confirm_missing, the merchant's word that so many linked products are gone
       (ProductSyncHandler.sync_all_products). A chunked sync unlinks those before its chunks, which
       then link the new items in their place.
+
+  2026-12-24, a store that gives no answer:
+    * When the token check gets none (_gave_no_answer), such as while the store's circuit breaker is
+      open, the sync ends with the single pass's text for a failed fetch, not SYNC_FAILED_MESSAGE.
+    * A text that asks for a reconnect stays when a sync fails, whatever the failure, as it does at the
+      chord's end: written over it, the failure's text left the store's card with its reconnect button,
+      but no longer said that the store had refused its credentials. One from before the store took its
+      credentials does not stay: at the token check, for the list of its pages, or for whatever the
+      single pass asked (take_back_an_earlier_reconnect).
+
+  2026-12-29, a store that is no longer synced (BUG-1128):
+    * A store that was paused, disconnected or uninstalled while its sync ran keeps its text, whatever
+      the sync failed for (is_still_synced): only the token's refusal looked at the status.
 
 Three layers of stuck-sync defense:
   Layer 1 — SyncBaseTask.on_failure (the orchestrator): fires on any unhandled exception.
@@ -183,14 +196,22 @@ from collections import Counter
 from uuid import UUID
 
 import celery as celery_lib
+import httpx
 from celery import chord, group
 from celery.exceptions import SoftTimeLimitExceeded
 from sqlmodel import select
 
 from core.encryption import decrypt_token
 from core.logging import get_logger
-from services.integration.exceptions import CredentialsInvalidError
+from services.integration.circuit_breaker import CircuitOpenError
+from services.integration.exceptions import CredentialsInvalidError, RateLimitedError
 from services.integration.shopify_auth import NO_TOKEN_VALUES, holds_token
+from services.integration.stored_credentials import (
+    asks_for_a_reconnect,
+    credential_reader,
+    is_still_synced,
+    take_back_an_earlier_reconnect,
+)
 from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 from workers.celery_app import celery_app
 from workers.event_loop import run_async
@@ -218,15 +239,17 @@ TOO_MANY_PAGES_MESSAGE = (
 # just now. Transient (the refresh token is kept), so no reconnect is asked for (2026-12-21).
 TOKEN_REFRESH_UNAVAILABLE_MESSAGE = "The store's access could not be renewed just now. Try again in a few minutes."
 
-# What a store in ERROR asks the merchant for a reconnect with (2026-12-23): the code the syncs and
-# token_manager write, and the health check's two texts for the same state, which it writes over the
-# code (check_all_integration_health, GET /integrations/{id}/health). A change of them there fails
-# tests/integration_security/test_r3b_sync_c_refused_store.py.
-RECONNECT_TEXTS = (
-    CredentialsInvalidError.DEFAULT_MESSAGE,
-    "Shopify access token was revoked. Reconnect your store.",
-    "Stored credentials are invalid. Please reconnect.",
-)
+
+def _gave_no_answer(exc: BaseException) -> bool:
+    """Whether the orchestrator's token check failed without an answer about the token, so that a sync some
+    minutes later can work: the store's circuit breaker is open in this process (five calls have just
+    failed, so none is made), or it could not be reached, was busy or broken. Any other HTTP status is an
+    answer that waiting does not change: a frozen or locked shop, one that is gone.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status in (408, 429) or status >= 500
+    return isinstance(exc, CircuitOpenError | RateLimitedError | httpx.RequestError)
 
 
 def _public_failure_text(exc: BaseException) -> str:
@@ -235,9 +258,10 @@ def _public_failure_text(exc: BaseException) -> str:
     The sync's own texts: the handler's SyncError (written for the merchant: a mass unlink
     refused, a store that kept answering the same page, a failed fetch, nothing saved), the
     credential error's code, the soft time limit, a token refresh that could not be made just
-    now (TOKEN_REFRESH_UNAVAILABLE_MESSAGE, 2026-12-21). Anything else gets SYNC_FAILED_MESSAGE:
-    an exception's text can carry SQL and its parameters, hosts, URLs or a store's answer, and it
-    is logged on the server instead.
+    now (TOKEN_REFRESH_UNAVAILABLE_MESSAGE, 2026-12-21), and for a token check without an answer
+    (_gave_no_answer) the handler's text for a failed fetch. Anything else gets SYNC_FAILED_MESSAGE:
+    an exception's text can carry SQL and its parameters, hosts, URLs or a store's answer. The log
+    names its type.
     """
     if isinstance(exc, asyncio.CancelledError | SoftTimeLimitExceeded):
         return SOFT_TIME_LIMIT_MESSAGE
@@ -246,9 +270,11 @@ def _public_failure_text(exc: BaseException) -> str:
     if isinstance(exc, TokenRefreshUnavailableError):
         return TOKEN_REFRESH_UNAVAILABLE_MESSAGE
     try:
-        from services.integration.handlers.product_sync_handler import SyncError
+        from services.integration.handlers.product_sync_handler import FETCH_FAILED_MESSAGE, SyncError
     except Exception:  # the handler does not import: no text of the sync's own to show
         return SYNC_FAILED_MESSAGE
+    if _gave_no_answer(exc):
+        return FETCH_FAILED_MESSAGE
     if isinstance(exc, SyncError) and str(exc):
         return str(exc)
     return SYNC_FAILED_MESSAGE
@@ -296,13 +322,15 @@ class SyncBaseTask(celery_lib.Task):
         async def _do_reset():
             session_maker = get_task_session_maker()
             async with session_maker() as db:
-                stmt = select(Integration).where(Integration.id == UUID(integration_id))
+                # Locked, as in _mark_sync_complete: the text depends on what the store says by now
+                stmt = select(Integration).where(Integration.id == UUID(integration_id)).with_for_update(key_share=True)
                 result = await db.execute(stmt)
                 integration = result.scalars().first()
                 if integration and integration.sync_status == "syncing":
                     if await _is_newest_sync_log(db, integration_id, sync_log_id):
                         integration.sync_status = "error"
-                        integration.error_message = error_msg[:500]
+                        if is_still_synced(integration) and not asks_for_a_reconnect(integration):
+                            integration.error_message = error_msg[:500]
                         logger.info(
                             "SyncBaseTask: reset sync_status to error",
                             integration_id=integration_id,
@@ -337,14 +365,14 @@ class SyncBaseTask(celery_lib.Task):
             logger.error(
                 "SyncBaseTask: failed to reset sync_status",
                 integration_id=integration_id,
-                error=str(e),
+                error_type=type(e).__name__,
             )
 
     def on_failure(self, exc, task_id, args, kwargs, einfo):
         """Layer 1: fires on any unhandled exception from the task.
 
         The merchant reads what it records: a fixed text (_public_failure_text), not the
-        exception's (2026-12-11, round 2b). The orchestrator logged that before re-raising.
+        exception's (2026-12-11, round 2b).
         """
         integration_id = args[0] if args else kwargs.get("integration_id")
         if integration_id:
@@ -442,7 +470,7 @@ async def _close_open_sync_log(
         logger.warning(
             "_close_open_sync_log failed (non-fatal)",
             integration_id=integration_id,
-            error=str(exc),
+            error_type=type(exc).__name__,
         )
 
 
@@ -516,6 +544,7 @@ async def _record_sync_failure(
     sync_log_id: str | None,
     error_message: str,
     error_details: str,
+    keeps_a_reconnect: bool = True,
 ) -> None:
     """Record a sync the orchestrator could not run to its chord or single pass. Caller commits.
 
@@ -524,16 +553,23 @@ async def _record_sync_failure(
     sync_status "error" and `error_message` only while the sync's own log is still its newest
     (2026-12-11, round 2b): a newer sync's "syncing" is left alone. The sync's log is closed as
     failed either way, with `error_details`.
+
+    keeps_a_reconnect: a text that asks for a reconnect stays, and only the log says what failed.
+    So does the text of a store that is no longer synced (is_still_synced).
     """
     from models.integration import Integration
 
-    stmt = select(Integration).where(Integration.id == UUID(integration_id))
-    integration = (await db.execute(stmt)).scalars().first()
+    # Locked, as in _mark_sync_complete, and read again though the caller's session may hold the store
+    # already: the text depends on what the store says by now
+    integration = await db.get(
+        Integration, UUID(integration_id), populate_existing=True, with_for_update={"key_share": True}
+    )
     if not integration or integration.sync_status != "syncing":
         return
     if await _is_newest_sync_log(db, integration_id, sync_log_id):
         integration.sync_status = "error"
-        integration.error_message = error_message[:500]
+        if is_still_synced(integration) and not (keeps_a_reconnect and asks_for_a_reconnect(integration)):
+            integration.error_message = error_message[:500]
     else:
         logger.warning(
             "sync failed after a newer sync started — closing its own log only",
@@ -558,16 +594,10 @@ async def _access_token(db, integration) -> str:
     reported as invalid credentials (2026-12-14). get_access_token raises
     CredentialsInvalidError itself when Shopify refuses to refresh an expiring token, and
     TokenRefreshUnavailableError (a transient failure) when the refresh could not be made yet.
+    Any other ValueError of that call stays one (2026-12-29, BUG-012): a store address that is no
+    shop says nothing about the token.
     """
-    try:
-        return await get_access_token(db, integration, decrypt=decrypt_token)
-    except ValueError as exc:
-        integration_id = getattr(integration, "id", None)
-        raise CredentialsInvalidError(
-            store_url=getattr(integration, "store_url", None) or "",
-            integration_id=str(integration_id) if integration_id else None,
-            detail="the stored token cannot be decrypted",
-        ) from exc
+    return await get_access_token(db, integration, decrypt=credential_reader(integration, decrypt_token))
 
 
 async def _ask_for_a_reconnect(db, integration_id: str, refused_token: bytes) -> bool:
@@ -602,13 +632,6 @@ async def _ask_for_a_reconnect(db, integration_id: str, refused_token: bytes) ->
     return True
 
 
-def _asks_for_a_reconnect(integration) -> bool:
-    """Whether the store is in the reconnect state, whoever wrote it: ERROR with one of RECONNECT_TEXTS."""
-    from models.integration import IntegrationStatus
-
-    return integration.status == IntegrationStatus.ERROR and integration.error_message in RECONNECT_TEXTS
-
-
 async def _was_refused_meanwhile(db, integration) -> bool:
     """Whether the store asks for a reconnect by now, for the token this chunk used (the one on `integration`).
 
@@ -616,7 +639,7 @@ async def _was_refused_meanwhile(db, integration) -> bool:
     of the store in its circuit breaker, one per worker process: after five, the client answers the
     process's next chunks as it does for an outage, without a request. A retry could only be refused
     too. The state is this sync's: the orchestrator has taken an earlier one back
-    (_take_back_an_earlier_reconnect).
+    (take_back_an_earlier_reconnect).
 
     Reads the row as it is by now; `integration` stays as the chunk loaded it. When it cannot be
     read, False: the chunk is retried, as for any other failed fetch.
@@ -635,46 +658,9 @@ async def _was_refused_meanwhile(db, integration) -> bool:
         return False
     return (
         now is not None
-        and _asks_for_a_reconnect(now)
+        and asks_for_a_reconnect(now)
         and now.access_token_encrypted == integration.access_token_encrypted
     )
-
-
-async def _take_back_an_earlier_reconnect(session_maker, integration_id: str, taken_token: bytes) -> None:
-    """A store that asked for a reconnect before this sync, and takes its token, is ACTIVE again, without a text.
-
-    For the orchestrator (2026-12-23, sync-c), once the store has taken `taken_token` for the check and
-    for every page listed: what the health check does for a token the store takes. Before the chunks
-    are sent, because from then on the state is theirs: left in place, an old one passed for a refusal
-    of this sync, and the merchant was asked to reconnect after any other failure.
-
-    One UPDATE, on the row as it is by now: a store that was given another state or another token while
-    its pages were listed keeps them.
-    """
-    from sqlalchemy import update
-
-    from models.integration import Integration, IntegrationStatus
-
-    statement = (
-        update(Integration)
-        .where(
-            Integration.id == UUID(integration_id),
-            Integration.status == IntegrationStatus.ERROR,
-            Integration.error_message.in_(RECONNECT_TEXTS),
-            Integration.access_token_encrypted == taken_token,
-        )
-        .values(status=IntegrationStatus.ACTIVE, error_message=None)
-        .returning(Integration.id)
-        .execution_options(synchronize_session=False)
-    )
-    async with session_maker() as db:
-        taken_back = (await db.execute(statement)).scalars().first()
-        await db.commit()
-    if taken_back is not None:
-        logger.info(
-            "sync orchestrator: the store takes its token — the reconnect asked for earlier is taken back",
-            integration_id=integration_id,
-        )
 
 
 async def _record_invalid_credentials(
@@ -757,6 +743,7 @@ async def _stop_at_the_token_check(
             sync_log_id,
             error_message=FETCH_FAILED_MESSAGE,
             error_details=FETCH_FAILED_MESSAGE,
+            keeps_a_reconnect=False,  # it was asked for with the refused token
         )
         await db.commit()
     return {"success": False, "error": FETCH_FAILED_MESSAGE, "integration_id": integration_id}
@@ -840,13 +827,13 @@ async def _orchestrate_sync(
         # recover_stuck_syncs). The cleanup below still runs: run_async gives it
         # CANCEL_GRACE_SECONDS before it cancels once more.
         # The merchant reads `message`: the sync's own text or a fixed one, never the
-        # exception's, which is only logged (2026-12-11, round 2b).
+        # exception's (2026-12-11, round 2b).
         message = _public_failure_text(exc)
         logger.error(
             "sync orchestrator unhandled error — resetting sync_status",
             integration_id=integration_id,
             error_type=type(exc).__name__,
-            error=str(exc) or message,
+            error=message,
         )
         try:
             async with session_maker() as db:
@@ -952,6 +939,9 @@ async def _orchestrate_sync_inner(
         # credentials and records them itself (_record_invalid_credentials).
         return await _stop_at_the_token_check(session_maker, integration_id, sync_log_id, stored_token)
 
+    async with session_maker() as db:
+        await take_back_an_earlier_reconnect(db, UUID(integration_id), stored_token)
+
     # Every page's cursor, or an exception (BUG-467): a list cut short would sync part of the
     # store. ProductCursorEnumerationError is recorded here, with a text for the merchant; any
     # other exception reaches _orchestrate_sync's handler, which records it with a fixed one.
@@ -1006,6 +996,11 @@ async def _orchestrate_sync_inner(
         chunk_size=CHUNK_SIZE,
     )
 
+    # Again, for one asked for while the pages were listed: from here on the state is the chunks', and an
+    # older one would pass for a refusal of theirs (_was_refused_meanwhile)
+    async with session_maker() as db:
+        await take_back_an_earlier_reconnect(db, UUID(integration_id), stored_token)
+
     if len(cursors) <= 1:
         async with session_maker() as db:
             stmt = select(Integration).where(Integration.id == UUID(integration_id))
@@ -1020,8 +1015,6 @@ async def _orchestrate_sync_inner(
                 adopt_by_sku=adopt_by_sku,
                 confirm_missing=confirm_missing,
             )
-
-    await _take_back_an_earlier_reconnect(session_maker, integration_id, stored_token)
 
     # adopt_by_sku only when asked: a routine sync's chunks are sent as before, which a worker
     # still running the code from before the argument existed takes too.
@@ -1041,7 +1034,8 @@ async def _orchestrate_sync_inner(
         # Begun just now, or by a sync that did not end (2026-12-24)
         replacing = await is_replacing_products(db, UUID(integration_id))
     if unlinked:
-        # The body unlinks no more than what is left of the merchant's number
+        # What is left of the merchant's number; for more than that the body goes by the usual rule
+        # (_refuse_too_many)
         body_options |= {"already_unlinked": unlinked, "confirm_missing": max(confirm_missing - unlinked, 0)}
     elif missing:
         body_options["missing_products"] = missing
@@ -1335,7 +1329,7 @@ async def _sync_chunk(
                 "sync_chunk failed",
                 integration_id=integration_id,
                 cursor=cursor,
-                error=str(exc),
+                error_type=type(exc).__name__,
             )
             # SyncError: a failed fetch that was no refusal, such as the circuit breaker's "Service
             # temporarily unavailable" once five other chunks were refused (2026-12-23, sync-c)
@@ -1478,18 +1472,14 @@ async def _mark_sync_complete(
             integration = result.scalars().first()
             if integration:
                 integration.sync_status = "error" if failed else "idle"
-                if failure_text:
+                if failure_text and is_still_synced(integration) and not asks_for_a_reconnect(integration):
                     integration.error_message = failure_text
                 elif refused and integration.status == IntegrationStatus.ERROR:
                     # The refused chunk wrote the reconnect state itself (_sync_chunk). The code is
-                    # written again over what came since: recover_stuck_syncs ends a sync that is open
-                    # for 15 minutes with "Sync was interrupted". A reconnect sets ACTIVE and stays.
+                    # written again over what came since: a health check that could not reach the
+                    # store says that. A reconnect sets ACTIVE and stays.
                     integration.error_message = CredentialsInvalidError.DEFAULT_MESSAGE
-                elif (
-                    failed
-                    and not integration.error_message
-                    and integration.status in (IntegrationStatus.ACTIVE, IntegrationStatus.ERROR)
-                ):
+                elif failed and not integration.error_message and is_still_synced(integration):
                     # The store was reconnected, or paused and resumed, before the chord ended. A failed
                     # sync says so on the store: here with the single pass's text for the same case.
                     from services.integration.handlers.product_sync_handler import FETCH_FAILED_MESSAGE
@@ -1625,6 +1615,7 @@ async def _handle_sync_error(
     A store in the reconnect state keeps its text (2026-12-23, sync-c): another chunk of the
     chord was refused for the store's credentials, or the health check met the refused token, and
     SYNC_FAILED_MESSAGE ("Try again") would send the merchant to a sync that fails the same way.
+    So does one that is no longer synced (is_still_synced).
     """
     from models.integration import Integration
 
@@ -1645,7 +1636,7 @@ async def _handle_sync_error(
             integration = result.scalars().first()
             if integration:
                 integration.sync_status = "error"
-                if not _asks_for_a_reconnect(integration):
+                if is_still_synced(integration) and not asks_for_a_reconnect(integration):
                     integration.error_message = SYNC_FAILED_MESSAGE
         else:
             logger.warning(
@@ -1694,9 +1685,9 @@ async def _sync_single_pass(
     * A failure is recorded on a rolled-back session (a failed flush leaves the session
       unusable until then: the recording raised, was ignored, and the orchestrator's handler
       recorded the failure, with the exception's text) and returned as {"success": False, ...}.
-      What the merchant reads is the sync's own text or a fixed one (_public_failure_text); the
-      exception's text is only logged. Only when the recording itself fails is the exception
-      re-raised, for the orchestrator's handler and SyncBaseTask's hooks to record.
+      What the merchant reads is the sync's own text or a fixed one (_public_failure_text).
+      Only when the recording itself fails is the exception re-raised, for the orchestrator's
+      handler and SyncBaseTask's hooks to record.
 
     2026-12-14: a token that cannot be used (the handler's CredentialsInvalidError: it cannot
     be decrypted, or Shopify refused to refresh it) is recorded as the orchestrator records
@@ -1714,6 +1705,9 @@ async def _sync_single_pass(
 
     2026-12-23 (sync-c): a store that was given another token while the sync ran is not asked to
     reconnect for the old one's refusal; the sync ends with FETCH_FAILED_MESSAGE.
+
+    A failure leaves a text that asks for a reconnect: the store has given no answer since it was
+    written (take_back_an_earlier_reconnect).
     """
     from datetime import UTC, datetime
 
@@ -1785,7 +1779,7 @@ async def _sync_single_pass(
             "sync_integration_products (single-pass) failed",
             integration_id=integration_id,
             error_type=type(exc).__name__,
-            error=str(exc),
+            error=message,
             exc_info=not isinstance(exc, SyncError | CredentialsInvalidError),
         )
         try:
@@ -1800,12 +1794,14 @@ async def _sync_single_pass(
                 # The store holds another token by now: a failed fetch, which a new sync can mend
                 message = FETCH_FAILED_MESSAGE
             if await _is_newest_sync_log(db, integration_id, sync_log_id):
-                stmt = select(Integration).where(Integration.id == UUID(integration_id))
-                result = await db.execute(stmt)
-                integration_row = result.scalars().first()
+                # As it is by now, and locked: what is written depends on it (see _ask_for_a_reconnect)
+                integration_row = await db.get(
+                    Integration, UUID(integration_id), populate_existing=True, with_for_update={"key_share": True}
+                )
                 if integration_row:
                     integration_row.sync_status = "error"
-                    integration_row.error_message = message[:500]
+                    if is_still_synced(integration_row) and (refused or not asks_for_a_reconnect(integration_row)):
+                        integration_row.error_message = message[:500]
             else:
                 logger.warning(
                     "single-pass sync failed after a newer sync started — closing its own log only",

@@ -80,7 +80,7 @@ async def _generate_weekly_audits():
 
             except Exception as e:
                 errors += 1
-                logger.error(f"Error generating audit for user {user_id}: {e}")
+                logger.error(f"Error generating audit for user {user_id}: {type(e).__name__}")
 
         logger.info(
             f"Weekly audit generation complete: {len(user_ids)} users, {audits_generated} audits, {errors} errors"
@@ -111,8 +111,8 @@ async def _generate_audit_for_user(user_id: str, lookback_days: int = 90):
                 "monthly_projection": str(audit.summary.monthly_projected_loss),
             }
         except Exception as e:
-            logger.error(f"Error generating audit for user {user_id}: {e}")
-            return {"success": False, "error": str(e)}
+            logger.error(f"Error generating audit for user {user_id}: {type(e).__name__}")
+            return {"success": False, "error": type(e).__name__}
 
 
 # ==============================================================================

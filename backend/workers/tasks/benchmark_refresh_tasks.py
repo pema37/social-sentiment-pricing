@@ -80,11 +80,11 @@ async def _refresh_benchmark_views():
 
                     except Exception as e2:
                         await db.rollback()
-                        results[view_name] = f"failed: {e2}"
-                        logger.error(f"Failed to refresh {view_name}: {e2}")
+                        results[view_name] = f"failed: {type(e2).__name__}"
+                        logger.error(f"Failed to refresh {view_name}: {type(e2).__name__}")
                 else:
-                    results[view_name] = f"failed: {e}"
-                    logger.error(f"Failed to refresh {view_name}: {e}")
+                    results[view_name] = f"failed: {type(e).__name__}"
+                    logger.error(f"Failed to refresh {view_name}: {type(e).__name__}")
 
     logger.info(f"Benchmark view refresh complete: {results}")
     return results
@@ -103,7 +103,7 @@ async def _get_view_stats():
                 count = result.scalar() or 0
                 stats[view_name] = count
             except Exception as e:
-                stats[view_name] = f"error: {e}"
+                stats[view_name] = f"error: {type(e).__name__}"
 
     return stats
 

@@ -47,6 +47,7 @@ tests' parameters of the same names are no redefinition. Nothing reaches a broke
 
 # ruff: noqa: F811
 
+import contextlib
 import importlib
 import json
 import logging
@@ -75,6 +76,7 @@ from tests.test_r2b_sync_task_outcomes import (  # noqa: F401  fixtures and help
     orchestrate,
     schemas,
     shopify,
+    single_pass,
     sync_tasks,
     tasks_use,
     unload_modules_imported_by_tests,
@@ -178,6 +180,13 @@ def the_chord_fails(sync_tasks, database, store):
         sync_tasks._handle_sync_error(
             store.integration, store.user, "ChordError", sync_tasks.SYNC_FAILED_MESSAGE, sync_log_id=store.log
         )
+    )
+
+
+def the_hook_records_it(sync_tasks, store):
+    """SyncBaseTask.on_failure, for an orchestrator that failed without recording it."""
+    sync_tasks.sync_integration_products.on_failure(
+        RuntimeError(REMOTE_TEXT), "task-id", (store.integration, store.user), {"sync_log_id": store.log}, None
     )
 
 
@@ -298,6 +307,8 @@ class TestAChunkRefusedForTheStoresCredentials:
                 super().__init__(detail)
 
         monkeypatch.setattr(sync_tasks, "CredentialsInvalidError", AnotherCopy)
+        # The reader this module imported was loaded with it, and holds the same copy
+        monkeypatch.setitem(sync_tasks.credential_reader.__globals__, "CredentialsInvalidError", AnotherCopy)
         store = database.a_store()
         tasks_use(database)
         shopify.fetch_products = AsyncMock(return_value=a_failed_fetch(schemas))
@@ -728,14 +739,42 @@ class TestTheEndOfASyncWithARefusedChunk:
 
         assert state_of(database, store) == (status, text, "error")
 
+    def test_a_reconnect_asked_for_after_the_last_answer_stays(self, sync_tasks, handlers, database, tasks_use):
+        """A health check found the token revoked. The sync had every page by then, and could save no product."""
+        store = database.a_store()
+        set_status(database, store, IntegrationStatus.ERROR, RECONNECT)
+        tasks_use(database)
+
+        the_chord_ends(
+            sync_tasks,
+            database,
+            store,
+            [{"success": True, "created": 0, "updated": 0, "skipped": {handlers.SKIP_NOT_SAVED: 2}}],
+        )
+
+        assert state_of(database, store) == (IntegrationStatus.ERROR, RECONNECT, "error")
+
 
 class TestTheStoresRowIsLockedForTheEnd:
     """What is written depends on what the store says at that moment, so a reconnect that is just being committed
     has to be waited for. SQLite has no row locks and leaves them out of its SQL: this reads the statements as
     Postgres gets them. The lock is an UPDATE's own, which does not wait for the links other chunks insert."""
 
-    @pytest.mark.parametrize("end", ["a-refused-chunk", "the-chords-body", "a-failed-chord"])
-    def test_it_is_read_for_no_key_update(self, sync_tasks, shopify, handlers, schemas, database, tasks_use, end):
+    @pytest.mark.parametrize(
+        "end",
+        [
+            "a-refused-chunk",
+            "the-chords-body",
+            "a-failed-chord",
+            "a-failed-listing",
+            "a-failed-one-page-sync",
+            "a-hook",
+        ],
+    )
+    def test_it_is_read_for_no_key_update(
+        self, sync_tasks, shopify, handlers, schemas, database, tasks_use, monkeypatch, end
+    ):
+        monkeypatch.setitem(handlers.ProductSyncHandler._services, EcommercePlatform.SHOPIFY, shopify())
         store = database.a_store()
         tasks_use(database)
         shopify.fetch_products = AsyncMock(return_value=a_failed_fetch(schemas))
@@ -749,12 +788,91 @@ class TestTheStoresRowIsLockedForTheEnd:
             run_a_chunk(sync_tasks, database, store, ChunkTask())
         elif end == "the-chords-body":
             the_chord_ends(sync_tasks, database, store, [SAVED, REFUSED])
-        else:
+        elif end == "a-failed-chord":
             the_chord_fails(sync_tasks, database, store)
+        elif end == "a-failed-listing":
+            failure = importlib.import_module("services.integration.shopify_products").ProductCursorEnumerationError
+            shopify.fetch_product_cursors = AsyncMock(side_effect=failure("no answer", reason="http_error"))
+            orchestrate(sync_tasks, database, store)
+        elif end == "a-failed-one-page-sync":
+            shopify.fetch_products = AsyncMock(return_value=a_failed_fetch(schemas, "HTTP 502"))
+            single_pass(sync_tasks, database, store)
+        else:
+            sync_tasks.sync_integration_products._reset_sync_status(store.integration, "boom", store.log)
 
         [locked] = [sql for sql in statements if "FOR " in sql]
         assert "FROM integrations" in locked
         assert locked.endswith("FOR NO KEY UPDATE")
+
+
+# =====================================================================
+# A failed sync of a store that is no longer synced (BUG-1128)
+# =====================================================================
+
+
+class TestAStorePausedDisconnectedOrUninstalledKeepsItsText:
+    """A sync that failed for another reason than the store's credentials wrote its own text over "App was
+    uninstalled by the merchant.": "... Try again", for a store that no sync takes."""
+
+    @pytest.mark.parametrize(("status", "text", "token"), SET_MEANWHILE)
+    @pytest.mark.parametrize("cause", ["the-list-cannot-be-read", "any-other"])
+    def test_while_the_pages_were_listed(
+        self, sync_tasks, shopify, handlers, database, tasks_use, cause, status, text, token
+    ):
+        store = database.a_store()
+        tasks_use(database)
+        list_error = importlib.import_module("services.integration.shopify_products").ProductCursorEnumerationError
+        known = cause == "the-list-cannot-be-read"
+
+        async def listed(**_):
+            await write(database, store, status=status, error_message=text, access_token_encrypted=token)
+            raise list_error("HTTP 502", reason="http_error", pages_read=1) if known else RuntimeError(REMOTE_TEXT)
+
+        shopify.fetch_product_cursors = AsyncMock(side_effect=listed)
+
+        with contextlib.nullcontext() if known else pytest.raises(RuntimeError):
+            database.run(sync_tasks._orchestrate_sync(None, store.integration, store.user, store.log))
+
+        assert state_of(database, store) == (status, text, "error")
+
+    @pytest.mark.parametrize(("status", "text", "token"), SET_MEANWHILE)
+    def test_while_a_one_pass_sync_fetched(
+        self, sync_tasks, handlers, woocommerce, database, tasks_use, status, text, token
+    ):
+        store = database.a_store(EcommercePlatform.WOOCOMMERCE)
+        woocommerce(success=False, error="HTTP 502")
+
+        result = single_pass_while(
+            sync_tasks, database, store, status=status, error_message=text, access_token_encrypted=token
+        )
+
+        assert result["error"] == FETCH_FAILED
+        assert state_of(database, store) == (status, text, "error")
+
+    @pytest.mark.parametrize(("status", "text", "token"), SET_MEANWHILE)
+    @pytest.mark.parametrize(
+        "end", ["a-chunk-failed-for-good", "nothing-was-saved", "the-tasks-hook", "it-has-not-begun"]
+    )
+    def test_before_the_failure_is_recorded(
+        self, sync_tasks, shopify, handlers, database, tasks_use, end, status, text, token
+    ):
+        store = database.a_store()
+        tasks_use(database)
+        database.run(write(database, store, status=status, error_message=text, access_token_encrypted=token))
+
+        if end == "a-chunk-failed-for-good":
+            the_chord_fails(sync_tasks, database, store)
+        elif end == "nothing-was-saved":
+            the_chord_ends(sync_tasks, database, store, [{**SAVED, "created": 0, "skipped": {"not_saved": 4}}])
+        elif end == "the-tasks-hook":
+            the_hook_records_it(sync_tasks, store)
+        else:
+            orchestrate(sync_tasks, database, store)
+
+        assert state_of(database, store) == (status, text, "error")
+        log = database.get(IntegrationSyncLog, store.log)
+        assert log.success is False
+        assert log.error_details  # the sync's own log still says why
 
 
 # =====================================================================
@@ -763,12 +881,20 @@ class TestTheStoresRowIsLockedForTheEnd:
 
 
 class TestATokenReplacedBeforeTheListing:
+    @pytest.mark.parametrize(
+        ("status", "text"),
+        [
+            pytest.param(IntegrationStatus.ACTIVE, None, id="active"),
+            pytest.param(IntegrationStatus.ERROR, RECONNECT, id="had-asked-for-one"),  # with the old token
+        ],
+    )
     @pytest.mark.parametrize("old_token", ["refused-by-the-store", "cannot-be-decrypted"])
     def test_it_asks_for_no_reconnect_and_ends_as_a_failed_fetch(
-        self, sync_tasks, shopify, handlers, database, tasks_use, monkeypatch, old_token
+        self, sync_tasks, shopify, handlers, database, tasks_use, monkeypatch, old_token, status, text
     ):
         """The token the sync had read was replaced (a reconnect, the hourly migration) before its check was answered."""
         store = database.a_store()
+        set_status(database, store, status, text)
         tasks_use(database)
 
         if old_token == "refused-by-the-store":
@@ -782,15 +908,17 @@ class TestATokenReplacedBeforeTheListing:
 
             async def unreadable(db, integration, *, decrypt):
                 await db.commit()  # one connection: see another_process_writes
+                saved = integration.access_token_encrypted
                 await write(database, store, access_token_encrypted=b"the new token")
-                cannot_decrypt(integration.access_token_encrypted)
+                decrypt(saved)
 
             monkeypatch.setattr(sync_tasks, "get_access_token", unreadable)
+            monkeypatch.setattr(sync_tasks, "decrypt_token", cannot_decrypt)
 
         result = orchestrate(sync_tasks, database, store)
 
         assert result == {"success": False, "error": FETCH_FAILED, "integration_id": store.integration}
-        assert state_of(database, store) == (IntegrationStatus.ACTIVE, FETCH_FAILED, "error")
+        assert state_of(database, store) == (status, FETCH_FAILED, "error")
         log = database.get(IntegrationSyncLog, store.log)
         assert (log.success, log.error_details) == (False, FETCH_FAILED)
         assert log.completed_at is not None
@@ -824,6 +952,19 @@ class TestAReconnectAskedForBeforeTheSync:
             orchestrate(sync_tasks, database, store)
 
         # Before: a chunk can be refused as soon as it is sent, and what it writes stays
+        assert state_of(database, store) == (IntegrationStatus.ACTIVE, None, "syncing")
+
+    def test_so_is_one_asked_for_while_its_pages_were_listed(self, sync_tasks, shopify, database, tasks_use):
+        store = database.a_store()
+        tasks_use(database)
+
+        async def listed(**_):
+            await write(database, store, status=IntegrationStatus.ERROR, error_message=RECONNECT)
+            return [None, "cursor-2"]
+
+        shopify.fetch_product_cursors = AsyncMock(side_effect=listed)
+
+        assert orchestrate(sync_tasks, database, store)["chunks_dispatched"] == 2
         assert state_of(database, store) == (IntegrationStatus.ACTIVE, None, "syncing")
 
     def test_a_page_that_fails_for_another_reason_is_retried_and_ends_with_the_general_text(
