@@ -19,7 +19,10 @@ each connection wrote a valid token into both.
 core/logging.py and core/sentry.py are loaded from their files on conftest's mocked settings.
 """
 
+import asyncio
+import gc
 import importlib.util
+import io
 import json
 import logging
 import sys
@@ -28,7 +31,7 @@ from types import SimpleNamespace
 
 import pytest
 import structlog
-from uvicorn.logging import AccessFormatter
+from uvicorn.logging import AccessFormatter, DefaultFormatter
 
 CORE = Path(__file__).resolve().parents[1] / "core"
 
@@ -56,7 +59,7 @@ def core_logging(mock_core_config):
 @pytest.fixture
 def logging_left_as_it_was():
     """configure_logging() changes the process: put the loggers it touches and structlog back."""
-    names = ("", "uvicorn", *REQUEST_PATH_LOGGERS, "sqlalchemy.engine", *HTTP_CLIENT_LOGGERS)
+    names = ("", "uvicorn", *REQUEST_PATH_LOGGERS, "asyncio", "sqlalchemy.engine", *HTTP_CLIENT_LOGGERS)
     saved = {
         name: (
             list(logging.getLogger(name).handlers),
@@ -234,6 +237,99 @@ def test_an_http_client_logs_warnings_but_no_line_per_request(core_logging, caps
 
 
 # =====================================================================
+# The arguments of a line (BUG-832)
+# =====================================================================
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was")
+@pytest.mark.parametrize(
+    ("line", "text"),
+    [
+        (("Scout phase failed: %s (attempt %d)", "HTTP 500", 2), "Scout phase failed: HTTP 500 (attempt 2)"),
+        (("Migration run: %s", {"dead": 1, "migrated": 2}), "Migration run: {'dead': 1, 'migrated': 2}"),
+        (("Migration run: %s", {}), "Migration run: {}"),
+        (("%(dead)d of %(all)d stores", {"dead": 1, "all": 3}), "1 of 3 stores"),
+        (("At 100% now",), "At 100% now"),
+        (("connected: %s", f"/ws?token={TOKEN}"), "connected: /ws?token=[REDACTED]"),
+        (("connected with token=%s", TOKEN), "connected with token=[REDACTED]"),
+        (("connected with %s=%s", "token", TOKEN), "connected with token=[REDACTED]"),
+    ],
+    ids=[
+        "arguments",
+        "one dict",
+        "an empty dict",
+        "names",
+        "none",
+        "a token",
+        "a token after its name",
+        "a token and its name",
+    ],
+)
+def test_a_structured_line_has_its_arguments_in_its_text(core_logging, capsys, line, text):
+    """As a standard logger's: the text said "%s", and the values stood beside it."""
+    core_logging.configure_logging()
+    structlog.get_logger("logging_redaction_tests").info(*line, store="4711")
+    logging.getLogger("logging_redaction_tests").info(*line)
+
+    out, err = capsys.readouterr()
+    structured, standard = (json.loads(line) for line in out.splitlines())
+    assert structured["event"] == standard["event"] == text
+    assert structured["store"] == "4711"
+    assert "positional_args" not in structured
+    assert TOKEN not in out and "Logging error" not in err
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was")
+@pytest.mark.parametrize(
+    "line", [("%s of %s", "one"), ("%d stores", "no"), ("no place", "one"), ("no place", {"dead": 1}), (5, "one")]
+)
+def test_a_structured_line_whose_arguments_do_not_fit_shows_both(core_logging, capsys, line):
+    core_logging.configure_logging()
+    structlog.get_logger("logging_redaction_tests").info(*line)
+
+    out, err = capsys.readouterr()
+    shown = json.loads(out)
+    assert (shown["event"], shown["positional_args"]) == (line[0], [line[1]])
+    assert "Logging error" not in err
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was")
+def test_a_structured_line_with_a_field_of_that_name_is_written(core_logging, capsys):
+    core_logging.configure_logging()
+    structlog.get_logger("logging_redaction_tests").info("Two stores failed", positional_args=2)
+
+    out, err = capsys.readouterr()
+    assert json.loads(out)["positional_args"] == 2 and "Logging error" not in err
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was")
+def test_a_token_in_an_argument_that_does_not_fit_is_redacted(core_logging, capsys):
+    core_logging.configure_logging()
+    structlog.get_logger("logging_redaction_tests").info("connected", f"/ws?token={TOKEN}", 2)
+
+    assert json.loads(capsys.readouterr().out)["positional_args"] == ["/ws?token=[REDACTED]", 2]
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was")
+def test_no_argument_that_may_be_the_token_is_shown_when_they_do_not_fit(core_logging, capsys):
+    core_logging.configure_logging()
+    structlog.get_logger("logging_redaction_tests").info("connected with token=%s, attempt %d", TOKEN)
+
+    out = capsys.readouterr().out
+    assert TOKEN not in out and json.loads(out)["positional_args"] == "[REDACTED]"
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was")
+def test_a_structured_line_on_the_console_has_its_arguments_in_its_text(core_logging, mock_core_config, capsys):
+    mock_core_config.settings.LOG_FORMAT = "console"
+    core_logging.configure_logging()
+    structlog.get_logger("logging_redaction_tests").info("%d stores left", 3)
+
+    out, _ = capsys.readouterr()
+    assert "3 stores left" in out and "positional_args" not in out
+
+
+# =====================================================================
 # The exception of a line (BUG-941)
 # =====================================================================
 
@@ -299,11 +395,12 @@ def test_a_librarys_text_stays_out_of_the_line(core_logging, capsys):
 
 
 @pytest.mark.usefixtures("logging_left_as_it_was", "core_sentry_of_the_app")
-def test_a_line_without_an_exception_has_no_such_field(core_logging, capsys):
+@pytest.mark.parametrize("exc_info", [True, False])  # True: outside an except block
+def test_a_line_without_an_exception_has_no_such_field(core_logging, capsys, exc_info):
     core_logging.configure_logging()
-    logging.getLogger("logging_redaction_tests").error("The sync failed", exc_info=True)  # outside an except block
-
-    assert "exception" not in line_of(capsys)
+    for get_logger in (logging.getLogger, structlog.get_logger):
+        get_logger("logging_redaction_tests").error("The sync failed", exc_info=exc_info)
+        assert "exception" not in line_of(capsys)
 
 
 @pytest.mark.usefixtures("logging_left_as_it_was")
@@ -313,6 +410,59 @@ def test_the_line_is_not_lost_when_the_exception_cannot_be_described(core_loggin
     logging.getLogger("logging_redaction_tests").error("The sync failed", exc_info=KeyError("x"))
 
     assert line_of(capsys)["exception"] == "KeyError"
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was", "core_sentry_of_the_app")
+def test_uvicorns_line_for_an_exception_that_left_the_application(core_logging):
+    """uvicorn prints it with a handler of its own, which wrote the library's whole text (BUG-1135)."""
+    printed, records = io.StringIO(), []
+    handler = logging.StreamHandler(printed)
+    handler.setFormatter(DefaultFormatter("%(levelprefix)s %(message)s", use_colors=False))
+    handler.addFilter(lambda record: records.append(record) or True)
+    logging.getLogger("uvicorn").addHandler(handler)
+    core_logging.configure_logging()
+    core_logging.configure_logging()
+    library_error = type("DatabaseError", (Exception,), {"__module__": "some_library"})("owner@example.com is taken")
+
+    def endpoint():
+        raise RuntimeError(f"refused /ws?token={TOKEN}") from library_error
+
+    try:
+        endpoint()
+    except RuntimeError as error:
+        logging.getLogger("uvicorn.error").error("Exception in ASGI application\n", exc_info=error)
+
+        assert records[0].exc_info[1] is error  # for Sentry's logging integration
+    told = printed.getvalue().splitlines()
+    assert told[0].endswith("Exception in ASGI application")
+    assert "some_library.DatabaseError" in told
+    assert any("test_logging_redaction.py" in place and "in endpoint" in place for place in told)
+    assert told[-1] == "RuntimeError: refused /ws?token=[REDACTED]"
+    assert "owner@example.com" not in printed.getvalue()
+    [_only_one] = [f for f in logging.getLogger("uvicorn.error").filters if hasattr(f, "describes_tracebacks")]
+
+
+@pytest.mark.usefixtures("logging_left_as_it_was", "core_sentry_of_the_app")
+def test_asyncios_line_for_the_exception_of_a_task_that_nobody_awaited(core_logging, capsys):
+    """Its message shows the task, and with it what the exception says (BUG-1135)."""
+    core_logging.configure_logging()
+    library_error = type("DatabaseError", (Exception,), {"__module__": "some_library"})("owner@example.com is taken")
+
+    async def search():
+        raise library_error
+
+    async def forget_a_search():
+        asyncio.create_task(search())  # noqa: RUF006  nobody keeps it
+        await asyncio.sleep(0)
+        gc.collect()
+
+    asyncio.run(forget_a_search())
+
+    out, _ = capsys.readouterr()
+    [line] = [json.loads(line) for line in out.splitlines() if "never retrieved" in line]
+    assert "exception=DatabaseError>" in line["event"]
+    assert line["exception"].splitlines()[-1] == "some_library.DatabaseError"
+    assert "owner@example.com" not in out
 
 
 # =====================================================================
@@ -381,4 +531,30 @@ def test_what_was_dropped_is_still_dropped(core_sentry):
     request = {"request": {"query_string": f"token={TOKEN}"}}
 
     assert core_sentry._before_send(request, {"exc_info": (HTTPException, error, None)}) is None
-    assert core_sentry._before_send_transaction({"transaction": "/health", **request}, {}) is None
+
+
+@pytest.mark.parametrize(
+    ("path", "kept"),
+    [
+        ("/health", False),
+        ("/health/", False),
+        ("/health/ready", False),
+        ("/healthy-snacks", True),
+        ("/api/v1/integrations/123/health", True),
+    ],
+)
+def test_a_health_check_is_no_transaction(core_sentry, path, kept):
+    event = {
+        "transaction": "api.v1.routes.health.readiness_probe",
+        "request": {"url": f"https://api.actualprice.test{path}"},
+    }
+
+    assert (core_sentry._before_send_transaction(event, {}) is not None) is kept
+
+
+@pytest.mark.parametrize("request_part", [{}, {"request": None}, {"request": {"url": None}}])
+def test_a_transaction_without_an_address_is_kept(core_sentry, request_part):
+    """A job's has none."""
+    event = {"transaction": "workers.tasks.sync_tasks.sync_integration_products", **request_part}
+
+    assert core_sentry._before_send_transaction(event, {}) is event

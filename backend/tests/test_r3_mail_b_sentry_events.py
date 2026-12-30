@@ -371,11 +371,13 @@ def test_without_an_email_service_the_503_sends_no_error_event_to_sentry(product
 
 @pytest.mark.usefixtures("reset_mail_configured")
 def test_the_recorder_does_see_what_goes_wrong_in_the_route(production, ask):
-    """The check above is about something: an error in the same route does reach the recorder."""
+    """The check above is about something: an error in the same route does reach the recorder, once (BUG-834)."""
     response = ask(_DatabaseGone())
 
     assert response.status_code == 500
-    assert "RuntimeError" in _raised(production.recorder.errors())
+    [event] = production.recorder.errors()
+    assert "RuntimeError" in _raised([event])
+    assert event["extra"]["correlation_id"] == response.json()["correlation_id"]
 
 
 @pytest.mark.usefixtures("reset_mail_configured")
@@ -400,6 +402,13 @@ def _the_transaction(production, url: str) -> dict:
     assert transaction["request"]["method"] in ("GET", "POST")
     assert transaction["request"]["url"].endswith(url)
     return transaction
+
+
+def test_a_health_check_is_not_among_the_transactions(production, send):
+    """Whoever watches the application asks for it all day (BUG-1136)."""
+    assert send("GET", "/health/live", _Untouched()).status_code == 200
+
+    assert production.recorder.transactions() == []
 
 
 @pytest.mark.usefixtures("session_store")
@@ -476,6 +485,17 @@ def test_an_exception_in_a_route_sends_no_frame_variables_and_no_request_body(pr
     assert RESET in {(event.get("extra") or {}).get("path") for event in events}
 
 
+@pytest.mark.usefixtures("reset_mail_configured")
+def test_an_exception_in_a_route_is_reported_once(production, ask):
+    """The application answers it itself (BUG-1124), with one report; its two log lines make no event (BUG-834)."""
+    response = ask(_DatabaseGone())
+
+    assert response.status_code == 500
+    [event] = production.recorder.errors()
+    assert event.get("logger") is None and "RuntimeError" in _raised([event])
+    assert _the_transaction(production, URL)["contexts"]["trace"]["status"] == "internal_error"
+
+
 # ---------------------------------------------------------------------------
 # The query string: code, state, hmac and session redacted, like tokens
 # ---------------------------------------------------------------------------
@@ -532,7 +552,7 @@ def test_the_secrets_of_a_shopify_redirect_are_redacted_in_the_query_string(
 
 @pytest.mark.usefixtures("reset_mail_configured")
 def test_an_error_on_a_request_with_an_oauth_callbacks_query_string_has_it_redacted(production, send):
-    """Every error event of a request carries its query string: the three events of a 500 and the transaction."""
+    """The error event of a request carries its query string, and so does its transaction."""
     parameters = {"code": CODE, "hmac": HMAC, "shop": SHOP, "state": STATE}
 
     response = send("POST", URL, _DatabaseGone(), params=parameters, json={"email": ADDRESS})

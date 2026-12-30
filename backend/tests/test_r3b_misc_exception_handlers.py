@@ -3,8 +3,8 @@ What core/exception_handlers.py tells of an exception that no route answers, and
 error (BUG-711; round 3d, step misc, 2026-12-23).
 
 Both handlers logged str(exc), the first one with the formatted traceback, whose last line is
-that text again; Sentry takes an error line as an event, and in production the first 200
-characters went into a Slack alert. The texts now follow the rule of core/sentry.py
+that text again; Sentry took the line as an event, and in production the first 200 characters
+went into a Slack alert. The texts now follow the rule of core/sentry.py
 (tests/test_r3b_misc_sentry_exception_texts.py): type and text for Python's own exceptions and
 this application's, the type alone for a library's. The traceback keeps every frame, those of
 the chained exceptions included. The answers to the client are what they were.
@@ -17,14 +17,17 @@ its file on conftest's mocked settings. Nothing leaves the process.
 
 import json
 import logging
+import socket
 import sys
+import threading
 from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import create_async_engine
 
 from tests.test_r3_mail_a_alerting_logs import Provider
 from tests.test_r3b_misc_alerting import _Httpx
@@ -77,8 +80,9 @@ def api(sentry, monkeypatch):  # noqa: F811  the fixture imported above
     slack.answer = lambda request: httpx.Response(200, text="ok")
     alerting.httpx = _Httpx(httpx.MockTransport(slack))
     monkeypatch.setitem(sys.modules, "core.alerting", alerting)
-    handlers = load("r3b_misc_handlers", CORE / "exception_handlers.py")
-    middleware = load("r3b_misc_handlers_middleware", CORE / "middleware.py")
+    # Under their own names: Sentry leaves out the lines of these two loggers
+    handlers = load("core.exception_handlers", CORE / "exception_handlers.py")
+    middleware = load("core.middleware", CORE / "middleware.py")
 
     lines = Lines()
     logging.getLogger().addHandler(lines)  # the sentry fixture puts the root logger's handlers back
@@ -96,7 +100,15 @@ def api(sentry, monkeypatch):  # noqa: F811  the fixture imported above
     def alerts() -> list[dict]:
         return [attachment for request in slack.requests for attachment in json.loads(request.content)["attachments"]]
 
-    return SimpleNamespace(ask=ask, lines=lines, alerts=alerts, sentry=sentry.recorder, settings=settings)
+    return SimpleNamespace(
+        ask=ask,
+        lines=lines,
+        alerts=alerts,
+        sentry=sentry.recorder,
+        settings=settings,
+        logger=sentry.structured_logger,
+        describe_traceback=sentry.module.describe_traceback,
+    )
 
 
 def assert_no_secret_in(*texts) -> None:
@@ -126,6 +138,9 @@ def test_a_librarys_error_that_no_route_answers_is_told_by_its_type(api, fails, 
     assert (line["path"], line["method"]) == ("/api/v1/products", "GET")
     assert ", in list_products\n" in line["traceback"] and f", in {fails.__name__}\n" in line["traceback"]
     assert line["traceback"].splitlines()[-1].split(".")[-1] == type_name
+    request_line = api.lines.of("Request failed")  # core/middleware.py's, which had str(e) until 2026-12-24
+    assert request_line["error_type"] == type_name
+    assert_no_secret_in(request_line)
     [alert] = api.alerts()
     assert alert["title"].endswith(f"Unhandled Exception: {type_name}")
     assert alert["text"] == f"Error: {type_name}"
@@ -159,6 +174,99 @@ def test_a_database_error_is_told_by_its_type(api):
     [event] = [event for event in api.sentry.errors() if "exception" in event]
     assert told(event)[-1] == ("IntegrityError", "")
     assert_no_secret(api.sentry)
+
+
+@pytest.mark.parametrize("sqlstate", ["22001", "22021", "22P05"], ids=["too long", "a NUL", "a NUL in JSON"])
+def test_a_text_the_database_cannot_store_is_no_outage(api, sqlstate):
+    """BUG-1138: "try again later" and a critical alert, for a request that is refused every time."""
+    refusal = type("DriverError", (Exception,), {"sqlstate": sqlstate})
+
+    def list_products():
+        raise DBAPIError("INSERT INTO products", {"name": SECRET}, refusal(SECRET))
+
+    response = api.ask(list_products)
+
+    text = "A text is too long, or it has a character that cannot be saved."
+    assert response.status_code == 422
+    assert response.json() == {"detail": text, "error": text, "correlation_id": REQUEST_ID}
+    line = api.lines.of("The database refused a text")
+    assert (line["error"], line["path"]) == ("DBAPIError", "/api/v1/products")
+    assert api.alerts() == []
+    [event] = [event for event in api.sentry.errors() if "exception" in event]
+    assert told(event)[-1] == ("DBAPIError", "")
+    assert_no_secret_in(line)
+    assert_no_secret(api.sentry)
+
+
+# ---------------------------------------------------------------------------
+# A database that cannot be reached (BUG-1126)
+# ---------------------------------------------------------------------------
+
+_FIELDS = b"SFATAL\0VFATAL\0C57P03\0Mthe database system is starting up\0\0"
+STARTING_UP = b"E" + (len(_FIELDS) + 4).to_bytes(4) + _FIELDS  # PostgreSQL's ErrorResponse
+
+
+@pytest.mark.parametrize(
+    ("database", "time_limit", "type_name"),
+    [
+        ("down", 30, "ConnectionRefusedError"),
+        ("silent", 0.5, "TimeoutError"),
+        ("starting up", 30, "CannotConnectNowError"),
+    ],
+)
+def test_a_database_that_cannot_be_reached_is_told_as_a_database_error(api, database, time_limit, type_name):
+    """SQLAlchemy does not wrap what connecting raises: it was a 500 and an "Unhandled Exception"."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    engine = create_async_engine(
+        f"postgresql+asyncpg://user:{SECRET}@127.0.0.1:{listener.getsockname()[1]}/shop",
+        connect_args={"ssl": False, "timeout": time_limit},
+    )
+
+    def refuse():
+        connection, _ = listener.accept()
+        with connection:
+            connection.recv(1024)
+            connection.sendall(STARTING_UP)
+
+    if database == "down":
+        listener.close()
+    if database == "starting up":
+        threading.Thread(target=refuse, daemon=True).start()
+
+    async def list_products():
+        async with engine.connect():
+            pass
+
+    with listener:
+        response = api.ask(list_products)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": "A database error occurred. Please try again later.",
+        "correlation_id": REQUEST_ID,
+    }
+    line = api.lines.of("Database error")
+    assert line["error"].split(":")[0] == type_name
+    assert "Unhandled exception" not in [line["event"] for line in api.lines.lines]
+    [alert] = api.alerts()
+    assert alert["title"].endswith("Database Error")
+    assert_no_secret_in(line, alert)
+    [event] = [event for event in api.sentry.errors() if "exception" in event]
+    assert told(event)[-1][0] == type_name
+    assert_no_secret(api.sentry)
+
+
+def test_the_refused_connection_of_another_service_is_no_database_error(api):
+    def list_products():
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            address = listener.getsockname()
+        socket.create_connection(address)
+
+    assert api.ask(list_products).status_code == 500
+
+    assert api.lines.of("Unhandled exception")["error_type"] == "ConnectionRefusedError"
+    [alert] = api.alerts()
+    assert alert["title"].endswith("Unhandled Exception: ConnectionRefusedError")
 
 
 def test_our_own_error_that_repeats_a_librarys_text_loses_that_part(api):
@@ -196,21 +304,20 @@ def test_sentry_gets_the_whole_line_though_a_librarys_source_begins_as_its_text_
 
     def list_products():
         try:
-            library.read(SECRET)
-        except library.Lost as error:
-            raise StoreError("The products could not be read") from error
+            try:
+                library.read(SECRET)
+            except library.Lost as error:
+                raise StoreError("The products could not be read") from error
+        except StoreError as error:
+            api.logger.error("No products", traceback=api.describe_traceback(error))
+            raise
 
     assert api.ask(list_products).status_code == 500
 
-    traceback = api.lines.of("Unhandled exception")["traceback"]
+    traceback = api.lines.of("No products")["traceback"]
     assert 'raise Lost(f"The connection was lost while reading: {answer}")\n' in traceback
-    [sent] = [
-        message
-        for event in api.sentry.errors()
-        if "exception" not in event and "'traceback'" in (message := event["logentry"]["message"])
-    ]
-    assert "'event': 'Unhandled exception'" in sent
-    assert sent.count('File "') == traceback.count('File "') >= 4
+    [sent] = [event["extra"]["fields"]["traceback"] for event in api.sentry.errors() if "exception" not in event]
+    assert sent.count('File "') == traceback.count('File "') == 3
     assert 'raise Lost(f"[removed]' in sent
     assert 'raise StoreError("The products could not be read") from error' in sent
     assert_no_secret(api.sentry)
@@ -285,3 +392,39 @@ def test_a_5xx_that_a_route_chose_is_logged_with_its_detail_as_before(api):
     assert api.alerts() == []
     assert UNAVAILABLE in api.sentry.text()  # what Sentry is told of it
     assert_no_secret(api.sentry)
+
+
+# ---------------------------------------------------------------------------
+# One error, one event (BUG-834)
+# ---------------------------------------------------------------------------
+
+
+def a_502_that_the_route_chose():
+    raise HTTPException(status_code=502, detail=UNAVAILABLE)
+
+
+@pytest.mark.parametrize(
+    ("fails", "status", "type_name"),
+    [
+        (refused_search, 500, "HTTPStatusError"),
+        (second_account_with_the_address, 503, "IntegrityError"),
+        (a_502_that_the_route_chose, 502, "HTTPException"),
+    ],
+)
+@pytest.mark.parametrize("reported", [False, True], ids=["by itself", "after a line that shows it"])
+def test_an_error_of_a_route_is_one_event_with_the_requests_id(api, fails, status, type_name, reported):
+    """The request's own lines about it made events too, and so did a line of the service before them."""
+
+    def list_products():
+        try:
+            fails()
+        except Exception:
+            if reported:
+                api.logger.error("No products", exc_info=True)
+            raise
+
+    assert api.ask(list_products).status_code == status
+
+    [event] = api.sentry.errors()
+    assert told(event)[-1][0] == type_name
+    assert event["extra"]["correlation_id"] == REQUEST_ID

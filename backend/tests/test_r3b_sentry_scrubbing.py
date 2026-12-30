@@ -14,7 +14,9 @@ main.py's application, with a recording transport):
   * _before_send and _before_send_transaction take the request body and the frames'
     variables off an event that still has them (BUG-497), and leave an event of any shape
     standing: a hook that raises loses the event;
-  * capture_exception and capture_message do not use the SDK's deprecated push_scope.
+  * capture_exception and capture_message do not use the SDK's deprecated push_scope;
+  * the Celery worker and beat start the SDK without its Celery integration, and what that
+    integration writes of a task in the API's process is only the task's name (BUG-942).
 
 core/logging.py and core/sentry.py are loaded from their files on conftest's mocked
 settings, the way tests/test_logging_redaction.py loads them.
@@ -27,9 +29,14 @@ import sys
 import warnings
 from pathlib import Path
 
+import celery.app.trace
 import pytest
+import sentry_sdk
+from celery import Celery
+from sentry_sdk.integrations.celery import CeleryIntegration
 from sentry_sdk.scrubber import DEFAULT_DENYLIST, DEFAULT_PII_DENYLIST, EventScrubber
 from sentry_sdk.serializer import serialize
+from sentry_sdk.transport import Transport
 
 CORE = Path(__file__).resolve().parents[1] / "core"
 
@@ -165,7 +172,7 @@ def test_the_sample_rates_the_integrations_and_the_hooks_are_as_before(core_sent
         "SqlalchemyIntegration",
         "RedisIntegration",
         "CeleryIntegration",
-        "LoggingIntegration",
+        "_LoggingIntegration",
     ]
     assert init_options["integrations"][0].transaction_style == "endpoint"
     assert init_options["before_send"] is core_sentry._before_send
@@ -430,6 +437,8 @@ def test_a_request_body_and_frame_variables_are_taken_off_an_event_that_still_ha
         {"breadcrumbs": {"values": None}, "spans": "none", "contexts": {"trace": None}},
         {"breadcrumbs": [{"type": "http", "data": None}], "spans": [{"op": "http.client", "description": None}]},
         {"exception": [{"type": "RuntimeError", "stacktrace": {"frames": ["not a frame", {"function": "f"}]}}]},
+        {"extra": None},
+        {"extra": "none", "exception": {"values": [{"type": "ValueError", "mechanism": None}]}},
     ],
 )
 def test_an_event_of_any_shape_is_passed_on(core_sentry, hook, event):
@@ -445,6 +454,112 @@ def test_the_older_list_form_of_exceptions_loses_its_frame_variables_too(core_se
     result = core_sentry._before_send(event, {})
 
     assert result["exception"] == [{"type": "RuntimeError", "stacktrace": {"frames": WITHOUT_VARIABLES}}]
+
+
+# =====================================================================
+# Celery tasks (BUG-942)
+# =====================================================================
+
+TASK = "workers.tasks.sync_tasks.sync_integration_products"
+BROKER = f"memory://broker-user:{SECRET}@"  # not beside a task here: its lines of source go with the frames
+
+
+class Recorder(Transport):
+    """A Sentry transport that keeps every envelope the SDK would send, and sends nothing."""
+
+    def __init__(self, options=None):
+        super().__init__(options)
+        self.envelopes = []
+
+    def capture_envelope(self, envelope) -> None:
+        self.envelopes.append(envelope)
+
+
+def test_the_worker_and_beat_start_the_sdk_without_its_celery_integration(core_sentry, init_options, monkeypatch):
+    seen, silent = {}, []
+    monkeypatch.setattr(core_sentry.sentry_sdk, "init", lambda **options: seen.update(options))
+    monkeypatch.setattr(core_sentry, "ignore_logger", silent.append, raising=False)
+
+    core_sentry.configure_sentry()
+    # Their lines repeat an exception that is reported (BUG-834); all others make events in the API
+    assert silent == ["core.exception_handlers", "core.middleware"]
+    silent.clear()
+    core_sentry.configure_sentry(in_celery=True)
+
+    assert {"celery.app.trace", "celery.worker.request"} <= set(silent)
+    assert not [name for name in silent if name.startswith("core.")]
+    integrations = [type(integration).__name__ for integration in seen["integrations"]]
+    assert integrations == ["FastApiIntegration", "SqlalchemyIntegration", "RedisIntegration", "_LoggingIntegration"]
+    # Left out of the list alone, it would come back: the SDK enables it wherever Celery is installed
+    assert seen["disabled_integrations"] == [CeleryIntegration]
+    # Everything else is as in the API (the scrubber is a new object each time)
+    for name in set(init_options) - {"integrations", "disabled_integrations", "event_scrubber"}:
+        assert seen[name] == init_options[name], name
+
+
+@pytest.mark.parametrize("hook", HOOKS)
+@pytest.mark.parametrize(
+    ("job", "sent"),
+    [
+        ({"task_name": TASK, "args": [ADDRESS], "kwargs": {"shop": SHOP, "key": SECRET}}, {"task_name": TASK}),
+        ({"task_name": TASK}, {"task_name": TASK}),
+        ({"args": [ADDRESS]}, {"task_name": None}),
+        (f"{TASK}({ADDRESS!r})", {"task_name": None}),
+        ([ADDRESS, SECRET], {"task_name": None}),
+    ],
+)
+def test_of_a_task_only_its_name_is_sent(core_sentry, hook, job, sent):
+    """The SDK's Celery integration puts the task's arguments on every event and transaction of a task."""
+    event = {"tags": {"celery_task_id": "6d89e3c5"}, "extra": {"celery-job": job, "sys.argv": ["uvicorn"]}}
+
+    result = getattr(core_sentry, hook)(event, {})
+
+    assert result == {
+        "tags": {"celery_task_id": "6d89e3c5"},
+        "extra": {"celery-job": sent, "sys.argv": ["uvicorn"]},
+    }
+
+
+def test_nothing_the_sdks_celery_integration_writes_holds_what_a_task_was_given(
+    core_sentry, mock_core_config, monkeypatch
+):
+    """The installed integration, as the API starts it, around a task that fails; every transaction is sent."""
+    mock_core_config.settings.SENTRY_TRACES_SAMPLE_RATE = 1.0
+    recorder, real_init = Recorder({"dsn": FAKE_DSN}), sentry_sdk.init
+    monkeypatch.setattr(sentry_sdk, "init", lambda **options: real_init(**{**options, "transport": recorder}))
+    app = Celery("t", broker=BROKER, backend="cache+memory://", set_as_current=False)
+
+    @app.task(name=TASK, shared=False)
+    def sync(address, *, key):
+        raise ValueError(f"{address} is not a shop")
+
+    request = {
+        "id": "6d89e3c5",
+        "args": [ADDRESS],
+        "kwargs": {"key": SECRET},
+        "headers": {"shop": SHOP},
+        "delivery_info": {"exchange": "", "routing_key": "sync"},
+    }
+    try:
+        core_sentry.configure_sentry()
+        assert sentry_sdk.get_client().get_integration(CeleryIntegration) is not None
+        celery.app.trace.build_tracer(TASK, sync, app=app)("6d89e3c5", [ADDRESS], {"key": SECRET}, request)
+    finally:
+        sentry_sdk.get_client().close()
+        sentry_sdk.get_global_scope().set_client(None)
+
+    events = [event for envelope in recorder.envelopes if (event := envelope.get_event())]
+    transactions = [event for envelope in recorder.envelopes if (event := envelope.get_transaction_event())]
+    [failure] = [event for event in events if "exception" in event]
+    [run] = transactions
+    for sent in (failure, run):
+        assert sent["transaction"] == TASK
+        assert sent["tags"]["celery_task_id"] == "6d89e3c5"
+        assert sent["extra"]["celery-job"] == {"task_name": TASK}
+    assert [(e["type"], e["value"]) for e in failure["exception"]["values"]] == [("ValueError", "")]
+    text = "\n".join(envelope.serialize().decode() for envelope in recorder.envelopes)
+    for secret in (ADDRESS, SECRET, SHOP, "broker-user"):
+        assert secret not in text
 
 
 # =====================================================================

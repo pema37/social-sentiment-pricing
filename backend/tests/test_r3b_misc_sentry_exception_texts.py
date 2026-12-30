@@ -454,22 +454,29 @@ def test_an_error_that_repeats_a_librarys_text_loses_that_part(sentry, fails, ty
 
 @pytest.mark.parametrize(("fails", "type_name"), LIBRARY_ERRORS)
 def test_a_structured_line_about_a_librarys_error_loses_its_text(sentry, fails, type_name):
-    """A line of core.logging.get_logger() reaches Sentry as the repr of its event dict, without
-    the exception; core/middleware.py's "Request failed" is one, for every unhandled error."""
+    """core/middleware.py's "Request failed" was one with the text until 2026-12-24."""
     try:
         fails()
     except Exception as error:
         sentry.structured_logger.error("Request failed", error=str(error), error_type=type(error).__name__)
         sentry.structured_logger.exception(f"The account was not saved: {error}")
+    try:
+        fails()  # another: the SDK sends one event for an exception
+    except Exception as error:
         kept = error
     sentry.structured_logger.error("The account was not saved", exc_info=kept)  # after the except block
 
-    messages = [event["logentry"]["message"] for event in sentry.recorder.errors()]
-    assert len(messages) == 3
-    assert "'error': '[removed]'" in messages[0].replace('"', "'")
-    assert f"'error_type': '{type_name}'" in messages[0]
-    assert "The account was not saved: [removed]" in messages[1]
-    assert "'event': 'The account was not saved'" in messages[2] and "[removed]" in messages[2]
+    fields, formatted, after = sentry.recorder.errors()
+    assert fields["logentry"]["message"] == "Request failed" and "exception" not in fields
+    assert {**fields["extra"]["fields"], "correlation_id": ""} == {
+        "error": "[removed]",
+        "error_type": type_name,
+        "correlation_id": "",
+    }
+    assert formatted["logentry"]["message"] == "The account was not saved: [removed]"
+    assert after["logentry"]["message"] == "The account was not saved"
+    assert [told(event)[-1] for event in (formatted, after)] == [(type_name, "")] * 2
+    assert fails.__name__ in functions(formatted) & functions(after)
     assert_no_secret(sentry.recorder)
 
 
@@ -486,8 +493,9 @@ def test_a_text_that_was_cut_short_is_known_by_its_beginning(sentry, fails, type
 
     standard, structured = sentry.recorder.errors()
     assert standard["logentry"]["formatted"] == f"Mention 4711 failed: {type_name}: [removed]"
-    assert structured["logentry"]["message"].startswith("{'mention': 4711, 'error': ")
-    assert structured["logentry"]["message"].endswith(f"{type_name}: [removed]")
+    assert structured["logentry"]["message"] == "Mention failed"
+    assert structured["extra"]["fields"]["mention"] == 4711
+    assert structured["extra"]["fields"]["error"] == f"{type_name}: [removed]"
     assert_no_secret(sentry.recorder)
 
 
@@ -519,7 +527,7 @@ def test_errors_a_line_holds_itself_lose_their_texts(sentry):
     standard, structured = sentry.recorder.errors()
     said = "[IntegrityError[removed], [removed]]"  # pydantic's repr() is its text, without the type
     assert standard["logentry"]["formatted"] == f"Two jobs failed: {said}"
-    assert f"'results': {{'errors': {said}, 'done': 1}}" in structured["logentry"]["message"]
+    assert structured["extra"]["fields"]["results"] == {"errors": ["IntegrityError[removed]", "[removed]"], "done": 1}
     assert_no_secret(sentry.recorder)
 
 
@@ -585,8 +593,155 @@ def test_an_error_line_without_an_exception_is_as_before(sentry):
         "formatted": "Webhook refused (HTTP 500), attempt 2",
         "params": ["HTTP 500", 2],
     }
-    assert UNAVAILABLE in structured["logentry"]["message"]
+    assert structured["logentry"] == {"message": "HTTP error", "formatted": "HTTP error", "params": []}
+    assert structured["extra"]["fields"]["status_code"] == 503
+    assert structured["extra"]["fields"]["detail"] == UNAVAILABLE
     assert "exception" not in standard and "exception" not in structured
+
+
+# ---------------------------------------------------------------------------
+# A line of core.logging.get_logger() makes the event of a standard logger's (BUG-832)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("line", "formatted"),
+    [
+        (("Scout phase failed: %s (attempt %d)", "HTTP 500", 2), "Scout phase failed: HTTP 500 (attempt 2)"),
+        (("Migration run: %s", {"dead": 1, "migrated": 2}), "Migration run: {'dead': 1, 'migrated': 2}"),
+        (("Migration run: %s", {}), "Migration run: {}"),
+        (("%(dead)d of %(all)d stores", {"dead": 1, "all": 3}), "1 of 3 stores"),
+        (("At 100% now",), "At 100% now"),
+        (("%s of %s", "/ws?token=eyJhbGciOiJIUzI1NiJ9"), "%s of %s"),
+        (("connected: %s", "/ws?token=eyJhbGciOiJIUzI1NiJ9"), "connected: /ws?token=[REDACTED]"),
+        (("connected with token=%s", "eyJhbGciOiJIUzI1NiJ9"), "connected with token=[REDACTED]"),
+        (("connected with %s=%s", "token", "eyJhbGciOiJIUzI1NiJ9"), "connected with token=[REDACTED]"),
+    ],
+    ids=[
+        "arguments",
+        "one dict",
+        "an empty dict",
+        "names",
+        "none",
+        "do not fit",
+        "a token",
+        "a token after its name",
+        "a token and its name",
+    ],
+)
+def test_a_structured_lines_event_has_its_text_and_its_arguments(sentry, line, formatted):
+    fit = formatted != "%s of %s"
+    for _ in range(2):
+        sentry.structured_logger.error(*line, store="4711")
+    if fit:  # else the standard library prints an error of its own, and the SDK makes no event
+        sentry.standard_logger.error(*line)
+
+    first, second, *standard = sentry.recorder.errors()
+    assert first["logentry"]["formatted"] == formatted
+    # No time and no correlation id in it: Sentry makes one issue of the two
+    assert first["logentry"] == second["logentry"]
+    for event in standard:
+        assert [event[name] for name in ("logentry", "level", "logger")] == [
+            first[name] for name in ("logentry", "level", "logger")
+        ]
+    assert len(standard) == fit
+    fields = dict(first["extra"]["fields"])
+    assert fields.pop("correlation_id") and fields.pop("store") == "4711"
+    assert fields == ({} if fit else {"positional_args": ["/ws?token=[REDACTED]"]})
+    assert "eyJhbGciOiJIUzI1NiJ9" not in sentry.recorder.text()
+
+
+def test_a_structured_line_that_cannot_be_read_makes_an_event_all_the_same(sentry):
+    sentry.structured_logger.error("Two stores failed", positional_args=2)  # a name structlog keeps for itself
+
+    [event] = sentry.recorder.errors()
+    assert "Two stores failed" in event["logentry"]["message"]
+
+
+def test_the_event_of_a_structured_line_has_its_own_copy_of_what_the_line_was_given(sentry):
+    """The scrubber writes into the event's data: a route still answers with the dict it has logged."""
+    detail = {
+        "message": UNAVAILABLE,
+        "email": ADDRESS,
+        "stores": [{"access_token": API_KEY}],
+        "of": ({"email": ADDRESS},),
+    }
+    before = copy.deepcopy(detail)
+
+    sentry.structured_logger.error("HTTP error", detail=detail)
+
+    assert detail == before
+    [event] = sentry.recorder.errors()
+    assert event["extra"]["fields"]["detail"]["message"] == UNAVAILABLE
+    assert_no_secret(sentry.recorder)
+
+    detail["detail"] = detail  # without an end
+    sentry.structured_logger.error("HTTP error", detail=detail)
+    assert [event["logentry"]["message"] for event in sentry.recorder.errors()] == ["HTTP error"] * 2
+
+
+@pytest.mark.parametrize("kind", ["structured", "standard"])
+def test_a_token_in_an_exceptions_text_is_redacted_as_it_is_in_the_line(sentry, kind):
+    try:
+        raise ValueError("cannot open wss://api.invalid/ws?token=eyJhbGciOiJIUzI1NiJ9")
+    except ValueError:
+        getattr(sentry, f"{kind}_logger").exception("No live prices")
+
+    [event] = sentry.recorder.errors()
+    assert told(event) == [("ValueError", "cannot open wss://api.invalid/ws?token=[REDACTED]")]
+
+
+def test_sentry_does_nothing_with_a_line_below_error(sentry, monkeypatch):
+    read, as_a_standard_record = [], sentry.module._as_a_standard_record
+    monkeypatch.setattr(
+        sentry.module, "_as_a_standard_record", lambda record: read.append(record) or as_a_standard_record(record)
+    )
+
+    for logger in (sentry.structured_logger, sentry.standard_logger):
+        logger.info("Page 1 of %s", "a.myshopify.com")
+        logger.warning("Page 2 was slow")
+    sentry.structured_logger.error("Page 3 was empty")
+
+    assert [record.levelname for record in read] == ["ERROR"]
+    [event] = sentry.recorder.errors()
+    assert "log" not in {crumb.get("type") for crumb in (event.get("breadcrumbs") or {}).get("values", [])}
+
+
+@pytest.mark.parametrize("kind", ["structured", "standard"])
+def test_an_exception_that_a_line_shows_and_the_route_lets_out_is_one_event(sentry, kind):
+    """In a thread of its own, as here, the SDK does not know the second one again (BUG-834)."""
+    log = getattr(sentry, f"{kind}_logger")
+
+    def route():
+        try:
+            raise StoreError("no store")
+        except StoreError:
+            log.exception("The prices were not read")
+            raise
+
+    ask(route, status=500)
+
+    [event] = [event for event in sentry.recorder.errors() if event.get("logger") == "services.accounts"]
+    assert event["logentry"]["message"] == "The prices were not read"
+    assert told(event) == [("StoreError", "no store")]
+    assert "route" in functions(event)
+    assert len([event for event in sentry.recorder.errors() if "exception" in event]) == 1
+
+
+def test_an_exception_that_is_kept_and_raised_again_is_one_event_for_each_request(sentry):
+    kept = StoreError("no store")
+
+    def route():
+        try:
+            raise kept
+        except StoreError:
+            sentry.structured_logger.exception("The prices were not read")
+            raise
+
+    ask(route, status=500)
+    ask(route, status=500)
+
+    assert [told(event) for event in sentry.recorder.errors()] == [[("StoreError", "no store")]] * 2
 
 
 # ---------------------------------------------------------------------------
@@ -599,12 +754,13 @@ def before_send(core_modules):
     return core_modules.sentry._before_send
 
 
+@pytest.mark.parametrize("kind", ["structured", "standard"])
 @pytest.mark.parametrize(("status", "events"), [(404, 0), (422, 0), (409, 1), (503, 1)])
-def test_an_error_line_about_a_404_or_a_422_is_still_dropped(sentry, status, events):
+def test_an_error_line_about_a_404_or_a_422_is_still_dropped(sentry, status, events, kind):
     try:
         raise HTTPException(status_code=status, detail="Product not found")
     except HTTPException:
-        sentry.standard_logger.exception("The product was not shown")
+        getattr(sentry, f"{kind}_logger").exception("The product was not shown")
 
     assert [told(event) for event in sentry.recorder.errors()] == [[("HTTPException", "Product not found")]] * events
 

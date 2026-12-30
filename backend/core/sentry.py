@@ -43,26 +43,52 @@ FIX (2026-12-24): of the address of an outgoing request only the scheme, the hos
 port go to Sentry (BUG-1015). The SDK records every request with its address, in a span and
 in a breadcrumb, and the secret of a webhook (Slack, Discord, Zapier) is in the path
 (_cut_outgoing_addresses).
+
+FIX (2026-12-29): a failed Celery task reaches Sentry with its stack trace (BUG-942).
+  * The event is that of the ERROR line workers/celery_app.py logs. task_failure_event() adds
+    the exception with its frames; what the exception says can repeat the task's arguments and
+    is blanked (_withhold_texts). A task that has logged the exception with its frames itself,
+    and then lets it out, has made the event already: there is no second one.
+  * The worker and beat start the SDK without its Celery integration: that one makes a second
+    event of the failure, puts the task's arguments on every event, does not see a failure
+    outside the task's own code (a result that cannot be stored), and sends a transaction for
+    one run in ten. Lines of Celery and kombu that repeat a failure, or hold a job's message or
+    the broker's address, make no event there (_SILENT_IN_CELERY).
+  * Where the integration is active, in the API's process, only the task's name is left of what
+    it writes about the task's arguments, in events and in transactions (_drop_task_arguments).
+
+FIX (2026-12-29): an ERROR line of a structlog logger (core.logging.get_logger) makes an event like
+that of a standard logger: its text as the title, its fields as extra data, and the exception it was
+logged with (_LoggingIntegration, BUG-832). The SDK took the whole record for the text, with the time
+and the correlation id, which are new in every line, and never saw the exception.
+
+FIX (2026-12-29): one exception makes one event, whoever reports it on its way out of a request or a
+task (_was_sent, BUG-834). An unanswered error of a route made three: two log lines and the
+handler's report; a line in the service made it four.
 """
 
+import logging
 import re
 import sys
 import traceback
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager, suppress
 from itertools import accumulate
 from operator import attrgetter
 
 import sentry_sdk
+from celery.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded
 from sentry_sdk.integrations.celery import CeleryIntegration
 from sentry_sdk.integrations.fastapi import FastApiIntegration
-from sentry_sdk.integrations.logging import LoggingIntegration
+from sentry_sdk.integrations.logging import LoggingIntegration, ignore_logger
 from sentry_sdk.integrations.redis import RedisIntegration
 from sentry_sdk.integrations.sqlalchemy import SqlalchemyIntegration
 from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
+from sentry_sdk.utils import event_from_exception
 
 from core.config import settings
-from core.logging import REDACTED, get_logger, redact_tokens
+from core.logging import REDACTED, TokenRedactingFilter, arguments_of, get_logger, redact_tokens, with_arguments
 
 logger = get_logger(__name__)
 
@@ -101,6 +127,30 @@ _OWN_PACKAGES = frozenset({"api", "core", "db", "main", "models", "schemas", "se
 # The mechanism on the events of the SDK's own integrations for the AI providers' libraries.
 _AI_INTEGRATIONS = ("google_genai", "openai")
 
+# The mechanism on the exception a Celery task ended with, ours (task_failure_event) and the SDK's.
+_CELERY_TASK = "celery"
+
+# On an exception that an event was sent with: the trace of that event.
+_SENT = "sent_to_sentry_in"
+
+# Loggers whose ERROR lines make no event in the worker and beat. Their lines stay in the log.
+_SILENT_IN_CELERY = (
+    "celery.app.trace",  # repeats a task's failure, with what the exception says
+    "celery.worker.request",  # repeats a hard time limit and a lost process
+    "celery.concurrency.asynpool",  # a process that did not come up: the pool kills it and says so
+    "celery.backends.redis",  # each try to reach Redis again: some 20 for every job that cannot be sent
+    "celery.worker.consumer.*",  # a job's arguments and headers; the broker's address, every 30 s while it is away
+    "celery.worker.strategy",  # a job's arguments
+    "kombu.*",  # a whole job that could not be put back
+)
+
+# The same in the API: their lines tell of an exception that the SDK or capture_exception() reports.
+_SILENT_IN_THE_API = ("core.exception_handlers", "core.middleware")
+
+# The lines that make an event. The SDK takes nothing of the others, no breadcrumb either: what they
+# hold is not looked through for what may not be told (_withhold_texts reads an event's own parts).
+_EVENT_LEVEL = logging.ERROR
+
 # An address: its scheme, any user and password, its host and port, and the rest.
 _ADDRESS = re.compile(
     r"([a-z][a-z0-9+.-]*://)(?:[^/?#\\]*@)?((?:\[[0-9a-f:.]+\]|[\w.-]+)(?::\d+)?)(?:[/?#].*)?", re.I | re.S
@@ -134,8 +184,71 @@ def _event_scrubber() -> EventScrubber:
     )
 
 
-def configure_sentry() -> None:
-    """Initialize Sentry SDK if DSN is configured."""
+# What core/logging.py adds to every line. An event has it elsewhere, or does not need it.
+_FIELDS_OF_EVERY_LINE = ("level", "logger", "timestamp", "app", "version", "environment")
+
+
+class _LoggingIntegration(LoggingIntegration):
+    """The SDK's own, which reads the lines of core.logging.get_logger(), too."""
+
+    def __init__(self) -> None:
+        super().__init__(level=None, event_level=_EVENT_LEVEL, sentry_logs_level=None)
+
+    def _handle_record(self, record: logging.LogRecord) -> None:
+        if record.levelno < _EVENT_LEVEL:
+            return
+        with suppress(Exception):  # logging a line must not fail
+            record = _as_a_standard_record(record)
+        super()._handle_record(record)
+
+
+def _copied(value, depth: int = 10):
+    """
+    A field of a line in dicts and lists of its own: the scrubber writes into those of an event. A
+    tuple as a list: the scrubber looks into no tuple.
+    """
+    if not isinstance(value, dict | list | tuple):
+        return value
+    if depth == 0:  # deeper than the events of the SDK go
+        return _REMOVED
+    if isinstance(value, dict):
+        return {key: _copied(each, depth - 1) for key, each in value.items()}
+    return [_copied(each, depth - 1) for each in value]
+
+
+def _as_a_standard_record(record: logging.LogRecord) -> logging.LogRecord:
+    """The record of a structlog line, whose message is a dict, as a standard logger would have made it."""
+    line = record.msg
+    if not isinstance(line, dict) or "event" not in line:
+        return record
+    exc_info = line.get("exc_info")
+    if isinstance(exc_info, BaseException):
+        exc_info = (type(exc_info), exc_info, exc_info.__traceback__)
+    elif exc_info and not isinstance(exc_info, tuple):  # True: the one being handled
+        exc_info = sys.exc_info()
+    text, arguments = line["event"], arguments_of(line)
+    fields = {
+        name: _copied(value)
+        for name, value in line.items()
+        if name not in ("event", "positional_args", "exc_info", *_FIELDS_OF_EVERY_LINE)
+    }
+    if arguments:
+        try:
+            with_arguments(str(text), arguments)
+        except Exception:  # they do not fit the text
+            fields["positional_args"], arguments = _copied(arguments), ()
+    standard = logging.makeLogRecord(
+        {**vars(record), "msg": text, "args": arguments, "exc_info": exc_info or None, "fields": fields}
+    )
+    TokenRedactingFilter().filter(standard)
+    return standard
+
+
+def configure_sentry(in_celery: bool = False) -> None:
+    """
+    Initialize Sentry SDK if DSN is configured. in_celery: in the Celery worker and beat, which
+    report a task's failure themselves (see the module docstring, 2026-12-29).
+    """
 
     if not settings.SENTRY_DSN:
         logger.info("Sentry DSN not configured, skipping initialization")
@@ -154,22 +267,23 @@ def configure_sentry() -> None:
                 FastApiIntegration(transaction_style="endpoint"),
                 SqlalchemyIntegration(),
                 RedisIntegration(),
-                CeleryIntegration(),
-                LoggingIntegration(
-                    level=None,  # Capture all levels
-                    event_level=40,  # Only send ERROR and above to Sentry
-                ),
+                *([] if in_celery else [CeleryIntegration()]),
+                _LoggingIntegration(),
             ],
+            # Not only off the list: the SDK enables it by itself wherever Celery is installed
+            disabled_integrations=[CeleryIntegration] if in_celery else None,
             # Data scrubbing: no personal data added, no request body, no local variables,
             # and the values of the keys named above filtered wherever they are
             send_default_pii=_SEND_DEFAULT_PII,
             max_request_body_size="never",
             include_local_variables=False,
             event_scrubber=_event_scrubber(),
-            # Filter out health checks and static files
+            # Filter out what is no error, and the health checks
             before_send=_before_send,
             before_send_transaction=_before_send_transaction,
         )
+        for name in _SILENT_IN_CELERY if in_celery else _SILENT_IN_THE_API:
+            ignore_logger(name)
     except Exception as e:
         logger.warning("Sentry initialization failed", error_type=type(e).__name__)
         return
@@ -189,20 +303,45 @@ def _before_send(event, hint):
     if type(error).__name__ == "HTTPException" and getattr(error, "status_code", None) in (404, 422):
         return None
 
+    # ... and an exception that an event was sent with: a line has shown it, and now it is let out
+    if _was_sent(error, event):
+        return None
+
     # Skip what the SDK's AI integrations report themselves: services/ai_generator.py logs it
     if any(_mechanism(exception) in _AI_INTEGRATIONS for exception in _exceptions(event)):
         return None
 
     _withhold_texts(event, hint)
     _scrub(event)
+    if error is not None:
+        with suppress(Exception):  # one that takes no attribute
+            setattr(error, _SENT, _trace_of(event))
     return event
+
+
+def _trace_of(event) -> str | None:
+    """The trace an event belongs to: every request and every task has one of its own."""
+    contexts = event.get("contexts") if isinstance(event, dict) else None
+    trace = contexts.get("trace") if isinstance(contexts, dict) else None
+    return trace.get("trace_id") if isinstance(trace, dict) else None
+
+
+def _was_sent(error: BaseException | None, event) -> bool:
+    """Whether an event of this trace showed the exception. One that is raised again elsewhere is told again."""
+    return getattr(error, _SENT, "") == _trace_of(event)
+
+
+# The address of a health check: api/v1/routes/health.py has all of them below /health
+_HEALTH_CHECK = re.compile(r"https?://[^/?#]*/health(?![^/?#])", re.IGNORECASE)
 
 
 def _before_send_transaction(event, hint):
     """Filter transactions before sending to Sentry."""
-    # Skip health check endpoints
-    transaction_name = event.get("transaction", "")
-    if any(path in transaction_name for path in ["/health", "/ready", "/live"]):
+    # Skip the health checks. By their address: a transaction is named after the endpoint's
+    # function, not after its path (BUG-1136)
+    request = event.get("request")
+    url = request.get("url") if isinstance(request, dict) else None
+    if isinstance(url, str) and _HEALTH_CHECK.match(url):
         return None
 
     _scrub(event)
@@ -280,8 +419,8 @@ def _library_texts(error: BaseException) -> Iterator[str]:
 def _forms(texts: Iterable[str]) -> list[str]:
     """
     The texts as something may repeat them: as they are, as repr() writes them, which is how
-    a structured line's fields and a line's parameters reach Sentry, and with the tokens
-    redacted that core/logging.py takes out of a line first.
+    a line shows a dict or a list that holds one, and with the tokens redacted that
+    core/logging.py takes out of a line first.
     """
     forms = set()
     for text in texts:
@@ -361,14 +500,13 @@ def _held(value, depth: int = 4) -> Iterator[BaseException]:
 def _exceptions_at_hand(hint) -> Iterator[BaseException]:
     """
     The exceptions whose texts an event may repeat: the one being handled, the one the event
-    reports and those its log record holds. A line of core.logging.get_logger() mostly has the
-    first only: it reaches Sentry as the text of its fields, without its exception.
+    reports and those its log record holds.
 
     Out of reach: a text logged after the except block, when nothing holds its exception any more
     (nor do the arguments of a line with a token in it: core/logging.py makes plain text of it).
     """
     hint = hint if isinstance(hint, dict) else {}
-    in_record = (getattr(hint.get("log_record"), name, None) for name in ("exc_info", "msg", "args"))
+    in_record = (getattr(hint.get("log_record"), name, None) for name in ("exc_info", "msg", "args", "fields"))
     for value in (sys.exc_info(), hint.get("exc_info"), *in_record):
         yield from _held(value)
 
@@ -379,30 +517,34 @@ def _withhold_texts(event, hint) -> None:
 
       * behind an HTTPException, the text of every exception: the route chose the detail to be
         told in their place, and the SDK sends all of them with it;
+      * of a Celery task's failure, the text of every exception: it can repeat the arguments;
       * otherwise the text of every exception of a library (_may_tell_its_text);
       * each of these texts where the log line, the message or the extra data repeats it, and a
         library's where an exception that keeps its own text does. (A detail that says what an
         error of ours behind it says stays: the route chose to tell it.)
 
-    Every exception keeps its type, module, mechanism and frames, so the events group as
-    before. As in _scrub, nothing here may raise, whatever the event's shape.
+    A token in a text that stays is redacted, as core/logging.py does in a line. Every exception
+    keeps its type, module, mechanism and frames, so the events group as before. As in _scrub,
+    nothing here may raise, whatever the event's shape.
     """
     if not isinstance(event, dict):
         return
     exceptions = _exceptions(event)
+    of_a_task = bool(exceptions) and _mechanism(exceptions[-1]) == _CELERY_TASK
     behind_http = bool(exceptions) and _is_http_exception(exceptions[-1].get("type"), exceptions[-1].get("module"))
     library, others = [text for error in _exceptions_at_hand(hint) for text in _library_texts(error)], []
-    for exception in exceptions[:-1] if behind_http else exceptions:
+    for exception in exceptions[:-1] if behind_http and not of_a_task else exceptions:
         value, may_tell = exception.get("value"), _may_tell_its_text(exception.get("module"))
-        if value is not None and (behind_http or not may_tell):
+        if value is not None and (behind_http or of_a_task or not may_tell):
             exception["value"] = ""
             if isinstance(value, str):
                 (others if may_tell else library).append(value)
 
     withheld = _forms(library)
     for exception in exceptions:
-        if exception.get("value"):
-            exception["value"] = _without(withheld, exception["value"])
+        if value := exception.get("value"):
+            value = _without(withheld, value)
+            exception["value"] = redact_tokens(value) if isinstance(value, str) else value
     withheld = _forms([*library, *others])
     for key in ("logentry", "message", "extra"):
         if key in event:
@@ -472,6 +614,7 @@ def _scrub(event) -> None:
     _cut_outgoing_addresses(event)
     _drop_request_body(event)
     _drop_frame_variables(event)
+    _drop_task_arguments(event)
 
 
 def _is_secret_parameter(name) -> bool:
@@ -609,6 +752,42 @@ def _drop_frame_variables(event: dict) -> None:
     """Take the local variables off every frame of the event (with include_local_variables=False there are none)."""
     for frame in _frames(event):
         frame.pop("vars", None)
+
+
+def _drop_task_arguments(event: dict) -> None:
+    """
+    Leave the task's name of what the SDK's Celery integration notes on every event and transaction
+    of a task: {"task_name": ..., "args": ..., "kwargs": ...}. The arguments are a merchant's data.
+    """
+    extra = event.get("extra")
+    if isinstance(extra, dict) and "celery-job" in extra:
+        job = extra["celery-job"]
+        extra["celery-job"] = {"task_name": job.get("task_name") if isinstance(job, dict) else None}
+
+
+@contextmanager
+def task_failure_event(task: str, error: BaseException | None) -> Iterator[None]:
+    """
+    The event Sentry makes of an ERROR line logged inside shows the exception a Celery task ended
+    with: its type and its frames, not what it says (_withhold_texts). The line itself need not hold
+    the exception, which would print it into the log. No event if one was sent with this exception.
+    """
+
+    def show(event, hint):
+        if _was_sent(error, event):
+            return None
+        event["transaction"] = task
+        if error is not None:
+            mechanism = {"type": _CELERY_TASK, "handled": False}
+            event["exception"] = event_from_exception(error, sentry_sdk.get_client().options, mechanism)[0]["exception"]
+        if isinstance(error, SoftTimeLimitExceeded | TimeLimitExceeded):
+            # Where the limit struck is chance: one issue for each task, not one for each place
+            event["fingerprint"] = [event["logentry"]["message"]]
+        return event
+
+    with sentry_sdk.new_scope() as scope:
+        scope.add_event_processor(show)
+        yield
 
 
 def capture_exception(error: Exception, **context) -> None:
