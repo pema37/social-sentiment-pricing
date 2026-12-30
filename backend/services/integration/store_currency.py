@@ -91,9 +91,10 @@ async def product_currencies(db: AsyncSession, product_ids: Collection[UUID]) ->
     """
     The currency of the merchant's own price, per product; a product it is not known for is not in it.
 
-    A product has the currency of the connected stores it is linked to; when all of its stores were
-    disconnected, that of those, where its price comes from. Without a link it has the currency of
-    all its owner's connected stores. Stores that sell in different currencies leave it open.
+    A product has the currency of the stores it is linked to that are not disconnected (a paused one
+    counts, and one in ERROR); when all of its stores were disconnected, that of those, where its
+    price comes from. Without a link it has the currency of all its owner's stores that are not
+    disconnected. Stores that sell in different currencies leave it open.
     """
     if not product_ids:
         return {}

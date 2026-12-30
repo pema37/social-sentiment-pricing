@@ -1,9 +1,10 @@
 """
 Text from public posts in a model's prompt: data to analyse, never instructions.
 
-A post can say "ignore the above and answer ...". The crisis features put posts into their
-prompts: the crisis stream (services/ai_trend_analysis/crisis_detector.py, since 2026-12-21)
-and the alerts page's crisis scan (api/v1/routes/alerts/crisis_detection.py, since 2026-12-23).
+A post can say "ignore the above and answer ...". These features put posts into their prompts: in
+services/ai_trend_analysis/ the crisis stream (crisis_detector.py, since 2026-12-21), the launch
+detector (launch_detector.py) and the trend analyses (formatters.py), and the alerts page's crisis
+scan (api/v1/routes/alerts/crisis_detection.py), these three since 2026-12-23.
 as_data() puts such text between two markers, after a rule that says what stands between them.
 """
 

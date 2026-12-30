@@ -7,7 +7,7 @@ Generate with:
     python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 
 Common mistake: secrets.token_hex(32) produces a 64-char hex string —
-that is NOT a valid Fernet key and will raise ValueError here at startup.
+that is NOT a valid Fernet key and will raise RuntimeError here at startup.
 """
 
 import base64
@@ -103,11 +103,10 @@ def decrypt_token(encrypted: bytes | str | None) -> str:
       - bytes/str     → decrypt and return plaintext
 
     Raises:
-        ValueError: for None, empty, or sentinel values — caller should
+        ValueError: for None, empty, or sentinel values, and if ciphertext was
+            encrypted under a different key (e.g. after ENCRYPTION_KEY rotation
+            without re-encrypting stored tokens — see BUG-012). The caller should
             surface a reconnect CTA to the merchant.
-        cryptography.fernet.InvalidToken: if ciphertext was encrypted under
-            a different key (e.g. after ENCRYPTION_KEY rotation without
-            re-encrypting stored tokens — see BUG-012).
     """
     if encrypted is None:
         raise ValueError("Token not set — reconnect required.")
@@ -153,6 +152,12 @@ def rotate_token(old_ciphertext: bytes, new_key: str) -> bytes:
                 integration.refresh_token_encrypted = rotate_token(
                     integration.refresh_token_encrypted, new_key
                 )
+            # And what a WooCommerce store signs its webhooks with. Left under the old key,
+            # every delivery would be refused until the webhooks are registered again.
+            if integration.webhook_secret_encrypted:
+                integration.webhook_secret_encrypted = rotate_token(
+                    integration.webhook_secret_encrypted, new_key
+                )
         session.commit()
         # Then update ENCRYPTION_KEY in Railway → redeploy.
 
@@ -162,6 +167,9 @@ def rotate_token(old_ciphertext: bytes, new_key: str) -> bytes:
 
     Returns:
         Token encrypted under new_key as bytes.
+
+    Raises:
+        ValueError: as decrypt_token does, and if new_key is not a Fernet key.
     """
     plaintext = decrypt_token(old_ciphertext)
     new_fernet = Fernet(new_key.encode())

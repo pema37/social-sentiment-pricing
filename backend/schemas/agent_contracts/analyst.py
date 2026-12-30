@@ -14,7 +14,9 @@ from pydantic import BaseModel, Field
 
 from .shared import PriceDirection, UrgencyLevel, compute_provenance_hash
 
-# Default model_used of the agent contracts (StrategistOutput uses it too).
+# Default model_used of the agent contracts (StrategistOutput uses it too). Written out here: the
+# contracts do not import from services/. tests/test_gemini_model_constant.py fails when it is not
+# the GEMINI_MODEL of services/ai_generator.py.
 # gemini-2.0-flash was shut down on 2026-06-01; gemini-3.6-flash replaced it.
 GEMINI_MODEL = "gemini-3.6-flash"
 

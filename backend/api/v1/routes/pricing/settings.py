@@ -93,7 +93,7 @@ async def update_settings(
     held back every night. (blackout_hours_start and blackout_hours_end are the only settings
     that may be empty and default to a value.) A null for a setting that cannot be empty is
     refused (422) before anything is written: a first save stored the default in its place, and
-    a later save failed the commit (500).
+    a later save failed the commit (503, "A database error occurred").
     """
     user_id = current_user.id
     update_data = data.model_dump(exclude_unset=True)

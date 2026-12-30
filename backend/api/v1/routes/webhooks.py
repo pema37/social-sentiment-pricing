@@ -452,7 +452,7 @@ def _owned_integration_id(integration_id: str) -> UUID:
     """The path's integration id. One that is not a UUID names no integration: 404, as for an
     unknown id. Compared as text with the UUID column, it made the database driver refuse the
     parameter, and the database error handler answered 503, logged it at critical level and,
-    in production, sent an alert (2026-12-16, follow-up of the WooCommerce webhook fix)."""
+    in production, sent an alert (2026-12-21, BUG-528)."""
     try:
         return UUID(integration_id)
     except ValueError:

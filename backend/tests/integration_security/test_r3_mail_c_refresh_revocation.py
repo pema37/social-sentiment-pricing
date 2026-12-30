@@ -829,7 +829,7 @@ class TestTheDenylist:
         """
         Made from settings.REDIS_URL on first use (no connection until a command), one per event
         loop (a connection belongs to the loop that opened it), with 1-second socket timeouts
-        and one immediate retry (redis-py retries 3 times with backoff by default).
+        and one immediate retry (without a retry policy redis-py tries once).
         """
         monkeypatch.setattr(settings, "REDIS_URL", "redis://redis.example.invalid:6390/3")
         monkeypatch.setattr(revocation, "_client", None)

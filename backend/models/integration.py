@@ -17,7 +17,8 @@ PATCHED (2026-03-29):
   Any code referencing integration.access_token directly raises AttributeError
   at runtime — the property guard makes this fail loudly with a helpful message
   instead of silently (e.g. via getattr with a None default).
-  Correct usage: decrypt_token(integration.access_token_encrypted)
+  Correct usage: await get_access_token(db, integration) of services/integration/token_manager.py,
+  which refreshes a Shopify token that expires; decrypting the column alone skips that.
 """
 
 import uuid as uuid_lib
@@ -69,7 +70,7 @@ class Integration(SQLModel, table=True):
 
     CREDENTIAL PATTERN:
       Store:  integration.access_token_encrypted = encrypt_token(plaintext)
-      Fetch:  decrypt_token(integration.access_token_encrypted)
+      Fetch:  await get_access_token(db, integration)  (services/integration/token_manager.py)
       Never:  integration.access_token  ← raises AttributeError by design
     """
 
@@ -102,7 +103,7 @@ class Integration(SQLModel, table=True):
 
     # ========== Encrypted Credentials ==========
     # Stored as BYTEA for proper binary encryption.
-    # Access via decrypt_token(integration.access_token_encrypted).
+    # Access via get_access_token(db, integration) of services/integration/token_manager.py.
     # The @property access_token below raises AttributeError on direct access.
     access_token_encrypted: bytes = Field(sa_column=SAColumn(LargeBinary, nullable=False))
     refresh_token_encrypted: bytes | None = Field(
@@ -172,7 +173,8 @@ class Integration(SQLModel, table=True):
     @property
     def access_token(self) -> None:  # type: ignore[override]
         raise AttributeError(
-            "Do not access integration.access_token directly. Use: decrypt_token(integration.access_token_encrypted)"
+            "Do not access integration.access_token directly. "
+            "Use: await get_access_token(db, integration) from services/integration/token_manager.py"
         )
 
     @access_token.setter

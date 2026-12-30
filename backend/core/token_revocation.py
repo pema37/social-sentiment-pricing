@@ -169,8 +169,8 @@ def _get_client() -> aioredis.Redis:
             settings.REDIS_URL,
             socket_connect_timeout=STORE_TIMEOUT_SECONDS,
             socket_timeout=STORE_TIMEOUT_SECONDS,
-            # One immediate retry (a pooled connection that Redis has closed), not redis-py's
-            # default of three with backoff, which would hold a sign-in for seconds.
+            # One immediate retry, for a pooled connection that Redis has closed: without a
+            # retry policy a client made with from_url tries once.
             retry=Retry(NoBackoff(), 1),
         )
         _client_loop = loop
