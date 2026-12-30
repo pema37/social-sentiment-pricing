@@ -14,19 +14,23 @@ and names the field. There is no limit on decimal places ("19.990" is accepted a
 
 from datetime import datetime
 from decimal import Decimal
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 # The largest value products.base_price, current_price, min_price, max_price and cost hold
 # (NUMERIC(10,2)). The CSV import checks the same bound per row (services/products/import_service.py).
 MAX_PRICE = Decimal("99999999.99")
 
+# Kept without the blanks around it, as the CSV import keeps it: blanks alone are no name.
+ProductName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+
 # ============== Request Schemas ==============
 
 
 class ProductCreate(BaseModel):
-    name: str = Field(..., max_length=255)
+    name: ProductName
     sku: str | None = Field(default=None, max_length=100)
     description: str | None = None
     base_price: Decimal = Field(..., gt=0, le=MAX_PRICE)
@@ -42,7 +46,7 @@ class ProductCreate(BaseModel):
 
 
 class ProductUpdate(BaseModel):
-    name: str | None = Field(default=None, max_length=255)
+    name: ProductName | None = None
     category: str | None = Field(default=None, max_length=100)
     image_url: str | None = None
     is_active: bool | None = None
@@ -56,6 +60,25 @@ class ProductUpdate(BaseModel):
     sentiment_multiplier: Decimal | None = Field(default=None, ge=0, le=1)
     auto_pricing_enabled: bool | None = None
     keywords: list[str] | None = Field(default=None, fail_fast=True)
+
+    @field_validator(
+        "name",
+        "is_active",
+        "base_price",
+        "current_price",
+        "sentiment_multiplier",
+        "auto_pricing_enabled",
+        "keywords",
+    )
+    @classmethod
+    def _every_product_has_one(cls, value):
+        """
+        Runs for a value that was sent, not for the default: None is a null in the request (BUG-1122).
+        The keywords' column takes one, but ProductRead does not: the products list would answer 500.
+        """
+        if value is None:
+            raise ValueError("This value cannot be null")
+        return value
 
 
 # ============== Response Schemas ==============

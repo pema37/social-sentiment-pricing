@@ -319,8 +319,11 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
           
           <div className="space-y-4">
             <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Sentiment Multiplier</label>
-              <Input name="sentiment_multiplier" type="number" step="0.01" min="0" max="1" value={formState.sentiment_multiplier} onChange={handleChange} placeholder="0.1" />
+              <label className="block text-sm font-medium text-gray-700 mb-1">
+                Sentiment Multiplier <span className="text-red-500">*</span>
+              </label>
+              <Input name="sentiment_multiplier" type="number" step="0.01" min="0" max="1" value={formState.sentiment_multiplier} onChange={handleChange} placeholder="0.1" className={errors.sentiment_multiplier ? 'border-red-500' : ''} />
+              {errors.sentiment_multiplier && <p className="text-red-500 text-sm mt-1">{errors.sentiment_multiplier}</p>}
               <p className="text-xs text-gray-500 mt-1">How much sentiment affects pricing (0.0 - 1.0). Default: 0.1 = 10% max impact</p>
             </div>
             <ToggleSwitch enabled={formState.auto_pricing_enabled} onToggle={() => handleToggle('auto_pricing_enabled')} label="Auto-Pricing" description="Automatically adjust prices based on sentiment" />

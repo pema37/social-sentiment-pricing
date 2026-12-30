@@ -63,7 +63,7 @@ export interface CreateProductRequest {
   cost?: number | string | null;
   min_price?: number | string | null;
   max_price?: number | string | null;
-  sentiment_multiplier?: number | string; // Default: 0.1
+  sentiment_multiplier?: number | string; // Default: 0.2
   auto_pricing_enabled?: boolean;         // Default: false
   keywords?: string[];                    // Default: []
 }

@@ -25,7 +25,7 @@ catches, and its text can echo the prompt (BUG-475). The import logs the excepti
 
 FIX (2026-12-11, audit-v-1): PATCH answers 409 to a change of current_price of a product whose
 price comes from a connected store ("Apply Suggested Price" changed it locally only, and the
-next sync put the store's price back).
+next recommendation put the store's price back).
 """
 
 import logging
@@ -195,7 +195,7 @@ async def create_product(
 @limiter.limit(LIST_RATE_LIMIT)
 async def list_products(
     request: Request,
-    page: int = Query(default=1, ge=1),
+    page: int = Query(default=1, ge=1, le=1_000_000),
     page_size: int = Query(default=20, ge=1, le=100),
     is_active: bool | None = Query(default=None),
     category: str | None = Query(default=None),

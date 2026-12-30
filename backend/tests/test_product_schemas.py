@@ -13,6 +13,7 @@ from decimal import Decimal
 import pytest
 from pydantic import ValidationError
 
+from models.product import Product
 from schemas.product import (
     PriceSuggestion,
     ProductCreate,
@@ -95,6 +96,15 @@ class TestProductCreate:
     def test_name_at_max_length(self):
         p = ProductCreate(name="x" * 255, base_price=Decimal("10"))
         assert len(p.name) == 255
+
+    @pytest.mark.parametrize("name", ["", "   ", "\t\n", "\u00a0"])
+    def test_a_name_of_blanks_is_refused(self, name):
+        with pytest.raises(ValidationError) as exc:
+            ProductCreate(name=name, base_price=Decimal("10"))
+        assert [error["loc"] for error in exc.value.errors()] == [("name",)]
+
+    def test_the_blanks_around_a_name_are_not_kept(self):
+        assert ProductCreate(name="  Blue shirt ", base_price=Decimal("10")).name == "Blue shirt"
 
     def test_sku_max_length(self):
         with pytest.raises(ValidationError):
@@ -191,12 +201,30 @@ class TestProductUpdate:
         with pytest.raises(ValidationError):
             ProductUpdate(sentiment_multiplier=Decimal("1.5"))
 
-    def test_keywords_nullable(self):
-        """Keywords can be None (meaning 'don't update') or a list."""
-        u1 = ProductUpdate(keywords=None)
-        u2 = ProductUpdate(keywords=["new", "tags"])
-        assert u1.keywords is None
-        assert u2.keywords == ["new", "tags"]
+    def test_keywords(self):
+        """Left out: they stay. A list replaces them, an empty one too."""
+        assert ProductUpdate().model_dump(exclude_unset=True) == {}
+        assert ProductUpdate(keywords=["new", "tags"]).keywords == ["new", "tags"]
+        assert ProductUpdate(keywords=[]).model_dump(exclude_unset=True) == {"keywords": []}
+
+    @pytest.mark.parametrize("field", ProductUpdate.model_fields)
+    def test_a_null_is_refused_where_every_product_has_a_value(self, field):
+        """BUG-1122: the column refused it (a 503). A null for keywords was stored, and broke the products list."""
+        if Product.__table__.columns[field].nullable and field != "keywords":
+            assert ProductUpdate(**{field: None}).model_dump(exclude_unset=True) == {field: None}
+            return
+        with pytest.raises(ValidationError, match="cannot be null") as exc:
+            ProductUpdate(**{field: None})
+        assert [error["loc"] for error in exc.value.errors()] == [(field,)]
+
+    @pytest.mark.parametrize("name", ["", "   ", "\t\n", "\u00a0"])
+    def test_a_name_of_blanks_is_refused(self, name):
+        with pytest.raises(ValidationError) as exc:
+            ProductUpdate(name=name)
+        assert [error["loc"] for error in exc.value.errors()] == [("name",)]
+
+    def test_the_blanks_around_a_name_are_not_kept(self):
+        assert ProductUpdate(name="  Blue shirt ").name == "Blue shirt"
 
 
 # =====================================================================

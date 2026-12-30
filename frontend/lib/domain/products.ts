@@ -16,16 +16,13 @@ import type {
 // ============================================
 
 /**
- * Validates a string is a valid decimal (or empty)
+ * Required number from 0 to 1 (BUG-1122). An emptied field shows 0.1, the default that the form
+ * names; without a number the API would keep the stored one, or give a new product 0.2.
  */
-const validDecimalString = z.string().refine((val) => {
-  if (val === '') return true;
-  let cleaned = val.trim();
-  if (cleaned.startsWith('.')) cleaned = '0' + cleaned;
-  if (cleaned.startsWith('-.')) cleaned = '-0' + cleaned.substring(1);
-  if (cleaned === '' || cleaned === '-') return true;
-  return !isNaN(parseFloat(cleaned));
-}, { message: 'Must be a valid number' });
+const requiredMultiplier = z.string().refine((val) => {
+  const num = Number(normalizeDecimal(val));
+  return num >= 0 && num <= 1;
+}, { message: 'Enter a number from 0 to 1' });
 
 /** The largest price the API stores (backend/schemas/product.py: MAX_PRICE). */
 const MAX_PRICE = 99_999_999.99;
@@ -68,7 +65,7 @@ const optionalPriceLimit = optionalPositiveDecimal.refine((val) => parseFloat(va
  * Form data schema - validates the raw form input
  */
 export const productFormSchema = z.object({
-  name: z.string().min(1, 'Product name is required'),
+  name: z.string().trim().min(1, 'Product name is required'),
   sku: z.string(),
   description: z.string(),
   category: z.string(),
@@ -78,7 +75,7 @@ export const productFormSchema = z.object({
   cost: optionalPositiveDecimal,
   min_price: optionalPriceLimit,
   max_price: optionalPriceLimit,
-  sentiment_multiplier: validDecimalString,
+  sentiment_multiplier: requiredMultiplier,
   auto_pricing_enabled: z.boolean(),
   keywords: z.array(z.string()),
 }).superRefine((data, ctx) => {
@@ -248,7 +245,7 @@ export function formDataToCreateRequest(form: ProductFormData): CreateProductReq
  */
 export function formDataToUpdateRequest(form: ProductFormData): UpdateProductRequest {
   return {
-    name: form.name.trim() || null,
+    name: form.name.trim(),
     sku: form.sku.trim() || null,
     description: form.description.trim() || null,
     category: form.category.trim() || null,
@@ -258,7 +255,7 @@ export function formDataToUpdateRequest(form: ProductFormData): UpdateProductReq
     cost: normalizeDecimal(form.cost) ?? null,
     min_price: normalizeDecimal(form.min_price) ?? null,
     max_price: normalizeDecimal(form.max_price) ?? null,
-    sentiment_multiplier: normalizeDecimal(form.sentiment_multiplier) ?? null,
+    sentiment_multiplier: normalizeDecimal(form.sentiment_multiplier),
     auto_pricing_enabled: form.auto_pricing_enabled,
     keywords: form.keywords,
   };

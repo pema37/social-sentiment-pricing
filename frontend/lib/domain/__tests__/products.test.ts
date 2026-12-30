@@ -139,6 +139,25 @@ describe('validateProductForm', () => {
     expect(validateProductForm({ ...DEFAULT_PRODUCT_FORM, name: 'Test', base_price: '10', cost: '0' })).toEqual({});
   });
 
+  // The form sent null for both, which the API refuses (BUG-1122).
+  it('refuses a name of blanks', () => {
+    expect(validateProductForm({ ...DEFAULT_PRODUCT_FORM, name: '   ', base_price: '10' })).toEqual({
+      name: 'Product name is required',
+    });
+  });
+
+  it.each(['', ' ', '-', 'x', '0.1x', '-0.1', '1.01'])('refuses "%s" as the sentiment multiplier', (value) => {
+    const form = { ...DEFAULT_PRODUCT_FORM, name: 'Test', base_price: '10', sentiment_multiplier: value };
+
+    expect(validateProductForm(form)).toEqual({ sentiment_multiplier: 'Enter a number from 0 to 1' });
+  });
+
+  it.each(['0', '.5', '0.25', '1', '1.00'])('takes "%s" as the sentiment multiplier', (value) => {
+    const form = { ...DEFAULT_PRODUCT_FORM, name: 'Test', base_price: '10', sentiment_multiplier: value };
+
+    expect(validateProductForm(form)).toEqual({});
+  });
+
   it('passes with valid data', () => {
     const form = {
       ...DEFAULT_PRODUCT_FORM,
@@ -239,13 +258,19 @@ describe('formDataToUpdateRequest', () => {
   it('returns null for empty optional strings', () => {
     const form = {
       ...DEFAULT_PRODUCT_FORM,
-      name: '',
+      name: 'Test',
       base_price: '10',
       sku: '',
     };
     const request = formDataToUpdateRequest(form);
-    expect(request.name).toBeNull();
     expect(request.sku).toBeNull();
+    expect(request.category).toBeNull();
+  });
+
+  it('sends no null for the name and the sentiment multiplier: every product has both (BUG-1122)', () => {
+    const request = formDataToUpdateRequest({ ...DEFAULT_PRODUCT_FORM, name: ' ', sentiment_multiplier: '' });
+    expect(request.name).toBe('');
+    expect(request.sentiment_multiplier).toBeUndefined();
   });
 
   it('normalizes decimal fields', () => {

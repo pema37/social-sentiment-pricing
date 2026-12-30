@@ -281,3 +281,24 @@ async def test_an_unknown_filter_or_order_is_refused(api, params):
     response = await api.get("/api/v1/products", params=params)
 
     assert response.status_code == 422, response.text
+
+
+# ---------------------------------------------------------------------------
+# A product it could not answer
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("field", ["keywords", "name", "sentiment_multiplier"])
+async def test_a_null_for_what_every_product_has_is_refused_and_the_list_stays(api, field):
+    """
+    BUG-1122: PATCH /products/{id} stored a null for the keywords, and the whole list answered 500 from then
+    on. For the others the database refused it: a 503 that did not name the field.
+    """
+    before = await listed(api)
+    serum = next(item for item in before["items"] if item["name"] == "Serum")
+
+    response = await api.patch(f"/api/v1/products/{serum['id']}", json={"category": "Face", field: None})
+
+    assert response.status_code == 422, response.text
+    assert [error["loc"] for error in response.json()["detail"]] == [["body", field]]
+    assert await listed(api) == before
