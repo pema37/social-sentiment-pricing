@@ -77,13 +77,13 @@ async def _broadcast_sentiment_saved(
         async with asyncio.timeout(_BROADCAST_TIMEOUT_SECONDS):
             await broadcast_sentiment_update(str(product_id), data, str(user_id))
     except Exception as e:
-        logger.warning(f"sentiment_update event not sent for product {product_id}: {e!r}")
+        logger.warning(f"sentiment_update event not sent for product {product_id}: {type(e).__name__}")
 
 
 def _analyzer_name(analysis: dict[str, Any]) -> str:
     """
-    The analyzer that produced an analysis, for the events' analyzed_by: "gemini" or "openai"
-    when an AI model did, "vader" otherwise.
+    The analyzer that produced an analysis, for the rows' `analyzer` and the events' analyzed_by:
+    "gemini" or "openai" when an AI model did, "vader" otherwise.
 
     FIX (2026-12-10): the single-text route sent the text's source in analyzed_by ("reddit",
     whatever the caller passed) whenever VADER analyzed it; the bulk route already sent the
@@ -97,8 +97,8 @@ def _analyzer_name(analysis: dict[str, Any]) -> str:
     return "vader"
 
 
-# Set on a result that is rule-based because the AI provider's own rate limit refused the
-# text. Internal to this module: no response or event carries it.
+# Set on a result that is rule-based because the AI provider refused the text at its own rate
+# limit, or did not answer in time. Internal to this module: no response or event carries it.
 _PROVIDER_RATE_LIMITED = "provider_rate_limited"
 
 
@@ -134,8 +134,9 @@ async def get_sentiment_result(text: str, use_ai: bool = False):
         result = await hybrid_sentiment_analyzer.analyze(text, use_ai=True)
     except RateLimitError as exc:
         logger.warning(
-            "AI sentiment analysis refused by the rate limit of %s: the text is analyzed without the model",
+            "AI sentiment analysis: %s %s: the text is analyzed without the model",
             exc.api_name,
+            "does not keep up" if exc.overloaded else "is over its rate limit",
         )
         return {**await _rule_based_result(text), _PROVIDER_RATE_LIMITED: True}
     return {
@@ -223,6 +224,9 @@ async def analyze_and_save(
         positive_score=analysis["emotions"]["positive"],
         negative_score=analysis["emotions"]["negative"],
         neutral_score=analysis["emotions"]["neutral"],
+        sentiment_label=analysis["label"],
+        confidence=analysis["confidence"],
+        analyzer=analyzer,
         author=payload.author,
         url=payload.url,
     )
@@ -266,8 +270,8 @@ async def analyze_bulk(
     results = []
 
     # One model call per text, each taken from the user's AI budget as it is made. Once the
-    # budget or the provider's own rate limit refuses one, the rest of the request is
-    # analyzed without the model.
+    # budget or the provider's own rate limit refuses one, or no provider answers one in time,
+    # the rest of the request is analyzed without the model.
     ask_model = use_ai
     for item in payload.items:
         ask_model = _ai_granted(ask_model, current_user.id)
@@ -275,7 +279,7 @@ async def analyze_bulk(
         if analysis.get(_PROVIDER_RATE_LIMITED):
             ask_model = False
 
-        # The row's source, and the event's analyzed_by: the analyzer
+        # The row's source and analyzer, and the event's analyzed_by
         source = _analyzer_name(analysis)
 
         sentiment_record = Sentiment(
@@ -286,6 +290,9 @@ async def analyze_bulk(
             positive_score=analysis["emotions"]["positive"],
             negative_score=analysis["emotions"]["negative"],
             neutral_score=analysis["emotions"]["neutral"],
+            sentiment_label=analysis["label"],
+            confidence=analysis["confidence"],
+            analyzer=source,
         )
         # Written with the others, after the loop: a flush here takes a connection again and keeps
         # it while the model works on the next text. The row has its id already.

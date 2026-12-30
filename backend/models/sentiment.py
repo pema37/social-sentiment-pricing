@@ -31,6 +31,12 @@ class Sentiment(SQLModel, table=True):
     negative_score: Decimal = Field(max_digits=4, decimal_places=3)
     neutral_score: Decimal = Field(max_digits=4, decimal_places=3)
 
+    # What the analysis answered (BUG-392). NULL in rows older than these columns and in sample data: the
+    # scores alone do not give them back (services/hybrid_sentiment_analyzer.py).
+    sentiment_label: str | None = Field(default=None, max_length=20)
+    confidence: Decimal | None = Field(default=None, max_digits=4, decimal_places=3)
+    analyzer: str | None = Field(default=None, max_length=20)  # gemini, openai or vader
+
     author: str | None = Field(default=None, max_length=255)
     url: str | None = Field(default=None)
 

@@ -13,9 +13,10 @@ hands out prepared results whatever the statement: it cannot tell whose rows a q
 
 Also here: POST /sentiment/analyze and /sentiment/analyze/{product_id} refuse an analyzer's
 name as the text's source ("gemini", "openai", "vader"). The route stores the caller's
-source when no AI model analyzed the text, and the reads report a row whose source is
+source when no AI model analyzed the text, and the reads reported a row whose source is
 "gemini" or "openai" as ai_powered: until 2026-12-10, {"source": "gemini"} made a VADER
-analysis read back as AI-powered.
+analysis read back as AI-powered. And what an analysis answered is what its row reads back
+(BUG-392): the label, the confidence and whether an AI was asked.
 
 Real routes (sentiment analysis and retrieval, loaded from their files and mounted the way
 api/v1/routes/sentiment/__init__.py mounts them), real sign-in (the bearer token
@@ -38,6 +39,7 @@ import pytest_asyncio
 from fastapi import APIRouter, FastAPI
 from pydantic import ValidationError
 from slowapi.errors import RateLimitExceeded
+from sqlalchemy import event
 from sqlmodel import select
 
 # The class itself, kept before any test could replace httpx.AsyncClient (see conftest.network).
@@ -236,6 +238,50 @@ class TestOwnRows:
         assert (said["product_id"], said["total_records"], said["total_mentions"]) == (str(alice.product), 1, 1)
         assert [item["id"] for item in mentions.json()["items"]] == [str(alice.mention)]
 
+    async def test_the_summary_counts_the_labels_the_analyses_gave(self, signed_in, merchants, db, tables):
+        """
+        In the database, also the labels that _record_label derives for a record from before they were
+        stored: ±0.05 is a mood, ±0.049 is not (BUG-838). Alice's record from above has 0.700 and no label.
+        """
+        labels = [("0.070", "neutral"), ("0.800", "very_positive"), ("0.020", "positive"), ("0.300", "negative")]
+        labels += [("-0.600", "very_negative")]
+        older = [(score, None) for score in ("0.050", "0.049", "0.000", "-0.049", "-0.050", "-0.900")]
+        for score, label in [*labels, *older, ("-0.800", "")]:
+            db.add(
+                tables.Sentiment(
+                    product_id=merchants.alice.product,
+                    source="reddit",
+                    raw_text="A text that nobody needs for a count",
+                    compound_score=Decimal(score),
+                    positive_score=Decimal("0.400"),
+                    negative_score=Decimal("0.100"),
+                    neutral_score=Decimal("0.500"),
+                    sentiment_label=label,
+                )
+            )
+        await db.commit()
+        asked = []
+        engine = db.bind.sync_engine
+        event.listen(engine, "before_cursor_execute", lambda *call: asked.append(call[2]))
+
+        path = f"/api/v1/sentiment/product/{merchants.alice.product}/summary"
+        said = (await signed_in(merchants.alice).get(path)).json()
+
+        assert said["label_distribution"] == {"positive": 4, "negative": 5, "neutral": 4}
+        assert (said["positive_count"], said["negative_count"], said["neutral_count"]) == (4, 5, 4)
+        assert said["total_records"] == said["total_mentions"] == 13
+        assert float(said["average_score"]) == float(said["average_compound"]) == pytest.approx(-0.41 / 13)
+        assert [statement for statement in asked if "FROM sentiments" in statement]
+        assert not [statement for statement in asked if "raw_text" in statement]
+
+    async def test_a_product_without_an_analysis_has_no_summary(self, signed_in, merchants, db, tables):
+        await db.delete(await db.get(tables.Sentiment, merchants.alice.sentiment))
+        await db.commit()
+
+        response = await signed_in(merchants.alice).get(f"/api/v1/sentiment/product/{merchants.alice.product}/summary")
+
+        assert (response.status_code, response.json()["detail"]) == (404, "No sentiment data found")
+
     async def test_a_merchant_deletes_their_own_record_only(self, signed_in, merchants, db, tables):
         bobs = await rows_of(db, tables, merchants.bob)
 
@@ -244,6 +290,68 @@ class TestOwnRows:
         assert response.status_code == 204, response.text
         assert (await rows_of(db, tables, merchants.alice)).sentiments == []
         assert await rows_of(db, tables, merchants.bob) == bobs
+
+
+# ---------------------------------------------------------------------------
+# What an analysis answered is what its row reads back
+# ---------------------------------------------------------------------------
+
+
+class TestAnAnalysisReadsBackAsAnswered:
+    """
+    VADER 0.0 and Gemini 0.15 give 0.094, which the hybrid analyzer calls "neutral" with a confidence of
+    0.744. The row's four scores alone would read back "positive" with 0.445, by VADER's rules.
+    """
+
+    @pytest.fixture
+    def by_gemini(self, sentiment_routes, monkeypatch):
+        answer = SimpleNamespace(
+            compound=0.094,
+            label="neutral",
+            confidence=0.744,
+            positive=0.547,
+            negative=0.1,
+            neutral=0.353,
+            topics=[],
+            is_sarcastic=False,
+            sources_used=["vader", "gemini"],
+        )
+        analyzer = sentiment_routes.analysis.hybrid_sentiment_analyzer
+        monkeypatch.setattr(analyzer, "analyze", AsyncMock(return_value=answer))
+
+    @pytest.mark.parametrize("bulk", [False, True], ids=["one-text", "bulk"])
+    async def test_by_an_ai(self, signed_in, merchants, by_gemini, bulk):
+        api = signed_in(merchants.alice)
+        path = f"/api/v1/sentiment/analyze/{merchants.alice.product}"
+        if bulk:
+            sent = await api.post(
+                f"{path}/bulk", params={"use_ai": "true"}, json={"items": [{"text": "It is a widget"}]}
+            )
+            [said] = sent.json()["results"]
+        else:
+            sent = await api.post(path, params={"use_ai": "true"}, json={"text": "It is a widget"})
+            said = sent.json()
+
+        read = (await api.get(f"/api/v1/sentiment/{said['sentiment_id']}")).json()
+
+        answered = ("sentiment_score", "sentiment_label", "confidence", "ai_powered")
+        assert [said[name] for name in answered] == [0.094, "neutral", 0.744, True]
+        assert [read[name] for name in answered] == [said[name] for name in answered]
+        summary = await api.get(f"/api/v1/sentiment/product/{merchants.alice.product}/summary")
+        assert summary.json()["label_distribution"] == {"positive": 1, "negative": 0, "neutral": 1}
+
+    async def test_by_vader(self, signed_in, merchants):
+        api = signed_in(merchants.alice)
+        for text in ("Love it, great value", "It broke after two days, awful", "It is a widget"):
+            said = (await api.post(f"/api/v1/sentiment/analyze/{merchants.alice.product}", json={"text": text})).json()
+
+            read = (await api.get(f"/api/v1/sentiment/{said['sentiment_id']}")).json()
+
+            assert {name: read[name] for name in ("sentiment_label", "confidence", "ai_powered")} == {
+                "sentiment_label": said["sentiment_label"],
+                "confidence": said["confidence"],
+                "ai_powered": False,
+            }
 
 
 # ---------------------------------------------------------------------------

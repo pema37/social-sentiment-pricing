@@ -5,7 +5,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -33,40 +33,47 @@ def _compound_to_label(compound: Decimal) -> str:
     return "neutral"
 
 
-def _record_label(compound: Decimal) -> str:
-    """The five-level label SentimentAnalyzer gives the same compound score (±0.5 and ±0.05)."""
-    if compound >= Decimal("0.5"):
+def _record_label(record: Sentiment) -> str:
+    """
+    The label the analysis gave (one of five). For a row from before it was stored, the one
+    SentimentAnalyzer gives the same compound score (±0.5 and ±0.05).
+    """
+    if record.sentiment_label:
+        return record.sentiment_label
+    if record.compound_score >= Decimal("0.5"):
         return "very_positive"
-    if compound <= Decimal("-0.5"):
+    if record.compound_score <= Decimal("-0.5"):
         return "very_negative"
-    return _compound_to_label(compound)
+    return _compound_to_label(record.compound_score)
 
 
 def _sentiment_response(record: Sentiment) -> SentimentResponse:
     """
     A stored Sentiment row as the API's SentimentResponse.
 
-    The table keeps the four VADER-style scores only (models/sentiment.py), not the label,
-    confidence or AI flag that the analyze routes return. Building the response straight
-    from the row (model_validate with from_attributes) therefore failed validation and
-    every read answered 500. The label and confidence are derived here the way
-    SentimentAnalyzer derives them from the same scores; topics and sarcasm are not stored.
-    The analyze route stores the AI provider as the source when one was used, so that is
-    the only AI flag a row carries (ingested rows store their platform instead).
+    The label, the confidence and the analyzer are those of the analysis (BUG-392). A row older
+    than these columns has the four scores only: its label and confidence are derived here the way
+    SentimentAnalyzer (VADER) derives them from the same scores, which is wrong for a row that
+    HybridSentimentAnalyzer wrote, and the only sign of an AI is its source, where the analyze
+    routes put the provider (ingested rows have their platform there). Topics and sarcasm are not
+    stored.
     """
     compound = float(record.compound_score)
     positive = float(record.positive_score)
     negative = float(record.negative_score)
-    # SentimentAnalyzer._calculate_confidence, same arithmetic: decisive scores, high confidence.
-    confidence = round(min((abs(compound) + (positive + negative)) / 2 * 1.2, 1.0), 3)
+    if record.confidence is not None:
+        confidence = float(record.confidence)
+    else:
+        # SentimentAnalyzer._calculate_confidence, same arithmetic: decisive scores, high confidence.
+        confidence = round(min((abs(compound) + (positive + negative)) / 2 * 1.2, 1.0), 3)
     return SentimentResponse(
         sentiment_id=record.id,
         text=record.raw_text,
         sentiment_score=compound,
-        sentiment_label=_record_label(record.compound_score),
+        sentiment_label=_record_label(record),
         confidence=confidence,
         emotions={"positive": positive, "negative": negative, "neutral": float(record.neutral_score)},
-        ai_powered=record.source in ("gemini", "openai"),
+        ai_powered=(record.analyzer or record.source) in ("gemini", "openai"),
     )
 
 
@@ -146,23 +153,33 @@ async def get_product_sentiment_summary(
     """Get aggregated sentiment summary for a product."""
     await _verify_product_ownership(product_id, current_user.id, session)
 
-    result = await session.execute(select(Sentiment).where(Sentiment.product_id == product_id))
-    records = list(result.scalars().all())
+    # The labels as _record_label gives them, "very" left out. The database counts: a product can have
+    # tens of thousands of records, and reading them here held up every other request (BUG-838).
+    label, score = Sentiment.sentiment_label, Sentiment.compound_score
+    no_label = func.coalesce(label, "") == ""
+    positive = or_(label.in_(("positive", "very_positive")), and_(no_label, score >= Decimal("0.05")))
+    negative = or_(label.in_(("negative", "very_negative")), and_(no_label, score <= Decimal("-0.05")))
+    result = await session.execute(
+        select(func.count(), func.sum(score), func.count().filter(positive), func.count().filter(negative)).where(
+            Sentiment.product_id == product_id
+        )
+    )
+    total, score_sum, positive_count, negative_count = result.one()
 
-    if not records:
+    if not total:
         raise HTTPException(status_code=404, detail="No sentiment data found")
 
-    scores = [r.compound_score for r in records]
-    avg_score = sum(scores) / len(scores)
-
-    label_counts: dict[str, int] = {"positive": 0, "negative": 0, "neutral": 0}
-    for r in records:
-        label_counts[_compound_to_label(r.compound_score)] += 1
+    avg_score = score_sum / total
+    label_counts = {
+        "positive": positive_count,
+        "negative": negative_count,
+        "neutral": total - positive_count - negative_count,
+    }
 
     return SentimentSummary(
         product_id=product_id,
-        total_mentions=len(records),  # one record for each mention
-        total_records=len(records),
+        total_mentions=total,  # one record for each mention
+        total_records=total,
         average_compound=avg_score,
         average_score=avg_score,
         positive_count=label_counts["positive"],

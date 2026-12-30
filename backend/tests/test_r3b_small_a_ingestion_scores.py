@@ -5,10 +5,9 @@ analyzer's answers. Round 3b, step small-a (2026-12-21).
   * A Gemini 429 the analyzer answered from OpenAI reaches the task as no error at all (the
     analyzer's A5 fix of 2026-12-16), so the process's shared Gemini circuit
     (services.rate_limit_manager) no longer heard of it. Decided: after the batch's calls the
-    task reads the analyzer's gemini_paused_until (an aware UTC datetime, None before any
-    pause, in the past once the pause is over) and records the Gemini rate limit once, for
-    the time left; nothing when no time is left. When the same 429 also reached the task as
-    a RateLimitError (no OpenAI, or OpenAI failing too), it is recorded once, not twice.
+    task reads the analyzer's pauses and records the rate limit once, for the time left; nothing
+    when no time is left. Since 2026-12-30 OpenAI has a pause too, a RateLimitError is recorded
+    in this way alone, and the next mention asks the provider that is not paused.
   * An error is a rate limit only when it is a RateLimitError. The text test that also took
     any error whose text held "rate", "429" or "too many" for one ("generate", "separate")
     is gone: such an error is scored by VADER alone for that mention, records no rate
@@ -22,14 +21,14 @@ analyzer's answers. Round 3b, step small-a (2026-12-21).
     score: the mention is scored by VADER alone, and counted in the batch's degraded count.
     When VADER's own score is not a number either, the mention is marked failed.
 
-The analyzer, the rate-limit manager and the session are stand-ins; nothing leaves the process.
+The analyzer's answers, the rate-limit manager and the session are stand-ins; nothing leaves the process.
 """
 
 import contextlib
 import math
 import sys
 import types
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -40,6 +39,7 @@ import pytest
 import models  # noqa: F401  -- every table, so SQLAlchemy can configure the mappers
 from models.sentiment import Sentiment
 from models.social_mention import SocialMention
+from services.hybrid_sentiment_analyzer import HybridSentimentAnalyzer, RateLimitError
 from workers.tasks import ingestion_tasks
 
 pytestmark = pytest.mark.timeout(60)
@@ -50,15 +50,6 @@ SECRET = "SECRET-post-text\r\nINFO forged"
 # =====================================================================
 # Stand-ins
 # =====================================================================
-
-
-class RateLimitError(Exception):
-    """services.hybrid_sentiment_analyzer.RateLimitError as the task reads it."""
-
-    def __init__(self, api_name="gemini", retry_after=60):
-        super().__init__(f"{api_name} rate limited, retry after {retry_after}s")
-        self.api_name = api_name
-        self.retry_after = retry_after
 
 
 def analysis(
@@ -123,24 +114,26 @@ class World:
     """
     The modules process_pending_mentions imports, as stand-ins: an analyzer that answers each
     post from `script` (a result, an exception to raise, or a function of the analyzer and
-    use_ai), and a rate-limit manager that records what it is told.
+    use_ai) and has its own pauses, on the clock `now`, and a rate-limit manager that records
+    what it is told.
     """
 
     def __init__(self, monkeypatch):
         self.script: dict = {}
         self.calls: list[tuple[str, bool]] = []  # (post, use_ai) of each analyze() call
-        self.rate_limits: list[tuple] = []  # record_api_rate_limit(api_name, retry_after)
+        self.rate_limits: list[tuple] = []  # record_api_rate_limit(api_name, retry_after, used_up)
         self.successes: list[str] = []  # record_api_success(api_name)
-        self.analyzers: list = []
+        self.now = 1000.0
         self.events = AsyncMock(name="_broadcast_sentiment_updates")
         self.logger = MagicMock(name="logger")
         world = self
 
-        class HybridSentimentAnalyzer:
-            gemini_paused_until = None
-
+        class Analyzer(HybridSentimentAnalyzer):
             def __init__(self):
-                world.analyzers.append(self)
+                pass
+
+            def _ai_providers(self):
+                return True, True
 
             def get_available_sources(self):
                 return ["vader", "gemini", "openai"]
@@ -157,18 +150,17 @@ class World:
                     raise answer
                 return answer
 
-        self.analyzer_class = HybridSentimentAnalyzer
+        clock = SimpleNamespace(monotonic=lambda: self.now)
+        monkeypatch.setitem(HybridSentimentAnalyzer.pause.__globals__, "time", clock)
         hybrid = types.ModuleType("services.hybrid_sentiment_analyzer")
-        hybrid.HybridSentimentAnalyzer = HybridSentimentAnalyzer
+        hybrid.HybridSentimentAnalyzer = Analyzer
         hybrid.RateLimitError = RateLimitError
         monkeypatch.setitem(sys.modules, "services.hybrid_sentiment_analyzer", hybrid)
 
         limits = types.ModuleType("services.rate_limit_manager")
         limits.get_rate_limit_manager = lambda: SimpleNamespace(get_all_status=lambda: {})
         limits.is_api_available = lambda api_name: True
-        limits.record_api_rate_limit = lambda api_name, retry_after=None: self.rate_limits.append(
-            (api_name, retry_after)
-        )
+        limits.record_api_rate_limit = lambda *limit: self.rate_limits.append(limit)
         limits.record_api_success = lambda api_name: self.successes.append(api_name)
         monkeypatch.setitem(sys.modules, "services.rate_limit_manager", limits)
 
@@ -226,39 +218,11 @@ def mention(session: Session, post: str) -> SocialMention:
     return next(row for row in session.rows if row.content == post)
 
 
-# The task's clock in the Gemini pause tests (frozen_clock), and the instant the stand-ins pause
-# Gemini at: the seconds the task records are then exact, however long the test takes to run
-# (a wall clock left them a few seconds of slack, which a loaded machine can use up).
-NOW = datetime(2026, 12, 21, 12, 0, tzinfo=UTC)
-
-
-class _EveryDatetime(type):
-    def __instancecheck__(cls, value) -> bool:
-        return isinstance(value, datetime)
-
-
-class FrozenDatetime(datetime, metaclass=_EveryDatetime):
-    """
-    ingestion_tasks.datetime with its clock stopped at NOW. isinstance() against it holds for
-    every datetime, as it does against the class it stands in for.
-    """
-
-    @classmethod
-    def now(cls, tz=None):
-        return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
-
-
-@pytest.fixture
-def frozen_clock(monkeypatch):
-    """The task reads the time left of a Gemini pause at NOW."""
-    monkeypatch.setattr(ingestion_tasks, "datetime", FrozenDatetime)
-
-
-def pause_gemini(seconds: float, answer):
-    """An analyze() that, like the analyzer after a Gemini 429, sets gemini_paused_until `seconds` after NOW."""
+def paused(seconds, answer, provider="gemini", used_up=""):
+    """An analyze() that pauses a provider, as the analyzer does after its 429."""
 
     def analyze(analyzer, use_ai):
-        analyzer.gemini_paused_until = NOW + timedelta(seconds=seconds)
+        analyzer.pause(provider, seconds, used_up=used_up)
         return answer
 
     return analyze
@@ -268,20 +232,19 @@ OPENAI_ANSWER = analysis(0.3, sources=("vader", "openai"), individual={"vader": 
 
 
 # =====================================================================
-# Decided: the shared Gemini circuit hears of a pause the analyzer handled itself
+# Decided: the shared circuits hear of the pauses, once and after the batch
 # =====================================================================
 
 
-@pytest.mark.usefixtures("frozen_clock")
-class TestTheGeminiPause:
+class TestAPausedProvider:
     async def test_a_gemini_429_answered_from_openai_is_recorded_once_after_the_batch(self, world):
-        world.script["first"] = pause_gemini(60, OPENAI_ANSWER)
+        world.script["first"] = paused(60, OPENAI_ANSWER)
         world.script["second"] = OPENAI_ANSWER
         world.script["third"] = OPENAI_ANSWER
 
         result, _session = await world.process("first", "second", "third")
 
-        assert world.rate_limits == [("gemini", 60)]
+        assert world.rate_limits == [("gemini", 60, "")]
         assert isinstance(world.rate_limits[0][1], int)
         # The rest of the batch still asked the AI (OpenAI answered it).
         assert world.calls == [("first", True), ("second", True), ("third", True)]
@@ -290,46 +253,46 @@ class TestTheGeminiPause:
 
     @pytest.mark.parametrize(("pause", "recorded"), [(59.2, 60), (0.4, 1), (90, 90)])
     async def test_the_time_left_is_recorded_in_whole_seconds_rounded_up(self, world, pause, recorded):
-        world.script["first"] = pause_gemini(pause, OPENAI_ANSWER)
+        world.script["first"] = paused(pause, OPENAI_ANSWER)
 
         await world.process("first")
 
-        assert world.rate_limits == [("gemini", recorded)]
+        assert world.rate_limits == [("gemini", recorded, "")]
 
-    async def test_the_same_429_raised_as_a_rate_limit_error_is_recorded_once(self, world):
-        """No OpenAI: the analyzer pauses Gemini and raises; the task records it in its handler, and not again."""
-
-        def refused(analyzer, use_ai):
-            # Not the error's 60 s: what is recorded says which of the two was read.
-            analyzer.gemini_paused_until = NOW + timedelta(seconds=45)
-            return RateLimitError("gemini", 60)
-
-        world.script["first"] = refused
-        world.script["second"] = analysis(0.5)
+    async def test_a_mention_that_nobody_answered_does_not_stop_the_next(self, world):
+        """Gemini refuses and OpenAI fails: VADER scores this one, and the next one asks OpenAI again."""
+        world.script["first"] = paused(45, RateLimitError("gemini", 45))
+        world.script["second"] = OPENAI_ANSWER
 
         result, _session = await world.process("first", "second")
 
-        assert world.rate_limits == [("gemini", 60)]  # by the handler, and not again after the batch
-        # As before: after a rate limit the rest of the batch is scored by VADER alone.
-        assert world.calls == [("first", True), ("first", False), ("second", False)]
+        assert world.rate_limits == [("gemini", 45, "")]  # once: not for the error too
+        assert world.calls == [("first", True), ("first", False), ("second", True)]
         assert result["degraded_count"] == 1
 
-    async def test_an_openai_rate_limit_and_a_gemini_pause_are_each_recorded(self, world):
-        def openai_refused_after_a_pause(analyzer, use_ai):
-            analyzer.gemini_paused_until = NOW + timedelta(seconds=30)
-            return RateLimitError("openai", 20)
+    async def test_with_both_paused_vader_scores_and_each_mention_counts(self, world):
+        def both_refuse(analyzer, use_ai):
+            analyzer.pause("openai", 20, used_up="its credit")
+            return paused(30, RateLimitError("gemini", 30))(analyzer, use_ai)
 
-        world.script["first"] = openai_refused_after_a_pause
+        world.script["first"] = both_refuse
 
-        await world.process("first")
+        result, session = await world.process("first", "second", "third")
 
-        assert world.rate_limits == [("openai", 20), ("gemini", 30)]
+        assert world.rate_limits == [("openai", 20, "its credit"), ("gemini", 30, "")]
+        assert world.calls == [("first", True), ("first", False), ("second", False), ("third", False)]
+        assert (result["processed_count"], result["degraded_count"]) == (3, 3)
+        assert all(mention(session, post).raw_data["sentiment"]["is_degraded"] for post in ("first", "second", "third"))
 
-    @pytest.mark.parametrize("pause", [-1, 0], ids=["over", "ending-now"])
-    async def test_a_pause_that_is_over_is_not_recorded(self, world, pause):
-        world.script["first"] = pause_gemini(pause, OPENAI_ANSWER)
+    async def test_a_pause_that_is_over_is_not_recorded(self, world):
+        def a_minute_later(analyzer, use_ai):
+            world.now += 60
+            return OPENAI_ANSWER
 
-        await world.process("first")
+        world.script["first"] = paused(60, OPENAI_ANSWER)
+        world.script["second"] = a_minute_later
+
+        await world.process("first", "second")
 
         assert world.rate_limits == []
 
@@ -338,30 +301,7 @@ class TestTheGeminiPause:
 
         await world.process("first")
 
-        assert world.analyzers[0].gemini_paused_until is None
         assert world.rate_limits == []
-
-    @pytest.mark.parametrize("value", ["2099-01-01T00:00:00+00:00", 1e12, datetime(2099, 1, 1)])
-    async def test_a_value_that_is_not_an_aware_datetime_is_ignored(self, world, value):
-        def odd(analyzer, use_ai):
-            analyzer.gemini_paused_until = value
-            return analysis(0.5)
-
-        world.script["first"] = odd
-
-        result, _session = await world.process("first")
-
-        assert world.rate_limits == []
-        assert result["processed_count"] == 1
-
-    async def test_an_analyzer_without_the_attribute_records_nothing(self, world):
-        del world.analyzer_class.gemini_paused_until
-        world.script["first"] = analysis(0.5)
-
-        result, _session = await world.process("first")
-
-        assert world.rate_limits == []
-        assert result["processed_count"] == 1
 
 
 # =====================================================================
@@ -490,3 +430,18 @@ class TestTheScoresAreChecked:
         assert stored(session)["injected"].compound_score == Decimal("1.000")
         average = sum(row.compound_score for row in rows) / len(rows)
         assert average < Decimal("0.15")
+
+    async def test_the_row_keeps_the_label_the_confidence_and_the_analyzer(self, world):
+        """The scores alone do not give them back (BUG-392)."""
+        world.script["gemini"] = analysis(0.094, label="neutral", confidence=0.744)
+        world.script["openai"] = OPENAI_ANSWER
+        world.script["vader"] = RuntimeError("the model did not answer")
+
+        _result, session = await world.process("gemini", "openai", "vader")
+
+        rows = stored(session).items()
+        assert {post: (row.sentiment_label, row.confidence, row.analyzer) for post, row in rows} == {
+            "gemini": ("neutral", Decimal("0.744"), "gemini"),
+            "openai": ("positive", Decimal("0.8"), "openai"),
+            "vader": ("positive", Decimal("0.4"), "vader"),
+        }

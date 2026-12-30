@@ -3,11 +3,14 @@ GET /api/v1/sentiment/{sentiment_id} and GET /api/v1/sentiment/product/{product_
 through the real routes.
 
 Both built the response with SentimentResponse.model_validate(row, from_attributes=True),
-but the sentiments table keeps only the four scores (compound, positive, negative,
+but the sentiments table kept only the four scores (compound, positive, negative,
 neutral): no sentiment_score, label or confidence to read. Every call failed validation
 and answered 500, and the product history worked only while it was empty. Pinned here:
-both answer 200 with the score, the label and the confidence derived from the stored
-scores the way SentimentAnalyzer derives them, and the history keeps its pagination.
+both answer 200 with the score, the label and the confidence, and the history keeps its
+pagination. Label, confidence and analyzer are the stored ones (BUG-392); only for a row
+from before they were stored they are derived from the scores the way SentimentAnalyzer
+derives them. The round trip through the analyze routes, on a real session:
+tests/integration_security/test_sentiment_retrieval_ownership.py.
 
 The route module is loaded from its file on the real settings (run with test values in
 the environment and without backend/.env, as CI does). Replaced: the database session (a
@@ -110,7 +113,8 @@ def rows(*records):
     return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: list(records)))
 
 
-def stored(route, compound: str, positive: str, negative: str, neutral: str, source: str = "vader"):
+def stored(route, compound: str, positive: str, negative: str, neutral: str, source: str = "vader", **analysis):
+    """A row; without `analysis` (sentiment_label, confidence, analyzer) one from before they were stored."""
     return route.Sentiment(
         product_id=uuid.uuid4(),
         source=source,
@@ -119,6 +123,7 @@ def stored(route, compound: str, positive: str, negative: str, neutral: str, sou
         positive_score=Decimal(positive),
         negative_score=Decimal(negative),
         neutral_score=Decimal(neutral),
+        **analysis,
     )
 
 
@@ -161,6 +166,35 @@ async def test_a_stored_record_is_read_back(route, get):
         "is_sarcastic": None,
         "ai_powered": False,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("analyzer, by_ai", [("gemini", True), ("openai", True), ("vader", False)])
+async def test_what_the_analysis_answered_is_read_back(route, get, analyzer, by_ai):
+    """
+    An ingested mention (its source is the platform) scored 0.07 and 0.094 by the hybrid analyzer, which
+    labels at ±0.1: both were read back "positive", with another confidence and without the AI (BUG-392).
+    """
+    for compound, confidence in (("0.070", "0.744"), ("0.094", "0.000")):
+        record = stored(
+            route,
+            compound,
+            "0.547",
+            "0.100",
+            "0.353",
+            source="reddit",
+            sentiment_label="neutral",
+            confidence=Decimal(confidence),
+            analyzer=analyzer,
+        )
+
+        body = (await get(f"/api/v1/sentiment/{record.id}", Session(one(record)))).json()
+
+        assert (body["sentiment_label"], body["confidence"], body["ai_powered"]) == (
+            "neutral",
+            float(confidence),
+            by_ai,
+        )
 
 
 @pytest.mark.asyncio
@@ -223,13 +257,11 @@ async def test_a_product_the_ownership_lookup_does_not_find_is_404(route, get):
         ("-0.999", "0.000", "1.000"),
     ],
 )
-def test_label_and_confidence_match_what_the_analyzer_gives_the_same_scores(route, compound, positive, negative):
+def test_an_older_row_gets_what_vader_gives_the_same_scores(route, compound, positive, negative):
     """
-    The row keeps no label or confidence: for a row SentimentAnalyzer (VADER) wrote, they
-    must be the ones it computed. HybridSentimentAnalyzer, which writes the rows of ingestion
-    and of the analyze routes with use_ai=true, labels at ±0.1 and computes its confidence
-    from scores the row does not keep: those rows read back wrong, an open bug in BUGS.md
-    (the fix needs stored columns).
+    A row older than the columns has no label or confidence: they must be the ones SentimentAnalyzer
+    (VADER) computed when it wrote the row. The older rows of HybridSentimentAnalyzer, which labels at ±0.1
+    and computes its confidence from scores the row does not keep, still read back wrong.
     """
     neutral = str(Decimal("1") - Decimal(positive) - Decimal(negative))
     response = route.retrieval._sentiment_response(stored(route, compound, positive, negative, neutral))

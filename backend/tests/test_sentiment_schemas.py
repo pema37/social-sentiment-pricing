@@ -67,6 +67,23 @@ class TestSentimentAnalyzeRequest:
         r = SentimentAnalyzeRequest(text="test")
         assert r.source == "manual"
 
+    @pytest.mark.parametrize("schema", [SentimentAnalyzeRequest, SentimentBulkItem])
+    @pytest.mark.parametrize("field", ["text", "source", "author", "url"])
+    @pytest.mark.parametrize("character", ["\x00", "\ud83d"], ids=["NUL", "half a surrogate pair"])
+    def test_a_text_the_database_refuses_raises(self, schema, field, character):
+        """It was a 500, and a bulk request then stored none of its texts (BUG-839)."""
+        with pytest.raises(ValidationError):
+            schema(**{"text": "test", field: f"a{character}b"})
+
+        assert getattr(schema(**{"text": "test", field: "Naïve \U0001f600,\nsecond line"}), field)
+
+    @pytest.mark.parametrize("schema", [SentimentAnalyzeRequest, SentimentBulkItem])
+    def test_the_limits_of_length_hold(self, schema):
+        for field, longest in (("text", 5000), ("source", 50), ("author", 255), ("url", 2048)):
+            assert getattr(schema(**{"text": "test", field: "x" * longest}), field) == "x" * longest
+            with pytest.raises(ValidationError):
+                schema(**{"text": "test", field: "x" * (longest + 1)})
+
 
 # =====================================================================
 # SentimentBulkItem / SentimentBulkRequest

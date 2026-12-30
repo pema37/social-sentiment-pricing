@@ -236,6 +236,7 @@ async def test_a_saved_analysis_sends_one_sentiment_update_to_the_owner_after_th
     assert json.loads(json.dumps(sent[0])) == sent[0]
     assert log == ["commit", "publish"]
     assert row.source == "reddit"  # the row keeps where the text came from
+    assert (row.sentiment_label, row.confidence, row.analyzer) == ("positive", 0.9, "vader")
 
 
 @pytest.mark.parametrize("model", ["gemini", "openai"])
@@ -249,7 +250,8 @@ async def test_an_ai_analysis_is_reported_as_analyzed_by_the_model(post, sent, p
 
     assert response.status_code == 200
     [row] = session.added
-    assert row.source == model
+    assert (row.source, row.analyzer) == (model, model)
+    assert (row.sentiment_label, row.confidence) == ("positive", 0.9)  # as answered (BUG-392)
     assert sent[0]["kwargs"]["message"]["data"]["analyzed_by"] == model
 
 

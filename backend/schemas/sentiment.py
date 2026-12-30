@@ -5,10 +5,13 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from schemas.auth import StorableText
+
 # ============== Request Schemas ==============
 
-# The analyzer names the analyze routes store as a row's source themselves. Reads report a
-# row whose source is "gemini" or "openai" as AI-powered (api/v1/routes/sentiment/retrieval.py).
+# The analyzer names the analyze routes store as a row's source themselves. Reads report an
+# older row (one without its analyzer) whose source is "gemini" or "openai" as AI-powered
+# (api/v1/routes/sentiment/retrieval.py).
 _ANALYZER_SOURCES = frozenset({"gemini", "openai", "vader"})
 
 # FIX (2026-12-15): the analyze routes took a text of any length and the bulk route any number
@@ -27,11 +30,11 @@ URL_MAX_LENGTH = 2048
 class SentimentAnalyzeRequest(BaseModel):
     """Analyze a single piece of text"""
 
-    text: str = Field(..., min_length=1, max_length=TEXT_MAX_LENGTH)
+    text: StorableText = Field(..., min_length=1, max_length=TEXT_MAX_LENGTH)
     # Where the text came from: "manual", "reddit", "twitter", ... (the frontend's SentimentSource).
-    source: str = Field(default="manual", max_length=SOURCE_MAX_LENGTH)
-    author: str | None = Field(default=None, max_length=AUTHOR_MAX_LENGTH)
-    url: str | None = Field(default=None, max_length=URL_MAX_LENGTH)
+    source: StorableText = Field(default="manual", max_length=SOURCE_MAX_LENGTH)
+    author: StorableText | None = Field(default=None, max_length=AUTHOR_MAX_LENGTH)
+    url: StorableText | None = Field(default=None, max_length=URL_MAX_LENGTH)
 
     @field_validator("source")
     @classmethod
@@ -49,10 +52,10 @@ class SentimentAnalyzeRequest(BaseModel):
 class SentimentBulkItem(BaseModel):
     """Single item for bulk analysis"""
 
-    text: str = Field(..., min_length=1, max_length=TEXT_MAX_LENGTH)
-    source: str | None = Field(default=None, max_length=SOURCE_MAX_LENGTH)
-    author: str | None = Field(default=None, max_length=AUTHOR_MAX_LENGTH)
-    url: str | None = Field(default=None, max_length=URL_MAX_LENGTH)
+    text: StorableText = Field(..., min_length=1, max_length=TEXT_MAX_LENGTH)
+    source: StorableText | None = Field(default=None, max_length=SOURCE_MAX_LENGTH)
+    author: StorableText | None = Field(default=None, max_length=AUTHOR_MAX_LENGTH)
+    url: StorableText | None = Field(default=None, max_length=URL_MAX_LENGTH)
 
 
 class SentimentBulkRequest(BaseModel):
