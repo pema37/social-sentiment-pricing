@@ -19,6 +19,10 @@ export function CompetitorSelect({
 }: CompetitorSelectProps) {
   const { data: competitorsData, isLoading } = useCompetitors('all');
   const competitors = competitorsData?.items ?? [];
+  // A rule keeps the competitor it was made for, also when that one was deleted since. Without an
+  // entry for it the browser would show the first one, "Any competitor".
+  const isMissing = value !== '' && !competitors.some((comp) => comp.id === value);
+  const missingLabel = competitorsData ? 'A deleted competitor' : 'The chosen competitor';
 
   return (
     <div className="relative">
@@ -30,6 +34,7 @@ export function CompetitorSelect({
       >
         {allowAny && <option value="">Any competitor</option>}
         {!allowAny && <option value="">{placeholder}</option>}
+        {isMissing && <option value={value}>{missingLabel}</option>}
         {competitors.map((comp) => (
           <option key={comp.id} value={comp.id}>
             {comp.name}

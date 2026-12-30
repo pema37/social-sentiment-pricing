@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type {
   PricingRule,
   CreatePricingRuleRequest,
+  UpdatePricingRuleRequest,
   RuleType,
   RuleAction,
   PriceRecommendation,
@@ -133,6 +134,8 @@ export const ruleFormSchema = z.object({
   cooldown_hours: z.string(),
   /** The rule the form was filled from, for what the form does not show of it. */
   stored: z.custom<Partial<PricingRule>>().optional(),
+  /** The merchant changed the scope, perhaps back to what it was (changeField, keepsStoredScopes). */
+  scope_touched: z.boolean().optional(),
 }).superRefine((data, ctx) => {
   const refuse = (field: keyof typeof data, message: string) =>
     ctx.addIssue({ code: z.ZodIssueCode.custom, message, path: [field] });
@@ -342,14 +345,25 @@ export function ruleToFormData(rule: Partial<PricingRule>): RuleFormData {
 // TRANSFORMATIONS: Form → API
 // ============================================
 
-/** The scope section of the form, to see whether the merchant changed it. The order of a list says nothing. */
-const scopeOf = (form: RuleFormData) =>
-  JSON.stringify([
-    form.scope_type,
-    form.product_id,
-    [...form.applies_to_products].sort(),
-    [...form.applies_to_categories].sort(),
-  ]);
+const SCOPE_FIELDS: (keyof RuleFormData)[] = ['scope_type', 'product_id', 'applies_to_products', 'applies_to_categories'];
+
+/** The form after the merchant changed a field. A click on the kind of scope chosen already changes nothing. */
+export function changeField(
+  form: RuleFormData,
+  field: keyof RuleFormData,
+  value: RuleFormData[keyof RuleFormData]
+): RuleFormData {
+  const touchesScope = SCOPE_FIELDS.includes(field) && value !== form[field];
+  return { ...form, [field]: value, scope_touched: form.scope_touched || touchesScope };
+}
+
+/**
+ * The form shows one scope. A stored rule can have more (until 2026-12-24 an edit left the old one), and
+ * acts on the products of each: it keeps them until the merchant changes the scope, even if that is then
+ * put back, as the form says (RuleFormScope). Beside all products they mean nothing.
+ */
+export const keepsStoredScopes = (form: RuleFormData) =>
+  form.stored !== undefined && form.scope_type !== 'all' && !form.scope_touched;
 
 const isHour = (time: string | null | undefined) => /^([01]\d|2[0-3]):[0-5]\d$/.test(time ?? '');
 
@@ -359,7 +373,10 @@ const isHour = (time: string | null | undefined) => /^([01]\d|2[0-3]):[0-5]\d$/.
  * (stored before it was checked) stays out: sent, it would block every edit of the rule.
  */
 function conditionsWithoutField({ stored, rule_type }: RuleFormData): Partial<CreatePricingRuleRequest> {
-  if (stored?.rule_type !== rule_type) return {};
+  if (!stored) return {};
+  if (stored.rule_type !== rule_type) {
+    return { time_start: null, time_end: null, viral_threshold_engagement: null, viral_sentiment_min: null };
+  }
   const { time_start, time_end, volume_window_hours, viral_threshold_engagement, viral_sentiment_min } = stored;
   const fits = (value: string | number | null | undefined, field: Omit<NumberField, 'message'>) =>
     isInField(decimalToFormString(value), { ...field, message: '' });
@@ -379,21 +396,18 @@ function conditionsWithoutField({ stored, rule_type }: RuleFormData): Partial<Cr
 }
 
 /**
- * The whole rule, for a new one and for an edit. The API keeps what an edit leaves out, so what
- * the merchant cleared, and what belongs to another scope or rule type, goes as null.
+ * The whole rule, as a new one is sent. An edit sends what differs from the loaded one
+ * (formDataToChanges); the API keeps what it leaves out, so what the merchant cleared, and what
+ * belongs to another scope or rule type, is null here.
  *
  * FIXED (2026-12-24): an edit left all of that out: a cleared limit stayed, and a rule moved
- * from all products to one kept acting on all of them.
+ * from chosen products to a category kept acting on both.
  */
 export function formDataToRequest(form: RuleFormData): CreatePricingRuleRequest {
   const forType = <T>(type: RuleType, value: T): T | null => (form.rule_type === type ? value : null);
   const threshold = normalizeDecimal(form.sentiment_threshold);
   const asksForPosition = !ACTIONS_ON_THE_COMPETITOR_PRICE.includes(form.action);
-  // The form shows one scope. A stored rule can have more (until 2026-12-24 an edit left the old one), and
-  // acts on the products of each: it keeps them until the merchant changes the scope. Beside all products
-  // they mean nothing.
-  const keepsScopes =
-    form.stored !== undefined && form.scope_type !== 'all' && scopeOf(form) === scopeOf(ruleToFormData(form.stored));
+  const keepsScopes = keepsStoredScopes(form);
   const forScope = <T>(scope: ScopeType, value: T): T | null => (keepsScopes || form.scope_type === scope ? value : null);
   const orNone = (list: string[]) => (list.length > 0 ? list : null);
 
@@ -428,6 +442,46 @@ export function formDataToRequest(form: RuleFormData): CreatePricingRuleRequest 
     max_price: normalizeDecimal(form.max_price) ?? null,
     cooldown_hours: parseInteger(form.cooldown_hours) ?? 24,
   };
+}
+
+/** Fields that say one thing together: when one of them changed, all are sent. */
+const FIELDS_TOGETHER: string[][] = [
+  ['product_id', 'applies_to_all_products', 'applies_to_products', 'applies_to_categories'],
+  ['action', 'action_value', 'competitor_margin_percent'],
+  [
+    'rule_type', 'sentiment_threshold', 'sentiment_direction', 'competitor_id', 'price_position',
+    'time_days', 'time_start', 'time_end', 'volume_threshold', 'volume_window_hours',
+    'viral_threshold_reach', 'viral_threshold_engagement', 'viral_sentiment_min',
+  ],
+];
+
+/**
+ * What an edit changes: where the form differs from the one the loaded rule filled. Not from the rule
+ * itself, which can say the same in another way (stored without days it acts every day). The API keeps
+ * the rest. FIXED (2026-12-24): a save sent the whole rule, so a new description switched a rule on
+ * again that had been switched off in another tab since.
+ *
+ * sentBefore: the fields that earlier saves of the form sent. A save that failed can be stored (its
+ * answer was lost), so they are sent again, also where the merchant put back what was loaded.
+ */
+export function formDataToChanges(form: RuleFormData, sentBefore: string[] = []): UpdatePricingRuleRequest {
+  const request = formDataToRequest(form);
+  const { stored } = form;
+  const loaded: Record<string, unknown> = stored ? { ...formDataToRequest(ruleToFormData(stored)) } : {};
+  // Some actions take no position. With another one the stored position counts again.
+  if (stored?.rule_type === 'competitor_relative' && stored.action !== form.action) {
+    loaded.price_position = stored.price_position ?? null;
+  }
+  // An undercut stored without a percentage: the API refuses it once an edit changes a limit, so the 5% shown is sent.
+  if (stored?.action === 'undercut_competitor' && !Number(stored.competitor_margin_percent) && !Number(stored.action_value)) {
+    delete loaded.action_value;
+  }
+  const changed = Object.entries(request)
+    .filter(([field, value]) => sentBefore.includes(field) || JSON.stringify(value) !== JSON.stringify(loaded[field]))
+    .flatMap(([field]) => FIELDS_TOGETHER.find((fields) => fields.includes(field)) ?? [field]);
+  return Object.fromEntries(
+    Object.entries(request).filter(([field]) => changed.includes(field))
+  ) as UpdatePricingRuleRequest;
 }
 
 // ============================================

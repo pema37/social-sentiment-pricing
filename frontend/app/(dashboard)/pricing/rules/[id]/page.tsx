@@ -8,6 +8,7 @@ import { ArrowLeft } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { RuleForm } from '@/components/features/pricing/RuleForm';
+import { RuleNotLoaded } from '@/components/features/pricing/RuleNotLoaded';
 import { usePricingRule } from '@/lib/hooks/use-pricing';
 
 // ============================================
@@ -20,7 +21,7 @@ export default function EditPricingRulePage() {
   const ruleId = params.id as string;
 
   // Fetch the rule
-  const { data: rule, isLoading, isError } = usePricingRule(ruleId);
+  const { data: rule, isLoading } = usePricingRule(ruleId);
 
   const handleSuccess = () => {
     router.push('/pricing/rules');
@@ -64,8 +65,8 @@ export default function EditPricingRulePage() {
     );
   }
 
-  // Error state
-  if (isError || !rule) {
+  // Error state. Not when a reload in the background fails: the form keeps what was typed.
+  if (!rule) {
     return (
       <div className="p-6 max-w-3xl mx-auto">
         <Button
@@ -78,19 +79,7 @@ export default function EditPricingRulePage() {
           Back to Rules
         </Button>
 
-        <Card padding="md" className="bg-red-50 border-red-200">
-          <h3 className="text-red-800 font-medium mb-2">Error Loading Rule</h3>
-          <p className="text-red-600 text-sm mb-4">
-            The rule could not be found or there was an error loading it.
-          </p>
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => router.push('/pricing/rules')}
-          >
-            Return to Rules
-          </Button>
-        </Card>
+        <RuleNotLoaded onBack={handleCancel} />
       </div>
     );
   }

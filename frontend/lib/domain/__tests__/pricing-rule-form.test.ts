@@ -1,12 +1,14 @@
 // The pricing rule form, 2026-12-24: what it sends, refuses and shows.
 //
 // An edit left out what the merchant had cleared and what belonged to another scope or rule type:
-// a cleared limit stayed, and a rule moved from all products to one kept acting on all of them.
+// a cleared limit stayed, and a rule moved from chosen products to a category kept acting on both.
 // "$29.99" became 0, "29abc" 29. A rule for one product was shown as "All products".
 
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_FORM_DATA,
+  changeField,
+  formDataToChanges,
   formDataToRequest,
   parseWeekdays,
   readPricingSettings,
@@ -57,7 +59,10 @@ const STORED: PricingRule = {
   updated_at: '2026-12-24T10:00:00Z',
 };
 
-const form = (values: Partial<RuleFormData> = {}): RuleFormData => ({ ...ruleToFormData(STORED), ...values });
+/** The form after the merchant changed `values`, one after the other. */
+const change = (form: RuleFormData, values: Partial<RuleFormData>): RuleFormData =>
+  Object.entries(values).reduce((changed, [field, value]) => changeField(changed, field as keyof RuleFormData, value), form);
+const form = (values: Partial<RuleFormData> = {}) => change(ruleToFormData(STORED), values);
 
 /** The scopes and conditions the form knows, as an edit empties them. */
 const NO_SCOPE = {
@@ -171,15 +176,19 @@ describe('a rule stored with several scopes, of which the form shows one', () =>
     applies_to_categories: ['Shoes', 'Hats'],
   };
 
-  it('keeps them all when the merchant changes something else', () => {
-    expect(formDataToRequest({ ...ruleToFormData(MIXED), name: 'New name' })).toMatchObject({ name: 'New name', ...ALL_OF_THEM });
+  it('keeps them all when the merchant changes something else, or chooses the scope that is shown', () => {
+    const stored = ruleToFormData(MIXED);
+    expect(formDataToRequest(change(stored, { name: 'New name' }))).toMatchObject({ name: 'New name', ...ALL_OF_THEM });
+    expect(formDataToRequest(change(stored, { scope_type: 'categories' }))).toMatchObject(ALL_OF_THEM);
   });
 
-  it('keeps them when a category or a product was taken out and put back', () => {
-    const categories = { ...ruleToFormData(MIXED), applies_to_categories: ['Hats', 'Shoes'] };
-    expect(formDataToRequest(categories)).toMatchObject({ product_id: 'p-3', applies_to_products: ['p-1', 'p-2'] });
-    const products = { ...ruleToFormData({ ...MIXED, applies_to_categories: null }), applies_to_products: ['p-2', 'p-1'] };
-    expect(formDataToRequest(products)).toMatchObject({ product_id: 'p-3', applies_to_products: ['p-2', 'p-1'] });
+  // As the form says beside the scope. Until 2026-12-24 they came back with it, and nothing took them out.
+  it.each<[string, Partial<RuleFormData>, Partial<RuleFormData>]>([
+    ['a category', { applies_to_categories: ['Hats'] }, { applies_to_categories: ['Shoes', 'Hats'] }],
+    ['the kind of scope', { scope_type: 'all' }, { scope_type: 'categories' }],
+  ])('drops the others also when %s was changed and put back', (_what, changed, back) => {
+    const same = change(change(ruleToFormData(MIXED), changed), back);
+    expect(formDataToChanges(same)).toEqual({ ...NO_SCOPE, applies_to_categories: ['Shoes', 'Hats'] });
   });
 
   it('drops them beside all products, where they mean nothing', () => {
@@ -194,7 +203,88 @@ describe('a rule stored with several scopes, of which the form shows one', () =>
     ['one product', { scope_type: 'single' }, { product_id: 'p-3' }],
     ['all products', { scope_type: 'all' }, { applies_to_all_products: true }],
   ])('has only the scope the merchant chose: %s', (_choice, values, scope) => {
-    expect(formDataToRequest({ ...ruleToFormData(MIXED), ...values })).toMatchObject({ ...NO_SCOPE, ...scope });
+    expect(formDataToRequest(change(ruleToFormData(MIXED), values))).toMatchObject({ ...NO_SCOPE, ...scope });
+  });
+});
+
+// It sent the whole rule until 2026-12-24, and undid what had been changed in another window since.
+describe('what an edit sends', () => {
+  const NO_THRESHOLD = { sentiment_threshold: null, sentiment_direction: null };
+
+  // What the form shows of them is not what is stored. It was sent with every save, although nobody had touched it.
+  it.each<[string, Partial<PricingRule>]>([
+    ['every day, which is stored without days', { ...NO_THRESHOLD, rule_type: 'time_based' }],
+    ['days in the words of the old form', { ...NO_THRESHOLD, rule_type: 'time_based', time_days: 'Mon, Fri' }],
+    ['a sentiment, without a direction', { sentiment_direction: null }],
+    ['a volume, without a threshold', { ...NO_THRESHOLD, rule_type: 'volume_surge' }],
+    ['a viral post, with a reach of 0', { ...NO_THRESHOLD, rule_type: 'viral_detection', viral_threshold_reach: 0 }],
+    ['an undercut with a margin', { action: 'undercut_competitor', action_value: '2.00', competitor_margin_percent: '8.00' }],
+    ['an undercut with a value and no margin', { action: 'undercut_competitor', action_value: '7.00' }],
+    ['an undercut with a margin and a value of 0', { action: 'undercut_competitor', action_value: '0.00', competitor_margin_percent: '8.00' }],
+    ['a match with a value', { action: 'match_competitor' }],
+    ['all products, with other scopes left behind', { product_id: 'p-1', applies_to_products: ['p-1'], applies_to_categories: ['Skin'] }],
+  ])('is only what was changed, for a rule for %s', (_rule, values) => {
+    const stored = ruleToFormData({ ...STORED, ...values });
+    expect(formDataToChanges(stored)).toEqual({});
+    expect(formDataToChanges(change(stored, { description: 'New words' }))).toEqual({ description: 'New words' });
+  });
+
+  // The API checks the stored 0 with the next limit, and refuses it.
+  it('is also the 5 % the form shows for an undercut stored without a percentage', () => {
+    const stored = ruleToFormData({ ...STORED, action: 'undercut_competitor', action_value: '0.00' });
+    expect(formDataToChanges(change(stored, { min_price: '10' }))).toEqual({
+      min_price: '10', action: 'undercut_competitor', action_value: '5', competitor_margin_percent: null,
+    });
+  });
+
+  // The form does not ask for a position with Match Competitor, and the backend does not look at it.
+  it('is also a position taken away together with the action that hid it', () => {
+    const stored = ruleToFormData({ ...STORED, ...NO_THRESHOLD, rule_type: 'competitor_relative', action: 'match_competitor', price_position: 'below' });
+    expect(formDataToChanges(change(stored, { description: 'New words' }))).toEqual({ description: 'New words' });
+    expect(formDataToChanges(change(stored, { action: 'increase_percent', price_position: '' }))).toMatchObject({
+      action: 'increase_percent', rule_type: 'competitor_relative', price_position: null,
+    });
+
+    // Left behind in a rule of another type it means nothing: the conditions stay as they are.
+    const leftBehind = ruleToFormData({ ...STORED, price_position: 'below' });
+    expect(formDataToChanges(change(leftBehind, { action: 'decrease_percent' }))).toEqual({
+      action: 'decrease_percent', action_value: '5.00', competitor_margin_percent: null,
+    });
+  });
+
+  it('is only the action when a competitor rule without a position gets another one', () => {
+    const stored = ruleToFormData({ ...STORED, ...NO_THRESHOLD, rule_type: 'competitor_relative' });
+    expect(formDataToChanges(change(stored, { action: 'decrease_percent' }))).toEqual({
+      action: 'decrease_percent', action_value: '5.00', competitor_margin_percent: null,
+    });
+  });
+
+  it('is a new name also when it is the same number', () => {
+    expect(formDataToChanges(change(ruleToFormData({ ...STORED, name: '5.0' }), { name: '5' }))).toEqual({ name: '5' });
+  });
+
+  it('is the whole scope for another product', () => {
+    const stored = ruleToFormData({ ...STORED, ...NO_SCOPE, product_id: 'p-1' });
+    expect(formDataToChanges(change(stored, { product_id: 'p-2' }))).toEqual({ ...NO_SCOPE, product_id: 'p-2' });
+  });
+
+  it('is every condition for another type, also those without a field', () => {
+    const viral = ruleToFormData({
+      ...STORED, ...NO_THRESHOLD, rule_type: 'viral_detection',
+      viral_threshold_reach: 5000, viral_threshold_engagement: 900, viral_sentiment_min: '0.50',
+    });
+    expect(formDataToChanges(change(viral, { rule_type: 'time_based', time_days: 'monday' }))).toEqual({
+      rule_type: 'time_based', time_days: 'monday', time_start: null, time_end: null,
+      sentiment_threshold: null, sentiment_direction: null, competitor_id: null, price_position: null, volume_threshold: null,
+      viral_threshold_reach: null, viral_threshold_engagement: null, viral_sentiment_min: null,
+    });
+  });
+
+  // An earlier save can be stored although it failed: its answer was lost.
+  it('is again what was sent before, also when it was put back', () => {
+    expect(formDataToChanges(form(), ['action', 'action_value', 'competitor_margin_percent'])).toEqual({
+      action: 'increase_percent', action_value: '5.00', competitor_margin_percent: null,
+    });
   });
 });
 
@@ -220,7 +310,7 @@ describe('the conditions the form has no field for', () => {
   it('do not go into a rule of another type', () => {
     const stored = ruleToFormData({ ...STORED, rule_type: 'time_based', time_start: '22:00', time_end: '23:30' });
     const request = formDataToRequest({ ...stored, rule_type: 'volume_surge', volume_threshold: '300' });
-    expect(request).not.toHaveProperty('time_start');
+    expect(request).toMatchObject({ time_start: null, time_end: null });
     expect(request).not.toHaveProperty('volume_window_hours');
   });
 

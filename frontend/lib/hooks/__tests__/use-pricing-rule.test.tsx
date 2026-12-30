@@ -1,6 +1,6 @@
-// The rule an edit starts from, 2026-12-24. The form takes its values once, and a save sends the whole
-// rule. It started from the copy of an earlier visit: a rule switched off in the list was still switched
-// on in the form, and saving a new description switched it on again.
+// The rule an edit starts from, 2026-12-24. The form takes its values once. It started from the copy of
+// an earlier visit: a rule switched off in the list was still switched on in the form, and saving a new
+// description switched it on again.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { configure, renderHook, waitFor } from '@testing-library/react';
@@ -128,7 +128,7 @@ describe('the rule an edit starts from', () => {
     answer();
   });
 
-  // The page shows its error in place of the form when such a load fails, and what was typed is lost.
+  // The form would not take it.
   it('is not loaded again when the merchant comes back to the window with the form open', async () => {
     const visit = openEditPage();
     await visit.form();

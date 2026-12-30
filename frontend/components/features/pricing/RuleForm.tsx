@@ -2,7 +2,7 @@
 
 // frontend/components/features/pricing/RuleForm.tsx
 
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useCallback, useMemo, useRef } from 'react';
 import { Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/Button';
@@ -12,6 +12,8 @@ import type { PricingRule } from '@/types';
 
 // Domain layer - single source of truth for transformations
 import {
+  changeField,
+  formDataToChanges,
   ruleToFormData,
   validateAndTransform,
   DEFAULT_FORM_DATA,
@@ -38,6 +40,7 @@ export function RuleForm({ initialData, ruleId, onSuccess, onCancel }: RuleFormP
     initialData ? ruleToFormData(initialData) : DEFAULT_FORM_DATA
   );
   const [errors, setErrors] = useState<RuleFormErrors>({});
+  const sentBefore = useRef<string[]>([]); // for formDataToChanges
 
   const createMutation = useCreatePricingRule();
   const updateMutation = useUpdatePricingRule();
@@ -47,21 +50,30 @@ export function RuleForm({ initialData, ruleId, onSuccess, onCancel }: RuleFormP
   const categories = useMemo(() => {
     const cats = new Set<string>();
     products.forEach(p => { if (p.category) cats.add(p.category); });
+    // The rule's own too: one that no product has any more could not be taken out.
+    initialData?.applies_to_categories?.forEach(cat => cats.add(cat));
     return Array.from(cats).sort();
-  }, [products]);
+  }, [products, initialData?.applies_to_categories]);
 
   const isEditing = !!ruleId;
   const isSubmitting = createMutation.isPending || updateMutation.isPending;
 
+  // What is shown and sent. A copy goes without the products deleted since: the API refuses a new rule with one of them.
+  const form = useMemo(() => {
+    if (isEditing || !productsData) return formData;
+    const existing = new Set(productsData.items.map(p => p.id));
+    return { ...formData, applies_to_products: formData.applies_to_products.filter(id => existing.has(id)) };
+  }, [formData, isEditing, productsData]);
+
   const handleChange = useCallback((field: keyof RuleFormData, value: string | boolean | number | string[]) => {
-    setFormData(prev => ({ ...prev, [field]: value }));
+    setFormData(prev => changeField(prev, field, value));
     if (errors[field]) setErrors(prev => ({ ...prev, [field]: undefined }));
   }, [errors]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     
-    const result = validateAndTransform(formData);
+    const result = validateAndTransform(form);
     
     if (!result.success) {
       setErrors(result.errors);
@@ -70,7 +82,9 @@ export function RuleForm({ initialData, ruleId, onSuccess, onCancel }: RuleFormP
 
     try {
       if (isEditing) {
-        await updateMutation.mutateAsync({ id: ruleId, data: result.data });
+        const changes = formDataToChanges(form, sentBefore.current);
+        sentBefore.current = Object.keys(changes);
+        await updateMutation.mutateAsync({ id: ruleId, data: changes });
       } else {
         await createMutation.mutateAsync(result.data);
       }
@@ -82,10 +96,10 @@ export function RuleForm({ initialData, ruleId, onSuccess, onCancel }: RuleFormP
 
   return (
     <form onSubmit={handleSubmit} className="space-y-6">
-      <RuleFormBasic data={formData} errors={errors} onChange={handleChange} />
-      <RuleFormScope data={formData} errors={errors} onChange={handleChange} products={products} categories={categories} isLoading={isLoadingProducts} />
-      <RuleFormConditions data={formData} errors={errors} onChange={handleChange} />
-      <RuleFormActions data={formData} errors={errors} onChange={handleChange} />
+      <RuleFormBasic data={form} errors={errors} onChange={handleChange} />
+      <RuleFormScope data={form} errors={errors} onChange={handleChange} products={products} categories={categories} isLoading={isLoadingProducts} areProductsKnown={!!productsData} />
+      <RuleFormConditions data={form} errors={errors} onChange={handleChange} />
+      <RuleFormActions data={form} errors={errors} onChange={handleChange} />
 
       <div className="flex justify-end gap-3 pt-4">
         {onCancel && <Button type="button" variant="secondary" onClick={onCancel}>Cancel</Button>}

@@ -1,6 +1,5 @@
 'use client';
 
-export const dynamic = 'force-dynamic';
 // Create New Pricing Rule Page
 // Form for creating a new pricing rule
 
@@ -9,6 +8,7 @@ import { useRouter, useSearchParams } from 'next/navigation';
 import { ArrowLeft } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { RuleForm } from '@/components/features/pricing/RuleForm';
+import { RuleNotLoaded } from '@/components/features/pricing/RuleNotLoaded';
 import { usePricingRule } from '@/lib/hooks/use-pricing';
 
 // ============================================
@@ -70,6 +70,8 @@ function NewPricingRuleContent() {
           <div className="h-32 bg-gray-200 rounded-lg" />
           <div className="h-10 bg-gray-200 rounded-lg" />
         </div>
+      ) : duplicateId && !sourceRule ? (
+        <RuleNotLoaded onBack={handleCancel} />
       ) : (
         <RuleForm
           initialData={

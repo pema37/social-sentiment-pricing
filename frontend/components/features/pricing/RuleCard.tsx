@@ -27,6 +27,7 @@ import type { PricingRule, RuleType } from '@/types';
 
 interface RuleCardProps {
   rule: PricingRule;
+  /** The names by id, undefined until they are loaded: an id that is not among them was deleted. */
   productNames?: Record<string, string>;
   competitorNames?: Record<string, string>;
   onToggle?: (id: string, isActive: boolean) => void;
@@ -80,8 +81,8 @@ const ruleTypeConfig: { [key in RuleType]: RuleTypeInfo } = {
 
 export function RuleCard({
   rule,
-  productNames = {},
-  competitorNames = {},
+  productNames,
+  competitorNames,
   onToggle,
   onEdit,
   onDelete,
@@ -110,15 +111,21 @@ export function RuleCard({
   const TypeIcon = typeInfo.icon;
 
   // Build scope text — now shows actual names
-  const productName = (pid: string) => productNames[pid] || pid.slice(0, 8) + '…';
+  const shortId = (value: string) => value.slice(0, 8) + '…';
+  const isDeleted = (names: Record<string, string> | undefined, value: string) => names !== undefined && !(value in names);
   const getScopeText = () => {
     if (applies_to_all_products) {
       return 'All products';
     }
     // A rule can have several (until 2026-12-24 an edit left the old one), and acts on the products of each.
     const productIds = [...new Set([...(applies_to_products ?? []), ...(product_id ? [product_id] : [])])];
-    const more = productIds.length > 3 ? ` +${productIds.length - 3} more` : '';
-    const products = productIds.slice(0, 3).map(productName).join(', ') + more;
+    const kept = productIds.filter((pid) => !isDeleted(productNames, pid));
+    const deleted = productIds.length - kept.length;
+    const products = [
+      kept.slice(0, 3).map((pid) => productNames?.[pid] || shortId(pid)).join(', ') +
+        (kept.length > 3 ? ` +${kept.length - 3} more` : ''),
+      deleted > 0 ? `${deleted} deleted ${deleted === 1 ? 'product' : 'products'}` : '',
+    ].filter(Boolean).join(', ');
     const categories = applies_to_categories?.join(', ');
     if (products && categories) return `${products}; categories: ${categories}`;
     return products || categories || 'No products';
@@ -128,8 +135,9 @@ export function RuleCard({
   const getConditionDetails = (): string[] => {
     const details = ruleConditionTexts(rule);
     if (rule_type === 'competitor_relative') {
-      const competitor = competitor_id ? competitorNames[competitor_id] || competitor_id.slice(0, 8) + '…' : 'Any';
-      details.unshift(`Competitor: ${competitor}`);
+      const deleted = competitor_id !== null && isDeleted(competitorNames, competitor_id);
+      const competitor = competitor_id ? competitorNames?.[competitor_id] || shortId(competitor_id) : 'Any';
+      details.unshift(deleted ? 'Its competitor was deleted: never acts' : `Competitor: ${competitor}`);
     }
 
     // Guardrails — show if set

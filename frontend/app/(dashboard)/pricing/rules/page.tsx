@@ -42,12 +42,15 @@ export default function PricingRulesPage() {
   } = usePricingRules();
 
   // Fetch competitors for name resolution
-  const { data: competitorsData, isError: isCompetitorsError } = useCompetitors('all');
+  const { data: competitorsData, isError: isCompetitorsError, refetch: refetchCompetitors } = useCompetitors('all');
 
   // FIX BUG-008: Fetch products for name resolution
-  const { data: productsData, isError: isProductsError } = useProducts('all');
+  const { data: productsData, isError: isProductsError, refetch: refetchProducts } = useProducts('all');
 
   const hasLookupErrors = isCompetitorsError || isProductsError;
+
+  // The names too: the card of a rule for a product that is new would say "1 deleted product".
+  const loadAgain = () => Promise.all([refetch(), refetchProducts(), refetchCompetitors()]);
 
   // Build competitor ID → name map
   const competitorNames = useMemo(() => {
@@ -140,7 +143,7 @@ export default function PricingRulesPage() {
           <p className="text-red-600 text-sm mb-4">
             Something went wrong while fetching pricing rules.
           </p>
-          <Button variant="secondary" size="sm" onClick={() => refetch()}>
+          <Button variant="secondary" size="sm" onClick={loadAgain}>
             Try Again
           </Button>
         </Card>
@@ -166,7 +169,7 @@ export default function PricingRulesPage() {
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => refetch()}
+            onClick={loadAgain}
             disabled={isLoading}
           >
             <RefreshCw className={`h-4 w-4 mr-2 ${isLoading ? 'animate-spin' : ''}`} />
@@ -231,8 +234,8 @@ export default function PricingRulesPage() {
       ) : (
         <RulesList
           rules={rulesData?.items ?? []}
-          productNames={productNames}        /* FIX BUG-008 */
-          competitorNames={competitorNames}
+          productNames={productsData && productNames}        /* FIX BUG-008 */
+          competitorNames={competitorsData && competitorNames}
           filterType={filterType}
           filterActive={filterActive}
           onFilterTypeChange={handleFilterTypeChange}

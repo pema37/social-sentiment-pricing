@@ -94,7 +94,8 @@ export default function EditProductPage() {
     );
   }
 
-  if (error || !product) {
+  // Not when a reload in the background fails: the form keeps what was typed.
+  if (!product) {
     return (
       <div className="max-w-3xl mx-auto">
         <ErrorState

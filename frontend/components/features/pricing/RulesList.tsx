@@ -204,8 +204,8 @@ function FilterTabs<T extends string>({
 // ============================================
 export function RulesList({
   rules,
-  productNames = {},
-  competitorNames = {},
+  productNames,
+  competitorNames,
   filterType = 'all',
   filterActive = 'all',
   onFilterTypeChange,
@@ -251,8 +251,8 @@ export function RulesList({
       result = result.filter((rule) => !rule.is_active);
     }
 
-    // Sort by priority (lower = higher priority)
-    return result.sort((a, b) => a.priority - b.priority);
+    // In the order of the API, in which the engine tries them: the highest priority first, then the newest.
+    return result;
   }, [rules, filterType, filterActive]);
 
   return (

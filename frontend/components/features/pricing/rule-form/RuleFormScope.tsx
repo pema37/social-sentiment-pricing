@@ -5,6 +5,7 @@
 import { Check, X } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
 import { cn } from '@/lib/utils';
+import { keepsStoredScopes } from '@/lib/domain/pricing';
 import type { Product } from '@/types';
 import type { RuleFormSectionProps, ScopeType } from './types';
 
@@ -12,6 +13,8 @@ interface RuleFormScopeProps extends RuleFormSectionProps {
   products: Product[];
   categories: string[];
   isLoading?: boolean;
+  /** False until the list was loaded: a product it lacks may still exist. */
+  areProductsKnown?: boolean;
 }
 
 const scopeTypes: { value: ScopeType; label: string; description: string }[] = [
@@ -21,7 +24,28 @@ const scopeTypes: { value: ScopeType; label: string; description: string }[] = [
   { value: 'all', label: 'All Products', description: 'Apply to all products' },
 ];
 
-export function RuleFormScope({ data, errors, onChange, products, categories, isLoading }: RuleFormScopeProps) {
+export function RuleFormScope({ data, errors, onChange, products, categories, isLoading, areProductsKnown }: RuleFormScopeProps) {
+  // A rule keeps the products it was made for, also those deleted since.
+  const isListed = (id: string) => products.some((p) => p.id === id);
+  const missingName = areProductsKnown ? 'A deleted product' : 'A chosen product';
+  const nameOf = (id: string) =>
+    isListed(id) ? products.find((p) => p.id === id)?.name || 'a product without a name' : missingName.toLowerCase();
+  const choices = [
+    ...data.applies_to_products.filter((id) => !isListed(id)).map((id) => ({ id, name: missingName })),
+    ...products,
+  ];
+
+  // What else a rule with several scopes applies to, as long as nothing here was changed. No categories:
+  // a rule that has any is shown with them (ruleToFormData).
+  const others = keepsStoredScopes(data)
+    ? [
+        ...(data.scope_type !== 'single' && data.product_id && !data.applies_to_products.includes(data.product_id)
+          ? [nameOf(data.product_id)]
+          : []),
+        ...(data.scope_type !== 'multiple' ? data.applies_to_products.map(nameOf) : []),
+      ]
+    : [];
+
   const toggleProduct = (id: string) => {
     const current = data.applies_to_products;
     onChange('applies_to_products', current.includes(id) ? current.filter(x => x !== id) : [...current, id]);
@@ -56,6 +80,12 @@ export function RuleFormScope({ data, errors, onChange, products, categories, is
         ))}
       </div>
 
+      {others.length > 0 && (
+        <p className="mb-4 text-sm text-gray-600">
+          This rule also applies to {others.join(', ')}. After a change here it applies only to what is selected here.
+        </p>
+      )}
+
       {/* Single Product */}
       {data.scope_type === 'single' && (
         <div>
@@ -71,6 +101,7 @@ export function RuleFormScope({ data, errors, onChange, products, categories, is
             )}
           >
             <option value="">Select a product...</option>
+            {data.product_id && !isListed(data.product_id) && <option value={data.product_id}>{missingName}</option>}
             {products.map((p) => (
               <option key={p.id} value={p.id}>{p.name}</option>
             ))}
@@ -88,7 +119,7 @@ export function RuleFormScope({ data, errors, onChange, products, categories, is
           <div className="max-h-48 overflow-y-auto border border-gray-200 rounded-lg divide-y">
             {isLoading ? (
               <p className="p-4 text-center text-gray-500">Loading...</p>
-            ) : products.map((p) => {
+            ) : choices.map((p) => {
               const selected = data.applies_to_products.includes(p.id);
               return (
                 <button

@@ -48,8 +48,9 @@ export function RuleFormBasic({ data, errors, onChange }: RuleFormSectionProps) 
         {/* Priority & Status */}
         <div className="grid grid-cols-2 gap-4">
           <div>
-            <label className="block text-sm font-medium text-gray-700 mb-1">Priority</label>
+            <label htmlFor="rule-priority" className="block text-sm font-medium text-gray-700 mb-1">Priority</label>
             <input
+              id="rule-priority"
               type="number"
               value={data.priority}
               onChange={(e) => onChange('priority', parseInt(e.target.value) || 0)}
@@ -60,6 +61,7 @@ export function RuleFormBasic({ data, errors, onChange }: RuleFormSectionProps) 
                 errors.priority ? 'border-red-300' : 'border-gray-300'
               )}
             />
+            <p className="mt-1 text-xs text-gray-500">When several rules fit a product, the highest number counts</p>
             {errors.priority && <p className="mt-1 text-sm text-red-600">{errors.priority}</p>}
           </div>
 
