@@ -157,6 +157,8 @@ class Shop:
         if "productVariantsBulkUpdate" in query:
             self.price = variables["variants"][0]["price"]
             data = {"productVariantsBulkUpdate": {"productVariants": [], "userErrors": []}}
+        elif "productVariants(" in query:
+            data = {"productVariants": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}
         elif "productCreate" in query:
             created = {
                 "id": "gid://shopify/Product/42",
@@ -371,7 +373,12 @@ WOO_PUSH_FAILED = {
     "error": "Could not push the product to WooCommerce",
     "error_code": "UNKNOWN_ERROR",
 }
-SHOP_PUSH_FAILED = {"success": False, "error": "Could not push the product to Shopify", "error_code": "UNKNOWN_ERROR"}
+SHOP_PUSH_FAILED = {
+    "success": False,
+    "error": "Could not check whether the store already has an item with this SKU. "
+    "Nothing was created: try again later.",
+    "error_code": "STORE_CHECK_FAILED",
+}
 
 WOOCOMMERCE = [
     Operation(
@@ -590,8 +597,9 @@ SHOPIFY = [
         "shopify.product_push",
         SHOP,
         shop_push_product,
-        # productCreate, then productVariantsBulkUpdate for the default variant's price and SKU (BUG-469)
-        [("POST", GRAPHQL_URL), ("POST", GRAPHQL_URL)],
+        # The search for the SKU (BUG-667), productCreate, then productVariantsBulkUpdate for the
+        # default variant's price and SKU (BUG-469)
+        [("POST", GRAPHQL_URL)] * 3,
         {"success": True, "external_product_id": "42", "external_variant_id": "7", "platform": "shopify"},
         SHOP_PUSH_FAILED,
         1,

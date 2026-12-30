@@ -58,11 +58,16 @@ answers "Product does not exist", which made the push return the ids of a delete
 (PRODUCT_INCOMPLETE) for its caller to link. A null product now counts as deleted. The
 create no longer sends vendor "": ProductCreateInput.vendor is optional, and a product has
 no vendor.
+
+FIXED (2026-12-29, BUG-667): Shopify takes a second product with the SKU of another, which
+WooCommerce refuses. A product that nothing links to its item in the store (one unlinked, or
+imported from a file) was created there again. Shopify is now asked for the SKU first.
 """
 
 import hashlib
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -132,6 +137,11 @@ SHOPIFY_RATE_LIMITED = "RATE_LIMITED"
 # errors (API_ERROR) in the same position.
 SHOPIFY_CREATE_OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
 SHOPIFY_PRODUCT_MAY_EXIST = "The product may have been created anyway: check the store before you push it again."
+# How many pages of a hundred variants the search for a SKU reads (_shopify_item_with_sku).
+SHOPIFY_SKU_SEARCH_PAGES = 10
+# The SKU a sync gives an item without one: its variant's id, or its product's in older ones
+# (ProductSyncHandler._generate_sku). The store's item still has none.
+_SKU_FROM_SHOPIFY_ID = re.compile(r"SHOPIFY-([0-9]+)")
 # What a request Shopify throttled is reported as.
 SHOPIFY_THROTTLED = "Shopify is rate limiting this app's requests to the store"
 # The extensions.code values of top-level GraphQL errors by which Shopify refuses a request
@@ -187,6 +197,18 @@ _SHOPIFY_PRODUCT_DELETE = """
                 field
                 message
             }
+        }
+    }
+"""
+_SHOPIFY_VARIANTS_WITH_SKU = """
+    query VariantsWithSku($query: String!, $after: String) {
+        productVariants(first: 100, after: $after, query: $query) {
+            nodes {
+                id
+                sku
+                product { id title }
+            }
+            pageInfo { hasNextPage endCursor }
         }
     }
 """
@@ -337,6 +359,10 @@ def _shopify_create_may_have_run(error: Exception) -> bool:
     if isinstance(error, ShopifyThrottledError) or _shopify_refused_before_running(error):
         return False
     return _is_graphql_answer_error(error) or isinstance(error, (json.JSONDecodeError, UnicodeDecodeError))
+
+
+class _TooManySimilarSkusError(Exception):
+    """The store has more items with a SKU like the one asked for than are compared (SHOPIFY_SKU_SEARCH_PAGES)."""
 
 
 class ProductSyncService:
@@ -694,6 +720,9 @@ class ProductSyncService:
         2026-01, where productCreate's `input: ProductInput` is deprecated and ProductInput
         has neither `variants` nor `bodyHtml`: what this sent was refused for every product.
         Now, as Shopify's 2026-01 documentation describes it:
+          0. productVariants(query: "sku:..."): an item of the store with the product's SKU ends
+             the push (error_code DUPLICATE_SKU, as for WooCommerce). So does a question that
+             Shopify does not answer: nothing is created without knowing (BUG-667).
           1. productCreate(product: ProductCreateInput): title, descriptionHtml,
              productType, status. Shopify creates the product with one default variant.
              Not sent again after a failure that may have come after Shopify created the
@@ -749,6 +778,43 @@ class ProductSyncService:
         except Exception as e:
             logger.error("Shopify push for integration %s: no access token now (%s)", integration.id, type(e).__name__)
             return self._shopify_push_failed()
+
+        sku = (product.sku or "").strip()
+        if sku:
+            try:
+                async with RetryableClient(
+                    integration.store_url, "shopify", shopify.retry_config, timeout=10.0
+                ) as client:
+                    title = await self._shopify_item_with_sku(shopify, client, shop_domain, access_token, sku)
+            except _TooManySimilarSkusError:
+                return {
+                    "success": False,
+                    "error": (
+                        "The store has too many items with a similar SKU to check them all. Nothing was created. "
+                        'Add the product in Shopify, then link it with "Fix Now" under Integrations.'
+                    ),
+                    "error_code": "STORE_CHECK_FAILED",
+                }
+            except Exception as e:
+                logger.warning(
+                    "Shopify push for integration %s: could not ask for the SKU (%s), nothing created",
+                    integration.id,
+                    type(e).__name__,
+                )
+                return self._shopify_refusal(e) or {
+                    "success": False,
+                    "error": (
+                        "Could not check whether the store already has an item with this SKU. "
+                        "Nothing was created: try again later."
+                    ),
+                    "error_code": "STORE_CHECK_FAILED",
+                }
+            if title is not None:
+                return {
+                    "success": False,
+                    "error": f"An item with SKU '{sku}' already exists in Shopify: {title}",
+                    "error_code": "DUPLICATE_SKU",
+                }
 
         # No vendor: a product has none, and ProductCreateInput.vendor is optional (a String,
         # not String!, in 2026-01 and later). It used to be sent as "".
@@ -851,6 +917,48 @@ class ProductSyncService:
             "platform": "shopify",
         }
 
+    async def _shopify_item_with_sku(
+        self,
+        shopify: "ShopifyService",
+        client: "RetryableClient",
+        shop_domain: str,
+        access_token: str,
+        sku: str,
+    ) -> str | None:
+        """
+        The title of an item of the store that has this SKU, or that a sync gave this SKU
+        because it has none (_SKU_FROM_SHOPIFY_ID); None when there is no such item.
+
+        Shopify's search also finds SKUs that only contain the one asked for, so each one is
+        compared, without regard to case, as WooCommerce does. Raises for an answer that does
+        not say, and _TooManySimilarSkusError past SHOPIFY_SKU_SEARCH_PAGES.
+        """
+        search = 'sku:"{}"'.format(sku.replace("\\", "\\\\").replace('"', '\\"'))
+        gids: set[str] = set()
+        if from_id := _SKU_FROM_SHOPIFY_ID.fullmatch(sku):
+            search += f" OR id:{from_id[1]} OR product_id:{from_id[1]}"
+            gids = {f"gid://shopify/{resource}/{from_id[1]}" for resource in ("ProductVariant", "Product")}
+
+        after: str | None = None
+        for _ in range(SHOPIFY_SKU_SEARCH_PAGES):
+            data = await self._shopify_graphql(
+                shopify,
+                client,
+                shop_domain,
+                access_token,
+                _SHOPIFY_VARIANTS_WITH_SKU,
+                {"query": search, "after": after},
+            )
+            found = data["productVariants"]
+            for variant in found["nodes"]:
+                same_sku = (variant["sku"] or "").strip().lower() == sku.lower()
+                if same_sku or gids & {variant["id"], variant["product"]["id"]}:
+                    return str(variant["product"]["title"])
+            if not found["pageInfo"]["hasNextPage"]:
+                return None
+            after = found["pageInfo"]["endCursor"]
+        raise _TooManySimilarSkusError
+
     async def _complete_or_remove_shopify_product(
         self,
         shopify: "ShopifyService",
@@ -900,6 +1008,31 @@ class ProductSyncService:
         }
 
     @staticmethod
+    def _shopify_refusal(error: Exception) -> dict[str, Any] | None:
+        """
+        The result of a push whose request Shopify refused for the access token (HTTP 401) or
+        for its rate limit; None for any other failure. Shopify checks both before it runs a
+        request: nothing was created.
+        """
+        # Imported here like RetryableClient in the pushes: shopify_service needs core.* at import.
+        from services.integration.shopify_service import ShopifyThrottledError
+
+        status_code = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
+        if status_code == 401:
+            return {
+                "success": False,
+                "error": "Invalid Shopify credentials",
+                "error_code": "INVALID_CREDENTIALS",
+            }
+        if isinstance(error, ShopifyThrottledError) or status_code == 429:
+            return {
+                "success": False,
+                "error": f"{SHOPIFY_THROTTLED}, so the product was not created. Try again later.",
+                "error_code": SHOPIFY_RATE_LIMITED,
+            }
+        return None
+
+    @staticmethod
     def _shopify_create_failed(error: Exception, product: Product, integration: Integration) -> dict[str, Any]:
         """
         The result of a productCreate that failed with `error` (sent once more first if it
@@ -919,29 +1052,16 @@ class ProductSyncService:
             warning, since nothing was created (BUG-470 follow-up);
           * anything else (nothing sent, or refused): UNKNOWN_ERROR with a fixed text.
         """
-        # Imported here like RetryableClient in the pushes: shopify_service needs core.* at import.
-        from services.integration.shopify_service import ShopifyThrottledError
-
         status_code = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
-        if status_code == 401:
-            logger.warning("Shopify push for integration %s: the access token was refused (401)", integration.id)
-            return {
-                "success": False,
-                "error": "Invalid Shopify credentials",
-                "error_code": "INVALID_CREDENTIALS",
-            }
-        if isinstance(error, ShopifyThrottledError) or status_code == 429:
+        refusal = ProductSyncService._shopify_refusal(error)
+        if refusal:
             logger.warning(
-                "Shopify push for integration %s: productCreate refused for Shopify's rate limit (%s %s), nothing created",
+                "Shopify push for integration %s: productCreate refused (%s %s), nothing created",
                 integration.id,
                 type(error).__name__,
                 status_code or "",
             )
-            return {
-                "success": False,
-                "error": f"{SHOPIFY_THROTTLED}, so the product was not created. Try again later.",
-                "error_code": SHOPIFY_RATE_LIMITED,
-            }
+            return refusal
         # The class (and HTTP status) only, below: the text can carry what the remote side sent.
         if _shopify_create_may_have_run(error):
             logger.warning(

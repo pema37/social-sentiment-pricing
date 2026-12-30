@@ -30,6 +30,9 @@ Shopify throttled (THROTTLED, ShopifyThrottledError since BUG-472) did not run a
 is sent once more after the wait the store's cost bucket needs, and a throttled variant
 update no longer deletes the product it was about to complete.
 
+Shopify takes a second product with the SKU of another. Since 2026-12-29 (BUG-667) the push asks
+for the SKU before it creates anything (TestAnItemWithTheSku).
+
 Everything real but the network (conftest.py). The shop's GraphQL endpoint is a fake that
 records every request (`Shop`); no database: _push_to_shopify writes nothing itself.
 """
@@ -182,6 +185,19 @@ def answer(field: str, payload) -> httpx.Response:
     return httpx.Response(200, json={"data": {field: payload}})
 
 
+def variants_found(*variants: dict, more: str | None = None) -> dict:
+    """What the search for a SKU answers: these variants, and the cursor of its next page if there is one."""
+    return {"nodes": list(variants), "pageInfo": {"hasNextPage": more is not None, "endCursor": more}}
+
+
+def variant(sku: str | None, number: int = 11, product: int = 12, title: str = "The store's widget") -> dict:
+    return {
+        "id": f"gid://shopify/ProductVariant/{number}",
+        "sku": sku,
+        "product": {"id": f"gid://shopify/Product/{product}", "title": title},
+    }
+
+
 def throttled() -> httpx.Response:
     """
     Shopify's answer to a request the app's cost bucket for the store cannot pay for: HTTP 200
@@ -219,11 +235,15 @@ class Shop:
     to raise, for every request; a list of them, one per request in turn, and once they are
     used up the shop's own answer), else the way a shop that takes it answers.
     `served_version`, when set, is the X-Shopify-API-Version header of those answers.
+
+    The search for the product's SKU, which comes before all of that, is listed in `searches`
+    (its variables) and not in `sent`. It finds nothing unless `answers["productVariants"]` says so.
     """
 
-    OPERATIONS = ("productCreate", "productVariantsBulkUpdate", "productDelete", "product")
+    OPERATIONS = ("productVariants", "productCreate", "productVariantsBulkUpdate", "productDelete", "product")
 
     def __init__(self, network, url: str = GRAPHQL_URL):
+        self.searches: list[dict] = []
         self.sent: list[tuple[str, str, dict | None]] = []
         self.tokens: list[str | None] = []
         self.answers: dict[str, object] = {}
@@ -241,7 +261,10 @@ class Shop:
         body = json.loads(request.content)
         document = " ".join(body["query"].split())
         [operation] = [name for name in self.OPERATIONS if f"{name}(" in document]
-        self.sent.append((operation, document, body.get("variables")))
+        if operation == "productVariants":
+            self.searches.append(body["variables"])
+        else:
+            self.sent.append((operation, document, body.get("variables")))
         self.tokens.append(request.headers.get("X-Shopify-Access-Token"))
         prepared = self.answers.get(operation)
         if isinstance(prepared, list):
@@ -251,6 +274,7 @@ class Shop:
         if prepared is not None:
             return prepared
         payload = {
+            "productVariants": variants_found(),
             "productCreate": CREATED,
             "productVariantsBulkUpdate": {"productVariants": [{"id": VARIANT_GID}], "userErrors": []},
             "productDelete": {"deletedProductId": PRODUCT_GID, "userErrors": []},
@@ -337,6 +361,107 @@ def push(module, network, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# What the store has already
+# ---------------------------------------------------------------------------
+
+NOT_ASKED = "Could not check whether the store already has an item with this SKU. Nothing was created: try again later."
+
+
+class TestAnItemWithTheSku:
+    """Nothing links the product to it: it was unlinked, or the product was imported from a file (BUG-667)."""
+
+    @pytest.mark.parametrize("sku_there", ["W-1", " w-1 "])
+    async def test_is_not_created_a_second_time(self, push, shop, sku_there):
+        shop.answers["productVariants"] = answer("productVariants", variants_found(variant("W-10"), variant(sku_there)))
+
+        assert await push() == {
+            "success": False,
+            "error": "An item with SKU 'W-1' already exists in Shopify: The store's widget",
+            "error_code": "DUPLICATE_SKU",
+        }
+        assert shop.sent == []
+
+    async def test_is_none_when_its_sku_only_contains_the_one_asked_for(self, push, shop):
+        others = variants_found(variant("W-10"), variant("RED-W-1"), variant(None), variant(""))
+        shop.answers["productVariants"] = answer("productVariants", others)
+
+        assert await push() == SUCCESS
+
+    async def test_is_looked_for_on_every_page(self, push, shop):
+        pages = [variants_found(variant("W-10"), more="second"), variants_found(variant("W-1"))]
+        shop.answers["productVariants"] = [answer("productVariants", page) for page in pages]
+
+        assert (await push())["error_code"] == "DUPLICATE_SKU"
+        assert [search["after"] for search in shop.searches] == [None, "second"]
+        assert shop.sent == []
+
+    @pytest.mark.parametrize(
+        ("found", "is_it"),
+        [
+            pytest.param(variant(None, number=77), True, id="its-variant"),
+            pytest.param(variant("", product=77), True, id="its-product"),
+            pytest.param(variant("SHOPIFY-77"), True, id="a-copy-the-push-made"),
+            pytest.param(variant(None, number=7, product=770), False, id="another"),
+        ],
+    )
+    async def test_is_the_one_a_sync_named_the_product_after(self, push, shop, found, is_it):
+        """An item without a SKU is imported as "SHOPIFY-<its id>". The store's item still has none."""
+        shop.answers["productVariants"] = answer("productVariants", variants_found(found))
+
+        result = await push(widget(sku="SHOPIFY-77"))
+
+        assert result.get("error_code") == ("DUPLICATE_SKU" if is_it else None)
+        assert shop.searches[0]["query"] == 'sku:"SHOPIFY-77" OR id:77 OR product_id:77'
+
+    @pytest.mark.parametrize(
+        ("sku", "asked"),
+        [
+            (' 5" pipe:A OR sku:* ', 'sku:"5\\" pipe:A OR sku:*"'),
+            ("back\\slash", 'sku:"back\\\\slash"'),
+            ("SHOPIFY-1 OR id:2", 'sku:"SHOPIFY-1 OR id:2"'),
+        ],
+    )
+    async def test_is_searched_by_the_whole_sku_whatever_is_in_it(self, push, shop, sku, asked):
+        await push(widget(sku=sku))
+
+        assert [search["query"] for search in shop.searches] == [asked]
+
+    @pytest.mark.parametrize("sku", [None, "", "  "])
+    async def test_is_not_looked_for_without_a_sku(self, push, shop, sku):
+        shop.answers["productVariants"] = answer("productVariants", variants_found(variant(None), variant("")))
+
+        assert await push(widget(sku=sku)) == SUCCESS
+        assert shop.searches == []
+
+    @pytest.mark.parametrize(
+        ("failure", "error", "error_code"),
+        [
+            pytest.param(httpx.Response(401), "Invalid Shopify credentials", "INVALID_CREDENTIALS", id="401"),
+            pytest.param(httpx.Response(429), RATE_LIMITED["error"], "RATE_LIMITED", id="429"),
+            pytest.param(httpx.Response(503), NOT_ASKED, "STORE_CHECK_FAILED", id="503"),
+            pytest.param(httpx.ReadTimeout("slow"), NOT_ASKED, "STORE_CHECK_FAILED", id="timeout"),
+            pytest.param(httpx.Response(200, json=INTERNAL_ERROR), NOT_ASKED, "STORE_CHECK_FAILED", id="its-error"),
+            pytest.param(httpx.Response(200, json={"data": {}}), NOT_ASKED, "STORE_CHECK_FAILED", id="no-answer"),
+        ],
+    )
+    async def test_may_be_there_when_shopify_does_not_say(self, push, shop, waits, failure, error, error_code):
+        shop.answers["productVariants"] = failure
+
+        assert await push() == {"success": False, "error": error, "error_code": error_code}
+        assert shop.sent == []
+
+    async def test_may_be_there_behind_a_thousand_similar_ones(self, push, shop):
+        shop.answers["productVariants"] = answer("productVariants", variants_found(variant("W-10"), more="next"))
+
+        result = await push()
+
+        assert result["error_code"] == "STORE_CHECK_FAILED"
+        assert "too many items with a similar SKU" in result["error"]  # trying again would not help
+        assert len(shop.searches) == 10
+        assert shop.sent == []
+
+
+# ---------------------------------------------------------------------------
 # What is sent
 # ---------------------------------------------------------------------------
 
@@ -368,8 +493,9 @@ class TestWhatIsSent:
                 },
             ),
         ]
-        assert network.sent == [("POST", GRAPHQL_URL)] * 2
-        assert shop.tokens == [TOKEN, TOKEN]
+        assert shop.searches == [{"query": 'sku:"W-1"', "after": None}]
+        assert network.sent == [("POST", GRAPHQL_URL)] * 3
+        assert shop.tokens == [TOKEN] * 3
 
     async def test_only_arguments_and_fields_shopify_documents_for_2026_01_and_later(self, push, shop):
         """What broke the push: productCreate(input: ProductInput) with `bodyHtml` and `variants`."""
@@ -871,7 +997,7 @@ class TestTheVariantUpdateFails:
             "product",
         ]
         assert shop.variables("product") == [{"id": PRODUCT_GID}]
-        assert shop.tokens == [TOKEN] * 5
+        assert shop.tokens == [TOKEN] * 6  # with the search for the SKU
 
     @pytest.mark.parametrize(
         "check",
@@ -1078,7 +1204,7 @@ class TestOneApiVersion:
         shop = Shop(network, url=newer)
 
         assert await push() == SUCCESS
-        assert network.sent == [("POST", newer)] * 2
+        assert network.sent == [("POST", newer)] * 3
         assert shop.operations == ["productCreate", "productVariantsBulkUpdate"]
 
     async def test_a_push_served_by_another_version_is_reported(self, push, shop, caplog, version_warnings):

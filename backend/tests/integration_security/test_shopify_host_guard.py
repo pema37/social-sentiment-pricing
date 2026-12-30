@@ -301,6 +301,8 @@ class TestRetryableClientShopifyRequests:
 
 
 class TestProductPushToShopify:
+    NOTHING_FOUND = {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}  # no item with the SKU
+
     @pytest.fixture
     def push(self, network, monkeypatch):
         module = importlib.import_module("services.integration.product_sync_service")
@@ -333,6 +335,7 @@ class TestProductPushToShopify:
     @pytest.mark.parametrize("store_url", GOOD_STORE_URLS)
     async def test_a_shop_gets_the_product_at_the_same_url_shopify_service_uses(self, push, network, store_url):
         answers = {
+            "productVariants": self.NOTHING_FOUND,
             "productCreate": {
                 "product": {
                     "id": "gid://shopify/Product/42",
@@ -348,8 +351,8 @@ class TestProductPushToShopify:
 
         def shop(request):
             query = json.loads(request.content)["query"]
-            [mutation] = [name for name in answers if f"{name}(" in query]
-            return httpx.Response(200, json={"data": {mutation: answers[mutation]}})
+            [operation] = [name for name in answers if f"{name}(" in query]
+            return httpx.Response(200, json={"data": {operation: answers[operation]}})
 
         network.answer("POST", GRAPHQL_URL, shop)
 
@@ -361,13 +364,20 @@ class TestProductPushToShopify:
             "external_variant_id": "7",
             "platform": "shopify",
         }
-        # Created, then its default variant priced (BUG-469): both requests to ShopifyService's URL.
-        assert network.sent == [("POST", GRAPHQL_URL)] * 2
-        assert [request.headers["X-Shopify-Access-Token"] for request in network.requests] == [TOKEN, TOKEN]
+        # Asked for its SKU (BUG-667), created, then its default variant priced (BUG-469): every
+        # request to ShopifyService's URL.
+        assert network.sent == [("POST", GRAPHQL_URL)] * 3
+        assert [request.headers["X-Shopify-Access-Token"] for request in network.requests] == [TOKEN] * 3
 
     async def test_any_other_failure_reports_a_fixed_text(self, push, network):
         """str(exception) used to be the error, and the route returns it to the caller."""
-        network.answer("POST", GRAPHQL_URL, RuntimeError(REMOTE_TEXT))
+
+        def shop(request):
+            if "productVariants(" in json.loads(request.content)["query"]:
+                return httpx.Response(200, json={"data": {"productVariants": self.NOTHING_FOUND}})
+            raise RuntimeError(REMOTE_TEXT)
+
+        network.answer("POST", GRAPHQL_URL, shop)
 
         result = await push(SHOP)
 

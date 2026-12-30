@@ -21,6 +21,10 @@ second copy in the merchant's store. So the store is asked first:
   * anything else (an error, a refused token, throttling, an answer that says neither):
     nothing is created, nothing changes, and the result says why.
 
+The store may also have the item without any link to it (it was unlinked, or the product was
+imported from a file): Shopify is asked for the SKU before a product is created, since it
+takes a second one with the same SKU (BUG-667, TestAnItemTheStoreHasAlready).
+
 The bulk route also honours integration_id now: only that store, and only when it is the
 caller's and active.
 
@@ -40,7 +44,7 @@ import asyncio
 import importlib
 import importlib.util
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -114,7 +118,9 @@ def shopify_product_node(product_id: str, variant_ids: list[str], prices: dict |
 class ShopifyStore:
     """
     The shop's GraphQL endpoint. `products`: numeric product id -> its variant ids;
-    `prices`: variant id -> (price, compareAtPrice), for variants not priced ("19.99", None).
+    `prices`: variant id -> (price, compareAtPrice), for variants not priced ("19.99", None);
+    `skus`: variant id -> its SKU, "W-1" for the others. The search for a SKU before a product
+    is created is answered from them and not listed in `calls`.
 
     `calls` lists what was asked, in order: ("fetch", id) for the product query with the
     ProductFields fragment (ShopifyService.fetch_single_product), ("check", id) for any
@@ -128,6 +134,7 @@ class ShopifyStore:
     def __init__(self, network):
         self.products: dict[str, list[str]] = {}
         self.prices: dict[str, tuple[str, str | None]] = {}
+        self.skus: dict[str, str] = {}
         self.calls: list[tuple[str, str | None]] = []
         self.created: list[tuple[str, str]] = []
         self.variant_updates: list[dict] = []
@@ -145,6 +152,8 @@ class ShopifyStore:
         assert request.headers["X-Shopify-Access-Token"] == SHOPIFY_TOKEN
         body = json.loads(request.content)
         query, variables = body["query"], body.get("variables") or {}
+        if "productVariants(" in query:
+            return self._search(variables["query"])
         if "productCreate(" in query:
             kind, product_id = "create", None
         elif "productVariantsBulkUpdate(" in query:
@@ -172,6 +181,21 @@ class ShopifyStore:
         node = shopify_product_node(product_id, variants, self.prices) if variants is not None else None
         return httpx.Response(200, json={"data": {"product": node}})
 
+    def _search(self, query: str) -> httpx.Response:
+        sku = query.removeprefix('sku:"').removesuffix('"')
+        nodes = [
+            {
+                "id": f"gid://shopify/ProductVariant/{variant_id}",
+                "sku": self.skus.get(variant_id, "W-1"),
+                "product": {"id": f"gid://shopify/Product/{product_id}", "title": "The store's widget"},
+            }
+            for product_id, variant_ids in self.products.items()
+            for variant_id in variant_ids
+            if sku in self.skus.get(variant_id, "W-1")
+        ]
+        found = {"nodes": nodes, "pageInfo": {"hasNextPage": False, "endCursor": None}}
+        return httpx.Response(200, json={"data": {"productVariants": found}})
+
     def _create(self) -> httpx.Response:
         """A product with its one default variant, priced as Shopify prices it: 0.00."""
         product_id, variant_id = str(self._next_id), str(self._next_id + 1)
@@ -188,7 +212,9 @@ class ShopifyStore:
     def _update(self, variants: list[dict]) -> httpx.Response:
         self.variant_updates.extend(variants)
         for variant in variants:
-            self.prices[variant["id"].rsplit("/", 1)[-1]] = (variant["price"], None)
+            variant_id = variant["id"].rsplit("/", 1)[-1]
+            self.prices[variant_id] = (variant["price"], None)
+            self.skus[variant_id] = variant["inventoryItem"]["sku"]
         updated = [{"id": variant["id"]} for variant in variants]
         return httpx.Response(
             200, json={"data": {"productVariantsBulkUpdate": {"productVariants": updated, "userErrors": []}}}
@@ -910,6 +936,29 @@ DELETE_REFUSED = httpx.Response(
 )
 
 
+class TestAnItemTheStoreHasAlready:
+    """Shopify has an item with the product's SKU, and nothing links the product to it (BUG-667)."""
+
+    @pytest.mark.parametrize("stale", [False, True], ids=["no-link", "a-link-to-an-item-that-is-gone"])
+    async def test_is_not_created_a_second_time(self, service, merchant, shopify_store, links_of, user_id, stale):
+        shopify = await merchant.shopify()
+        product = await merchant.product()
+        if stale:
+            await merchant.link(product, shopify, "42", "7", enabled=False)
+        shopify_store.products["50"] = ["51"]
+        shopify_store.skus["51"] = product.sku
+
+        result = await service.bulk_push_products(user_id)
+
+        assert counts(result) == {"pushed": 0, "relinked": 0, "skipped": 0, "failed": 1}, result
+        [detail] = result["details"]
+        assert detail["error_code"] == "DUPLICATE_SKU"
+        assert detail["error"] == f"An item with SKU '{product.sku}' already exists in Shopify: The store's widget"
+        assert "create" not in shopify_store.kinds
+        links = await links_of(product)
+        assert [stale_link_untouched(link, "42", "7") for link in links] == ([True] if stale else [])
+
+
 class TestShopifyPushThatStopsHalfway:
     """
     Shopify creates the product (productCreate), then refuses its price or SKU
@@ -1446,6 +1495,7 @@ def listed_link(link, integration, store_url: str, platform: str, *, status: str
         "integration_id": str(integration.id),
         "platform": platform,
         "store_url": store_url,
+        "integration_status": "active",
         "external_product_id": link.external_product_id,
         "external_variant_id": link.external_variant_id,
         "sync_enabled": link.sync_enabled,
@@ -1468,6 +1518,18 @@ class TestSyncStatus:
     and an active store with no enabled link for the product is offered: a push to it
     relinks the product the store still has, or pushes it again, never twice (BUG-461).
     """
+
+    async def test_the_links_come_oldest_first(self, api, merchant, db):
+        """The query named no order: PostgreSQL moves a changed row, so the card's rows could change places."""
+        shopify, product = await merchant.shopify(), await merchant.product()
+        newer = await merchant.link(product, shopify, "42", "7")
+        older = await merchant.link(product, shopify, "42", "8")
+        newer.created_at, older.created_at = LONG_AGO, LONG_AGO - timedelta(days=1)
+        await db.commit()
+
+        body = await sync_status_of(api, product)
+
+        assert [link["external_variant_id"] for link in body["links"]] == ["8", "7"]
 
     async def test_an_enabled_link_is_active_and_its_store_is_not_offered(self, api, merchant, network):
         shopify = await merchant.shopify()
