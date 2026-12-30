@@ -90,7 +90,10 @@ def subscription(charge=CHARGE, name="ActualPrice Professional", status="ACTIVE"
 
 
 class FakeShopify:
-    """One shop's Admin GraphQL API: its app installation's active subscriptions. Remembers every request."""
+    """
+    One shop's Admin GraphQL API: its app installation's active subscriptions, each of which it
+    also gives by its id. Remembers every request.
+    """
 
     def __init__(self, token: str):
         self.token = token
@@ -101,9 +104,14 @@ class FakeShopify:
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         assert request.headers["X-Shopify-Access-Token"] == self.token
-        query = json.loads(request.content)["query"]
-        assert "currentAppInstallation" in query and "activeSubscriptions" in query, query
+        body = json.loads(request.content)
+        query = body["query"]
         assert "mutation" not in query  # nothing is ever changed on Shopify here
+        if "node(id: $id)" in query:  # GET /status asks where a plan with another charge is paid (BUG-980)
+            self.requests.append("charge")
+            known = [entry for entry in self.active if entry["id"] == body["variables"]["id"]]
+            return httpx.Response(200, json={"data": {"node": known[0] if known else None}})
+        assert "currentAppInstallation" in query and "activeSubscriptions" in query, query
         self.requests.append("activeSubscriptions")
         if isinstance(self.answer, BaseException):
             raise self.answer
@@ -809,6 +817,8 @@ class TestTheStatusReadRepairsWhatTheWebhookCouldNot:
         assert REMOTE_TEXT not in response.text
         assert await world.everything() == before
         assert any("OperationalError" in record.getMessage() for record in caplog.records)
+        # Nothing more is read with the integration, which the rollback expired.
+        assert not any("MissingGreenlet" in record.getMessage() for record in caplog.records)
         assert_nothing_remote_or_secret_logged(caplog)
 
     async def test_an_unreadable_answer_records_nothing(self, world):
@@ -976,9 +986,11 @@ class TestALowerPlanShopifyAlreadyBills:
         before = await world.everything()
 
         assert (await world.approve()).json() == NOT_ACTIVATED
+        assert world.other_shopify.requests == []
         assert (await status_read(world, merchant)).status_code == 200
         assert await world.everything() == before
-        assert world.other_shopify.requests == []
+        # The status also says which store pays for the plan (BUG-980): one in use is asked for the charge.
+        assert world.other_shopify.requests == (["charge"] if other_shop == "connected" else [])
 
     async def test_another_shop_only_typed_in_never_billed_anything_and_does_not_block_it(self, world):
         """An integration that never completed OAuth (POST /oauth/init alone) holds no token and never did."""

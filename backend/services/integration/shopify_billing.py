@@ -54,6 +54,7 @@ from models.integration import EcommercePlatform, Integration, IntegrationStatus
 from models.subscription import Subscription
 from schemas.shopify_billing import (
     SHOPIFY_PLANS,
+    PlanPaidIn,
     ShopifyBillingStatusResponse,
     ShopifyCancelResponse,
     ShopifySubscribeResponse,
@@ -95,8 +96,8 @@ _CANCEL_FAILED_MESSAGE = (
 )
 # Answers for an account with several Shopify stores (BUG-825). It has one plan, which Shopify
 # bills on one of them: a change, or a charge to verify, that names no store asks which one is
-# meant, and in a store that does not pay for the plan neither a change to Free nor a
-# cancellation ends the plan.
+# meant. In a store that does not pay for the plan neither a change to Free nor a cancellation
+# ends it, and no paid plan is started: that would be a second charge (BUG-980).
 _NAME_THE_STORE_MESSAGE = (
     "Several Shopify stores are connected, so nothing was changed. Open ActualPrice in the Shopify admin "
     "of the store you mean, then try again (API requests name it as shop_domain)."
@@ -110,6 +111,23 @@ _CANCELLED_HERE_ONLY_MESSAGE = (
     "The subscription of this store was cancelled. Your plan is unchanged: "
     "it is paid through another of your Shopify stores."
 )
+# Answer to a change to Free that is done, for a merchant who had no paid plan too (it was
+# "Downgraded to free tier.").
+_FREE_NOW_MESSAGE = "Your plan is Free now."
+# Answers when the plan was paid through a store that is no longer connected here (BUG-986): the
+# plan ends, and its charge, which nothing here can end, may go on. The merchant was not told.
+_PAID_BY_UNCONNECTED_STORE_MESSAGE = (
+    f"{_FREE_NOW_MESSAGE} It was paid through a store that is no longer connected here. "
+    "If ActualPrice is still installed in that store, Shopify goes on billing it. "
+    "Uninstall ActualPrice there to end the charge."
+)
+_CANCELLED_AND_PAID_BY_UNCONNECTED_STORE_MESSAGE = (
+    f"The subscription of this store was cancelled. {_PAID_BY_UNCONNECTED_STORE_MESSAGE}"
+)
+# How long another store of the account has to say whether the plan's charge is its own
+# (_charge_on), its waits for Shopify's rate limit included: the merchant waits for it. One that
+# takes longer counts as a store that may pay for the plan.
+OTHER_STORE_SECONDS = 8.0
 # How long the app_subscriptions/update webhook waits for Shopify's list of active
 # subscriptions when it confirms an approved charge (activate_approved_charge): Shopify wants
 # a webhook answered within 5 seconds. A confirmation that takes longer is given up, and the
@@ -140,6 +158,8 @@ ChargeRecording = Literal[
 # AppSubscriptionStatus values (Admin API 2026-01; ACCEPTED is deprecated): what a log line
 # may repeat of the status Shopify answered. Anything else is logged as unknown.
 _SUBSCRIPTION_STATUSES = frozenset({"ACTIVE", "CANCELLED", "DECLINED", "EXPIRED", "FROZEN", "PENDING", "ACCEPTED"})
+# The ones of a subscription that has ended: Shopify bills nothing for it.
+_ENDED_STATUSES = frozenset({"CANCELLED", "DECLINED", "EXPIRED"})
 # The errors' extensions.code values the GraphQL Admin API documents (admin-graphql/2026-01,
 # "Status and error codes": THROTTLED, ACCESS_DENIED, SHOP_INACTIVE, INTERNAL_SERVER_ERROR,
 # "Additional error codes may also be shown"; MAX_COST_EXCEEDED in its sample answers): what a
@@ -358,7 +378,8 @@ class _SubscriptionsRead:
     """
     What _read_subscriptions() learnt: the status and message _read_subscription_status()
     answers, and, for an answer read in full, the integration it was asked for, its shop and
-    Shopify's list of active subscriptions (for get_subscription_status to record from).
+    Shopify's list of active subscriptions (for get_subscription_status, which records from it
+    and asks where the plan is paid).
     """
 
     status: ShopifyBillingStatusResponse
@@ -722,48 +743,108 @@ class ShopifyBillingService:
         shops = {self._shop_host_or_none(row.store_url) for row in connected.scalars().all() if _held_a_token(row)}
         return len(shops - {None}) > 1
 
-    async def _paid_by_another_shop(self, integration: Integration, active_here: str | None) -> bool:
-        """
-        True when the plan of `integration`'s owner is billed on another of their shops
-        (BUG-825): it goes on when the subscription of this shop is cancelled, or when this shop
-        has none. `active_here`: this shop's active subscription, None without one.
+    async def _plan_of(self, integration: Integration) -> Subscription | None:
+        """The one plan of `integration`'s owner, None without one."""
+        plans = await self.session.execute(select(Subscription).where(Subscription.user_id == integration.user_id))
+        return plans.scalar_one_or_none()
 
-        The plan records its charge (shopify_charge_id), not the shop. So this shop is asked for
-        that charge, unless the answer is known: it is `active_here`, or no other shop may still
-        bill the account (_may_still_bill). Shopify answers null for a charge of another shop,
-        and the subscription for one of this shop that has ended.
-
-        Raises what _read_access_token() raises, and BillingCallFailedError when Shopify could
-        not be asked.
+    async def _other_shops_still_billed(self, integration: Integration, shop: str) -> dict[str | None, Integration]:
         """
-        plan = (
-            await self.session.execute(select(Subscription).where(Subscription.user_id == integration.user_id))
-        ).scalar_one_or_none()
-        charge = subscription_gid(plan.shopify_charge_id) if plan is not None else None
-        if charge is None or charge == subscription_gid(active_here):
-            return False
-        shop = self._get_shop_domain(integration)
+        The shops of `integration`'s owner besides `shop` that may still be billed (_may_still_bill),
+        each once, with the integration to ask it with: its ACTIVE one, if it has one.
+        """
         connections = await self.session.execute(
             select(Integration).where(
                 Integration.user_id == integration.user_id,
                 Integration.platform == EcommercePlatform.SHOPIFY,
             )
         )
-        if not any(
-            self._shop_host_or_none(row.store_url) != shop and _may_still_bill(row)
-            for row in connections.scalars().all()
-        ):
-            return False
+        others: dict[str | None, Integration] = {}
+        for row in connections.scalars().all():
+            other = self._shop_host_or_none(row.store_url)
+            if other == shop or not _may_still_bill(row):
+                continue
+            if other not in others or row.status == IntegrationStatus.ACTIVE:
+                others[other] = row
+        return others
 
+    async def _charge_on(self, integration: Integration, shop: str, charge: str, *, quick: bool = False) -> dict | None:
+        """
+        The subscription `charge` as `shop` knows it, asked with `integration`'s token: None for a
+        charge of another shop, and a dict with its status for one of this shop, also when it has
+        ended. `quick`: for a store that others wait for, one more try and OTHER_STORE_SECONDS in
+        all. The token is not part of that: its refresh must not be cut off.
+
+        Raises what _read_access_token() raises, and BillingCallFailedError when Shopify could not
+        be asked or did not answer the question.
+        """
         what = "Checking which store the plan is billed on"
         access_token = await self._read_access_token(integration, what, shop)
+        retries, timeout, in_all = (1, 5.0, OTHER_STORE_SECONDS) if quick else (2, 15.0, None)
         try:
-            async with RetryableClient(shop, "shopify", RetryConfig(max_retries=2), 15.0) as rc:
+            async with (
+                asyncio.timeout(in_all),
+                RetryableClient(shop, "shopify", RetryConfig(max_retries=retries), timeout) as rc,
+            ):
                 data = await self.shopify._graphql(rc, shop, access_token, CHECK_SUBSCRIPTION_QUERY, {"id": charge})
-            return data["node"] is None
+            return data["node"]
         except Exception as exc:
             _log_failure(what, shop, exc)
             raise BillingCallFailedError() from None
+
+    async def _plan_paid_elsewhere(
+        self, integration: Integration, active_here: str | None, *, connected_only: bool = False
+    ) -> tuple[PlanPaidIn | None, str | None]:
+        """
+        Where the plan of `integration`'s owner is billed when it is not on this shop, and the shop
+        that pays: ("another_store", <name>.myshopify.com) for another of their shops (BUG-825), or
+        ("another_store", None) when several may be it, and ("unconnected_store", None) for one that
+        is no longer connected here (BUG-986). The plan goes on there when the subscription of this
+        shop is cancelled, or when this shop has none. (None, None) for a plan without a charge,
+        with one of this shop, or with one that has ended. `active_here`: this shop's active
+        subscription, None without one.
+
+        The plan records its charge (shopify_charge_id), not the shop. So this shop is asked for
+        that charge, unless it is `active_here`. Shopify answers null for a charge of another shop,
+        and the subscription for one of this shop, also when it has ended. When it is not of this
+        shop, the owner's other ACTIVE shops that may still bill the account (_may_still_bill) are
+        asked, one after the other, until one knows it. One that cannot be asked (not ACTIVE, no
+        token that works, no answer) may be the one that pays, so it is "another_store" then too.
+        Without that question two shops named each other once the third, which paid, was deleted
+        here, and the plan could be changed in neither.
+
+        `connected_only`: (None, None), without asking, when no other shop may still bill the
+        account. For a caller that acts on "another_store" only.
+
+        Raises what _read_access_token() raises, and BillingCallFailedError when Shopify could
+        not be asked about this shop.
+        """
+        plan = await self._plan_of(integration)
+        charge = subscription_gid(plan.shopify_charge_id) if plan is not None else None
+        if charge is None or charge == subscription_gid(active_here):
+            return None, None
+        shop = self._get_shop_domain(integration)
+        others = await self._other_shops_still_billed(integration, shop)
+        if connected_only and not others:
+            return None, None
+        if await self._charge_on(integration, shop, charge) is not None:
+            return None, None
+
+        may_pay = set(others)
+        for other, connection in others.items():
+            if other is None or connection.status != IntegrationStatus.ACTIVE or not holds_token(connection):
+                continue
+            try:
+                found = await self._charge_on(connection, other, charge, quick=True)
+            except (BillingReconnectRequiredError, BillingCallFailedError):
+                continue
+            if found is not None:
+                ended = found.get("status") in _ENDED_STATUSES
+                return (None, None) if ended else ("another_store", other)
+            may_pay.remove(other)
+        if not may_pay:
+            return "unconnected_store", None
+        return "another_store", may_pay.pop() if len(may_pay) == 1 else None
 
     @staticmethod
     def _shop_host_or_none(store_url: str) -> str | None:
@@ -891,8 +972,11 @@ class ShopifyBillingService:
         Returns:
             ShopifySubscribeResponse with confirmationUrl
 
-        BUG-825: an account with several Shopify stores has to name the one it means, and its
-        plan becomes free only in the store that pays for it (_paid_by_another_shop).
+        BUG-825: an account with several Shopify stores has to name the one it means. While
+        another of them pays for its plan (_plan_paid_elsewhere), the plan does not become free
+        here, and no paid plan is started here: Shopify would bill both (BUG-980). When the store
+        that paid is no longer connected, the plan becomes free, and the message says that its
+        charge may go on (BUG-986).
         """
         # Validate tier
         plan_config = SHOPIFY_PLANS.get(tier)
@@ -924,11 +1008,14 @@ class ShopifyBillingService:
             # Shopify's subscriptions cannot be read, nothing changes: an error is no proof that
             # there is nothing to cancel. Both used to answer "Downgraded" in any case, and a
             # failed read moved the merchant to free while the charge went on.
+            paid_in = None
             try:
                 status_resp, unreadable = await self._read_subscription_status(user_id, shop_domain)
                 if unreadable:
                     return ShopifySubscribeResponse(success=False, tier="free", message=unreadable)
-                if not status_resp.has_active_subscription and await self._paid_by_another_shop(integration, None):
+                if not status_resp.has_active_subscription:
+                    paid_in, _ = await self._plan_paid_elsewhere(integration, None)
+                if paid_in == "another_store":
                     return ShopifySubscribeResponse(success=False, tier="free", message=_PAID_BY_ANOTHER_STORE_MESSAGE)
             except BillingReconnectRequiredError:
                 return ShopifySubscribeResponse(success=False, tier="free", message=RECONNECT_REQUIRED_MESSAGE)
@@ -939,17 +1026,22 @@ class ShopifyBillingService:
             # "nothing to cancel" and the plan moved to free).
             if status_resp.has_active_subscription:
                 cancelled = await self.cancel_subscription(prorate=True, user_id=user_id, shop_domain=shop_domain)
-                # BUG-825: the plan goes on when another store pays for it. Only this store's charge ended.
-                if not cancelled.success or cancelled.message == _CANCELLED_HERE_ONLY_MESSAGE:
+                # Only this store's charge ended: the plan goes on when another store pays for it
+                # (BUG-825), and the charge of a store that is no longer connected may (BUG-986).
+                if not cancelled.success or cancelled.message in (
+                    _CANCELLED_HERE_ONLY_MESSAGE,
+                    _CANCELLED_AND_PAID_BY_UNCONNECTED_STORE_MESSAGE,
+                ):
                     return ShopifySubscribeResponse(success=cancelled.success, tier="free", message=cancelled.message)
             else:
                 await self._downgrade_local_subscription(integration)
+            unconnected = paid_in == "unconnected_store"
             return ShopifySubscribeResponse(
                 success=True,
                 confirmation_url=None,
                 shopify_subscription_id=None,
                 tier="free",
-                message="Downgraded to free tier.",
+                message=_PAID_BY_UNCONNECTED_STORE_MESSAGE if unconnected else _FREE_NOW_MESSAGE,
             )
 
         # Find integration
@@ -970,6 +1062,11 @@ class ShopifyBillingService:
             logger.warning(f"Billing refused for integration {integration.id}: store URL is not a Shopify shop domain")
             return ShopifySubscribeResponse(success=False, tier=tier, message=_NOT_A_SHOP_MESSAGE)
         try:
+            # BUG-980: a second charge was started in a store that does not pay for the plan. Asked
+            # before the token is read, which ends the transaction this opens (BUG-726).
+            paid_in, _ = await self._plan_paid_elsewhere(integration, None, connected_only=True)
+            if paid_in == "another_store":
+                return ShopifySubscribeResponse(success=False, tier=tier, message=_PAID_BY_ANOTHER_STORE_MESSAGE)
             access_token = await self._read_access_token(integration, "Creating the Shopify subscription", shop)
         except BillingReconnectRequiredError:
             return ShopifySubscribeResponse(success=False, tier=tier, message=RECONNECT_REQUIRED_MESSAGE)
@@ -1229,11 +1326,39 @@ class ShopifyBillingService:
         for an approval whose browser never came back and whose webhook could not confirm it.
         From the same answer: no request more than before. Whatever that comes to, the status
         is answered as before.
+
+        Then says where the account's plan is paid when this store does not pay for it
+        (_with_where_the_plan_is_paid; BUG-980, BUG-986).
         """
         read = await self._read_subscriptions(user_id, shop_domain)
-        if read.unreadable is None and read.active and read.integration is not None:
-            await self._record_pending_charge(read.integration, read.shop, read.active)
-        return read.status
+        if read.unreadable is not None or read.integration is None:
+            return read.status
+        if read.active:
+            recorded = await self._record_pending_charge(read.integration, read.shop, read.active)
+            if recorded == "not_confirmed":  # the database failed, and the rollback expired the integration
+                return read.status
+        return await self._with_where_the_plan_is_paid(read)
+
+    async def _with_where_the_plan_is_paid(self, read: _SubscriptionsRead) -> ShopifyBillingStatusResponse:
+        """
+        The status in `read`, an answer read in full, with plan_paid_in, account_tier and
+        paying_store when this store does not pay for the account's plan (_plan_paid_elsewhere).
+        Shopify is asked more only if the plan has another charge than this store's active one:
+        this store for it, then the account's other ACTIVE stores until one knows it. Never
+        raises: a failure is logged by its type, and the status is answered without the three.
+        """
+        try:
+            paid_in, store = await self._plan_paid_elsewhere(read.integration, read.status.shopify_subscription_id)
+            if paid_in is None:
+                return read.status
+            plan = await self._plan_of(read.integration)
+            # What the charge pays for: a change of plan under Payments (MNEE) leaves the charge as it is.
+            tier = self._tier_from_plan_name(plan.shopify_plan_name or "") or plan.tier
+            return read.status.model_copy(update={"plan_paid_in": paid_in, "paying_store": store, "account_tier": tier})
+        except Exception as exc:
+            logger.warning("Billing status for %s without where the plan is paid (%s)", read.shop, type(exc).__name__)
+            await self._roll_back()
+            return read.status
 
     async def _read_subscription_status(
         self,
@@ -1568,8 +1693,9 @@ class ShopifyBillingService:
         reconnected.
 
         BUG-825: an account with several Shopify stores has to name the one it means. Its plan
-        stays as it is when another of them pays for it (_paid_by_another_shop): only this
-        store's subscription ends.
+        stays as it is when another of them pays for it (_plan_paid_elsewhere): only this
+        store's subscription ends. When the plan was paid through a store that is no longer
+        connected, it becomes free, and the message says that its charge may go on (BUG-986).
         """
         if await self._leaves_the_store_open(user_id, shop_domain):
             return ShopifyCancelResponse(success=False, message=_NAME_THE_STORE_MESSAGE)
@@ -1604,14 +1730,14 @@ class ShopifyBillingService:
             return ShopifyCancelResponse(success=False, message=_NOT_A_SHOP_MESSAGE)
         try:
             access_token = await self._read_access_token(integration, "Cancelling the Shopify subscription", shop)
-            paid_elsewhere = await self._paid_by_another_shop(integration, status.shopify_subscription_id)
+            paid_in, _ = await self._plan_paid_elsewhere(integration, status.shopify_subscription_id)
         except BillingReconnectRequiredError:
             return ShopifyCancelResponse(success=False, message=RECONNECT_REQUIRED_MESSAGE)
         except BillingCallFailedError:
             return ShopifyCancelResponse(success=False, message=_CANCEL_FAILED_MESSAGE)
 
         try:
-            await self.session.commit()  # _paid_by_another_shop read again (BUG-726)
+            await self.session.commit()  # _plan_paid_elsewhere read again (BUG-726)
             async with RetryableClient(shop, "shopify", RetryConfig(max_retries=2), 15.0) as rc:
                 data = await self.shopify._graphql(
                     rc,
@@ -1652,17 +1778,16 @@ class ShopifyBillingService:
                 return ShopifyCancelResponse(success=False, message=_CANCEL_NOT_CONFIRMED_MESSAGE)
 
             logger.info(f"Cancelled Shopify subscription for {shop}")
-            if paid_elsewhere:
+            if paid_in == "another_store":
                 return ShopifyCancelResponse(success=True, message=_CANCELLED_HERE_ONLY_MESSAGE, status="cancelled")
 
             # Downgrade local subscription to free
             await self._downgrade_local_subscription(integration)
 
-            return ShopifyCancelResponse(
-                success=True,
-                message="Subscription cancelled successfully.",
-                status="cancelled",
-            )
+            message = "Subscription cancelled successfully."
+            if paid_in == "unconnected_store":
+                message = _CANCELLED_AND_PAID_BY_UNCONNECTED_STORE_MESSAGE
+            return ShopifyCancelResponse(success=True, message=message, status="cancelled")
 
         except Exception as e:
             _log_failure("Cancelling the Shopify subscription", shop, e)

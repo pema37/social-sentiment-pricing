@@ -24,6 +24,7 @@ import type {
   PaginatedRecommendations,
   PaginatedResponse,
   SentimentAnalyzer,
+  ShopifyBillingStatusResponse,
   SyncLogsResponse,
 } from '@/types';
 import type { useRealtimePrices, useRealtimeSentiment } from '@/lib/ws/hooks';
@@ -91,6 +92,16 @@ describe('paginated types match the backend PaginatedResponse (schemas/common.py
     type Backend = GetOk<'/api/v1/pricing/recommendations'>;
     expectTypeOf<keyof PaginatedRecommendations>().toEqualTypeOf<keyof Backend>();
     expectTypeOf<PageFields<PaginatedRecommendations>>().toEqualTypeOf<PageFields<Backend>>();
+  });
+});
+
+describe('the billing status says where the plan is paid as the backend does (BUG-980)', () => {
+  it('in the answer of GET /api/v1/integrations/shopify/billing/status', () => {
+    type Backend = GetOk<'/api/v1/integrations/shopify/billing/status'>;
+    type WhereThePlanIsPaid = 'plan_paid_in' | 'paying_store' | 'account_tier';
+    expectTypeOf<Pick<ShopifyBillingStatusResponse, WhereThePlanIsPaid>>().toEqualTypeOf<
+      Pick<Backend, WhereThePlanIsPaid>
+    >();
   });
 });
 

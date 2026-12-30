@@ -20,6 +20,9 @@ Flow:
   5. GET  /status        → check active billing status
   6. POST /change-plan   → upgrade/downgrade between Free, Starter, Professional
   7. POST /cancel        → cancel subscription (downgrades to Free)
+
+One plan covers all Shopify stores of an account, and Shopify bills it in one of them: the
+other stores start no charge of their own, and their status says which store pays (BUG-980).
 """
 
 import logging
@@ -148,6 +151,12 @@ async def create_shopify_subscription(
     Returns a confirmation_url to redirect the merchant to Shopify's
     billing approval page. After approval, Shopify redirects back to
     the frontend with a charge_id param.
+
+    400 when another of the caller's Shopify stores pays for the plan (BUG-825): it is changed
+    in that store, and a paid plan here would be a second charge (BUG-980). The free tier still
+    ends a subscription this store has of its own. When the plan was paid through a store that
+    is no longer connected here, its message says that Shopify may go on billing that store
+    (BUG-986).
     """
     service = ShopifyBillingService(db)
     result = await service.create_subscription(
@@ -388,6 +397,12 @@ async def get_shopify_billing_status(
     as active when nothing recorded it yet (R9-G: an approval whose browser never came back to
     POST /verify and that the app_subscriptions/update webhook could not confirm). The answer
     is the same either way.
+
+    When this store does not pay for the account's plan, plan_paid_in says who does: another
+    store of the account ("another_store", BUG-980), which paying_store names unless several may
+    be it and Shopify could not be asked, or one that is no longer connected here
+    ("unconnected_store", BUG-986). account_tier is the plan that is paid there. All three are
+    null otherwise, and when this store could not be asked about it.
     """
     service = ShopifyBillingService(db)
     try:
@@ -421,6 +436,8 @@ async def change_shopify_plan(
     Creates a new subscription with APPLY_IMMEDIATELY replacement
     behavior. Merchant must approve the new charge via Shopify for
     paid tiers (starter/professional).
+
+    400, as for /subscribe, when another of the caller's Shopify stores pays for the plan.
     """
     service = ShopifyBillingService(db)
     result = await service.create_subscription(
@@ -452,6 +469,8 @@ async def cancel_shopify_subscription(
     Calls Shopify's appSubscriptionCancel mutation and downgrades
     the local subscription to free tier, unless another of the caller's Shopify stores pays
     for the plan (BUG-825: then only this store's subscription ends, and the message says so).
+    The message also says when Shopify may go on billing a store that paid for the plan and is
+    no longer connected here (BUG-986).
 
     400, as for /subscribe and /change-plan, when the caller has several stores and names none.
     """

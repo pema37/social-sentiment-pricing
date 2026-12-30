@@ -251,6 +251,16 @@ export interface ShopifyBillingStatusResponse {
   test: boolean;
   price: string | null;
   currency: string | null;
+  /**
+   * Where the account's plan is paid when this store does not pay for it: in another store of the
+   * account (BUG-980), or in one that is no longer connected here (BUG-986). An older backend sends
+   * none of the last three fields.
+   */
+  plan_paid_in?: 'another_store' | 'unconnected_store' | null;
+  /** The store that pays (<name>.myshopify.com), when it is known which one. */
+  paying_store?: string | null;
+  /** The plan that is paid there, whenever plan_paid_in is set. */
+  account_tier?: string | null;
 }
 
 /**

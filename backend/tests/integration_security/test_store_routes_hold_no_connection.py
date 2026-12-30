@@ -56,12 +56,14 @@ UNCLAIMED = UUID("3eb06d94-a7c1-4f52-9d08-71e5fc2b8a6d")  # connected, and nobod
 APPROVED = UUID("d41f9b68-25ac-4e07-b3d5-0c86a7f1e92b")
 PENDING = UUID("58a7c0d2-9f36-4b81-ae4c-d7130e6b2f95")
 PAYMENT = UUID("a90e5b17-c4d8-4f63-92e1-3b7f60d8a254")
+PLAN = UUID("0b6e3d71-48ca-4f95-a2d8-e97c15f3b064")
 
 SHOP = "a-shop.myshopify.com"
 STORE = "https://store.example"
 NEW_STORE = "https://new-store.example"
 KEYS = {"consumer_key": "ck_0123456789", "consumer_secret": "cs_0123456789"}
 CHARGE, NEW_CHARGE = "gid://shopify/AppSubscription/100", "gid://shopify/AppSubscription/200"
+OLD_CHARGE = "gid://shopify/AppSubscription/50"  # SHOP does not list it
 WALLET = "1BoatSLRHtKNngkdXEeobR76b53LETtpyT"
 SECRET = "the-secret-of-the-store's-webhooks"
 WOO_PRODUCT = {
@@ -142,6 +144,15 @@ WAITS = [
     ("POST", "/api/v1/audit/retrospective/email", {"json": {"to_email": "prospect@example.com"}}),
 ]
 
+# What SHOP is asked when the account has a second shop: also whether it knows the plan's charge
+# (BUG-825, BUG-980). With the number of questions and changes that makes.
+WITH_TWO_SHOPS = [
+    ("POST", BILLING + "/subscribe", {"json": {"tier": "professional", "shop_domain": SHOP}}, 2),
+    ("POST", BILLING + "/change-plan", {"json": {"new_tier": "professional", "shop_domain": SHOP}}, 2),
+    ("GET", BILLING + "/status", {"params": {"shop_domain": SHOP}}, 2),
+    ("POST", BILLING + "/cancel", {"json": {"shop_domain": SHOP}}, 3),
+]
+
 # Every request that changes a price or a product at the stores, which it does under a lock.
 PUSHES = [
     ("POST", "/api/v1/products/{product_id}/sync", {}),
@@ -183,6 +194,7 @@ SHOPIFY_ANSWER = {
             subscription(NEW_CHARGE, "ActualPrice Professional"),
         ]
     },
+    "node": None,  # it knows no charge by its id
     "appSubscriptionCreate": {
         "appSubscription": subscription("gid://shopify/AppSubscription/300", "ActualPrice Professional"),
         "confirmationUrl": f"https://{SHOP}/admin/charges/300/confirm",
@@ -365,7 +377,7 @@ async def merchant(engine, tables, account, api, signed_by_shopify):
                     oauth_state="a-state",
                     settings={"pending_shopify_subscription_id": NEW_CHARGE, "pending_tier": "professional"},
                 ),
-                tables.Subscription(user_id=own.id, tier="starter", status="active", shopify_charge_id=CHARGE),
+                tables.Subscription(id=PLAN, user_id=own.id, tier="starter", status="active", shopify_charge_id=CHARGE),
                 pricing,
                 competitor,
             ]
@@ -506,6 +518,40 @@ async def test_no_connection_is_held_while_something_outside_is_asked(method, pa
 
     assert response.status_code < 400, response.text
     assert outside.contacts, f"nothing outside was asked: {response.text}"
+    assert [contact for contact in outside.contacts if contact[1]] == []
+    assert engine.pool.checkedout() == 0
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "sent", "asked"), WITH_TWO_SHOPS, ids=names(case[:3] for case in WITH_TWO_SHOPS)
+)
+async def test_nor_while_a_shop_is_asked_whether_the_plan_is_billed_on_it(
+    method, path, sent, asked, engine, merchant, outside, tables, monkeypatch
+):
+    """The other store is a Shopify shop, too, which the plan may be billed on. SHOP knows the charge."""
+    platform = tables.EcommercePlatform.SHOPIFY
+    await merchant.change(tables.Integration, WOO, platform=platform, store_url="another-shop.myshopify.com")
+    await merchant.change(tables.Subscription, PLAN, shopify_charge_id=OLD_CHARGE)
+    monkeypatch.setitem(SHOPIFY_ANSWER, "node", subscription(OLD_CHARGE, "ActualPrice Starter"))
+
+    response = await merchant.sends(method, path, sent)
+
+    assert response.status_code == 200, response.text
+    assert sum(where.endswith("/graphql.json") for where, _ in outside.contacts) == asked, outside.contacts
+    assert [contact for contact in outside.contacts if contact[1]] == []
+    assert engine.pool.checkedout() == 0
+
+
+async def test_nor_while_the_other_shop_is_asked(engine, merchant, outside, tables):
+    """SHOP does not know the plan's charge. The other shop's answer cannot be read, so it may be the one."""
+    platform = tables.EcommercePlatform.SHOPIFY
+    await merchant.change(tables.Integration, WOO, platform=platform, store_url="another-shop.myshopify.com")
+    await merchant.change(tables.Subscription, PLAN, shopify_charge_id=OLD_CHARGE)
+
+    response = await merchant.sends("GET", BILLING + "/status", {"params": {"shop_domain": SHOP}})
+
+    assert response.json()["paying_store"] == "another-shop.myshopify.com", response.text
+    assert any(where.startswith("POST https://another-shop.myshopify.com/") for where, _ in outside.contacts)
     assert [contact for contact in outside.contacts if contact[1]] == []
     assert engine.pool.checkedout() == 0
 

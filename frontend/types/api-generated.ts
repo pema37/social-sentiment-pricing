@@ -9599,6 +9599,12 @@ export interface components {
             price?: string | null;
             /** Currency */
             currency?: string | null;
+            /** Plan Paid In */
+            plan_paid_in?: ("another_store" | "unconnected_store") | null;
+            /** Paying Store */
+            paying_store?: string | null;
+            /** Account Tier */
+            account_tier?: string | null;
         };
         /**
          * ShopifyCancelRequest

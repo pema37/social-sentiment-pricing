@@ -11,7 +11,7 @@ merchant could be on Free here while Shopify went on charging for the paid plan.
 
 Now only a CANCELLED subscription in the answer moves the plan to Free. Any other answer is
 a 400 that says the plan was not changed, and nothing changes. The change to Free no longer
-reports "Downgraded to free tier." when the cancellation it sent failed, nor downgrades when
+reports that it is done when the cancellation it sent failed, nor downgrades when
 it could not read the merchant's subscriptions from Shopify (an error, or an answer without
 the list): an error is no proof that there is nothing to cancel.
 
@@ -88,6 +88,9 @@ class FakeShopify:
             if self.status_body is not None:
                 return httpx.Response(200, json=self.status_body)
             return httpx.Response(200, json={"data": {"currentAppInstallation": {"activeSubscriptions": self.active}}})
+        if "node(id: $id)" in query:  # the plan's charge, when it is not the active one: this shop's, ended
+            self.operations.append("charge")
+            return httpx.Response(200, json={"data": {"node": {"id": variables["id"], "status": "CANCELLED"}}})
         raise AssertionError(f"unexpected query: {query[:80]}")
 
 
@@ -218,7 +221,7 @@ class TestChangeToFree:
         response = await world.as_merchant.post(f"{BILLING}/{route}", json={field: "free"})
 
         assert response.status_code == 200, response.text
-        assert (response.json()["success"], response.json()["message"]) == (True, "Downgraded to free tier.")
+        assert (response.json()["success"], response.json()["message"]) == (True, "Your plan is Free now.")
         assert world.shopify.operations == ["status", "status", "cancel"]
         assert world.shopify.cancelled == [{"id": SUBSCRIPTION, "prorate": True}]
         assert is_free(await world.plan())
@@ -260,13 +263,14 @@ class TestChangeToFree:
         assert await world.plan() == UNCHANGED
 
     async def test_without_a_subscription_at_shopify_it_is_a_local_change(self, world, route, field):
-        """Positive control: Shopify read, nothing billed there, so there is nothing to cancel."""
+        """Positive control: Shopify read, the plan's charge has ended there, so there is nothing to cancel."""
         world.shopify.active = []
 
         response = await world.as_merchant.post(f"{BILLING}/{route}", json={field: "free"})
 
         assert response.status_code == 200, response.text
-        assert world.shopify.operations == ["status"]
+        assert response.json()["message"] == "Your plan is Free now."
+        assert world.shopify.operations == ["status", "charge"]
         assert is_free(await world.plan())
 
 

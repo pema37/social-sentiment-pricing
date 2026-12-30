@@ -329,6 +329,13 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
         </div>
       )}
 
+      {/* Neither Disconnect nor Delete ends the charge of a store that pays for the plan (BUG-986). */}
+      {showConfirm && integration.platform === 'shopify' && (
+        <p className="mt-4 text-xs text-gray-600">
+          If you pay for ActualPrice in this store, Shopify goes on billing it until you uninstall ActualPrice there.
+        </p>
+      )}
+
       {/* Actions */}
       <div className="mt-4 flex gap-2">
         {/* Sync button - only for active integrations */}

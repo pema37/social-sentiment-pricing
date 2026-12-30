@@ -713,14 +713,17 @@ async def test_a_state_that_cannot_be_saved_still_answers_reconnect(client, merc
 
 
 class TestBillingWithTwoShops:
-    """One plan, billed in SHOP, whose token cannot be read. OTHER_SHOP works and has no subscription."""
+    """
+    One plan, billed in SHOP, whose token cannot be read. OTHER_SHOP works, has no subscription and
+    does not know the plan's charge.
+    """
 
     CHARGE = "gid://shopify/AppSubscription/1"
 
     @pytest_asyncio.fixture
     async def plan(self, client, merchant, network, session_factory, tables, user_id):
         """The account's plan and charge as stored now."""
-        no_subscription = {"data": {"currentAppInstallation": {"activeSubscriptions": []}}}
+        no_subscription = {"data": {"currentAppInstallation": {"activeSubscriptions": []}, "node": None}}
         network.answer(
             "POST",
             f"https://{OTHER_SHOP}/admin/api/2025-10/graphql.json",

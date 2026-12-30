@@ -10,7 +10,7 @@
  * the Shopify billing endpoints instead of MNEE.
  */
 
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import {
   getShopifyPlans,
   getShopifyBillingStatus,
@@ -130,6 +130,16 @@ function openChargeApproval(confirmationUrl: string): void {
 }
 
 /**
+ * Reads the status again after a change of the plan, also after one the API refused: another store
+ * may pay for the plan by now, and the page went on offering every plan (BUG-980). A hook returns
+ * the promise from onSettled, so the change is pending until the new status is there: the page
+ * showed what the change came to next to the old status, which said the opposite.
+ */
+function rereadBilling(queryClient: QueryClient): Promise<void> {
+  return queryClient.invalidateQueries({ queryKey: shopifyBillingKeys.all });
+}
+
+/**
  * Create a Shopify subscription.
  * On success, redirects merchant to Shopify's billing approval page.
  */
@@ -143,8 +153,8 @@ export function useShopifySubscribe() {
         // Redirect merchant to Shopify to approve the charge
         openChargeApproval(result.confirmation_url);
       }
-      queryClient.invalidateQueries({ queryKey: shopifyBillingKeys.all });
     },
+    onSettled: () => rereadBilling(queryClient),
     // settings/billing shows nothing when it fails: the app-wide toast says why (R8-F1).
     meta: { toastErrors: true },
   });
@@ -163,8 +173,8 @@ export function useShopifyChangePlan() {
       if (result.success && result.confirmation_url) {
         openChargeApproval(result.confirmation_url);
       }
-      queryClient.invalidateQueries({ queryKey: shopifyBillingKeys.all });
     },
+    onSettled: () => rereadBilling(queryClient),
     // settings/billing shows nothing when it fails: the app-wide toast says why (R8-F1).
     meta: { toastErrors: true },
   });
@@ -178,9 +188,7 @@ export function useShopifyCancelSubscription() {
 
   return useMutation<ShopifyCancelResponse, Error, ShopifyCancelRequest | undefined>({
     mutationFn: (data) => cancelShopifySubscription(data),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: shopifyBillingKeys.all });
-    },
+    onSettled: () => rereadBilling(queryClient),
     // settings/billing shows nothing when it fails: the app-wide toast says why (R8-F1).
     meta: { toastErrors: true },
   });

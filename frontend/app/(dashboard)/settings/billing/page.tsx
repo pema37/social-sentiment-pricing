@@ -42,7 +42,11 @@ import {
 import { verifyShopifyCharge } from '@/lib/api/shopify-billing';
 import type { ShopifyPlanInfo } from '@/lib/api/shopify-billing';
 import { formatLocaleDate } from '@/lib/domain/dates';
+import { PLANS_CHANGE_ELSEWHERE_TEXT, planChangeMessage, type PlanChangeAnswer } from '@/lib/domain/shopify-billing';
 import { ShopifyBillingStatusAlert, PLANS_NEED_STATUS_TEXT } from '@/components/features/settings/ShopifyBillingStatusAlert';
+import { ShopifyCancelCard } from '@/components/features/settings/ShopifyCancelCard';
+import { ShopifyPlanChangeMessage } from '@/components/features/settings/ShopifyPlanChangeMessage';
+import { PaidElsewhereWarning, PaidInAnotherStore } from '@/components/features/settings/ShopifyPlanPaidElsewhere';
 
 // =============================================================================
 // PLAN DISPLAY CONFIG (shared)
@@ -164,25 +168,33 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
   }, [chargeId, shop, refetchStatus]);
 
   const isLoading = plansLoading || statusLoading;
-  const currentTier = status?.tier || null;
   const hasActiveSub = status?.has_active_subscription || false;
+  // BUG-980: one plan covers all stores of the account. It is changed in the store that pays for it.
+  const paidInAnotherStore = status?.plan_paid_in === 'another_store';
+  const currentTier = (paidInAnotherStore ? status?.account_tier : status?.tier) || null;
+  const showsOwnSub = hasActiveSub && !paidInAnotherStore;
   // The status could not be read: the store may already pay for a plan, so no plan is offered.
   const statusUnknown = billingStatusUnknown(statusError, status);
+  const plansLocked = statusUnknown || paidInAnotherStore;
   const plansNoteId = useId();
 
+  // What the last change came to, once nothing is left to approve (BUG-986).
+  const [changeMessage, setChangeMessage] = useState<string | null>(null);
+  const showAnswer = { onSuccess: (answer: PlanChangeAnswer) => setChangeMessage(planChangeMessage(answer)) };
+
   const handleSubscribe = (tier: ShopifyBillingTier) => {
-    if (statusUnknown) return;
+    if (plansLocked) return;
+    setChangeMessage(null);
     if (hasActiveSub) {
-      changePlanMutation.mutate({ new_tier: tier, shop_domain: shop });
+      changePlanMutation.mutate({ new_tier: tier, shop_domain: shop }, showAnswer);
     } else {
-      subscribeMutation.mutate({ tier, shop_domain: shop });
+      subscribeMutation.mutate({ tier, shop_domain: shop }, showAnswer);
     }
   };
 
   const handleCancel = () => {
-    if (confirm('Are you sure you want to cancel your subscription? You will be downgraded to the free plan.')) {
-      cancelMutation.mutate({ prorate: true, shop_domain: shop });
-    }
+    setChangeMessage(null);
+    cancelMutation.mutate({ prorate: true, shop_domain: shop }, showAnswer);
   };
 
   return (
@@ -236,7 +248,7 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
         </div>
       )}
 
-      {justInstalled && verifyState.status === 'idle' && (
+      {justInstalled && verifyState.status === 'idle' && !isLoading && !plansLocked && (
         <div className="p-4 bg-blue-50 border border-blue-200 rounded-lg flex items-center gap-3">
           <Sparkles className="w-5 h-5 text-blue-600" />
           <div>
@@ -250,6 +262,9 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
 
       {/* The status could not be read (BUG-507 follow-up): the API's text, and how to reconnect */}
       <ShopifyBillingStatusAlert error={statusError} onRetry={() => void refetchStatus()} isRetrying={statusFetching} />
+      {/* What the last change came to (BUG-986), and a plan that this store does not pay for (BUG-980) */}
+      <ShopifyPlanChangeMessage message={changeMessage} />
+      <PaidElsewhereWarning status={status} />
 
       {/* Current Shopify Plan */}
       <Card>
@@ -258,14 +273,18 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
             <CardTitle>Current Plan</CardTitle>
             {isLoading ? (
               <div className="h-4 bg-gray-200 rounded w-48 mt-2 animate-pulse" />
+            ) : paidInAnotherStore ? (
+              <PaidInAnotherStore status={status} />
             ) : hasActiveSub ? (
               <p className="text-sm text-gray-500 mt-1">
-                You are on the <span className="font-medium capitalize">{currentTier}</span> plan
+                {status?.plan_paid_in ? 'This store has a subscription to' : 'You are on'} the{' '}
+                <span className="font-medium capitalize">{currentTier}</span> plan
                 {status?.test && <span className="text-orange-500 ml-1">(test mode)</span>}
               </p>
             ) : (
               <p className="text-sm text-gray-500 mt-1">
                 {statusUnknown ? 'Subscription status unavailable' : 'No active subscription'}
+                {status?.plan_paid_in && ' in this store'}
               </p>
             )}
           </div>
@@ -277,7 +296,7 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
             >
               <RefreshCw className="w-4 h-4" />
             </button>
-            {hasActiveSub && (
+            {showsOwnSub && (
               <span className="px-3 py-1 bg-green-100 text-green-700 text-sm font-medium rounded-full">
                 Active
               </span>
@@ -285,7 +304,7 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
           </div>
         </div>
 
-        {hasActiveSub && (
+        {showsOwnSub && (
           <div className="mt-6 p-4 bg-gray-50 rounded-lg">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
@@ -311,14 +330,11 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
           </div>
         )}
 
-        {hasActiveSub && status?.current_period_end && (
+        {showsOwnSub && status?.current_period_end && (
           <div className="mt-4 flex items-center gap-4 text-sm text-gray-500">
             <div className="flex items-center gap-1">
               <Calendar className="w-4 h-4" />
-              <span>
-                Renews{' '}
-                {formatRenewalDate(status.current_period_end)}
-              </span>
+              <span>Renews {formatRenewalDate(status.current_period_end)}</span>
             </div>
           </div>
         )}
@@ -328,14 +344,16 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
       <Card>
         <div>
           <CardTitle>
-            {statusUnknown ? 'Plans' : hasActiveSub ? 'Change Plan' : 'Choose a Plan'}
+            {plansLocked ? 'Plans' : hasActiveSub ? 'Change Plan' : 'Choose a Plan'}
           </CardTitle>
           <p id={plansNoteId} className="text-sm text-gray-500 mt-1">
             {statusUnknown
               ? PLANS_NEED_STATUS_TEXT
-              : hasActiveSub
-                ? 'Upgrade or downgrade your plan. Changes take effect immediately.'
-                : 'All plans include a 14-day free trial. Cancel anytime.'}
+              : paidInAnotherStore
+                ? PLANS_CHANGE_ELSEWHERE_TEXT
+                : hasActiveSub
+                  ? 'Upgrade or downgrade your plan. Changes take effect immediately.'
+                  : 'All plans include a 14-day free trial. Cancel anytime.'}
           </p>
         </div>
 
@@ -386,7 +404,7 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
                         </span>
                         <span className="text-sm text-gray-500">/month</span>
                       </div>
-                      {plan.trial_days > 0 && (
+                      {plan.trial_days > 0 && !plansLocked && (
                         <p className="text-xs text-blue-600 mt-1">
                           {plan.trial_days}-day free trial
                         </p>
@@ -404,22 +422,20 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
                     </ul>
 
                     <Button
-                      onClick={() =>
-                        handleSubscribe(plan.tier as ShopifyBillingTier)
-                      }
-                      disabled={isCurrent || isPending || statusUnknown}
-                      aria-describedby={statusUnknown ? plansNoteId : undefined}
+                      onClick={() => handleSubscribe(plan.tier as ShopifyBillingTier)}
+                      disabled={isCurrent || isPending || plansLocked}
+                      aria-describedby={plansLocked ? plansNoteId : undefined}
                       variant={config?.popular ? 'primary' : 'secondary'}
                       size="sm"
                       className={`w-full ${config?.popular ? 'bg-purple-600 hover:bg-purple-700' : ''}`}
                       isLoading={isPending}
                     >
-                      {statusUnknown
-                        ? 'Unavailable'
-                        : isCurrent
+                      {isCurrent
                         ? 'Current Plan'
+                        : plansLocked
+                        ? 'Unavailable'
                         : plan.tier === 'free'
-                          ? hasActiveSub ? 'Downgrade to Free' : 'Start for Free'
+                          ? hasActiveSub || status?.plan_paid_in ? 'Downgrade to Free' : 'Start for Free'
                           : hasActiveSub
                             ? 'Switch Plan'
                             : 'Start Free Trial'}
@@ -432,25 +448,7 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
 
       {/* Cancel Subscription */}
       {hasActiveSub && (
-        <Card>
-          <div className="flex items-center justify-between">
-            <div>
-              <CardTitle>Cancel Subscription</CardTitle>
-              <p className="text-sm text-gray-500 mt-1">
-                Cancel your subscription and downgrade to the free plan.
-              </p>
-            </div>
-            <Button
-              onClick={handleCancel}
-              variant="secondary"
-              size="sm"
-              isLoading={cancelMutation.isPending}
-              className="text-red-600 border-red-200 hover:bg-red-50"
-            >
-              Cancel Subscription
-            </Button>
-          </div>
-        </Card>
+        <ShopifyCancelCard status={status} onCancel={handleCancel} isCancelling={cancelMutation.isPending} />
       )}
 
       {/* Billing managed by Shopify notice */}

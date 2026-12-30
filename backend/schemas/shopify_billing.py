@@ -146,8 +146,16 @@ class ShopifyBillingCallbackResponse(BaseModel):
     message: str
 
 
+# Where the account's one plan is paid when the store that was asked does not pay for it: another
+# of its stores (BUG-980), or one that was deleted here or has uninstalled the app (BUG-986).
+PlanPaidIn = Literal["another_store", "unconnected_store"]
+
+
 class ShopifyBillingStatusResponse(BaseModel):
-    """Current Shopify billing status for a merchant."""
+    """
+    Current Shopify billing status for a merchant: the subscription of the store that was asked,
+    and where the account's plan is paid when it is not there.
+    """
 
     has_active_subscription: bool
     tier: str | None = None
@@ -159,6 +167,13 @@ class ShopifyBillingStatusResponse(BaseModel):
     test: bool = False
     price: str | None = None
     currency: str | None = None
+    # None: no plan with a Shopify charge, this store's charge, or it could not be found out.
+    plan_paid_in: PlanPaidIn | None = None
+    # The other store that pays, as <name>.myshopify.com: known from Shopify, or the only one of the
+    # connected stores that may be it.
+    paying_store: str | None = None
+    # The plan that is paid there (starter, professional, ...), set together with plan_paid_in.
+    account_tier: str | None = None
 
 
 class ShopifyCancelResponse(BaseModel):

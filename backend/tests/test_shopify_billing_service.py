@@ -46,16 +46,16 @@ def _service(*, integration, status=NO_SUBSCRIPTION, unreadable=None, cancelled=
         "cancel_subscription",
         "_downgrade_local_subscription",
         "_leaves_the_store_open",
-        "_paid_by_another_shop",
+        "_plan_paid_elsewhere",
     ):
         setattr(svc, name, create_autospec(getattr(svc, name)))
     svc._get_shopify_integration.return_value = integration
     svc._read_subscription_status.return_value = (status, unreadable)
     svc.get_subscription_status.return_value = status
     svc.cancel_subscription.return_value = cancelled
-    # One store, so none of BUG-825's cases (tests/integration_security/test_billing_several_stores.py).
+    # One store, which pays: none of the cases of tests/integration_security/test_billing_several_stores.py.
     svc._leaves_the_store_open.return_value = False
-    svc._paid_by_another_shop.return_value = False
+    svc._plan_paid_elsewhere.return_value = (None, None)
     return svc
 
 

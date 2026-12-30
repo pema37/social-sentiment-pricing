@@ -40,6 +40,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Before the types are generated from staging: right after a push staging still runs the
+      # previous backend, whose schema lacks the fields the push adds (types/__tests__/api-contracts.test.ts).
+      - name: Run type check
+        run: npx tsc --noEmit
+
       # NEW: Generate fresh types from staging backend
       # This is drift detection (the next step only warns), so an unreachable
       # staging server must not fail the job: fall back to the committed types.
@@ -65,9 +70,6 @@ jobs:
             echo ""
             echo "If intentional, run 'npm run generate-types' locally and commit."
           fi
-
-      - name: Run type check
-        run: npx tsc --noEmit
 
       - name: Run linter
         run: npm run lint
@@ -142,14 +144,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # Same fallback as above: build with the committed types if staging is down.
-      - name: Generate types
-        run: |
-          if ! npm run generate-types; then
-            echo "::warning::Could not fetch openapi.json from staging (${STAGING_API_URL}); building with the committed types/api-generated.ts"
-            git checkout -- types/api-generated.ts
-          fi
-
+      # With the committed types, as Vercel builds it (next build checks the types too).
       - name: Build
         run: npm run build
         env:
