@@ -135,7 +135,7 @@ export interface paths {
         put?: never;
         /**
          * Register
-         * @description Create a new user account.
+         * @description Create a new user account. Its address gets a link that confirms it.
          */
         post: operations["register_api_v1_auth_register_post"];
         delete?: never;
@@ -180,7 +180,8 @@ export interface paths {
          *     Swagger UI sends the access token it gets here as a bearer token. The frontend signs
          *     in with POST /login. A form can be submitted from any site without a CORS preflight,
          *     so a cookie set here would let any page sign its visitors in to an account of its
-         *     choosing (see the module docstring).
+         *     choosing (see the module docstring). For the same reason every caller is a stranger to the
+         *     account here (BUG-728): such a page could use up the wrong passwords of a visitor it knows.
          */
         post: operations["login_oauth_api_v1_auth_login_oauth_post"];
         delete?: never;
@@ -205,6 +206,34 @@ export interface paths {
          *     Reads the refresh token from:
          *       1. httpOnly cookie ``ssp_refresh_token`` (preferred — browser clients)
          *       2. JSON body ``refresh_token`` field (fallback — API clients)
+         *
+         *     A token that is refused, wherever it came from, deletes both session cookies
+         *     (_refuse_refresh): they cannot renew the session any more.
+         *
+         *     The new tokens stay in the session of the token presented (its fid, or for a token minted
+         *     before sessions existed, a name derived from it: core.token_revocation.family_of). A token
+         *     of a session that was signed out (POST /logout) is refused like a dead one, and so is one
+         *     issued before the account's password was last reset or changed. When the list of signed-out
+         *     sessions and that time cannot be read (Redis down), 503 REFRESH_UNAVAILABLE and the cookies
+         *     stay: fail closed. They are read after every other check but one, so those refusals do not
+         *     depend on Redis. The one after it refuses a token from before sessions existed that has no
+         *     time left, measured right before the new tokens are made: during an outage such a token
+         *     gets the 503, and within a second python-jose refuses it as expired.
+         *
+         *     A session started before sessions existed keeps the expiry of the token it started from:
+         *     the new refresh token expires with the token presented, so every such session ends at most
+         *     7 days after the deploy. Such a token with no time left is refused like a dead one. A
+         *     session started since gets REFRESH_TOKEN_EXPIRE_DAYS at each refresh, as before.
+         *
+         *     Text python-jose cannot parse, in the cookie or the body, is refused like a dead token
+         *     (_refresh_claims).
+         *
+         *     FIXED (2026-12-11, follow-up of BUG-385): every signed, unexpired refresh token was renewed,
+         *     so a copy of one outlived Sign Out and could be renewed indefinitely.
+         *     FIXED (2026-12-21): at the expiry instant of a token from before sessions existed, the time
+         *     it had left was timedelta(0), and that refresh minted a token of 7 days (in the second
+         *     after, one that had expired already); and a token with a header of JSON nested too deep
+         *     answered 500.
          */
         post: operations["refresh_tokens_api_v1_auth_refresh_post"];
         delete?: never;
@@ -224,7 +253,25 @@ export interface paths {
         put?: never;
         /**
          * Logout
-         * @description Clear httpOnly auth cookies.
+         * @description Sign out: end the session of the refresh token presented, and delete the session cookies.
+         *
+         *     The refresh token is read from the ``ssp_refresh_token`` cookie (browsers) and from an
+         *     optional JSON body ``{"refresh_token": ...}`` (API clients). The session of each valid one
+         *     goes on the list of signed-out sessions that POST /refresh reads (core.token_revocation):
+         *     no token of it is renewed any more, wherever a copy of it is. Holding the token is the
+         *     right to end its session: nothing else is asked.
+         *
+         *     Best effort: when that list cannot be written (Redis down), a warning is logged and the
+         *     session's refresh tokens stay valid until they expire. The answer is the same either way,
+         *     the cookies are always deleted, and any body is accepted: Sign Out never fails for the
+         *     browser. Not ended: access tokens (valid until they expire, up to 60 minutes) and open
+         *     WebSockets.
+         *
+         *     FIXED (2026-12-11, follow-up of BUG-385): only the cookies were deleted, and a copy of the
+         *     refresh token kept renewing the session.
+         *     FIXED (2026-12-21): a token python-jose raised other errors on (a header of JSON nested too
+         *     deep), in the body or the cookie, made Sign Out answer 500 before the cookies were deleted
+         *     and anything was revoked; it is taken for no token now (_refresh_claims).
          */
         post: operations["logout_api_v1_auth_logout_post"];
         delete?: never;
@@ -293,6 +340,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/auth/confirm-email": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Email
+         * @description Confirm an account's e-mail address with the token of a confirmation link: alert e-mails go to
+         *     it from then on (BUG-914). Needs no session: the link may be opened on another device.
+         *
+         *     The link may be used again, for as long as it is valid and the account has the address.
+         */
+        post: operations["confirm_email_api_v1_auth_confirm_email_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/forgot-password": {
         parameters: {
             query?: never;
@@ -304,11 +374,19 @@ export interface paths {
         put?: never;
         /**
          * Forgot Password
-         * @description Request a password reset.
+         * @description Request a password reset: an active account gets a link by e-mail that sets a new password.
          *
          *     The answer is the same whether the address belongs to an active account, to an
-         *     inactive one or to nobody, and so is the work done before it: one token signed and
-         *     one line logged. Reset e-mails are not implemented yet: nothing is sent.
+         *     inactive one or to nobody, and so is the work done before it: one token signed, one
+         *     per-address quota counted, one line logged and one e-mail task scheduled. The e-mail
+         *     goes out after the answer (a background task), and only to an active account that
+         *     has not had three of them in the last half hour.
+         *
+         *     503 for every address, before the address is looked at, when no e-mail can be sent
+         *     (SendGrid not configured, or no usable FRONTEND_URL to link to).
+         *
+         *     FIXED (2026-12-11, BUG-352): the token was signed and thrown away, and the answer said
+         *     a link had been sent: nothing was ever sent.
          */
         post: operations["forgot_password_api_v1_auth_forgot_password_post"];
         delete?: never;
@@ -329,8 +407,48 @@ export interface paths {
         /**
          * Reset Password
          * @description Reset password using a valid reset token.
+         *
+         *     A token works once, for an active account: it is refused when the account has changed
+         *     since the token was signed (users.updated_at later than its iat), which the reset itself
+         *     does (BUG-126). Every refusal of the token is a 400. A new password that cannot be used is a
+         *     422, whatever is wrong with it: the reset page takes a 400 for a dead link.
+         *
+         *     A reset ends the account's sessions: no refresh token issued before it is renewed any more
+         *     (store_new_password). It signs nobody in. Not ended: access tokens, valid until they expire
+         *     (60 minutes). When the sessions cannot be ended (Redis down), 503 PASSWORD_NOT_CHANGED: the
+         *     password stays as it was, and the token can be used again.
+         *
+         *     It also confirms the account's address, which the link went to (BUG-914). And whoever had to wait
+         *     after too many wrong passwords can sign in with the new one at once (BUG-728).
+         *
+         *     FIXED (2026-12-11, BUG-352): an inactive account could set a new password, and a token
+         *     without iat skipped the check that it had not been used.
+         *     FIXED (2026-12-21): a token python-jose cannot parse (no UTF-8 form, a header of JSON nested
+         *     too deep) answered 500; it is no token now (_reset_token_subject), refused with the 400.
+         *     FIXED (2026-12-23, BUG-590): the account's sessions stayed signed in, a thief's included.
          */
         post: operations["reset_password_api_v1_auth_reset_password_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/auth/shopify/session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Shopify Session
+         * @description Exchange a Shopify ID token for an ActualPrice access token of the account the shop is
+         *     linked to (see the module docstring for the answers).
+         */
+        post: operations["create_shopify_session_api_v1_auth_shopify_session_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -353,16 +471,46 @@ export interface paths {
         post?: never;
         /**
          * Delete My Account
-         * @description Delete current user's account (soft delete - deactivates).
+         * @description Delete current user's account (soft delete - deactivates). Needs `current_password`.
+         *
+         *     CHANGED 2026-12-23 (BUG-812): its stores are disconnected with it, and their credentials
+         *     are forgotten. The account is closed whatever a store answers.
          */
         delete: operations["delete_my_account_api_v1_users_me_delete"];
         options?: never;
         head?: never;
         /**
          * Update My Profile
-         * @description Update current user's profile (username, email).
+         * @description Update current user's profile (username, full name, email).
+         *
+         *     A new e-mail address needs `current_password`; the stored one, in any case, is no change
+         *     and needs none. A refusal changes nothing. After a change the old address gets a notice, and
+         *     the new one, which is not confirmed, a link that confirms it.
          */
         patch: operations["update_my_profile_api_v1_users_me_patch"];
+        trace?: never;
+    };
+    "/api/v1/users/me/email-confirmation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Send My Email Confirmation
+         * @description Send the account's address the link that confirms it (POST /auth/confirm-email), unless it is
+         *     confirmed already.
+         *
+         *     429 when too many of these e-mails were asked for, 503 when none can be sent.
+         */
+        post: operations["send_my_email_confirmation_api_v1_users_me_email_confirmation_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/users/me/wallet": {
@@ -401,6 +549,11 @@ export interface paths {
         /**
          * Change My Password
          * @description Change current user's password.
+         *
+         *     The account's sessions end: no refresh token issued before the change is renewed any more
+         *     (store_new_password), and the caller gets the cookies of a new session. Not ended: access
+         *     tokens, valid until they expire (60 minutes). When the sessions cannot be ended (Redis
+         *     down), 503 PASSWORD_NOT_CHANGED: the password and every session stay as they were.
          */
         post: operations["change_my_password_api_v1_users_me_change_password_post"];
         delete?: never;
@@ -465,6 +618,9 @@ export interface paths {
         /**
          * Deactivate User
          * @description Deactivate a user account (Admin only).
+         *
+         *     CHANGED 2026-12-23 (BUG-812): its stores are disconnected with it. They keep their credentials,
+         *     and stay disconnected when the account is activated again: the merchant connects them.
          */
         patch: operations["deactivate_user_api_v1_users__user_id__deactivate_patch"];
         trace?: never;
@@ -499,6 +655,8 @@ export interface paths {
         /**
          * List Products
          * @description List all products for the current user with pagination.
+         *
+         *     The filters and the order hold for all the products, and `total` counts what the filters leave.
          */
         get: operations["list_products_api_v1_products_get"];
         put?: never;
@@ -522,7 +680,7 @@ export interface paths {
         };
         /**
          * Get Product
-         * @description Get a specific product by ID.
+         * @description Get a specific product by ID, with its store links as list_products answers them.
          */
         get: operations["get_product_api_v1_products__product_id__get"];
         put?: never;
@@ -537,6 +695,9 @@ export interface paths {
         /**
          * Update Product
          * @description Update a product (partial update).
+         *
+         *     409 when current_price would change on a product whose price comes from a connected
+         *     store (audit-v-1): the store keeps its price, so the change belongs in the store.
          */
         patch: operations["update_product_api_v1_products__product_id__patch"];
         trace?: never;
@@ -573,6 +734,10 @@ export interface paths {
         /**
          * Get Price Suggestion
          * @description Get AI-powered price suggestion based on sentiment analysis.
+         *
+         *     use_ai: the model explains the price. factors["ai_powered"] says whether it did: when it fails,
+         *     the suggestion keeps its rule-based reasoning (2026-12-23, BUG-716: the generator does not raise
+         *     then, it answers with a built-in text and ai_generated False, which was shown as the AI's).
          */
         get: operations["get_price_suggestion_api_v1_products__product_id__price_suggestion_get"];
         put?: never;
@@ -596,7 +761,7 @@ export interface paths {
          * Generate Description
          * @description Generate AI-powered SEO-optimized product description.
          *
-         *     Uses GPT-4o-mini to create compelling product copy based on:
+         *     Uses Gemini (OpenAI when Gemini fails) to create compelling product copy based on:
          *     - Product name and category
          *     - Keywords configured for sentiment tracking
          *     - Existing description (if any) for improvement
@@ -708,8 +873,12 @@ export interface paths {
          * @description Get the sync status for a product.
          *
          *     Shows:
-         *     - Which stores the product is linked to
-         *     - Which integrations are available for syncing
+         *     - Which stores the product is linked to: every link, with its status ("active", or
+         *       "not_found" for a link disabled because the store did not have the product) and its store's
+         *       (integration_status: the links of a paused or disconnected store stay)
+         *     - Which integrations are available for syncing: the active stores without an active
+         *       link, a store whose links are all not_found included (a push relinks or recreates)
+         *     - Which store items the merchant unlinked from it (BUG-575)
          *     - Last sync timestamps
          */
         get: operations["get_product_sync_status_api_v1_products__product_id__sync_status_get"];
@@ -734,8 +903,11 @@ export interface paths {
          * Bulk Sync Products
          * @description Push multiple products to e-commerce store(s).
          *
-         *     If product_ids is not specified, syncs all products that don't have links.
-         *     Useful for initial setup or recovering from sync issues.
+         *     To the store integration_id names (404 unless it is one of the caller's integrations,
+         *     400 unless it is active), or to every active one. If product_ids is not specified,
+         *     syncs all products a target store has no enabled link for. A product whose link was
+         *     disabled is relinked when the store still has it, and pushed again only when the
+         *     store says it does not. Useful for initial setup or recovering from sync issues.
          */
         post: operations["bulk_sync_products_api_v1_products_sync_bulk_post"];
         delete?: never;
@@ -760,6 +932,15 @@ export interface paths {
          *
          *     This does NOT delete the product from either system - it just
          *     removes the sync relationship. Price changes will no longer be pushed.
+         *
+         *     A sync leaves the store item unlinked from then on (BUG-575). GET /products/{id}/sync-status
+         *     lists it, and it can be linked again.
+         *
+         *     link_id names the one link to delete: 404 unless it is this product's link to this
+         *     store. The Store Sync card sends the link of the row clicked (BUG-473): a store can
+         *     have an active link to the product next to a not-found one. Without link_id, a product
+         *     with several links to the store gets a 409 and nothing is deleted: the route used to
+         *     delete whichever of them the database returned first, which could be the active one.
          */
         delete: operations["unlink_product_from_store_api_v1_products__product_id__link__integration_id__delete"];
         options?: never;
@@ -778,11 +959,36 @@ export interface paths {
         put?: never;
         /**
          * Bulk Import From Store
-         * @description Trigger a full product import from the connected e-commerce platform.
+         * @description Relink a store's products: a full sync of one store, started as the merchant's relink.
          *
-         *     Fires a Celery task that pulls all products from Shopify/WooCommerce
-         *     and creates ProductIntegrationLink records for any unlinked products.
-         *     Fixes the BULK_PRODUCTS_UNLINKED diagnostic issue.
+         *     Starts a full sync of one store in the sync worker with adopt_by_sku (start_integration_sync).
+         *     The sync imports the store's products, re-enables the links of the items it sees again, and
+         *     links each item of the store to the merchant's existing product with the same SKU, products
+         *     the merchant unlinked included. Of the products the BULK_PRODUCTS_UNLINKED diagnostic counts
+         *     (no link at all; the diagnostic panel's "Fix Now" calls this route), it links those whose
+         *     SKU an item of the store has, except a further variant's: all variants of an item go to one
+         *     product. A Shopify item without a SKU is linked to the product an earlier sync made for it
+         *     (BUG-573), whose SKU is "SHOPIFY-<variant id>" or, from an older sync, "SHOPIFY-<product id>".
+         *     An item without a SKU goes back to the product the merchant unlinked it from (BUG-575), except in a
+         *     Shopify store of more than 100 products when that one has a SKU of its own (_create_or_link). It never
+         *     links through a SKU made from a WooCommerce store's id (post ids repeat between sites), nor a
+         *     product actively linked to another store (ProductSyncHandler._refuse_adoption); the sync's log
+         *     counts the items it skipped, by reason.
+         *     A routine sync (POST /integrations/{id}/sync) never links by SKU (round 2b): this route's
+         *     sync was a routine one until 2026-12-14, and linked none of those products while it
+         *     answered that they would be linked.
+         *
+         *     The store: the one integration_id names (404 "Integration not found" unless it is one of
+         *     the caller's, 400 "Integration is not active" unless it is active or in error), or else
+         *     the caller's only active store (404 when there is none, 400 when there are several: the
+         *     caller names one). A body-less POST works as before for a caller with one store.
+         *
+         *     The sync starts as POST /integrations/{id}/sync starts one (start_integration_sync, BUG-489):
+         *     400 "Sync already in progress" while a sync of that store runs, otherwise "syncing", an
+         *     IntegrationSyncLog (its id is the answer's sync_log_id) and the task on the "sync" queue.
+         *     503 when the queue does not take the task: nothing runs, and the store is not left
+         *     "syncing". It used to send the task for the first active store the database returned,
+         *     with no log and no check.
          */
         post: operations["bulk_import_from_store_api_v1_product_sync_sync_bulk_post"];
         delete?: never;
@@ -822,6 +1028,9 @@ export interface paths {
         /**
          * Create Rule
          * @description Create a new pricing rule.
+         *
+         *     - Returns 404 for a product or a competitor that is not the merchant's
+         *     - Returns 422 with the reason when the values cannot work together
          */
         post: operations["create_rule_api_v1_pricing_rules_post"];
         delete?: never;
@@ -848,7 +1057,8 @@ export interface paths {
         post?: never;
         /**
          * Delete Rule
-         * @description Delete a pricing rule.
+         * @description Delete a pricing rule. The recommendations it made and their outcomes stay, without the rule
+         *     (an outcome keeps the rule's type).
          *
          *     - Returns 404 if rule doesn't exist or doesn't belong to user
          *     - Returns 204 No Content on success
@@ -860,9 +1070,13 @@ export interface paths {
          * Update Rule
          * @description Update a pricing rule (partial update).
          *
-         *     - Only updates fields provided in the request body
+         *     - Only updates fields provided in the request body; null empties an optional one
          *     - Automatically updates the updated_at timestamp
-         *     - Returns 404 if rule doesn't exist or doesn't belong to user
+         *     - Returns 404 if rule doesn't exist or doesn't belong to user, or for a product or a competitor
+         *       new on the rule that is not the merchant's
+         *     - Returns 422 with the reason when the values cannot work together, 400 without a product scope.
+         *       A rule stored with such values, or for no product, can be renamed or switched off, not switched
+         *       on. A single value stored out of the range the API takes today is not looked at
          */
         patch: operations["update_rule_api_v1_pricing_rules__rule_id__patch"];
         trace?: never;
@@ -928,7 +1142,8 @@ export interface paths {
          * @description Generate recommendations for all eligible products.
          *
          *     Eligible products:
-         *     - Products with active pricing rules, OR
+         *     - Products an active pricing rule applies to (a rule for one product, a list of products,
+         *       categories or all products), OR
          *     - Products with linked competitor products (for competitor fallback)
          *
          *     This enables:
@@ -941,6 +1156,17 @@ export interface paths {
          *
          *     Previous behavior: Only products with active pricing rules were processed,
          *     which excluded WooCommerce products that had competitors linked but no rules.
+         *
+         *     FIX (2026-12-10): a failed auto-apply inside generate_recommendation rolls the
+         *     session back, which expires every instance loaded in it: current_user and all the
+         *     products below. Reading them afterwards raised MissingGreenlet (product.id in the
+         *     except branch), and the route answered 500. The user id and each product's id and
+         *     name are now read first; generate_recommendation reloads the product it is given,
+         *     and after an error the session is rolled back so that the next product can go on.
+         *
+         *     FIX (2026-12-23): each result with a recommendation has its "status" once an automatic apply
+         *     is over: "applied" when the product's price was changed at once, "pending" when it waits for
+         *     the merchant. "recommendations_applied" counts the applied ones.
          */
         post: operations["generate_all_recommendations_api_v1_pricing_recommendations_generate_all_post"];
         delete?: never;
@@ -1046,12 +1272,25 @@ export interface paths {
          *     or everything is rolled back.
          *
          *     Possible error codes:
-         *     - DAILY_LIMIT_REACHED: User hit their daily approval limit
          *     - NO_ACTIVE_INTEGRATION_LINK: Product not linked to any store
-         *     - PLATFORM_PUSH_FAILED: Store API returned an error
+         *     - INTEGRATION_NOT_ACTIVE (422): The connection of a linked store is in error; nothing pushed
+         *     - VARIANT_PRICES_DIFFER (409): The product's variants have different store prices; nothing pushed
+         *     - PLATFORM_PUSH_FAILED / ALL_PLATFORMS_FAILED / EXCEPTION (502): The store did not take the price
+         *     - STORE_RATE_LIMITED (429): The store refused the price for its rate limit; try again later
+         *     - METADATA_FLUSH_FAILED (502): The store took the price, but it could not be recorded
+         *     - CREDENTIALS_INVALID_RECONNECT_REQUIRED: The store refused the stored credentials
+         *     - OUT_OF_BOUNDS: The recommended price is outside the product's (or rule's) min/max now
          *     - RECOMMENDATION_EXPIRED: Recommendation is past its valid_until date
          *     - INVALID_STATUS: Recommendation is not in PENDING status
+         *     - APPLY_IN_PROGRESS: Another request is applying this recommendation right now
+         *     - APPLY_CONFLICT (409): The store has the price, but the recommendation changed meanwhile
          *     - NOT_FOUND: Recommendation doesn't exist or belongs to another user
+         *
+         *     The merchant approves here: the checks of the automatic paths (Auto-Pricing opt-in,
+         *     approval thresholds) do not apply (automatic=False), nor does the daily limit of automatic
+         *     price changes (apply-b, 2026-12-16, review F2: it answered DAILY_LIMIT_REACHED, 429, from
+         *     the merchant's 4th approval of a day with the default limit of 3). The applied
+         *     recommendation stores the merchant as reviewed_by, so it uses none of that limit.
          */
         post: operations["approve_recommendation_api_v1_pricing_recommendations__recommendation_id__approve_post"];
         delete?: never;
@@ -1097,6 +1336,9 @@ export interface paths {
          *
          *     Note: The /approve endpoint now auto-applies, so this endpoint is mainly
          *     for edge cases where a recommendation was approved but not applied.
+         *
+         *     The merchant applies here: no daily limit of automatic changes, and the applied
+         *     recommendation stores the merchant as reviewed_by (apply-b, 2026-12-16).
          */
         post: operations["apply_recommendation_api_v1_pricing_recommendations__recommendation_id__apply_post"];
         delete?: never;
@@ -1118,9 +1360,14 @@ export interface paths {
          * Process Auto Approvals
          * @description Process all existing PENDING recommendations for auto-approval.
          *
-         *     This checks each pending recommendation against the user's auto-approval
-         *     settings (confidence threshold, max change percent) and auto-applies
-         *     those that qualify.
+         *     This checks each pending recommendation as every automatic apply does
+         *     (the product's Auto-Pricing opt-in, its price unchanged since the
+         *     recommendation, the auto-approval settings) and auto-applies those that
+         *     qualify.
+         *
+         *     The user id is read first: a failed push rolls the session back, which
+         *     expires current_user (FIX 2026-12-10: reading it afterwards raised and
+         *     the route answered 500).
          */
         post: operations["process_auto_approvals_api_v1_pricing_recommendations_process_auto_approvals_post"];
         delete?: never;
@@ -1148,11 +1395,29 @@ export interface paths {
         head?: never;
         /**
          * Update Settings
-         * @description Update pricing settings.
+         * @description Update pricing settings: the settings, and nothing else. Answers with the saved settings.
          *
-         *     FIX: After saving new settings, automatically re-process any PENDING
-         *     recommendations to check if they now qualify for auto-approval under
-         *     the updated thresholds.
+         *     No price is applied here (review F-M2). What the scheduled jobs (workers/celery_app.py) apply
+         *     later, under the settings as saved:
+         *       * workers.tasks.pricing_tasks.generate_all_recommendations (hourly, at minute 0), for the
+         *         merchants with an active pricing rule only: their PENDING recommendations that qualify
+         *         now (ApprovalService.process_auto_approvals), and those it generates that qualify;
+         *       * workers.tasks.pricing_tasks.check_competitor_prices (at minutes 15 and 45): the
+         *         recommendations it has generated (generate_recommendation_for_product) that qualify. A
+         *         product with a PENDING recommendation gets no new one until the merchant decides or it
+         *         expires (recommendation_valid_hours, 48 by default);
+         *       * workers.tasks.pricing_tasks.apply_stuck_recommendations (every 15 minutes): only
+         *         recommendations already AUTO_APPROVED.
+         *     So for a merchant without an active pricing rule, no job checks a PENDING recommendation
+         *     again: one the saved settings now let through waits for the merchant, or expires.
+         *
+         *     A first save writes the new row before the posted values, so they go out as an UPDATE, which
+         *     stores a null as NULL. In an INSERT the ORM leaves out a None whose column has a default:
+         *     blackout hours cleared on a first save were stored as 0-6 UTC, and automatic applies were
+         *     held back every night. (blackout_hours_start and blackout_hours_end are the only settings
+         *     that may be empty and default to a value.) A null for a setting that cannot be empty is
+         *     refused (422) before anything is written: a first save stored the default in its place, and
+         *     a later save failed the commit (503, "A database error occurred").
          */
         patch: operations["update_settings_api_v1_pricing_settings_patch"];
         trace?: never;
@@ -1189,6 +1454,9 @@ export interface paths {
         /**
          * Test Rule
          * @description Test a pricing rule without creating a recommendation.
+         *
+         *     Whether the rule matches the signals, and the price a generation would then recommend for the
+         *     rule's product. The rule's cooldown is not looked at, nor whether the rule is active.
          */
         post: operations["test_rule_api_v1_pricing_rules__rule_id__test_post"];
         delete?: never;
@@ -1209,6 +1477,11 @@ export interface paths {
         /**
          * Simulate Pricing
          * @description Simulate pricing for a product - evaluate all rules without creating recommendations.
+         *
+         *     The merchant's active rules that apply to the product, by priority, each with whether it matches
+         *     and the price a generation would then recommend. The rules' cooldowns are not looked at. A
+         *     generation without a rule that gives a price can still follow the lowest competitor price: the
+         *     reason of a rule that is passed over says so, the price is not shown.
          */
         post: operations["simulate_pricing_api_v1_pricing_simulate_post"];
         delete?: never;
@@ -1435,7 +1708,10 @@ export interface paths {
         };
         /**
          * Get Task Status
-         * @description Check the status of a background task.
+         * @description Check the status of a background task queued by the routes above.
+         *
+         *     Answered to the user who queued it (an ADMIN: any of them); 404 for any other task id, 503
+         *     when who queued it cannot be read (see the module docstring).
          *
          *     States:
          *     - PENDING: Task is waiting to be picked up
@@ -1636,7 +1912,8 @@ export interface paths {
         };
         /**
          * Compare Prices
-         * @description Compare your product price against all tracked competitors.
+         * @description Compare your product price against all tracked competitors. A price in another currency than
+         *     your store's is left out, and the recommendation says so (BUG-625).
          */
         get: operations["compare_prices_api_v1_competitors_compare__product_id__get"];
         put?: never;
@@ -1995,6 +2272,9 @@ export interface paths {
          *     Allows reconnect when the existing integration is in ERROR or
          *     DISCONNECTED state. Only blocks if status is ACTIVE (healthy token).
          *
+         *     Starting a reconnect of a Shopify integration that holds a token changes nothing but its
+         *     state (and the spelling of its address): the merchant may never finish it.
+         *
          *     SECURITY (2026-11-30): an integration nobody owns is no longer taken over here.
          *     From 2026-03-21 this route adopted an unowned integration of the same store (an App
          *     Store install not claimed yet) and emptied its token, so that the merchant's next
@@ -2020,19 +2300,26 @@ export interface paths {
         };
         /**
          * Oauth Callback
-         * @description OAuth callback — three install paths:
+         * @description OAuth callback. Where the browser goes afterwards depends on who started the flow
+         *     (R10-A; `host` selects nothing, and no redirect carries it):
          *
-         *     1. Embedded App Store install (host param present):
-         *        → integrations page with connected=true
+         *     1. Shopify started it (no state, or a state of the install routes: _started_by_shopify):
+         *        → https://admin.shopify.com/store/<name>/apps/<client id>, the app inside the
+         *        merchant's admin, after a success, a failure or a token kept for a claim. There the
+         *        app signs in with the shop's ID token; the exchange names an integration that waits
+         *        for a claim. Without a client ID set: as below.
          *
-         *     2. Direct install URL, merchant was logged in (user_id set, no host):
+         *     2. Started in the app (POST /oauth/init), integration owned (user_id set):
          *        → /integrations?connected=true (integration is fully linked)
          *
-         *     3. Direct install URL, merchant was NOT logged in (user_id=None, no host):
+         *     3. Started in the app, integration nobody owns (user_id=None):
          *        → /login?redirect=/integrations/claim?integration_id=xxx
          *        Frontend login page redirects after auth, claim page links the integration.
          *
-         *     The route has no login: all three paths arrive as a browser redirect from Shopify,
+         *     A failure in 2 or 3 → /integrations?error=oauth_failed&message=..&reason=..&platform=..,
+         *     fixed texts only; a token kept for a claim in 2 → /integrations/claim?integration_id=..
+         *
+         *     The route has no login: every path arrives as a browser redirect from Shopify,
          *     and Shopify signs that redirect. So before anything else happens (no advisory lock,
          *     no database read or write, no outbound request):
          *
@@ -2043,17 +2330,55 @@ export interface paths {
          *       hmac, host, shop, state and timestamp), sorted by name. A parameter that occurs
          *       twice, a missing `hmac` and a missing client secret all fail the check. See
          *       services/integration/shopify_auth.py for the details.
+         *     - the signed `timestamp` must be whole seconds, at most OAUTH_CALLBACK_MAX_AGE_SECONDS
+         *       (10 minutes) old and at most OAUTH_CALLBACK_MAX_SKEW_SECONDS (90 seconds) ahead of
+         *       the server's clock (401 otherwise, BUG-361): a signature never expires, so this is
+         *       what keeps a kept callback URL from being sent again later.
+         *
+         *     A failed code exchange is about the code in this request (a replay's code was used up
+         *     long ago), not about a token the integration already holds: an integration that held
+         *     a token keeps its status, token and error message, so a replay inside the window
+         *     cannot set an ACTIVE integration to ERROR. One without a token is set to ERROR with a
+         *     fixed message, except a PAUSED one, which keeps its status and gets the message
+         *     (BUG-821). Either way only the state this callback brought is used up; a callback without a
+         *     state, or with one of the install routes, leaves the state of a connection in progress where
+         *     it is.
          *
          *     A signed request proves the token comes from the shop, not which of our accounts may
-         *     have it. An integration that a user started and that has never held a token (anyone
-         *     signed in can start one for any shop name) gets the token only if this browser is
-         *     signed in as that user. Otherwise the token is kept for a claim: a new integration
-         *     nobody owns, and a redirect to /integrations/claim?integration_id=... instead of the
-         *     three paths above (see _keep_token_for_a_claim). Integrations that already held a
-         *     token (the app opened again, a reinstall) and unowned ones are continued as before.
+         *     have it. An integration a user owns gets the token without that user's session only
+         *     when it holds the shop's link and the newest pair: it holds a token, is not
+         *     DISCONNECTED, and no other account's integration of the shop holds a pair as new (the
+         *     app opened again, a reinstall: see _may_have_the_token_without_a_session). Any other
+         *     one gets it only if this browser is signed in as its owner: one a user started that
+         *     has never held a token (anyone signed in can start one for any shop name), one its
+         *     owner disconnected, one whose pair another account's later connection retired.
+         *     Otherwise the token is kept for a claim: a new integration nobody owns, and a redirect
+         *     to /integrations/claim?integration_id=... instead of paths 2 and 3 above, or into the
+         *     admin (path 1; see _keep_token_for_a_claim). So it is for an integration nobody owns that holds a token:
+         *     the app opened again before the claim. A first install is continued as before. A PAUSED
+         *     integration stays PAUSED, whether or not it held a token: a new token does not resume
+         *     its syncs and price pushes (BUG-821).
          *
-         *     The integration a state names must be a Shopify integration of the signed shop;
-         *     anything else is refused (400) before anything is written or sent.
+         *     A completed exchange retires every other token of the shop. The shop's other
+         *     integrations that nobody owns and that hold one are deleted with it
+         *     (shop_integrations.delete_superseded_unowned_integrations).
+         *
+         *     A state must be one the install routes signed for this shop (install_state.py), which says
+         *     no more than no state does, or be stored in a Shopify integration of the shop (POST
+         *     /oauth/init), which is then the one continued. Anything else is refused (400) before
+         *     anything is written or sent. An install's own state that is only too old, because the merchant
+         *     approved the app more than a day later, ends in the admin instead, where the app starts the
+         *     install again (2026-12-24: the merchant was left on a page with the 400 as JSON). No other state
+         *     does: one that this deployment cannot verify would come back the same way, without an end.
+         *
+         *     When the token of a connection started in the app could only go to a claim, and another
+         *     connection of the shop is in use (_has_a_connection_in_use), the code is not exchanged at all
+         *     (BUG-814): the exchange would retire that connection's token. The state is used up, and the
+         *     browser is sent to /integrations?error=oauth_failed&reason=connected_elsewhere&...
+         *
+         *     Shopify's answer can take a while, and the merchant can pause, disconnect or delete the
+         *     integration meanwhile. Its status and error message are read again before anything is decided
+         *     or stored (BUG-822); one that is gone ends as a failed exchange does, with nothing stored.
          */
         get: operations["oauth_callback_api_v1_integrations_oauth_callback_get"];
         put?: never;
@@ -2076,6 +2401,14 @@ export interface paths {
         /**
          * Connect Woocommerce
          * @description Connect a WooCommerce store using API keys.
+         *
+         *     The merchant's integration of the store, however its address was spelled, gets the new
+         *     keys and the address as sent (the keys were just checked there); otherwise a new one is
+         *     made (BUG-621, see _woocommerce_integration_of_the_store).
+         *
+         *     Which one that is, is decided after the store has checked the keys, not before (2026-12-23,
+         *     BUG-822): a pause or a deletion that came in meanwhile holds. Two of these requests at once
+         *     make one integration: the second waits for the first, then finds the store connected.
          */
         post: operations["connect_woocommerce_api_v1_integrations_woocommerce_connect_post"];
         delete?: never;
@@ -2129,7 +2462,8 @@ export interface paths {
          *     Now: claim works for any orphaned integration (user_id=None) that has a
          *     real token (not the b"pending" placeholder). Status is set to ACTIVE
          *     on claim — the token was already validated during OAuth, so there's no
-         *     reason to leave the integration in DISCONNECTED state.
+         *     reason to leave the integration in DISCONNECTED state. A claim into the
+         *     claimer's own integration leaves a PAUSED one PAUSED (BUG-821).
          *
          *     SECURITY (2026-11-30): the id of an unowned integration is sent only to the browser
          *     that completed OAuth for it (the callback's redirect), which is what makes it safe
@@ -2142,6 +2476,12 @@ export interface paths {
          *
          *     SECURITY (2026-12-01): the claim page shows what GET /{id}/claim (preview_claim)
          *     answers and sends this request only when the merchant confirms it.
+         *
+         *     FIXED (2026-12-21, BUG-807 review): the claim takes the shop's lock and reads the
+         *     integration again under it. When the app was opened in another window at the same
+         *     moment, the callback retired the pair this claim was copying, and wrote to the
+         *     integration this claim was deleting. Now one waits for the other, and an integration the
+         *     callback has replaced is the 404 below.
          */
         post: operations["claim_integration_api_v1_integrations__integration_id__claim_post"];
         delete?: never;
@@ -2216,7 +2556,25 @@ export interface paths {
          *     1. Verify the new credentials against the store
          *     2. Update the encrypted credentials
          *     3. Clear any error messages
-         *     4. Set status to ACTIVE
+         *     4. Set status to ACTIVE, unless the integration is PAUSED: only the merchant ends a
+         *        pause, through `status` (in this request or a later one). New keys end an error or
+         *        a disconnection, never a pause (BUG-821's rule, the WooCommerce half).
+         *
+         *     CHANGED 2026-12-23 (BUG-816): `status` alone does not take an integration out of
+         *     DISCONNECTED (409). It would count as linked to its shop again, and be given the
+         *     shop's next token, although nobody connected the store.
+         *
+         *     CHANGED 2026-12-23 (BUG-822): the request is applied to the integration as it is once
+         *     the store has answered, not as it was before. A pause set meanwhile stays, and a
+         *     disconnection too: new keys connect a store that was disconnected when they were sent,
+         *     not one disconnected since (409). Nothing of a refused request is stored.
+         *
+         *     CHANGED 2026-12-24 (BUG-661): `settings` replaces what a client stored there. What the app
+         *     notes in them (_APP_SETTINGS) stays as it is.
+         *
+         *     An integration that became ACTIVE, or got new keys and is ACTIVE, has its webhooks
+         *     registered (BUG-640), best effort: the store may have none, for a paused store that is
+         *     connected again gets none, or have disabled them while it was refused.
          */
         patch: operations["update_integration_api_v1_integrations__integration_id__patch"];
         trace?: never;
@@ -2236,6 +2594,17 @@ export interface paths {
          *
          *     The sync runs in a Celery worker via the sync queue.
          *     Poll GET /{integration_id}/sync/progress for real-time updates.
+         *
+         *     Started by start_integration_sync (2026-12-21): it claims the store with one conditional
+         *     UPDATE, so of two requests at once only one starts a sync (the other: 400), creates the
+         *     IntegrationSyncLog that recover_stuck_syncs anchors on (AP-005 BUG 303.01) and the task
+         *     closes by its id, and sends sync_integration_products to the "sync" queue. A routine
+         *     sync: it never adopts the merchant's products by SKU (only the relink, POST
+         *     /product-sync/sync/bulk, asks for that). A task the queue does not take is recorded as a
+         *     failed sync and answered 503.
+         *
+         *     confirm_missing (BUG-574): a sync that would unlink most of the store's products unlinks
+         *     nothing and ends as failed, with their number; the merchant confirms it with that number.
          */
         post: operations["trigger_sync_api_v1_integrations__integration_id__sync_post"];
         delete?: never;
@@ -2306,6 +2675,11 @@ export interface paths {
         /**
          * Push Prices To Platform
          * @description Push all pending price changes to the e-commerce platform.
+         *
+         *     404 with a fixed text for the two refusals PricePushService raises as ValueError (its
+         *     _get_integration): an integration that is not the user's, or not active (2026-12-21: the
+         *     answer was the exception's own text, for any ValueError). Any other ValueError is not a
+         *     refusal: it goes on to the application's handler (a 500 with a fixed text, and Sentry).
          */
         post: operations["push_prices_to_platform_api_v1_integrations__integration_id__push_prices_post"];
         delete?: never;
@@ -2413,7 +2787,7 @@ export interface paths {
         post?: never;
         /**
          * Delete Product Link
-         * @description Remove a product link.
+         * @description Remove a product link. A sync leaves the store item unlinked from then on (BUG-575).
          */
         delete: operations["delete_product_link_api_v1_integrations__integration_id__links__link_id__delete"];
         options?: never;
@@ -2432,7 +2806,16 @@ export interface paths {
         put?: never;
         /**
          * Push Price
-         * @description Push a price update to the e-commerce platform.
+         * @description Set the price of the link's product and push it to the store.
+         *
+         *     audit-r2-5 (2026-12-11): the product has one price, so the new price goes to every active
+         *     link of the product (its variants, in every connected store) through
+         *     EcommercePushService.push_price, as an applied recommendation's does; when their store
+         *     prices differ, nothing is pushed (409). When every store took the price, the product's
+         *     current_price is the new price, committed with its MANUAL PriceHistory row. Refused first:
+         *     a price outside the product's min/max bounds (422) and a link whose price sync is off (422).
+         *     A failed push changes nothing in ActualPrice and answers success false with a fixed text,
+         *     which names the stores that already took the new price (they keep it; AP-003).
          */
         post: operations["push_price_api_v1_integrations__integration_id__push_price_post"];
         delete?: never;
@@ -2457,6 +2840,9 @@ export interface paths {
          *     - A failed token is immediately visible in the DB (status = ERROR)
          *     - init_oauth can detect the ERROR state and allow reconnect
          *     - The Celery health-poll task and this endpoint share the same write path
+         *
+         *     Only for a store that is ACTIVE or in ERROR (BUG-816). For a PAUSED one the answer still
+         *     says what the check found; for a DISCONNECTED one it is "unhealthy".
          */
         get: operations["check_integration_health_api_v1_integrations__integration_id__health_get"];
         put?: never;
@@ -2520,10 +2906,14 @@ export interface paths {
          * Shop Redact
          * @description Handle shop data deletion (48 hours after uninstall).
          *
-         *     Deletes all data associated with the shop:
-         *     - IntegrationSyncLog records
-         *     - ProductIntegrationLink records
-         *     - Integration record itself
+         *     The signature is checked first. Then ShopErasureService erases the shop's data in one
+         *     transaction (services/integration/shop_erasure.py): its integrations with their sync
+         *     logs and product links, the products that came from the shop alone and what derives
+         *     from them. The account, its other stores and the audit rows stay.
+         *
+         *     Answers 200 when there is nothing (left) to erase, so a second delivery is harmless,
+         *     and 500 with a fixed text when the erasure fails: nothing is changed then and Shopify
+         *     delivers the webhook again. Logs carry counts and integration ids only.
          */
         post: operations["shop_redact_api_v1_integrations_shopify_gdpr_shop_redact_post"];
         delete?: never;
@@ -2541,11 +2931,99 @@ export interface paths {
         };
         /**
          * Shopify Install
-         * @description Entry point for Shopify App Store installs.
+         * @description Entry point for Shopify App Store installs, and the app's address in the Shopify admin.
          *     No auth required — this is the first thing Shopify hits.
-         *     Redirects merchant to Shopify's OAuth permission screen.
+         *
+         *     Before anything is read, written or sent, the request must be Shopify's and recent:
+         *     the HMAC over its query string must verify (401 "Invalid HMAC signature"), then its
+         *     signed `timestamp` must be whole seconds, at most OAUTH_CALLBACK_MAX_AGE_SECONDS (10
+         *     minutes) old and at most OAUTH_CALLBACK_MAX_SKEW_SECONDS (90 seconds) ahead of the
+         *     server's clock (401 "Invalid or expired timestamp", BUG-487), the rule of the OAuth
+         *     callback. Shopify signs this URL each time the app is installed or opened. Then the
+         *     shop must be a shop (400 "Invalid shop domain").
+         *
+         *     embedded=1 (the admin loads the app in its frame): 302 to the frontend's dashboard with
+         *     embedded=1, the shop and the signed host. Whether the shop is connected is the exchange's
+         *     to say (POST /api/v1/auth/shopify/session), which has the verified ID token; this route
+         *     only has a signed query, and Shopify's authorize page does not render in the frame. To
+         *     connect, the app calls POST /shopify/install/session.
+         *
+         *     Otherwise (a top-level request: an install in the legacy flow, or the address opened
+         *     directly): redirects the merchant to Shopify's OAuth permission screen, with a new state
+         *     for the callback.
+         *
+         *     Neither way reads or writes the database (since 2026-12-23).
          */
         get: operations["shopify_install_api_v1_integrations_shopify_install_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/integrations/shopify/install/session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Shopify Install From The Admin
+         * @description Start OAuth for the app inside the Shopify admin, which cannot make the request Shopify
+         *     signs that GET /shopify/install needs. Called when the exchange answered "not linked"
+         *     without an integration to claim; the app then opens the answered authorize URL at top
+         *     level (App Bridge's open(url, '_top')). A POST that answers the URL, not a redirect: a
+         *     navigation cannot carry the Authorization header, and the ID token must not travel in a URL.
+         *
+         *       request   Authorization: Bearer <Shopify ID token>. No body; cookies are not read. The
+         *                 only query parameter is retry=1. The shop is the token's and nothing else
+         *                 (a shop in the query or in a body is ignored).
+         *       200       {"authorization_url": "https://admin.shopify.com/store/<name>/oauth/authorize?..."},
+         *                 Cache-Control: no-store. The same URL as GET /shopify/install redirects to.
+         *       401/503   require_shopify_identity's answers, the exchange's own (SHOPIFY_SESSION_INVALID,
+         *                 SHOPIFY_SESSION_UNAVAILABLE).
+         *       409       {"message", "error_code": "SHOPIFY_CONNECT_JUST_FAILED"} unless retry=1: an
+         *                 attempt has just ended (_an_attempt_just_ended). The app shows a button that
+         *                 calls again with retry=1, so a failing callback cannot loop between the admin
+         *                 and Shopify.
+         *       429       the rate limit of POST /oauth/init, per client address.
+         *
+         *     Nothing is written, whatever the answer (since 2026-12-23).
+         *
+         *     The ID token is checked in the body, after the rate limit: as a dependency it would be
+         *     checked before slowapi counts the request, and refused tokens would not count.
+         */
+        post: operations["start_shopify_install_from_the_admin_api_v1_integrations_shopify_install_session_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/integrations/shopify/install/{app_path}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Open A Page Of The App In The Admin
+         * @description A page of the app opened inside the admin while application_url is this backend (a deep
+         *     link, or a reload of a page other than the first): the checks of GET /shopify/install,
+         *     then, for embedded=1 only, 302 to the same page of the frontend with embedded=1, the shop
+         *     and the signed host. The path is not covered by Shopify's signature, so it is passed on
+         *     only when it is a plain page path (_app_page); anything else goes to the dashboard.
+         *     Nothing is read or written. Without embedded=1: 404, as before this route existed.
+         *
+         *     GET /shopify/install/session ends here too, never in the POST route of that path.
+         */
+        get: operations["open_a_page_of_the_app_in_the_admin_api_v1_integrations_shopify_install__app_path__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2605,6 +3083,12 @@ export interface paths {
          *     Returns a confirmation_url to redirect the merchant to Shopify's
          *     billing approval page. After approval, Shopify redirects back to
          *     the frontend with a charge_id param.
+         *
+         *     400 when another of the caller's Shopify stores pays for the plan (BUG-825): it is changed
+         *     in that store, and a paid plan here would be a second charge (BUG-980). The free tier still
+         *     ends a subscription this store has of its own. When the plan was paid through a store that
+         *     is no longer connected here, its message says that Shopify may go on billing that store
+         *     (BUG-986).
          */
         post: operations["create_shopify_subscription_api_v1_integrations_shopify_billing_subscribe_post"];
         delete?: never;
@@ -2630,6 +3114,13 @@ export interface paths {
          *     query param (Shopify redirects back to the app URL after approval).
          *     Confirms the subscription is ACTIVE via GraphQL and updates
          *     the local Subscription record.
+         *
+         *     status "declined" only for a charge Shopify reported not active. A charge that could not
+         *     be verified is status "error" with a fixed text (BUG-507; it was "declined", which the
+         *     billing page shows as "Subscription Not Approved"): reconnect the store when its stored
+         *     access token cannot be used or its integration is in ERROR, name the store when the account
+         *     has several (BUG-825), try again when Shopify could not be asked or its answer could not be
+         *     read.
          */
         post: operations["verify_shopify_charge_api_v1_integrations_shopify_billing_verify_post"];
         delete?: never;
@@ -2647,10 +3138,33 @@ export interface paths {
         };
         /**
          * Shopify Billing Callback
-         * @description Legacy billing callback (GET redirect).
+         * @description Shopify's returnUrl: where the merchant's browser lands after approving a charge
+         *     (create_subscription builds it: ?shop=..&state=.., and Shopify adds charge_id).
          *
-         *     For embedded apps, Shopify redirects to the app URL (frontend) instead
-         *     of this endpoint. This is a fallback that forwards to the frontend.
+         *     No login (BUG-361). It used to require one (get_current_user), and the browser coming
+         *     back from Shopify may carry no session for this API: the embedded app keeps its
+         *     session inside the Shopify admin's frame, and many browsers block the cookie there. So
+         *     the merchant got 401 right after approving. A session is not looked at now; what the
+         *     request may do comes from its `state`:
+         *
+         *       * a state this API signed for the user and the shop, less than an hour old: the
+         *         charge is verified with Shopify, with that shop's stored token, and the local
+         *         subscription activated only if Shopify reports it ACTIVE
+         *         (ShopifyBillingService.complete_billing_return);
+         *       * no state (a returnUrl made before the state existed, or one the state would have
+         *         made longer than Shopify's 255 characters), or one that does not hold (altered,
+         *         expired, another shop's): nothing is looked up or sent.
+         *
+         *     Either way the browser is then sent back into the shop's Shopify admin, to the app
+         *     (BUG-601, the return half; _billing_return_target). Without a shop or without
+         *     SHOPIFY_CLIENT_ID it goes to the frontend's billing page with charge_id only. A charge
+         *     this route does not activate is recorded by the app_subscriptions/update webhook or
+         *     GET /status (R9-G), or by POST /verify from a billing page that has charge_id.
+         *     The redirect goes to the admin or to FRONTEND_URL only, with validated values.
+         *
+         *     So does a return whose verification failed for another reason (BUG-361 follow-up): a
+         *     stored token that cannot be decrypted (another ENCRYPTION_KEY, Bug 313.01) or a database
+         *     error used to answer 500 to the merchant who had just approved the charge.
          */
         get: operations["shopify_billing_callback_api_v1_integrations_shopify_billing_callback_get"];
         put?: never;
@@ -2674,6 +3188,22 @@ export interface paths {
          *
          *     Queries Shopify's activeSubscriptions for the authoritative
          *     subscription state (not our local DB copy).
+         *
+         *     400 with a fixed text asking to reconnect the store when its stored access token cannot
+         *     be used (BUG-507; it was a 500), or its integration is in ERROR (it was "no active
+         *     subscription").
+         *
+         *     From the same answer, it records the charge the caller's store started and Shopify lists
+         *     as active when nothing recorded it yet (R9-G: an approval whose browser never came back to
+         *     POST /verify and that the app_subscriptions/update webhook could not confirm). The answer
+         *     is the same either way.
+         *
+         *     When this store does not pay for the account's plan, plan_paid_in says who does: another
+         *     store of the account ("another_store", BUG-980), which paying_store names unless several may
+         *     be it and Shopify could not be asked, or one that is no longer connected here
+         *     ("unconnected_store", BUG-986). A plan paid with MNEE is "outside_shopify" (BUG-1114).
+         *     account_tier is the plan that is paid there. All three are null otherwise, and when this
+         *     store could not be asked about it.
          */
         get: operations["get_shopify_billing_status_api_v1_integrations_shopify_billing_status_get"];
         put?: never;
@@ -2705,6 +3235,8 @@ export interface paths {
          *     Creates a new subscription with APPLY_IMMEDIATELY replacement
          *     behavior. Merchant must approve the new charge via Shopify for
          *     paid tiers (starter/professional).
+         *
+         *     400, as for /subscribe, when another of the caller's Shopify stores pays for the plan.
          */
         post: operations["change_shopify_plan_api_v1_integrations_shopify_billing_change_plan_post"];
         delete?: never;
@@ -2727,7 +3259,13 @@ export interface paths {
          * @description Cancel the active Shopify subscription.
          *
          *     Calls Shopify's appSubscriptionCancel mutation and downgrades
-         *     the local subscription to free tier.
+         *     the local subscription to free tier, unless another of the caller's Shopify stores pays
+         *     for the plan (BUG-825) or it is paid with MNEE (BUG-1113): then only this store's
+         *     subscription ends, and the message says so.
+         *     The message also says when Shopify may go on billing a store that paid for the plan and is
+         *     no longer connected here (BUG-986).
+         *
+         *     400, as for /subscribe and /change-plan, when the caller has several stores and names none.
          */
         post: operations["cancel_shopify_subscription_api_v1_integrations_shopify_billing_cancel_post"];
         delete?: never;
@@ -2758,7 +3296,8 @@ export interface paths {
          *       - PENDING     → charge created, awaiting approval
          *
          *     Shopify requires a 200 response within 5 seconds — all DB work
-         *     must be fast. No external API calls here.
+         *     must be fast. One external call only, for an ACTIVE charge no local subscription holds
+         *     (below), bounded by WEBHOOK_CONFIRMATION_SECONDS.
          *
          *     Payload shape (relevant fields):
          *       {
@@ -2781,6 +3320,12 @@ export interface paths {
          *     Until 2026-12-01 the update went to the owner of the shop's most recently changed
          *     integration holding a token, so an account that held another shop's token was
          *     downgraded by that shop's cancellation.
+         *
+         *     Except ACTIVE (R9-G): a charge no subscription holds yet is one the merchant approved
+         *     without their browser bringing it back to POST /verify. The shop's integration that started
+         *     it records it once Shopify, asked with that integration's own token, lists it as active
+         *     (_activate_an_approved_charge); otherwise nothing changes, as before, and GET /status
+         *     records it later. Its answer is 200 in every case.
          */
         post: operations["handle_subscription_update_api_v1_integrations_shopify_billing_webhook_subscriptions_update_post"];
         delete?: never;
@@ -2802,38 +3347,14 @@ export interface paths {
          * Handle App Uninstalled
          * @description Handle APP_UNINSTALLED webhook from Shopify.
          *
-         *     Fired immediately when a merchant uninstalls the app.
-         *
-         *     Actions, for every integration of the shop that holds a token:
-         *       1. Mark integration as DISCONNECTED
-         *       2. Clear the stored access token (token is now invalid)
-         *       3. Downgrade its owner's local subscription to free, once, when that plan can only
-         *          be billed through this shop (below)
-         *
-         *     Uninstalling revokes the app's access to the shop, so every token of the shop is dead,
-         *     however many integrations hold one: two accounts that each connected the shop, a
-         *     connection waiting for a claim next to one of an account, connections completed
-         *     without the session and never claimed. Integrations of the shop that hold no token
-         *     are left as they are.
-         *
-         *     Who is downgraded (2026-12-01). Shopify cancels the app's subscription on the shop when
-         *     the app is uninstalled (AppSubscriptionStatus CANCELLED: "the app being uninstalled" is
-         *     one of its causes), so the plan that subscription paid for ends here. That the matching
-         *     app_subscriptions/update reaches us as well is not something to rely on: the shop's
-         *     subscriptions to it are the per-shop ones registered at connection, which go away with
-         *     the app, and Shopify documents no order between the two deliveries. But the subscription
-         *     row records which AppSubscription pays (shopify_charge_id), not which shop it is on. So the uninstall
-         *     downgrades an owner only when the plan can only be on this shop: Shopify bills it and the
-         *     account has no Shopify integration of any other shop that holds or once held a token
-         *     (_plan_billed_through_this_shop_alone; one that never completed OAuth, such as a shop name
-         *     typed into /oauth/init, could not have paid and does not count). Every other owner (an
-         *     account that also holds another shop, for instance one attached by a claim) is left to the
-         *     update of its own AppSubscription, which handle_subscription_update matches exactly. Until
-         *     2026-12-01 every owner was downgraded, and an owner without a subscription was given a
-         *     free one.
+         *     Fired immediately when a merchant uninstalls the app. What it ends (the shop's tokens, and
+         *     the plans only this shop can have paid for) is in record_uninstall
+         *     (services/integration/shopify_uninstall.py).
          *
          *     The shop is the one the signed body names (myshopify_domain); X-Shopify-Shop-Domain,
          *     which the signature does not cover, only when the body names none.
+         *     X-Shopify-Triggered-At, not covered either, is when the merchant uninstalled the app: a
+         *     connection made after that is left alone (2026-12-23, BUG-817).
          *
          *     Note: Full data deletion (GDPR shop/redact) fires 48 hours later
          *     and is handled in shopify_gdpr.py.
@@ -2963,13 +3484,16 @@ export interface paths {
         put?: never;
         /**
          * Shopify Webhook
-         * @description Handle incoming Shopify product webhooks.
+         * @description Handle incoming Shopify product webhooks, and an app/uninstalled registered here before
+         *     2026-12-01.
          *
          *     Headers:
-         *     - X-Shopify-Topic: "products/create", "products/update" or "products/delete"; any other
-         *       topic is answered 200 and changes nothing (after the signature is checked)
+         *     - X-Shopify-Topic: "products/create", "products/update", "products/delete" or
+         *       "app/uninstalled"; any other topic is answered 200 and changes nothing (after the
+         *       signature is checked)
          *     - X-Shopify-Hmac-Sha256: HMAC signature for verification
          *     - X-Shopify-Shop-Domain: The shop domain
+         *     - X-Shopify-Triggered-At: When the event happened (read for app/uninstalled)
          */
         post: operations["shopify_webhook_api_v1_webhooks_shopify__integration_id__post"];
         delete?: never;
@@ -2992,7 +3516,8 @@ export interface paths {
          * @description Handle incoming WooCommerce webhooks.
          *
          *     Headers:
-         *     - X-WC-Webhook-Topic: e.g., "product.created", "product.updated"
+         *     - X-WC-Webhook-Topic: "product.created", "product.updated", "product.deleted", ...; one that
+         *       is not about products is answered 200 and changes nothing (after the signature is checked)
          *     - X-WC-Webhook-Signature: HMAC signature for verification
          *     - X-WC-Webhook-Source: The store URL
          */
@@ -3059,6 +3584,36 @@ export interface paths {
         get: operations["webhook_status_api_v1_webhooks_status_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ws/ticket": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Ws Ticket
+         * @description A one-time ticket for one WebSocket handshake of the signed-in account: send it as
+         *     ``?ticket=<ticket>`` on the handshake URL within ``expires_in`` seconds.
+         *
+         *     Signed in like any other route (core.deps.get_current_user): the bearer token when the
+         *     request carries one, else the session cookie; with the cookie, only from a frontend
+         *     origin, since this is a POST. The
+         *     ticket is bound to the Origin of this request: a handshake from another Origin is refused
+         *     (authenticate_websocket). A request without an Origin header (a client that is not a
+         *     browser; browsers send one with every POST) gets a ticket bound to none.
+         *
+         *     503 when the ticket cannot be stored (Redis is down): fail closed, see core/ws_tickets.py.
+         */
+        post: operations["create_ws_ticket_api_v1_ws_ticket_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3143,6 +3698,9 @@ export interface paths {
         /**
          * Get Subscription
          * @description Get current user's subscription.
+         *
+         *     `billed_through` says that Shopify bills the plan, so that the pages do not offer to change or pay
+         *     for it here, where that is refused (BUG-1113). `on_hold_tier` names a plan that is on hold there.
          */
         get: operations["get_subscription_api_v1_payments_subscription_get"];
         put?: never;
@@ -3168,6 +3726,9 @@ export interface paths {
          *
          *     This cancels any active paid subscription and moves them to free.
          *     No payment required.
+         *
+         *     A plan that Shopify bills answers 400 BILLED_BY_SHOPIFY and stays. When the store that paid is no
+         *     longer known here, the plan becomes Free with a `message`: Shopify may go on billing that store.
          */
         post: operations["downgrade_to_free_api_v1_payments_downgrade_to_free_post"];
         delete?: never;
@@ -3189,10 +3750,21 @@ export interface paths {
          * Subscribe
          * @description Create a subscription payment request.
          *
-         *     Returns payment details for the user to complete via MNEE.
-         *     The recipient_address will be network-specific:
-         *     - For 'ethereum': Returns Ethereum wallet (0x...)
-         *     - For 'bsv': Returns BSV wallet (1... or $handle)
+         *     Returns payment details for the user to complete via MNEE on Ethereum: the
+         *     recipient_address is SSP's Ethereum wallet (0x...), and the wallet must send exactly `amount`
+         *     (the plan's price plus a few last digits that belong to this request alone, "29.00037").
+         *     The network defaults to 'ethereum'.
+         *
+         *     'bsv' answers 400 with BSV_PAYMENTS_UNAVAILABLE: no BSV payment could be verified
+         *     (BUG-337, services/payment/bsv_service.py).
+         *
+         *     A paid plan on Ethereum answers 503 PAYMENTS_NOT_AVAILABLE, and makes nothing, when payments
+         *     are not configured. Configured or not, "free" answers 400 "Free tier doesn't require payment"
+         *     and a tier that is not a plan 400 UNKNOWN_PLAN. 503 NO_PAYMENT_AMOUNT_FREE, which also makes
+         *     nothing: no amount is free for the plan now, or the merchant made too many requests for it.
+         *
+         *     While Shopify bills the merchant's plan, a paid plan answers 400 BILLED_BY_SHOPIFY (or
+         *     NOT_SOLD_BY_SHOPIFY), and DOWNGRADE_FIRST when the store that paid is no longer known here.
          */
         post: operations["subscribe_api_v1_payments_subscribe_post"];
         delete?: never;
@@ -3254,6 +3826,21 @@ export interface paths {
          * Confirm Payment
          * @description Confirm a payment with transaction hash.
          *     Verifies the transaction on blockchain and activates subscription.
+         *
+         *     Safe to repeat with the same transaction hash (SubscriptionService.confirm_payment). HTTP 200
+         *     unless the payment is not the merchant's (404 "Payment not found"); in the body:
+         *       * success true, payment_status "confirmed": the plan is active (subscription_tier/_status);
+         *         also when the payment was confirmed earlier by the same transaction.
+         *       * success false, payment_status "processing": the transaction cannot be checked yet ("Payment
+         *         not confirmed yet. Try again in a few minutes."), or it is on Ethereum with too few
+         *         confirmations ("... Ethereum needs about three minutes for that. ..."); confirm again
+         *         later with it.
+         *       * success false, payment_status "failed": the transaction it waited for cannot pay it, or
+         *         Etherscan still did not show it 24 hours after the payment began to wait for it
+         *         (message: why).
+         *       * success false, payment_status unchanged ("pending", "processing", "failed", "confirmed", ...):
+         *         nothing was changed, message: why (e.g. another amount than the payment's, which the
+         *         message names; or a BSV transaction, BUG-337).
          */
         post: operations["confirm_payment_api_v1_payments__payment_id__confirm_post"];
         delete?: never;
@@ -3273,7 +3860,8 @@ export interface paths {
         put?: never;
         /**
          * Mnee Webhook
-         * @description Handle MNEE payment webhooks.
+         * @description Handle MNEE payment webhooks: check the signature and the payload, then confirm nothing
+         *     (BUG-337, see the module docstring).
          */
         post: operations["mnee_webhook_api_v1_payments_webhook_mnee_post"];
         delete?: never;
@@ -3834,9 +4422,11 @@ export interface paths {
          * Check Product Push Status
          * @description Check exactly what would happen if we pushed a price for this product.
          *
-         *     Simulates the exact query from EcommercePushService.push_price() to show:
+         *     Follows the rule of EcommercePushService.push_price() to show:
          *     - Which platforms it WOULD push to
          *     - Which platforms are SKIPPED and why
+         *
+         *     A price goes to every linked store or to none: _what_stops_a_push says when to none.
          */
         get: operations["check_product_push_status_api_v1_diagnostic_product__product_id__push_status_get"];
         put?: never;
@@ -3876,7 +4466,7 @@ export interface paths {
         };
         /**
          * List Outcomes
-         * @description List recommendation outcomes.
+         * @description List recommendation outcomes, without those of recommendations that ran out unanswered.
          */
         get: operations["list_outcomes_api_v1_outcomes__get"];
         put?: never;
@@ -4099,7 +4689,8 @@ export interface paths {
          * @description Combined dashboard payload — single call for the frontend.
          *
          *     Returns health, top categories by recommendation volume,
-         *     active drift alerts, and latest calibration report.
+         *     active drift alerts, and latest calibration report. Each section's read runs
+         *     in its own savepoint: a failed read costs only its own section (_optional_read).
          */
         get: operations["get_ie_dashboard_api_v1_intelligence_dashboard_get"];
         put?: never;
@@ -4122,7 +4713,10 @@ export interface paths {
          * @description Get Thompson Sampling experiment status for all (or specific) categories.
          *
          *     Returns per-arm statistics including expected reward, pull counts,
-         *     and convergence detection.
+         *     and convergence detection. bandit_state pools every merchant's outcomes in a category: a
+         *     category is shown only when each of its arms that holds outcomes was built from at least
+         *     MIN_MERCHANTS merchants' outcomes (_experiment_categories_shown); none is shown when that
+         *     cannot be read.
          */
         get: operations["get_experiment_statuses_api_v1_intelligence_experiments_get"];
         put?: never;
@@ -4165,7 +4759,8 @@ export interface paths {
          * @description Get calibration accuracy reports.
          *
          *     Shows how well predicted confidence correlates with actual outcomes,
-         *     broken down by confidence bands.
+         *     broken down by confidence bands. With `days`, only outcomes recorded in the
+         *     last `days` days count (the Intelligence page sends its time range).
          */
         get: operations["get_calibration_reports_api_v1_intelligence_calibration_get"];
         put?: never;
@@ -4234,6 +4829,10 @@ export interface paths {
         /**
          * Get Category Detail
          * @description Get detailed performance for a specific category.
+         *
+         *     404 as well when fewer than MIN_MERCHANTS merchants have outcomes in it (k-anonymity: the
+         *     figures pool every merchant's outcomes). The experiment is reported only when the category's
+         *     bandit_state was built from at least MIN_MERCHANTS merchants' outcomes.
          */
         get: operations["get_category_detail_api_v1_intelligence_categories__category_id__get"];
         put?: never;
@@ -4374,6 +4973,9 @@ export interface paths {
          *
          *     Returns cached version if available (< 24h old).
          *     Pass force_refresh=true to regenerate.
+         *
+         *     Rate limited like POST /retrospective: with force_refresh, and on every cache miss (the
+         *     cache is per lookback), it runs the full audit queries and saves a new audit.
          */
         get: operations["get_latest_audit_api_v1_audit_retrospective_latest_get"];
         put?: never;
@@ -4455,7 +5057,7 @@ export interface paths {
         put?: never;
         /**
          * Email Audit Pdf
-         * @description Generate a retrospective audit and email the PDF to a prospect.
+         * @description Generate a retrospective audit and email the PDF to a prospect. Admins only.
          *
          *     This is the "Share via Email" button on the audit dashboard.
          *     Generates a fresh audit, builds the branded PDF, and sends it
@@ -4573,7 +5175,9 @@ export interface paths {
          * Stream Crisis Analysis
          * @description Stream crisis detection analysis via SSE.
          *
-         *     Returns Server-Sent Events with agent thinking in real-time.
+         *     Returns Server-Sent Events with agent thinking in real-time. Requires authentication, and
+         *     counts as one multi-agent run of the caller's AI pipeline budget (429 when it is spent).
+         *     With product_id, the baseline is the product's own (the `baseline` parameter is for the demo).
          */
         get: operations["stream_crisis_analysis_api_v1_crisis_analyze_stream_get"];
         put?: never;
@@ -4613,7 +5217,8 @@ export interface paths {
         };
         /**
          * Stream Launch Analysis Get
-         * @description GET version for simple testing without image upload.
+         * @description GET version for simple testing without image upload. Counts as one multi-agent run of the
+         *     caller's AI pipeline budget (429 when it is spent).
          */
         get: operations["stream_launch_analysis_get_api_v1_launch_analyze_stream_get"];
         put?: never;
@@ -4621,7 +5226,9 @@ export interface paths {
          * Stream Launch Analysis
          * @description Stream launch detection analysis via SSE.
          *
-         *     Accepts optional image upload for multimodal analysis.
+         *     Reads the Reddit posts of the last 30 days that name the competitor; with `simulate_launch`,
+         *     made-up posts instead. Accepts optional image upload for multimodal analysis. Counts as one
+         *     multi-agent run of the caller's AI pipeline budget (429 when it is spent).
          */
         post: operations["stream_launch_analysis_api_v1_launch_analyze_stream_post"];
         delete?: never;
@@ -4716,7 +5323,8 @@ export interface paths {
          *
          *     Accepts an image file (chart/graph) for multimodal analysis.
          *     The Observer agent will analyze the chart patterns in addition
-         *     to the numerical market data.
+         *     to the numerical market data. A chart that cannot be read is
+         *     reported in the stream, which goes on with the numbers alone.
          *
          *     Returns streaming SSE response.
          */
@@ -4741,7 +5349,8 @@ export interface paths {
          * @description Analyze just a chart image without additional market data.
          *
          *     Useful for quick visual pattern recognition on uploaded charts.
-         *     Returns the visual analysis as plain text.
+         *     Returns the visual analysis as plain text; 503 when no model answers, 500 when the chart
+         *     cannot be read.
          */
         post: operations["analyze_image_only_api_v1_trends_visual_analyze_image_only_post"];
         delete?: never;
@@ -4862,10 +5471,16 @@ export interface paths {
          * Trigger Pipeline
          * @description 🚀 Trigger the full autonomous pricing pipeline.
          *
-         *     Executes: Scout → Analyst → Strategist → On-Chain
-         *     No human intervention required.
+         *     Executes: Scout → Analyst → Strategist → simulated on-chain write
+         *     No human intervention required. A demo: the agents' functions answer with simulated data
+         *     (the decision says so in simulated_inputs and in its reasoning), and a price change is a
+         *     simulated on-chain write: nothing is sent to a chain, and no store price is changed.
          *
          *     This is the core demonstration for VETROX AGENTIC 3.0 Track 3 "The Hand."
+         *
+         *     Counts as one run of the caller's AI pipeline budget (core.rate_limit.charge_ai_pipeline):
+         *     429 with Retry-After when it is spent. A request refused before that (422, or 503 when the
+         *     orchestrator cannot be built) costs nothing.
          */
         post: operations["trigger_pipeline_api_v1_autonomous_trigger_post"];
         delete?: never;
@@ -4888,57 +5503,18 @@ export interface paths {
          *     Watch each agent's reasoning in real-time:
          *     - Scout: Market signal detection
          *     - Analyst: Sentiment + risk assessment
-         *     - Strategist: Price calculation + on-chain execution
+         *     - Strategist: Price calculation + simulated on-chain write (no store price is changed)
          *
          *     Connect with EventSource in the browser or curl -N.
+         *
+         *     Counts as one run of the caller's AI pipeline budget (core.rate_limit.charge_ai_pipeline):
+         *     429 with Retry-After when it is spent. It is counted before the stream starts, so a spent
+         *     budget is a 429 response, not an event inside the stream. A request refused before that
+         *     (422, or 503 when the orchestrator cannot be built) costs nothing.
          */
         get: operations["stream_pipeline_api_v1_autonomous_stream__product_id__get"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/autonomous/monitor/start": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Start Monitoring
-         * @description 🔄 Start autonomous monitoring loop.
-         *
-         *     The system will continuously scan for market changes and
-         *     automatically trigger the pricing pipeline when signals are detected.
-         *     This runs in the background — no human oversight needed.
-         */
-        post: operations["start_monitoring_api_v1_autonomous_monitor_start_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/v1/autonomous/monitor/stop": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Stop Monitoring
-         * @description ⏹️ Stop the autonomous monitoring loop.
-         */
-        post: operations["stop_monitoring_api_v1_autonomous_monitor_stop_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4956,6 +5532,17 @@ export interface paths {
          * Autonomous Health
          * @description Health check for the autonomous pipeline.
          *     Verifies Gemini API connectivity and agent readiness.
+         *
+         *     The probe goes through services/ai_generator.py (BUG-185), which falls back to OpenAI when
+         *     Gemini fails. Gemini counts as connected only when Gemini itself answered; "provider" says
+         *     which provider answered the probe (None when none did). The agents are ready only then:
+         *     their requests have no OpenAI fallback. The probe is a plain text request: it shows that
+         *     Gemini answers, not that it accepts the agents' own requests (tools, response schemas,
+         *     thinking levels).
+         *
+         *     The probe is a paid model call, so its result is reused for 60 seconds (HEALTH_CACHE_SECONDS),
+         *     a failure included: the answer can be up to a minute old, and "checked_at" says when its
+         *     probe finished.
          */
         get: operations["autonomous_health_api_v1_autonomous_health_get"];
         put?: never;
@@ -5042,6 +5629,11 @@ export interface components {
             /** Model Used */
             model_used: string;
         };
+        /** AccountDeactivationRequest */
+        AccountDeactivationRequest: {
+            /** Current Password */
+            current_password?: string | null;
+        };
         /**
          * AccuracyStatsResponse
          * @description Overall accuracy statistics.
@@ -5103,6 +5695,10 @@ export interface components {
             };
             /** By Severity */
             by_severity: {
+                [key: string]: unknown;
+            };
+            /** By Status */
+            by_status: {
                 [key: string]: unknown;
             };
             /** Avg Resolution Time Hours */
@@ -5486,6 +6082,23 @@ export interface components {
              * @description total_estimated_impact / lookback_days * 365
              */
             annual_projected_loss: string;
+        };
+        /**
+         * AuthorMetadata
+         * @description What the caller knows about the author of a mention.
+         */
+        AuthorMetadata: {
+            /** Username */
+            username?: string | null;
+            /** Follower Count */
+            follower_count?: number | null;
+            /** Account Created At */
+            account_created_at?: string | null;
+            /**
+             * Is Verified
+             * @default false
+             */
+            is_verified: boolean | null;
         };
         /**
          * AuthorScoreRequest
@@ -5875,6 +6488,17 @@ export interface components {
             updated_count: number;
         };
         /**
+         * BulkImportRequest
+         * @description Which store POST /product-sync/sync/bulk relinks the products of.
+         */
+        BulkImportRequest: {
+            /**
+             * Integration Id
+             * @description The store to sync: one of the caller's integrations, active or in error. Leave out when the caller has one active store; with several, it is required.
+             */
+            integration_id?: string | null;
+        };
+        /**
          * BulkMatchRequest
          * @description Request schema for bulk matching.
          */
@@ -5907,7 +6531,7 @@ export interface components {
         BulkSyncRequest: {
             /**
              * Product Ids
-             * @description Specific product IDs to sync. If None, syncs all products without links.
+             * @description Specific product IDs to sync. If None, syncs all products without an enabled link to the store(s).
              */
             product_ids?: string[] | null;
             /**
@@ -6049,26 +6673,51 @@ export interface components {
         };
         /**
          * CategoryPerformance
-         * @description Performance summary for a product category.
+         * @description Performance summary for a product category, from mv_category_benchmarks (migration ie002).
+         *
+         *     The figures pool every merchant's outcomes in the category over the last 90 days (inconclusive
+         *     outcomes left out). A category is listed only when at least MIN_MERCHANTS merchants have
+         *     outcomes in it.
          */
         CategoryPerformance: {
             /** Category Id */
             category_id: string;
             /** Category Name */
             category_name?: string | null;
-            /** Total Recommendations */
+            /**
+             * Total Recommendations
+             * @description Recommendations with a positive, negative or neutral outcome in the category (all merchants)
+             */
             total_recommendations: number;
-            /** Acceptance Rate */
-            acceptance_rate: number;
-            /** Avg Confidence */
+            /**
+             * Acceptance Rate
+             * @description Always null: the benchmark holds no merchant decisions (positive outcomes are not acceptances)
+             */
+            acceptance_rate?: number | null;
+            /**
+             * Avg Confidence
+             * @description Average confidence of those recommendations, 0-1
+             */
             avg_confidence: number;
-            /** Avg Revenue Lift 7D */
+            /**
+             * Avg Revenue Lift 7D
+             * @description Average 7-day revenue lift, percent (10.0 = +10%)
+             */
             avg_revenue_lift_7d?: number | null;
-            /** Avg Revenue Lift 14D */
+            /**
+             * Avg Revenue Lift 14D
+             * @description Average 14-day revenue lift, percent
+             */
             avg_revenue_lift_14d?: number | null;
-            /** Avg Revenue Lift 30D */
+            /**
+             * Avg Revenue Lift 30D
+             * @description Average 30-day revenue lift, percent
+             */
             avg_revenue_lift_30d?: number | null;
-            /** Confidence Accuracy Corr */
+            /**
+             * Confidence Accuracy Corr
+             * @description Always null: the benchmark holds no confidence/accuracy correlation
+             */
             confidence_accuracy_corr?: number | null;
             /** Active Experiment */
             active_experiment: boolean;
@@ -6076,12 +6725,12 @@ export interface components {
             converged_strategy?: string | null;
             /**
              * Data Quality Score
-             * @description 0-1 score based on data completeness
+             * @description 0-1: the outcomes counted / 50, at most 1 (sample size)
              */
             data_quality_score: number;
             /**
              * Merchant Count
-             * @description Merchants with outcomes in this category
+             * @description Merchants with outcomes in this category (at least 5)
              */
             merchant_count: number;
         };
@@ -6244,13 +6893,16 @@ export interface components {
         CompetitorProductCreate: {
             /** Competitor Product Name */
             competitor_product_name: string;
-            /** Competitor Product Url */
+            /**
+             * Competitor Product Url
+             * @default
+             */
             competitor_product_url: string;
             /** Competitor Sku */
             competitor_sku?: string | null;
             /**
              * Currency
-             * @default USD
+             * @default
              */
             currency: string;
             /**
@@ -6288,13 +6940,16 @@ export interface components {
         CompetitorProductResponse: {
             /** Competitor Product Name */
             competitor_product_name: string;
-            /** Competitor Product Url */
+            /**
+             * Competitor Product Url
+             * @default
+             */
             competitor_product_url: string;
             /** Competitor Sku */
             competitor_sku?: string | null;
             /**
              * Currency
-             * @default USD
+             * @default
              */
             currency: string;
             /**
@@ -6343,6 +6998,8 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+            /** Store Currency */
+            store_currency?: string | null;
         };
         /**
          * CompetitorProductUpdate
@@ -6376,13 +7033,16 @@ export interface components {
         CompetitorProductWithDetails: {
             /** Competitor Product Name */
             competitor_product_name: string;
-            /** Competitor Product Url */
+            /**
+             * Competitor Product Url
+             * @default
+             */
             competitor_product_url: string;
             /** Competitor Sku */
             competitor_sku?: string | null;
             /**
              * Currency
-             * @default USD
+             * @default
              */
             currency: string;
             /**
@@ -6431,6 +7091,8 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+            /** Store Currency */
+            store_currency?: string | null;
             /** Competitor Name */
             competitor_name: string;
             /** Your Product Name */
@@ -6540,7 +7202,7 @@ export interface components {
             max_results: number;
             /**
              * Exclude Domains
-             * @description Domains to exclude
+             * @description Whole domains to exclude (their subdomains included)
              */
             exclude_domains?: string[] | null;
             /**
@@ -6548,6 +7210,11 @@ export interface components {
              * @description Preferred merchants
              */
             preferred_merchants?: string[] | null;
+            /**
+             * Product Id
+             * @description Your product that the search is for: the answer has its currency in `our_currency`
+             */
+            product_id?: string | null;
             /**
              * Min Confidence
              * @description Minimum confidence score
@@ -6584,6 +7251,8 @@ export interface components {
             search_time_ms: number;
             /** Cached */
             cached: boolean;
+            /** Our Currency */
+            our_currency?: string | null;
         };
         /**
          * CompetitorUpdate
@@ -6626,27 +7295,26 @@ export interface components {
          * @enum {string}
          */
         ConfidenceLevel: "low" | "medium" | "high" | "very_high";
+        /** ConfirmEmailRequest */
+        ConfirmEmailRequest: {
+            /** Token */
+            token: string;
+        };
         /**
          * ConfirmPaymentRequest
-         * @description Request to confirm a payment with transaction details.
+         * @description Request to confirm a payment with its transaction. Any other field (older pages send from_address) is ignored.
          */
         ConfirmPaymentRequest: {
             /**
              * Transaction Hash
-             * @description Blockchain transaction hash/ID
+             * @description Ethereum transaction hash: 0x followed by 64 hexadecimal characters (any case)
              */
             transaction_hash: string;
             /**
              * Network
-             * @description Network: bsv or ethereum
-             * @default bsv
+             * @description Network: ethereum. Omitted: the network the payment was requested on. 'bsv' is refused.
              */
-            network: string;
-            /**
-             * From Address
-             * @description Sender wallet address
-             */
-            from_address?: string | null;
+            network?: string | null;
         };
         /**
          * ConfirmPaymentResponse
@@ -6876,6 +7544,14 @@ export interface components {
          * @enum {string}
          */
         EcommercePlatform: "shopify" | "woocommerce";
+        /** EmailConfirmationResponse */
+        EmailConfirmationResponse: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "sent" | "already_confirmed";
+        };
         /**
          * ExperimentArmStatus
          * @description Status of a single Thompson Sampling arm.
@@ -7274,6 +7950,12 @@ export interface components {
              * @description List of product features
              */
             features?: string[] | null;
+            /**
+             * Currency
+             * @description ISO 4217 code of your price and of the recommendation
+             * @default USD
+             */
+            currency: string;
         };
         /**
          * LinkProductRequest
@@ -7497,7 +8179,7 @@ export interface components {
         };
         /**
          * MockSignals
-         * @description Optional mock signals for rule testing.
+         * @description Optional mock signals for rule testing, in the bounds of real ones (absurd ones answered 500).
          */
         MockSignals: {
             /** Sentiment Score */
@@ -7520,27 +8202,6 @@ export interface components {
             competitor_prices?: {
                 [key: string]: number | string;
             } | null;
-        };
-        /**
-         * MonitoringStartRequest
-         * @description Request to start autonomous monitoring.
-         */
-        MonitoringStartRequest: {
-            /**
-             * Product Id
-             * @default demo-product-001
-             */
-            product_id: string;
-            /**
-             * Current Price
-             * @default 99.99
-             */
-            current_price: number;
-            /**
-             * Check Interval Seconds
-             * @default 300
-             */
-            check_interval_seconds: number;
         };
         /**
          * OAuthInitRequest
@@ -7602,7 +8263,15 @@ export interface components {
         };
         /**
          * OutcomeResponse
-         * @description Response for a recorded outcome.
+         * @description Response for a recorded outcome: every column of models/recommendation_outcome.py but
+         *     price_applied_in, which only its measurement reads.
+         *
+         *     FIXED (2026-12-11, BUG-478 backend half): the frontend's RecommendationOutcome type
+         *     (frontend/types/outcome.ts) reads the measurement windows, the confidence decomposition,
+         *     the analyst snapshot, the merchant decision, the margins, the agents' evidence and the
+         *     measurement status, which this response did not send. The fields added have the model's
+         *     defaults, so a response built from the earlier fields only stays valid. The text fields
+         *     are plain strings, as the model stores them.
          */
         OutcomeResponse: {
             /**
@@ -7629,6 +8298,11 @@ export interface components {
             rule_id: string | null;
             /** Rule Type */
             rule_type: string | null;
+            /**
+             * Recommendation Source
+             * @default rule_based
+             */
+            recommendation_source: string;
             /** Price Before */
             price_before: string;
             /** Price After */
@@ -7641,12 +8315,22 @@ export interface components {
             units_sold_before: number;
             /** Revenue Before */
             revenue_before: string;
+            /**
+             * Avg Daily Sales Before
+             * @default 0
+             */
+            avg_daily_sales_before: string;
             /** Sales Count After */
             sales_count_after: number;
             /** Units Sold After */
             units_sold_after: number;
             /** Revenue After */
             revenue_after: string;
+            /**
+             * Avg Daily Sales After
+             * @default 0
+             */
+            avg_daily_sales_after: string;
             /** Revenue Change */
             revenue_change: string;
             /** Revenue Change Percent */
@@ -7660,6 +8344,84 @@ export interface components {
             outcome_label: components["schemas"]["OutcomeLabel"];
             /** Original Confidence */
             original_confidence: string;
+            /** Confidence Elasticity */
+            confidence_elasticity?: number | null;
+            /** Confidence Position */
+            confidence_position?: number | null;
+            /** Confidence Urgency */
+            confidence_urgency?: number | null;
+            /** Confidence Data Quality */
+            confidence_data_quality?: number | null;
+            /** Elasticity Estimate */
+            elasticity_estimate?: number | null;
+            /** Urgency Score */
+            urgency_score?: number | null;
+            /** Sentiment Score */
+            sentiment_score?: number | null;
+            /** Competitive Position Index */
+            competitive_position_index?: number | null;
+            /** Competitor Count */
+            competitor_count?: number | null;
+            /** Data Completeness */
+            data_completeness?: number | null;
+            /**
+             * Merchant Decision
+             * @default accepted
+             */
+            merchant_decision: string;
+            /** Actual Price Set */
+            actual_price_set?: string | null;
+            /** Merchant Modification Percent */
+            merchant_modification_percent?: number | null;
+            /** Decided At */
+            decided_at?: string | null;
+            /** Revenue 7D After */
+            revenue_7d_after?: string | null;
+            /** Revenue 14D After */
+            revenue_14d_after?: string | null;
+            /** Revenue 30D After */
+            revenue_30d_after?: string | null;
+            /** Units 7D After */
+            units_7d_after?: number | null;
+            /** Units 14D After */
+            units_14d_after?: number | null;
+            /** Units 30D After */
+            units_30d_after?: number | null;
+            /** Revenue Lift 7D */
+            revenue_lift_7d?: number | null;
+            /** Revenue Lift 14D */
+            revenue_lift_14d?: number | null;
+            /** Revenue Lift 30D */
+            revenue_lift_30d?: number | null;
+            /** Margin Before */
+            margin_before?: string | null;
+            /** Margin 7D After */
+            margin_7d_after?: string | null;
+            /** Margin 30D After */
+            margin_30d_after?: string | null;
+            /** Margin Delta */
+            margin_delta?: number | null;
+            /** Scout Evidence */
+            scout_evidence?: {
+                [key: string]: unknown;
+            } | null;
+            /** Analyst Evidence */
+            analyst_evidence?: {
+                [key: string]: unknown;
+            } | null;
+            /** Strategist Evidence */
+            strategist_evidence?: {
+                [key: string]: unknown;
+            } | null;
+            /** Product Category */
+            product_category?: string | null;
+            /** Store Platform */
+            store_platform?: string | null;
+            /**
+             * Measurement Status
+             * @default awaiting_decision
+             */
+            measurement_status: string;
             /**
              * Price Applied At
              * Format: date-time
@@ -7892,17 +8654,11 @@ export interface components {
             expires_at: string;
             /**
              * Network
-             * @default bsv
+             * @default ethereum
              */
             network: string;
-            /**
-             * Network Options
-             * @default [
-             *       "bsv",
-             *       "ethereum"
-             *     ]
-             */
-            network_options: string[];
+            /** Network Options */
+            network_options?: string[];
         };
         /**
          * PipelineResponse
@@ -7994,6 +8750,8 @@ export interface components {
              * @default false
              */
             sync_enabled: boolean;
+            /** Integration Status */
+            integration_status?: string | null;
         };
         /**
          * PriceHistoryEntry
@@ -8182,7 +8940,7 @@ export interface components {
             change_pct: number;
             /**
              * Confidence Score
-             * @description Decision confidence
+             * @description The Strategist's confidence written with the price; when nothing was written, the confidence that stopped the write, or else the Scout signal's
              */
             confidence_score: number;
             /**
@@ -8202,19 +8960,25 @@ export interface components {
             risk_acknowledgment: string;
             /**
              * Expected Revenue Impact
-             * @description Projected impact on revenue
+             * @description Illustrative only: a fixed rule of thumb (0.8 times the price change), not a forecast
              */
             expected_revenue_impact: string;
             /**
              * Tx Hash
-             * @description BNB Chain transaction hash if executed
+             * @description Transaction hash of the simulated on-chain write, if one was made (nothing is sent to a chain)
              */
             tx_hash?: string | null;
             /**
              * Executed At
-             * @description ISO timestamp of on-chain execution
+             * @description ISO timestamp of the simulated on-chain write
              */
             executed_at?: string | null;
+            /**
+             * Simulated Inputs
+             * @description True when the decision rests on simulated demo data (a function answered with simulated values)
+             * @default false
+             */
+            simulated_inputs: boolean;
         };
         /**
          * PricingGapDay
@@ -8281,61 +9045,87 @@ export interface components {
         PricingRuleCreate: {
             /** Product Id */
             product_id?: string | null;
-            /**
-             * Applies To All Products
-             * @default false
-             */
-            applies_to_all_products: boolean;
             /** Applies To Products */
             applies_to_products?: string[] | null;
             /** Applies To Categories */
             applies_to_categories?: string[] | null;
-            /** Name */
-            name: string;
             /** Description */
             description?: string | null;
-            rule_type: components["schemas"]["RuleType"];
-            /**
-             * Priority
-             * @default 0
-             */
-            priority: number;
             /** Sentiment Threshold */
             sentiment_threshold?: number | string | null;
             /** Sentiment Direction */
-            sentiment_direction?: string | null;
-            /** Competitor Id */
-            competitor_id?: string | null;
-            /** Competitor Margin Percent */
-            competitor_margin_percent?: number | string | null;
-            /** Price Position */
-            price_position?: string | null;
-            /** Time Days */
-            time_days?: string | null;
-            /** Time Start */
-            time_start?: string | null;
-            /** Time End */
-            time_end?: string | null;
-            /** Volume Threshold */
-            volume_threshold?: number | null;
+            sentiment_direction?: ("above" | "below") | null;
             /**
-             * Volume Window Hours
-             * @default 24
+             * Competitor Id
+             * @description The competitor whose price counts; without one, the lowest competitor price
              */
-            volume_window_hours: number | null;
+            competitor_id?: string | null;
+            /**
+             * Competitor Margin Percent
+             * @description Percent below the competitor for undercut_competitor, else action_value
+             */
+            competitor_margin_percent?: number | string | null;
+            /**
+             * Price Position
+             * @description Only while the product's price is below, about the same as (within 1 %) or above the competitor's. Not looked at for match_competitor and undercut_competitor
+             */
+            price_position?: ("below" | "match" | "above") | null;
+            /**
+             * Time Days
+             * @description Weekdays in UTC, like monday,friday or mon,fri; none means every day
+             */
+            time_days?: string | null;
+            /**
+             * Time Start
+             * @description HH:MM in UTC, with time_end
+             */
+            time_start?: string | null;
+            /**
+             * Time End
+             * @description HH:MM in UTC; may lie after midnight
+             */
+            time_end?: string | null;
+            /**
+             * Volume Threshold
+             * @description Percent of the usual mentions a day: 200 is twice as many
+             */
+            volume_threshold?: number | null;
             /** Viral Threshold Reach */
             viral_threshold_reach?: number | null;
             /** Viral Threshold Engagement */
             viral_threshold_engagement?: number | null;
             /** Viral Sentiment Min */
             viral_sentiment_min?: number | string | null;
-            action: components["schemas"]["RuleAction"];
-            /** Action Value */
-            action_value: number | string;
             /** Min Price */
             min_price?: number | string | null;
             /** Max Price */
             max_price?: number | string | null;
+            /**
+             * Applies To All Products
+             * @default false
+             */
+            applies_to_all_products: boolean;
+            /** Name */
+            name: string;
+            rule_type: components["schemas"]["RuleType"];
+            /**
+             * Is Active
+             * @default true
+             */
+            is_active: boolean;
+            /**
+             * Priority
+             * @default 0
+             */
+            priority: number;
+            /**
+             * Volume Window Hours
+             * @default 24
+             */
+            volume_window_hours: number | null;
+            action: components["schemas"]["RuleAction"];
+            /** Action Value */
+            action_value: number | string;
             /**
              * Max Change Percent
              * @default 15.0
@@ -8426,55 +9216,82 @@ export interface components {
             /** Updated At */
             updated_at: string | null;
         };
-        /** PricingRuleUpdate */
+        /**
+         * PricingRuleUpdate
+         * @description The values to change. null empties one; what every rule has cannot be emptied.
+         */
         PricingRuleUpdate: {
-            /** Applies To All Products */
-            applies_to_all_products?: boolean | null;
+            /** Product Id */
+            product_id?: string | null;
             /** Applies To Products */
             applies_to_products?: string[] | null;
             /** Applies To Categories */
             applies_to_categories?: string[] | null;
-            /** Name */
-            name?: string | null;
             /** Description */
             description?: string | null;
-            /** Is Active */
-            is_active?: boolean | null;
-            /** Priority */
-            priority?: number | null;
             /** Sentiment Threshold */
             sentiment_threshold?: number | string | null;
             /** Sentiment Direction */
-            sentiment_direction?: string | null;
-            /** Competitor Id */
+            sentiment_direction?: ("above" | "below") | null;
+            /**
+             * Competitor Id
+             * @description The competitor whose price counts; without one, the lowest competitor price
+             */
             competitor_id?: string | null;
-            /** Competitor Margin Percent */
+            /**
+             * Competitor Margin Percent
+             * @description Percent below the competitor for undercut_competitor, else action_value
+             */
             competitor_margin_percent?: number | string | null;
-            /** Price Position */
-            price_position?: string | null;
-            /** Time Days */
+            /**
+             * Price Position
+             * @description Only while the product's price is below, about the same as (within 1 %) or above the competitor's. Not looked at for match_competitor and undercut_competitor
+             */
+            price_position?: ("below" | "match" | "above") | null;
+            /**
+             * Time Days
+             * @description Weekdays in UTC, like monday,friday or mon,fri; none means every day
+             */
             time_days?: string | null;
-            /** Time Start */
+            /**
+             * Time Start
+             * @description HH:MM in UTC, with time_end
+             */
             time_start?: string | null;
-            /** Time End */
+            /**
+             * Time End
+             * @description HH:MM in UTC; may lie after midnight
+             */
             time_end?: string | null;
-            /** Volume Threshold */
+            /**
+             * Volume Threshold
+             * @description Percent of the usual mentions a day: 200 is twice as many
+             */
             volume_threshold?: number | null;
-            /** Volume Window Hours */
-            volume_window_hours?: number | null;
             /** Viral Threshold Reach */
             viral_threshold_reach?: number | null;
             /** Viral Threshold Engagement */
             viral_threshold_engagement?: number | null;
             /** Viral Sentiment Min */
             viral_sentiment_min?: number | string | null;
-            action?: components["schemas"]["RuleAction"] | null;
-            /** Action Value */
-            action_value?: number | string | null;
             /** Min Price */
             min_price?: number | string | null;
             /** Max Price */
             max_price?: number | string | null;
+            /** Applies To All Products */
+            applies_to_all_products?: boolean | null;
+            /** Name */
+            name?: string | null;
+            rule_type?: components["schemas"]["RuleType"] | null;
+            /** Is Active */
+            is_active?: boolean | null;
+            /** Priority */
+            priority?: number | null;
+            /** Volume Window Hours */
+            volume_window_hours?: number | null;
+            action?: components["schemas"]["RuleAction"] | null;
+            /** Action Value */
+            action_value?: number | string | null;
             /** Max Change Percent */
             max_change_percent?: number | string | null;
             /** Cooldown Hours */
@@ -8530,7 +9347,10 @@ export interface components {
             /** Updated At */
             updated_at: string | null;
         };
-        /** PricingSettingsUpdate */
+        /**
+         * PricingSettingsUpdate
+         * @description The settings to change. null empties one of the optional settings; for another the route answers 422.
+         */
         PricingSettingsUpdate: {
             /** Auto Approve Enabled */
             auto_approve_enabled?: boolean | null;
@@ -8544,7 +9364,10 @@ export interface components {
             min_margin_percent?: number | string | null;
             /** Max Auto Changes Per Day */
             max_auto_changes_per_day?: number | null;
-            /** Global Cooldown Hours */
+            /**
+             * Global Cooldown Hours
+             * @description 0 turns it off
+             */
             global_cooldown_hours?: number | null;
             /** Blackout Hours Start */
             blackout_hours_start?: number | null;
@@ -8694,7 +9517,10 @@ export interface components {
              * @default 10
              */
             max_results: number;
-            /** Exclude Domains */
+            /**
+             * Exclude Domains
+             * @description Whole domains to exclude (their subdomains included)
+             */
             exclude_domains?: string[] | null;
             /** Preferred Merchants */
             preferred_merchants?: string[] | null;
@@ -8811,12 +9637,28 @@ export interface components {
             product_id: string;
             /** Product Name */
             product_name: string;
-            /** Has Links */
+            /**
+             * Has Links
+             * @description Whether the product has any link, active or not_found.
+             */
             has_links: boolean;
+            /**
+             * Has Active Links
+             * @description Whether at least one link is "active".
+             */
+            has_active_links: boolean;
             /** Links */
             links: components["schemas"]["SyncLinkResponse"][];
-            /** Available Integrations */
+            /**
+             * Available Integrations
+             * @description The active stores without an active link for the product, which POST /products/{id}/sync can push it to. A store whose links to it are all not_found is one: a push there relinks the product the store still has, or pushes it again when the store says it is gone.
+             */
             available_integrations: components["schemas"]["AvailableIntegrationResponse"][];
+            /**
+             * Unlinked Items
+             * @description The items of active stores the merchant unlinked from this product and nothing is linked to since. A sync leaves them alone.
+             */
+            unlinked_items?: components["schemas"]["UnlinkedItemResponse"][];
         };
         /** ProductUpdate */
         ProductUpdate: {
@@ -9022,24 +9864,22 @@ export interface components {
         };
         /**
          * QuickStatsResponse
-         * @description Quick stats for the trends dashboard.
+         * @description Quick stats for the trends dashboard (services/ai_trend_analysis/quick_stats.py).
          */
         QuickStatsResponse: {
             /** Current Sentiment */
             current_sentiment: number;
             sentiment_trend: components["schemas"]["TrendDirection"];
             /** Sentiment Change 7D */
-            sentiment_change_7d: number;
+            sentiment_change_7d: number | null;
             /** Mentions Today */
             mentions_today: number;
             /** Mentions 7D */
             mentions_7d: number;
             /** Volume Change Percent */
-            volume_change_percent: number;
+            volume_change_percent: number | null;
             /** Active Opportunities */
             active_opportunities: number;
-            /** Potential Revenue Impact */
-            potential_revenue_impact: string;
             /** Active Risks */
             active_risks: number;
             highest_risk_level: components["schemas"]["RiskLevel"];
@@ -9573,7 +10413,8 @@ export interface components {
         };
         /**
          * ShopifyBillingStatusResponse
-         * @description Current Shopify billing status for a merchant.
+         * @description Current Shopify billing status for a merchant: the subscription of the store that was asked,
+         *     and where the account's plan is paid when it is not there.
          */
         ShopifyBillingStatusResponse: {
             /** Has Active Subscription */
@@ -9636,6 +10477,14 @@ export interface components {
             status?: string | null;
         };
         /**
+         * ShopifyInstallStartResponse
+         * @description Where the app inside the admin sends the top window to connect the shop: Shopify's authorize page.
+         */
+        ShopifyInstallStartResponse: {
+            /** Authorization Url */
+            authorization_url: string;
+        };
+        /**
          * ShopifyPlanChangeRequest
          * @description Request to upgrade or downgrade a Shopify plan.
          */
@@ -9677,6 +10526,33 @@ export interface components {
         ShopifyPlansListResponse: {
             /** Plans */
             plans: components["schemas"]["ShopifyPlanInfo"][];
+        };
+        /**
+         * ShopifySessionResponse
+         * @description An ActualPrice session for the account a shop is linked to.
+         */
+        ShopifySessionResponse: {
+            /** Access Token */
+            access_token: string;
+            /**
+             * Token Type
+             * @default bearer
+             */
+            token_type: string;
+            /** Expires In */
+            expires_in: number;
+            /** Shop */
+            shop: string;
+            /**
+             * Integration Id
+             * Format: uuid
+             */
+            integration_id: string;
+            integration_status: components["schemas"]["IntegrationStatus"];
+            /** Needs Reconnect */
+            needs_reconnect: boolean;
+            /** Claim Integration Id */
+            claim_integration_id?: string | null;
         };
         /**
          * ShopifySubscribeRequest
@@ -9840,8 +10716,8 @@ export interface components {
             billing_cycle: string;
             /**
              * Network
-             * @description Payment network: ethereum or bsv
-             * @default bsv
+             * @description Payment network: ethereum. 'bsv' is refused: MNEE payments on BSV are not accepted.
+             * @default ethereum
              * @enum {string}
              */
             network: "ethereum" | "bsv";
@@ -9922,10 +10798,7 @@ export interface components {
             service: string;
             /** Openai Configured */
             openai_configured: boolean;
-            /**
-             * Model
-             * @default gpt-4o-mini
-             */
+            /** Model */
             model: string;
             /** Features */
             features: string[];
@@ -9955,12 +10828,20 @@ export interface components {
             platform: string;
             /** Store Url */
             store_url: string;
+            /** @description The store's connection. Prices are pushed only to an active store. */
+            integration_status: components["schemas"]["IntegrationStatus"];
             /** External Product Id */
             external_product_id: string;
             /** External Variant Id */
             external_variant_id?: string | null;
             /** Sync Enabled */
             sync_enabled: boolean;
+            /**
+             * Status
+             * @description "active" (sync_enabled): the link links the product to the store. "not_found": the link was disabled because the store did not have the product (a full sync did not see it, or the store reported it deleted); no price goes through it.
+             * @enum {string}
+             */
+            status: "active" | "not_found";
             /** Last Synced At */
             last_synced_at?: string | null;
             /** External Price */
@@ -10038,6 +10919,11 @@ export interface components {
              * @default full
              */
             sync_type: string;
+            /**
+             * Confirm Missing
+             * @description How many linked products are gone from the store, as the refused sync said ('<n> of the <m> linked products were not in what the store returned'). The sync then unlinks up to that many, and links the store's products with their SKUs in their place.
+             */
+            confirm_missing?: number | null;
         };
         /** TokenResponse */
         TokenResponse: {
@@ -10063,7 +10949,10 @@ export interface components {
             /** Description */
             description: string;
         };
-        /** TrackEventRequest */
+        /**
+         * TrackEventRequest
+         * @description The limits are those of the columns (models/prospect_audit_event.py). The e-mail address is stored as a hash.
+         */
         TrackEventRequest: {
             /**
              * Event Type
@@ -10316,6 +11205,22 @@ export interface components {
                 [key: string]: number;
             };
         };
+        /**
+         * UnlinkedItemResponse
+         * @description A store item the merchant unlinked from the product; POST /integrations/{id}/links links it again.
+         */
+        UnlinkedItemResponse: {
+            /** Integration Id */
+            integration_id: string;
+            /** Platform */
+            platform: string;
+            /** Store Url */
+            store_url: string;
+            /** External Product Id */
+            external_product_id: string;
+            /** External Variant Id */
+            external_variant_id?: string | null;
+        };
         /** UserDetailResponse */
         UserDetailResponse: {
             /**
@@ -10333,6 +11238,8 @@ export interface components {
             role: string;
             /** Is Active */
             is_active: boolean;
+            /** Email Verified */
+            email_verified: boolean;
             /** Eth Wallet Address */
             eth_wallet_address: string | null;
             /** Bsv Wallet Address */
@@ -10358,6 +11265,8 @@ export interface components {
             role: string;
             /** Is Active */
             is_active: boolean;
+            /** Email Verified */
+            email_verified: boolean;
             /**
              * Created At
              * Format: date-time
@@ -10374,6 +11283,8 @@ export interface components {
             email?: string | null;
             /** Full Name */
             full_name?: string | null;
+            /** Current Password */
+            current_password?: string | null;
         };
         /** ValidationError */
         ValidationError: {
@@ -10492,9 +11403,7 @@ export interface components {
              * @description Map of author_id to metadata (follower_count, account_created_at, etc.)
              */
             author_metadata?: {
-                [key: string]: {
-                    [key: string]: unknown;
-                };
+                [key: string]: components["schemas"]["AuthorMetadata"];
             } | null;
         };
         /**
@@ -10558,6 +11467,22 @@ export interface components {
             consumer_key: string;
             /** Consumer Secret */
             consumer_secret: string;
+        };
+        /**
+         * WsTicketResponse
+         * @description A one-time ticket for one WebSocket handshake (core/ws_tickets.py).
+         */
+        WsTicketResponse: {
+            /**
+             * Ticket
+             * @description Sent as ?ticket=<ticket> on the handshake URL. It opens one socket, once.
+             */
+            ticket: string;
+            /**
+             * Expires In
+             * @description Seconds until the ticket expires.
+             */
+            expires_in: number;
         };
     };
     responses: never;
@@ -10838,7 +11763,14 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** Refresh Token */
+                    refresh_token?: string;
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -10911,6 +11843,39 @@ export interface operations {
             };
         };
     };
+    confirm_email_api_v1_auth_confirm_email_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmEmailRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     forgot_password_api_v1_auth_forgot_password_post: {
         parameters: {
             query?: never;
@@ -10977,6 +11942,26 @@ export interface operations {
             };
         };
     };
+    create_shopify_session_api_v1_auth_shopify_session_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShopifySessionResponse"];
+                };
+            };
+        };
+    };
     get_my_profile_api_v1_users_me_get: {
         parameters: {
             query?: never;
@@ -11004,7 +11989,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["AccountDeactivationRequest"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -11013,6 +12002,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -11046,6 +12044,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    send_my_email_confirmation_api_v1_users_me_email_confirmation_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmailConfirmationResponse"];
                 };
             };
         };
@@ -11271,6 +12289,12 @@ export interface operations {
                 is_active?: boolean | null;
                 category?: string | null;
                 search?: string | null;
+                /** @description Products linked to a store of this platform; 'unlinked': products linked to no connected store */
+                platform?: ("shopify" | "woocommerce" | "unlinked") | null;
+                /** @description The newest products first without it */
+                sort_by?: ("name" | "category" | "base_price" | "current_price" | "status") | null;
+                /** @description The direction of sort_by */
+                sort_order?: "asc" | "desc";
             };
             header?: never;
             path?: never;
@@ -11739,7 +12763,10 @@ export interface operations {
     };
     unlink_product_from_store_api_v1_products__product_id__link__integration_id__delete: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The link to delete, one of the product's links to this store (it has one per variant). Without it, the product's only link to this store is deleted: 409 when it has several. */
+                link_id?: string | null;
+            };
             header?: never;
             path: {
                 product_id: string;
@@ -11778,7 +12805,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["BulkImportRequest"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -11789,6 +12820,15 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -14620,9 +15660,83 @@ export interface operations {
                 shop: string;
                 hmac?: string | null;
                 timestamp?: string | null;
+                /** @description 1 when the Shopify admin loads the app in its frame */
+                embedded?: string | null;
+                /** @description Shopify's base64 form of the admin address */
+                host?: string | null;
             };
             header?: never;
             path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_shopify_install_from_the_admin_api_v1_integrations_shopify_install_session_post: {
+        parameters: {
+            query?: {
+                /** @description 1 when the merchant asked to try again */
+                retry?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ShopifyInstallStartResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    open_a_page_of_the_app_in_the_admin_api_v1_integrations_shopify_install__app_path__get: {
+        parameters: {
+            query: {
+                /** @description The shop domain from Shopify */
+                shop: string;
+                hmac?: string | null;
+                timestamp?: string | null;
+                embedded?: string | null;
+                host?: string | null;
+            };
+            header?: never;
+            path: {
+                app_path: string;
+            };
             cookie?: never;
         };
         requestBody?: never;
@@ -14738,6 +15852,7 @@ export interface operations {
             query: {
                 charge_id: string;
                 shop?: string | null;
+                state?: string | null;
             };
             header?: never;
             path?: never;
@@ -14900,6 +16015,7 @@ export interface operations {
             header?: {
                 "X-Shopify-Hmac-Sha256"?: string | null;
                 "X-Shopify-Shop-Domain"?: string | null;
+                "X-Shopify-Triggered-At"?: string | null;
             };
             path?: never;
             cookie?: never;
@@ -15082,6 +16198,7 @@ export interface operations {
                 "x-shopify-topic"?: string | null;
                 "x-shopify-hmac-sha256"?: string | null;
                 "x-shopify-shop-domain"?: string | null;
+                "x-shopify-triggered-at"?: string | null;
             };
             path: {
                 integration_id: string;
@@ -15223,6 +16340,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    create_ws_ticket_api_v1_ws_ticket_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WsTicketResponse"];
                 };
             };
         };
@@ -16710,6 +17847,8 @@ export interface operations {
         parameters: {
             query?: {
                 category_id?: string | null;
+                /** @description Count only outcomes recorded in the last N days (1-365). Without it, outcomes of any date. */
+                days?: number | null;
             };
             header?: never;
             path?: never;
@@ -16774,10 +17913,8 @@ export interface operations {
     get_category_performance_api_v1_intelligence_categories_get: {
         parameters: {
             query?: {
-                /** @description Minimum recommendations to include */
+                /** @description Only categories with at least this many outcomes */
                 min_recommendations?: number;
-                /** @description Sort field */
-                sort_by?: string;
             };
             header?: never;
             path?: never;
@@ -17285,12 +18422,14 @@ export interface operations {
     };
     stream_crisis_analysis_api_v1_crisis_analyze_stream_get: {
         parameters: {
-            query: {
-                /** @description Product name to monitor */
-                product: string;
-                /** @description Simulate crisis for demo */
+            query?: {
+                /** @description One of your products: its stored sentiment is analysed */
+                product_id?: string | null;
+                /** @description Demo: the product name of made-up data */
+                product?: string | null;
+                /** @description Demo: put a crisis into the made-up data */
                 simulate_crisis?: boolean;
-                /** @description Baseline sentiment score */
+                /** @description Demo: the normal sentiment of the made-up data */
                 baseline?: number;
             };
             header?: never;
@@ -17631,6 +18770,8 @@ export interface operations {
                 brand?: string | null;
                 /** @description Product category */
                 category?: string | null;
+                /** @description ISO 4217 code of your price and of the recommendation */
+                currency?: string;
             };
             header?: never;
             path?: never;
@@ -17756,59 +18897,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    start_monitoring_api_v1_autonomous_monitor_start_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["MonitoringStartRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    stop_monitoring_api_v1_autonomous_monitor_stop_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
                 };
             };
         };

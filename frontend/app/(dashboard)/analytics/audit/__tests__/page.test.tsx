@@ -134,6 +134,7 @@ const ME_MERCHANT: MeResponse = {
   full_name: 'Mia Merchant',
   role: 'USER',
   is_active: true,
+  email_verified: true,
   created_at: '2026-01-05T09:00:00Z',
   updated_at: null,
 };

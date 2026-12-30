@@ -65,6 +65,7 @@ const ME_ADMIN: MeResponse = {
   full_name: 'Ada Admin',
   role: 'ADMIN',
   is_active: true,
+  email_verified: true,
   created_at: '2026-01-05T09:00:00Z',
   updated_at: null,
 };
