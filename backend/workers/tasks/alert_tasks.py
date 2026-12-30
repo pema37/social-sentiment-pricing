@@ -35,7 +35,7 @@ and says there are more ("500+ ..."). The next alert, after the cooldown, report
 still in its window by then; the older ones are not reported.
 
 One configuration that fails is rolled back, logged by the type of the error and counted; the
-others go on.
+others go on. When all of them fail, the run has failed (BUG-940).
 """
 
 import logging
@@ -129,6 +129,7 @@ async def _evaluate(now: datetime | None = None) -> dict[str, int]:
                 raise
             except Exception as exc:
                 summary["failed"] += 1
+                last_failure = exc
                 logger.warning("Alert configuration %s not evaluated (%s)", configuration_id, type(exc).__name__)
                 await session.rollback()
             else:
@@ -138,6 +139,8 @@ async def _evaluate(now: datetime | None = None) -> dict[str, int]:
                 session.expunge_all()
 
     logger.info("Alert configurations evaluated: %s", summary)
+    if summary["failed"] and summary["failed"] == summary["configurations"]:
+        raise last_failure  # it did nothing: a failed run, for workers/schedule_watch.py and Sentry
     return summary
 
 

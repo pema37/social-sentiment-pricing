@@ -98,16 +98,18 @@ def test_each_receiver_is_connected_once_and_where_it_belongs(worker):
         # the worker's main process and beat, instead of Celery's own logging
         "setup_logging": ["use_the_apps_logging"],
         # the worker's main process
-        "celeryd_after_setup": ["log_worker_broker"],
-        "worker_before_create_process": ["import_sentry_before_forking"],
+        "celeryd_after_setup": ["leave_marks_in_a_worker_process", "log_worker_broker", "start_sentry_before_the_pool"],
+        "worker_before_create_process": ["send_the_waiting_events"],
         # each pool child, where the tasks run
         "worker_process_init": ["configure_worker_process", "leave_marks_in_a_worker_process", "setup_event_loop"],
-        "task_prerun": ["correlate_lines_with_the_task", "mark_a_job"],
+        "worker_process_shutdown": ["send_the_waiting_events"],
+        "task_prerun": ["begin_a_new_sentry_scope", "correlate_lines_with_the_task", "mark_a_job"],
         "task_postrun": ["end_the_tasks_correlation", "mark_a_job"],
+        "task_success": ["note_a_success"],
         # the pool child, or the main process for a task stopped at its hard limit
-        "task_failure": ["log_task_failure"],
+        "task_failure": ["log_task_failure", "note_a_failure"],
         # beat
         "beat_init": ["configure_beat", "leave_marks_in_beat", "log_beat_broker"],
-        # whoever sends a job; only beat leaves a mark
-        "after_task_publish": ["mark_a_sent_job"],
+        # whoever sends a job; only beat leaves a mark and looks
+        "after_task_publish": ["look_at_the_schedule", "mark_a_sent_job"],
     }

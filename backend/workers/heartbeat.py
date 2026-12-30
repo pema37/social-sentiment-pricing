@@ -9,6 +9,8 @@ process exists says nothing. So the worker's processes note the time whenever a 
 and beat whenever it has sent one (the receivers are in workers/celery_app.py). workers/supervisor.py
 starts the one whose mark stands still again; GET /health/detailed shows how old both are.
 
+workers/schedule_watch.py keeps the scheduled tasks' successes and failures the same way (BUG-940).
+
 A mark is worth less than the job it is written around: a write that fails does not raise, is tried
 once, and takes 2 s to connect and 2 s for an answer at most. Each one opens a connection and closes
 it again (one every 15 s in a process, at most), so that no pool child inherits one through fork, and
@@ -55,12 +57,17 @@ def this_process_leaves(mark: str) -> None:
     _leaves[mark] = os.getpid()
 
 
+def is_left_here(mark: str) -> bool:
+    """Whether this is the process that leaves this mark, and not one it was forked from."""
+    return _leaves.get(mark) == os.getpid()
+
+
 def leave(mark: str) -> None:
     """The time, in the process that leaves this mark. Never raises."""
-    if _leaves.get(mark) != os.getpid() or not _due(mark, WRITE_EVERY):
+    if not is_left_here(mark) or not is_due(mark, WRITE_EVERY):
         return
     try:
-        with _connect() as client:
+        with connect() as client:
             client.set(mark, str(int(time.time())), ex=KEEP_FOR)
     except Exception as error:
         _log_failure("written to", error)
@@ -69,7 +76,7 @@ def leave(mark: str) -> None:
 def read_marks() -> Marks | None:
     """Both marks, or None when Redis did not answer."""
     try:
-        with _connect() as client:
+        with connect() as client:
             return Marks(*client.mget(WORKER_MARK, BEAT_MARK))
     except Exception as error:
         _log_failure("read from", error)
@@ -84,7 +91,7 @@ def seconds_since(mark: str | None) -> int | None:
         return None
 
 
-def _connect() -> redis.Redis:
+def connect() -> redis.Redis:
     # Without a retry policy redis-py tries once; its Redis() class would try four times
     return redis.Redis.from_url(
         settings.REDIS_URL,
@@ -96,11 +103,11 @@ def _connect() -> redis.Redis:
 
 def _log_failure(done: str, error: Exception) -> None:
     """The type only: the text of a connection error can name the host."""
-    if _due("log", LOG_EVERY):
+    if is_due("log", LOG_EVERY):
         logger.warning("The Celery marks could not be %s Redis (%s)", done, type(error).__name__)
 
 
-def _due(what: str, every: float) -> bool:
+def is_due(what: str, every: float) -> bool:
     """
     True at most once every `every` seconds in this process, whatever comes of it: after a write that
     failed, the next job does not wait for Redis again. A forked process counts for itself.

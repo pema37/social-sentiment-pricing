@@ -231,4 +231,5 @@ class TestTheRoutes:
             # Since step worker-b (tests/test_r3b_worker_b_health.py)
             "worker": {"status": "unknown", "last_job_seconds_ago": None},
             "beat": {"status": "unknown", "last_sent_seconds_ago": None},
+            "scheduled_tasks": {"status": "unknown", "overdue": []},
         }

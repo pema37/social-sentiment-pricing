@@ -50,6 +50,15 @@ Patch history:
                         [ADDED] the worker leaves a mark in Redis when it takes a job, and beat when
                          it sends one (workers/heartbeat.py), and workers/supervisor.py starts the
                          one that ends, or whose mark stands still, again (BUG-939).
+  PATCHED (2026-12-29): [FIXED] a failed task's event in Sentry has the exception with its stack trace,
+                         and the worker's main process starts Sentry as well, before it forks: a
+                         task stopped at its hard time limit and a pool child that died are
+                         reported (BUG-942).
+                        [ADDED] beat reports a scheduled task that has missed two runs in a row
+                         (workers/schedule_watch.py, BUG-940).
+                        [FIXED] Celery's own line about a task that failed or is tried again repeats no
+                         library's text any more, and names the error that was raised, not the parent
+                         class Celery puts in the place of one it cannot pickle (BUG-833).
 
 DEPLOY COMMANDS (what workers/supervisor.py, which start.sh starts, runs in the container next to the API):
 
@@ -73,10 +82,12 @@ import contextlib
 import logging
 import os
 import re
+import sys
 from contextvars import Token
 from urllib.parse import urlsplit
 
 from celery import Celery
+from celery.exceptions import Reject, Retry, TimeLimitExceeded
 from celery.schedules import crontab
 from celery.signals import (
     after_task_publish,
@@ -86,8 +97,10 @@ from celery.signals import (
     task_failure,
     task_postrun,
     task_prerun,
+    task_success,
     worker_before_create_process,
     worker_process_init,
+    worker_process_shutdown,
 )
 from celery.utils.log import get_multiprocessing_logger
 from celery.utils.serialization import UnpickleableExceptionWrapper
@@ -96,7 +109,7 @@ from kombu.transport import redis as redis_transport
 from structlog.contextvars import bind_contextvars
 
 from core.config import settings
-from workers import heartbeat
+from workers import heartbeat, schedule_watch
 
 logger = logging.getLogger(__name__)
 
@@ -168,26 +181,21 @@ def log_beat_broker(**kwargs):
 #   * setup_logging: with a receiver, Celery sets up no logging of its own (its handler and
 #     format on the root logger) in the worker's main process and in beat; the receiver
 #     applies the app's. Celery's own lines (a task received, succeeded, failed) keep coming,
-#     in the app's format, on stdout (in JSON an exception's traceback is not printed, as in
-#     the API: core/logging.py has no exc_info renderer). LOG_LEVEL sets the level, not
-#     --loglevel; the lines go to stdout whatever --logfile says; and print() output is no
-#     longer turned into log lines.
+#     in the app's format, on stdout, without what a library's exception says
+#     (tell_the_error_by_the_rule). LOG_LEVEL sets the level, not --loglevel; the lines go to
+#     stdout whatever --logfile says; and print() output is no longer turned into log lines.
 #   * worker_process_init (each pool child, where the tasks run) and beat_init: the app's
 #     logging and core.sentry.configure_sentry(), which starts Sentry only with a SENTRY_DSN,
-#     as in the API. A pool child builds its tasks' tracers before worker_process_init, so
-#     Sentry's CeleryIntegration does not wrap them (no task transaction, and no event with
-#     the task's arguments): an exception a task raises reaches Sentry as log_task_failure's
-#     line. The main process starts no Sentry: its errors (a hard time limit, a pool child
-#     that died) are in the log only.
-#   * worker_before_create_process: the main process imports what configure_sentry() would
-#     make a pool child import, once, before it forks (import_sentry_integrations).
-#   * task_failure: one ERROR line per failed task (log_task_failure).
+#     as in the API, but without the SDK's Celery integration (core/sentry.py says why).
+#   * celeryd_after_setup: with a SENTRY_DSN, Sentry in the worker's main process as well, before
+#     it forks (start_sentry_before_the_pool, BUG-942).
+#   * task_failure: one ERROR line per failed task (log_task_failure). It makes the failure's one
+#     event in Sentry, with the exception's frames.
 # A process is configured once: a second call in it changes nothing (a pool child, forked from
 # the main process, is a process of its own). No receiver raises: a failure is logged by its
 # type, and the worker or beat runs on without what failed.
 _logging_configured_in: int | None = None  # the id of the process whose logging is the app's
 _sentry_configured_in: int | None = None  # the id of the process that has run configure_sentry()
-_sentry_imported_in: int | None = None  # the id of the process that has imported Sentry's integrations
 
 _PLAIN_FORMAT = "[%(asctime)s: %(levelname)s/%(processName)s] %(message)s"  # Celery's default
 
@@ -207,6 +215,7 @@ def configure_app_logging(fallback_level: int | str | None = None, fallback_form
 
         configure_logging()
         _pass_pool_errors_on()
+        logging.getLogger("celery.app.trace").addFilter(tell_the_error_by_the_rule)
     except Exception as error:
         if not logging.getLogger().handlers:
             try:
@@ -232,55 +241,18 @@ def _pass_pool_errors_on() -> None:
 
 
 def configure_app_sentry() -> None:
-    """core.sentry.configure_sentry(), once in this process: Sentry only with a SENTRY_DSN."""
+    """core.sentry.configure_sentry(in_celery=True), once in this process: Sentry only with a SENTRY_DSN."""
     global _sentry_configured_in
     if _sentry_configured_in == os.getpid():
         return
     try:
         from core.sentry import configure_sentry
 
-        configure_sentry()
+        configure_sentry(in_celery=True)
     except Exception as error:
         logger.warning("Sentry could not be configured in this process (%s)", type(error).__name__)
         return
     _sentry_configured_in = os.getpid()
-
-
-# A pool child runs worker_process_init, and so configure_sentry(), before it tells the pool it
-# is up, and the event-loop pool (a Redis broker) kills a child that has not done so within
-# worker_proc_alive_timeout (Celery's default: 4 s) and forks another. sentry_sdk.init()
-# imports its integrations and the libraries they hook (openai, google-genai with Pillow and
-# websockets, asyncpg ...): 2 to 50 s in each child on a loaded machine (2026-12-21), so that
-# replacement children (after worker_max_tasks_per_child tasks, after each hard time limit)
-# were killed and forked again. The worker's main process imports them once, just before it
-# forks its first child; each child inherits them and starts Sentry in a fraction of a second
-# (what is left still took a few seconds under heavy load: worker_proc_alive_timeout is 30 s,
-# below). Sentry is not started in the main process: its Celery integration would then wrap
-# the tracers the children build, and put each task's arguments on every event (core/sentry.py
-# does not take them off). For the same reason never call a task's .apply() inside a worker, and
-# never register a task after the pool has started: a tracer built in a child after Sentry's start
-# is wrapped.
-def import_sentry_integrations() -> None:
-    """
-    With a SENTRY_DSN, the modules sentry_sdk.init() imports (its integrations, and with them
-    the libraries they hook), imported in this process, without starting Sentry. Once per
-    process, whatever the outcome: after a failure, logged by its type, each pool child
-    imports them itself, as it did before. Never raises.
-    """
-    global _sentry_imported_in
-    if _sentry_imported_in == os.getpid():
-        return
-    _sentry_imported_in = os.getpid()
-    try:
-        if not settings.SENTRY_DSN:
-            return
-        from sentry_sdk import integrations
-
-        # core.sentry leaves default_integrations and auto_enabling_integrations on: init()
-        # imports each module this goes through (those of libraries not installed fail, as there)
-        list(integrations.iter_default_integrations(True))
-    except Exception as error:
-        logger.warning("Sentry's integrations could not be imported before the pool forks (%s)", type(error).__name__)
 
 
 @setup_logging.connect
@@ -304,10 +276,80 @@ def configure_beat(**kwargs):
     configure_app_sentry()
 
 
+# With a SENTRY_DSN the worker's main process starts Sentry before its pool forks the first child
+# (BUG-942): only it learns that a task was stopped at its hard time limit, and that a child died.
+# Each child then starts Sentry for itself (configure_worker_process), with a sender of its own, and
+# before it tells the pool it is up. The event-loop pool (a Redis broker) kills a child that has not
+# done so within worker_proc_alive_timeout (30 s, below), and sentry_sdk.init() imports its integrations
+# and the libraries they hook (openai, google-genai with Pillow and websockets, asyncpg ...): 2 to 50 s
+# in each child on a loaded machine (2026-12-21). A child of this main process inherits them.
+@celeryd_after_setup.connect
+def start_sentry_before_the_pool(**kwargs):
+    """The worker's main process, before its pool starts."""
+    if not settings.SENTRY_DSN:
+        return
+    configure_app_sentry()
+    pool_logger = get_multiprocessing_logger()
+    if pool_logger is not None:
+        pool_logger.addFilter(tell_a_dead_process_once)
+
+
 @worker_before_create_process.connect
-def import_sentry_before_forking(**kwargs):
-    """The worker's main process, just before it forks a pool child (the event-loop pool sends it)."""
-    import_sentry_integrations()
+@worker_process_shutdown.connect
+def send_the_waiting_events(**kwargs):
+    """
+    Before the main process forks a child, and at a child's end. The pool replaces a child that died at
+    once, while Sentry's thread sends the event about it: a lock that thread holds at the fork stays
+    locked in the new child. And a child ends without Python's clean-up. At most 2 s (the SDK's limit).
+    """
+    if _sentry_configured_in == os.getpid():
+        with contextlib.suppress(Exception):
+            import sentry_sdk
+
+            sentry_sdk.flush()
+
+
+@task_prerun.connect
+def begin_a_new_sentry_scope(**kwargs):
+    """A task's events hold what it did itself, not what the tasks before it or the main process did."""
+    if _sentry_configured_in == os.getpid():
+        with contextlib.suppress(Exception):
+            import sentry_sdk
+
+            sentry_sdk.get_current_scope().clear()  # the SDK notes requests and Redis commands there
+            scope = sentry_sdk.get_isolation_scope()
+            scope.clear()
+            scope.set_new_propagation_context()  # a trace of its own: without one, all share the process's
+
+
+_kills_told = 0  # processes the pool kills for a hard time limit, whose end it has not logged yet
+
+
+def tell_a_dead_process_once(record: logging.LogRecord) -> bool:
+    """
+    A filter for the pool's logger that lets every line through. Sentry makes an event of an ERROR line:
+    the one about a pool child that died gets the name and the id of the task it ran, and a line about
+    what log_task_failure has reported becomes a WARNING: the end of a child killed for a hard time
+    limit, and the MemoryError of a task, which its child reported.
+    """
+    global _kills_told
+    with contextlib.suppress(Exception):
+        told = False
+        if record.msg == "Process %r pid:%r exited with %r":
+            from celery.worker.state import active_requests
+
+            running = [request for request in list(active_requests) if request.worker_pid == record.args[1]]
+            if running:
+                record.msg += f" while it ran {running[0].name.replace('%', '%%')}[%s]"
+                record.args += (running[0].id,)
+            elif _kills_told:
+                _kills_told -= 1
+                told = True
+        elif record.msg == "Pool callback raised exception: %r":
+            told = isinstance(record.args[0], MemoryError)
+        if told:
+            record.levelno, record.levelname = logging.WARNING, "WARNING"
+    return True
 
 
 # A type's name as code writes it: dotted identifiers ("<locals>" in the name of a class
@@ -328,6 +370,47 @@ def exception_type_name(exception: BaseException | None) -> str:
     return "an exception of an unreadable type"
 
 
+def as_it_was_raised(exception: BaseException | None, raised: BaseException | None) -> BaseException | None:
+    """
+    `raised`, if `exception` is what Celery puts in its place because it cannot pickle it: its nearest
+    parent class that it can, or a wrapper, both without the errors it came from.
+    """
+    in_its_place = isinstance(exception, UnpickleableExceptionWrapper) or isinstance(raised, type(exception))
+    return raised if raised is not None and in_its_place else exception
+
+
+def tell_the_error_by_the_rule(record: logging.LogRecord) -> bool:
+    """
+    A filter for the logger of Celery's lines about a task's end ("Task x[id] raised unexpected: ...",
+    "Task x[id] retry: Retry in 60s: ...") that lets every line through. They repeat what the exception
+    says, and a library's can hold a statement with its values or an address with its key: only what
+    core.sentry.describe_exception() tells of it stays (BUG-833). A line with a traceback gets the error
+    as it was raised.
+    """
+    context, raised = record.args, sys.exc_info()[1]
+    if not isinstance(context, dict) or "exc" not in context or raised is None:
+        return True
+    told = exception_type_name(raised)
+    with contextlib.suppress(Exception):
+        from core.sentry import describe_exception
+
+        if isinstance(raised, Retry):
+            # The error retry() was given, which its args hold as it was: .exc can be a stand-in for it
+            error = next((each for each in raised.args[1:] if isinstance(each, BaseException)), raised.exc)
+            told = f"Retry {raised.humanize()}"
+            told += f": {describe_exception(error)}" if error is not None else ""
+        elif isinstance(raised, Reject):
+            reason = raised.reason
+            told = describe_exception(reason) if isinstance(reason, BaseException) else reason
+            told = f"reject requeue={raised.requeue}: {told}"
+        else:
+            told = describe_exception(raised)
+    record.args = {**context, "exc": told}
+    if record.exc_info:
+        record.exc_info = (type(raised), raised, raised.__traceback__)
+    return True
+
+
 @task_failure.connect
 def log_task_failure(sender=None, task_id=None, exception=None, **kwargs):
     """
@@ -338,13 +421,24 @@ def log_task_failure(sender=None, task_id=None, exception=None, **kwargs):
 
     The task's name and the type are in the line's template and the id is its argument:
     Sentry's logging integration, which reports ERROR lines, groups lines by their template,
-    so that each task and type of exception makes one issue.
+    so that each task and type of exception makes one issue. core.sentry.task_failure_event
+    adds the exception, without its text, to the line's event.
     """
-    try:
-        task = str(getattr(sender, "name", None) or "an unnamed task")[:200].replace("%", "%%")
-        logger.error(f"Celery task {task}[%s] failed: {exception_type_name(exception)}", task_id)
-    except Exception:
-        logger.error("A Celery task failed (the failure could not be described)")
+    global _kills_told
+    task, line, arguments = "an unnamed task", "A Celery task failed (the failure could not be described)", ()
+    with contextlib.suppress(Exception):
+        exception = as_it_was_raised(exception, sys.exc_info()[1])
+        task = str(getattr(sender, "name", None) or task)[:200]
+        line = f"Celery task {task.replace('%', '%%')}[%s] failed: {exception_type_name(exception)}"
+        arguments = (task_id,)
+    if isinstance(exception, TimeLimitExceeded):
+        _kills_told += 1
+    with contextlib.ExitStack() as stack:
+        with contextlib.suppress(Exception):
+            from core.sentry import task_failure_event
+
+            stack.enter_context(task_failure_event(task, exception))
+        logger.error(line, *arguments)
 
 
 # ---------------------------------------------------------------------------
@@ -388,9 +482,10 @@ def end_the_tasks_correlation(task_id=None, **kwargs):
 # ---------------------------------------------------------------------------
 # workers/heartbeat.py writes them, at most every 15 s, and never raises. workers/supervisor.py
 # starts the one whose mark stands still again, and GET /health/detailed shows how old both are.
+@celeryd_after_setup.connect
 @worker_process_init.connect
 def leave_marks_in_a_worker_process(**kwargs):
-    """Each pool child, where the tasks run."""
+    """Each pool child, where the tasks run. The main process runs none, but notes those it stops (below)."""
     heartbeat.this_process_leaves(heartbeat.WORKER_MARK)
 
 
@@ -410,6 +505,29 @@ def mark_a_job(**kwargs):
 def mark_a_sent_job(**kwargs):
     """This process has sent a job. (The API and the tasks do that too, and leave no mark.)"""
     heartbeat.leave(heartbeat.BEAT_MARK)
+
+
+# ---------------------------------------------------------------------------
+# Scheduled tasks that no longer succeed (BUG-940, 2026-12-29)
+# ---------------------------------------------------------------------------
+# workers/schedule_watch.py keeps what the worker notes here, and beat judges by it. Nothing of it raises.
+@task_success.connect
+def note_a_success(sender=None, **kwargs):
+    """In the pool child that ran the task. Not sent for a retry, nor for Ignore or Reject."""
+    schedule_watch.note_success(celery_app, getattr(sender, "name", None))
+
+
+@task_failure.connect
+def note_a_failure(sender=None, exception=None, **kwargs):
+    """In the pool child, or in the main process for a task stopped at its hard time limit."""
+    error = as_it_was_raised(exception, sys.exc_info()[1])
+    schedule_watch.note_failure(celery_app, getattr(sender, "name", None), exception_type_name(error))
+
+
+@after_task_publish.connect
+def look_at_the_schedule(**kwargs):
+    """Beat, once it has sent a job: at least every 5 minutes."""
+    schedule_watch.look(celery_app)
 
 
 # ---------------------------------------------------------------------------

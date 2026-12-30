@@ -9,6 +9,8 @@ error can name the database's or Redis's host, port, user and database. The answ
 
 ADDED (2026-12-23, BUG-939): /health/detailed shows whether the Celery worker takes jobs and beat
 sends them. For 42 days staging's worker took none, and every check here stayed green.
+
+ADDED (2026-12-29, BUG-940): /health/detailed lists the scheduled tasks that no longer succeed.
 """
 
 from datetime import UTC, datetime
@@ -24,7 +26,7 @@ from core.deps import require_admin
 from core.logging import get_logger
 from core.rate_limit import limiter
 from db.session import get_session
-from workers import heartbeat
+from workers import heartbeat, schedule_watch
 
 logger = get_logger(__name__)
 
@@ -83,13 +85,13 @@ async def check_redis() -> dict[str, Any]:
 
 
 async def read_celery_marks() -> list[str | None] | None:
-    """The marks that the worker and beat leave in Redis, or None when it did not answer."""
+    """What the worker and beat leave in Redis, their marks first, or None when it did not answer."""
     try:
         import redis.asyncio as aioredis
 
         r = aioredis.from_url(settings.REDIS_URL, socket_connect_timeout=1, socket_timeout=1, decode_responses=True)
         try:
-            return await r.mget(heartbeat.WORKER_MARK, heartbeat.BEAT_MARK)
+            return await r.mget(heartbeat.WORKER_MARK, heartbeat.BEAT_MARK, schedule_watch.FOUND)
         finally:
             await r.aclose()
     except Exception as e:
@@ -99,27 +101,35 @@ async def read_celery_marks() -> list[str | None] | None:
 
 def mark_status(age: int | None) -> str:
     """
-    No mark is "unknown" at first: the worker and beat start together with the API. Not for ever:
-    the mark of a worker that takes no jobs expires after 7 days, and Redis can lose its data.
+    An old mark, or none, is "unknown" at first: the worker and beat start together with the API, and
+    what they left before says nothing. Not for ever: the mark of a worker that takes no jobs expires
+    after 7 days, and Redis can lose its data.
     """
-    if age is None:
-        up = (datetime.now(UTC) - START_TIME).total_seconds()
-        return "stale" if up > STALE_AFTER else "unknown"
-    return "stale" if age > STALE_AFTER else "healthy"
+    if age is not None and age <= STALE_AFTER:
+        return "healthy"
+    up = (datetime.now(UTC) - START_TIME).total_seconds()
+    return "stale" if up > STALE_AFTER else "unknown"
 
 
-async def check_celery(redis_healthy: bool) -> tuple[dict[str, Any], dict[str, Any]]:
-    """How long ago the Celery worker took a job, and how long ago beat sent one."""
+async def check_celery(redis_healthy: bool) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """
+    How long ago the Celery worker took a job, how long ago beat sent one, and which tasks of its
+    schedule are overdue. Beat judges that: while it sends no jobs, nobody knows.
+    """
     marks = await read_celery_marks() if redis_healthy else None  # nobody waits twice for a Redis that is away
     if marks is None:
         return (
             {"status": "unknown", "last_job_seconds_ago": None},
             {"status": "unknown", "last_sent_seconds_ago": None},
+            {"status": "unknown", "overdue": []},
         )
-    job, sent = (heartbeat.seconds_since(mark) for mark in marks)
+    *ages, found = marks
+    job, sent = (heartbeat.seconds_since(mark) for mark in ages)
+    overdue = schedule_watch.overdue_tasks(found) if mark_status(sent) == "healthy" else None
     return (
         {"status": mark_status(job), "last_job_seconds_ago": job},
         {"status": mark_status(sent), "last_sent_seconds_ago": sent},
+        {"status": "unknown" if overdue is None else "overdue" if overdue else "healthy", "overdue": overdue or []},
     )
 
 
@@ -185,10 +195,10 @@ async def detailed_health_check(session: AsyncSession = Depends(get_session)):
 
     db_healthy = db_check.get("status") == "healthy"
     redis_healthy = redis_check.get("status") == "healthy"
-    worker_check, beat_check = await check_celery(redis_healthy)
+    worker_check, beat_check, schedule_check = await check_celery(redis_healthy)
     celery_stale = "stale" in (worker_check["status"], beat_check["status"])
 
-    if db_healthy and redis_healthy and not celery_stale:
+    if db_healthy and redis_healthy and not celery_stale and not schedule_check["overdue"]:
         overall = "healthy"
     elif db_healthy:
         overall = "degraded"
@@ -208,6 +218,7 @@ async def detailed_health_check(session: AsyncSession = Depends(get_session)):
             "redis": redis_check,
             "worker": worker_check,
             "beat": beat_check,
+            "scheduled_tasks": schedule_check,
         },
         "config": {
             "debug": settings.DEBUG,

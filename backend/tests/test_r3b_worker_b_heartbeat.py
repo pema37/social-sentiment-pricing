@@ -317,6 +317,7 @@ def celery_module(heartbeat, mock_core_config, monkeypatch):
     # What the same signals set up in a pool child and in beat is not for this process
     monkeypatch.setattr(module, "configure_app_logging", lambda *args, **kwargs: None)
     monkeypatch.setattr(module, "configure_app_sentry", lambda: None)
+    monkeypatch.setattr(module.schedule_watch, "look", lambda app: None)  # tests/test_r3b_worker_b_overdue.py
     loops = []
     monkeypatch.setattr(asyncio, "set_event_loop", loops.append)
     yield module
