@@ -74,7 +74,12 @@ export function DeleteProductModal({
           </p>
           <p className="mt-2 text-sm text-gray-500">
             This action cannot be undone. All price history and sentiment data
-            associated with this product will be permanently removed.
+            associated with this product will be permanently removed, and so will
+            pricing rules that apply to no other product.
+          </p>
+          <p className="mt-2 text-sm text-gray-500">
+            If it is linked to a store, it stays there, and syncs of that store will not import it
+            again. A store it is not linked to can add its item with the same SKU as a new product.
           </p>
         </div>
 

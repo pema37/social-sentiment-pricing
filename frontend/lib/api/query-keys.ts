@@ -68,7 +68,8 @@ export const integrationKeys = {
   detail: (id: string) => [...integrationKeys.details(), id] as const,
   allSyncStatus: () => [...integrationKeys.all, 'sync-status'] as const,
   syncStatus: (id: string) => [...integrationKeys.all, 'sync-status', id] as const,
-  linkedProducts: (id: string) => [...integrationKeys.all, 'links', id] as const,
+  allLinkedProducts: () => [...integrationKeys.all, 'links'] as const,
+  linkedProducts: (id: string) => [...integrationKeys.allLinkedProducts(), id] as const,
 };
 
 export const alertKeys = {
@@ -125,6 +126,8 @@ export const trendAnalysisKeys = {
   all: ['trend-analysis'] as const,
   quickStats: () => [...trendAnalysisKeys.all, 'quick-stats'] as const,
   analysis: (params?: Record<string, unknown>) => [...trendAnalysisKeys.all, 'analysis', params] as const,
+  lastAnalyses: () => [...trendAnalysisKeys.all, 'last-analysis'] as const,
+  lastAnalysis: (userId: string) => [...trendAnalysisKeys.lastAnalyses(), userId] as const,
   opportunity: (productId: string) => [...trendAnalysisKeys.all, 'opportunity', productId] as const,
   risks: () => [...trendAnalysisKeys.all, 'risks'] as const,
   insight: (days: number) => [...trendAnalysisKeys.all, 'insight', days] as const,

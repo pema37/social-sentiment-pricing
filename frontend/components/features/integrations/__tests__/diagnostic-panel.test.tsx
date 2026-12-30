@@ -22,6 +22,9 @@
 // progress shows (the store's card: its list is refreshed, so the card sees "syncing"), and
 // leaves the next run to the merchant.
 //
+// BUG-657 (2026-12-29): a sync leaves out the items of a product the merchant deleted, like those they
+// unlinked. The panel says how many, and offers the relink: the only way back for a deleted product.
+//
 // Renders the panel over a mocked shared client and asserts the exact calls it makes.
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -61,7 +64,7 @@ const WHAT_THE_SYNC_LINKS =
   'The sync links the items of the store to your products with the same SKU, including products you unlinked, ' +
   'and a Shopify item without a SKU to the product an earlier sync made for it. ' +
   'A product can stay unlinked when no item of the store has its SKU, or when its SKU is on another variant ' +
-  'of an item that is already linked.';
+  'of an item that is already linked. Products you deleted here are imported again if the store has them.';
 // ...on a single product's issue: the relink is the whole store's.
 const WHOLE_STORE = 'Fix Now relinks every item of the store, not only this product.';
 // ...once the sync is queued.
@@ -200,12 +203,18 @@ describe('DiagnosticPanel: Fix Now for products without a store link', () => {
     // It ran the diagnostic again here, while the sync still ran: the same count, as if nothing changed.
     expect(mockApi.get).toHaveBeenCalledTimes(1);
     expect(mockApi.get).toHaveBeenLastCalledWith(DIAGNOSTIC);
-    // The stores' list is fetched again, so the store's card sees "syncing" and follows the sync.
-    expect(invalidated).toHaveBeenCalledWith({ queryKey: integrationKeys.lists() });
+    // The stores and their sync states are read again: the card takes "syncing" from its state, and the
+    // page reads the products again when the sync it has seen running ends.
+    expect(invalidated.mock.calls).toEqual([
+      [{ queryKey: integrationKeys.lists() }],
+      [{ queryKey: integrationKeys.allSyncStatus() }],
+    ]);
 
-    // The merchant runs it again when the sync has finished.
+    // The merchant runs it again when the sync has finished: nothing is said of that sync any more.
     fireEvent.click(screen.getByRole('button', { name: 'Run Diagnostic' }));
-    await vi.waitFor(() => expect(mockApi.get).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(screen.queryByText(SYNC_RUNNING)).toBeNull());
+    expect(mockApi.get).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('button', { name: 'Fix Now' })).toBeTruthy();
   });
 
   it('syncs the store the issue names, even with several active stores', async () => {
@@ -358,4 +367,51 @@ describe('DiagnosticPanel: the relink below 10 unlinked products (BUG-502)', () 
 
     expect(screen.queryByRole('button', { name: 'Fix Now' })).toBeNull();
   });
+});
+
+describe('DiagnosticPanel: items left out of syncs (BUG-657)', () => {
+  const leftOut = (...stores: [Store, number][]) => ({
+    ...diagnosticWith([SHOPIFY, WOO], []),
+    left_out: stores.map(([store, count]) => ({ integration_id: store.id, store_url: store.store_url, count })),
+  });
+  const HEALTHY = 'All integrations healthy!';
+
+  it('counts them for each store, and imports those of the store chosen again', async () => {
+    mockApi.get.mockResolvedValue(leftOut([SHOPIFY, 3], [WOO, 1]));
+    mockApi.post.mockResolvedValue(queued(WOO));
+    await openPanel(HEALTHY); // the merchant wanted it so: no issue
+
+    expect(screen.getByText('demo.myshopify.com: 3 items')).toBeTruthy();
+    expect(screen.getByText('shop.example.com: 1 item')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Import again for demo.myshopify.com' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Import again for shop.example.com' }));
+
+    expect(await screen.findByText(SYNC_RUNNING)).toBeTruthy();
+    expect(storeSyncBodies()).toEqual([{ integration_id: 'int-2' }]);
+  });
+
+  it('says what "Import again" cannot link, and starts afresh with the next diagnostic', async () => {
+    mockApi.get.mockResolvedValue(leftOut([WOO, 1])); // its product is linked to another store: counted again
+    mockApi.post.mockResolvedValue(queued(WOO));
+    await openPanel(HEALTHY);
+
+    expect(screen.getByText(/linked to another store: if you unlinked it yourself, use "Link again" on/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Import again' }));
+    expect(await screen.findByText(SYNC_RUNNING)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Run Diagnostic' }));
+
+    await vi.waitFor(() => expect(screen.queryByText(SYNC_RUNNING)).toBeNull());
+    expect(screen.getByText('shop.example.com: 1 item')).toBeTruthy();
+  });
+
+  it.each([['none', leftOut()], ['an older backend', diagnosticWith([SHOPIFY], [])]])(
+    'says nothing with %s',
+    async (_, answer) => {
+      mockApi.get.mockResolvedValue(answer);
+      await openPanel(HEALTHY);
+
+      expect(screen.queryByText('Left Out of Syncs')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Import again' })).toBeNull();
+    }
+  );
 });

@@ -628,6 +628,23 @@ class TestWhatTheHelperSends:
             ([str(shopify.id), str(user_id)], {"sync_log_id": sync_log_id, "adopt_by_sku": True}, SENT_WITH)
         ]
 
+    @pytest.mark.parametrize("relink", [False, True])
+    async def test_only_a_relink_forgets_the_products_the_merchant_deleted(
+        self, session_factory, tables, db, merchant, stored, sync_queue, user_id, relink
+    ):
+        """BUG-657: every sync leaves their items out, until the merchant asks for the relink."""
+        shopify = await merchant.store("shopify")
+        unlinked = ["1", None, str((await merchant.product()).id)]
+        deleted = ["2", None, str(uuid4())]
+        shopify.settings = {"unlinked_items": [unlinked, deleted]}
+        await db.commit()
+
+        await start_with_the_helper(session_factory, tables, shopify, user_id, adopt_by_sku=relink)
+
+        notes = (await stored.store(shopify)).settings["unlinked_items"]
+        assert notes == ([unlinked] if relink else [unlinked, deleted])
+        assert len(sync_queue.sent) == 1
+
     async def test_adopt_by_sku_is_named_never_positional(self, session_factory, tables, merchant, stored, sync_queue):
         """A caller cannot turn adoption on by passing one argument too many."""
         sync_service = importlib.import_module("services.integration.sync_service")

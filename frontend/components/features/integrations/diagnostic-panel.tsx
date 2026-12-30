@@ -46,6 +46,13 @@ interface Issue {
   suggestion: string;
 }
 
+/** A store with items its syncs leave out, because the merchant unlinked them or deleted their product here. */
+interface LeftOutItems {
+  integration_id: string;
+  store_url: string;
+  count: number;
+}
+
 interface DiagnosticResponse {
   user_id: string;
   summary: {
@@ -58,6 +65,7 @@ interface DiagnosticResponse {
   integrations: IntegrationSummary[];
   products: Record<string, ProductMapping>;
   issues: Issue[];
+  left_out?: LeftOutItems[];
 }
 
 /** Capitalize platform name */
@@ -77,7 +85,7 @@ function storeHost(storeUrl: string): string {
 // one store, queued in the sync worker, that relinks its products: it links the items of the
 // store to the merchant's products with the same SKU, products the merchant unlinked included, and
 // a Shopify item without a SKU to the product an earlier sync made for it (BUG-573). All variants
-// of an item go to one product.
+// of an item go to one product. An item whose product the merchant deleted is imported again (BUG-657).
 const STORE_SYNC_ENDPOINT = "/api/v1/product-sync/sync/bulk";
 
 /** What that sync links and what it can leave unlinked, said before it is started. */
@@ -85,7 +93,7 @@ const WHAT_THE_SYNC_LINKS =
   "The sync links the items of the store to your products with the same SKU, including products you unlinked, " +
   "and a Shopify item without a SKU to the product an earlier sync made for it. " +
   "A product can stay unlinked when no item of the store has its SKU, or when its SKU is on another variant " +
-  "of an item that is already linked.";
+  "of an item that is already linked. Products you deleted here are imported again if the store has them.";
 
 /** Said when the relink is offered on one product's issue: it is the whole store's. */
 const WHOLE_STORE = "Fix Now relinks every item of the store, not only this product.";
@@ -156,8 +164,8 @@ function relinkIssueIndex(issues: Issue[], integrations: IntegrationSummary[]): 
 /**
  * Queues the sync of one store and says how it went: the backend's own text when it refuses
  * (a sync of the store already running, several stores and none chosen, no active store, the
- * queue unavailable). Once queued, it says the sync is still running, and refreshes the stores'
- * list so that the store's card shows the sync ("syncing") and follows it.
+ * queue unavailable). Once queued, it says the sync is still running, and has the stores and their
+ * sync states read again: the store's card and the page follow the sync from then on.
  */
 function StoreSyncButton({ target }: { target: SyncTarget }) {
   const queryClient = useQueryClient();
@@ -167,7 +175,10 @@ function StoreSyncButton({ target }: { target: SyncTarget }) {
         STORE_SYNC_ENDPOINT,
         target.integrationId ? { integration_id: target.integrationId } : undefined
       ),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: integrationKeys.lists() }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: integrationKeys.lists() });
+      queryClient.invalidateQueries({ queryKey: integrationKeys.allSyncStatus() });
+    },
   });
 
   return (
@@ -211,10 +222,41 @@ function StoreSyncFix({ targets, forOneProduct }: { targets: SyncTarget[]; forOn
   );
 }
 
+/** No issue: the merchant wanted it so. The only way back for a product that was deleted here (BUG-657). */
+function LeftOut({ stores }: { stores: LeftOutItems[] }) {
+  return (
+    <div className="border border-gray-200 bg-gray-50 rounded-lg p-3 space-y-2">
+      <h4 className="text-sm font-medium text-gray-700">Left Out of Syncs</h4>
+      <p className="text-xs text-gray-600">
+        Items of a store that you unlinked, or whose product you deleted here. &quot;Import again&quot; syncs the
+        whole store: each of them is linked to your product with the same SKU (without a SKU, to the product you
+        unlinked it from), or comes back as a new product, without the old rules and history. Some can stay out, such
+        as an item whose product is linked to another store: if you unlinked it yourself, use &quot;Link
+        again&quot; on that product&apos;s page.
+      </p>
+      {stores.map((store) => (
+        <div key={store.integration_id} className="space-y-1">
+          <p className="text-sm text-gray-700">
+            {`${storeHost(store.store_url)}: ${store.count} ${store.count === 1 ? "item" : "items"}`}
+          </p>
+          <StoreSyncButton
+            target={{
+              integrationId: store.integration_id,
+              label: stores.length > 1 ? `Import again for ${storeHost(store.store_url)}` : "Import again",
+            }}
+          />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function DiagnosticPanel() {
   const [isOpen, setIsOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [data, setData] = useState<DiagnosticResponse | null>(null);
+  // Counts the answers: the buttons of a new one say nothing of a sync queued before it.
+  const [run, setRun] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
   const runDiagnostic = async () => {
@@ -224,6 +266,7 @@ export function DiagnosticPanel() {
     try {
       const result = await api.get<DiagnosticResponse>("/api/v1/diagnostic/integration-health");
       setData(result);
+      setRun((count) => count + 1);
       setIsOpen(true);
     } catch (err) {
       if (err && typeof err === 'object' && 'detail' in err) {
@@ -312,7 +355,7 @@ export function DiagnosticPanel() {
 
       {/* Results */}
       {data && isOpen && (
-        <div className="p-4 space-y-4">
+        <div key={run} className="p-4 space-y-4">
           {/* Summary */}
           <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
             <div className="bg-gray-50 rounded-lg p-3 text-center">
@@ -450,6 +493,8 @@ export function DiagnosticPanel() {
               </div>
             </div>
           )}
+
+          {data.left_out && data.left_out.length > 0 && <LeftOut stores={data.left_out} />}
 
           {/* Product Details (collapsible) */}
           <details className="group">

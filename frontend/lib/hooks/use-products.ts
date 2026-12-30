@@ -6,7 +6,7 @@ import { keepPreviousData, useQueries, useQuery, useMutation, useQueryClient } f
 import { productsApi } from '@/lib/api';
 import { allPages } from '@/lib/api/all-pages';
 import { toast } from '@/lib/hooks/use-toast';
-import { productKeys } from '@/lib/api/query-keys';
+import { integrationKeys, pricingKeys, productKeys, trendAnalysisKeys } from '@/lib/api/query-keys';
 import type { 
   Product,
   CreateProductRequest, 
@@ -15,6 +15,7 @@ import type {
   ProductListParams,
 } from '@/types';
 import type { ImportProductRow, ImportProductsResponse } from '@/lib/api/products';
+import type { TrendAnalysisResponse } from '@/types/trend-analysis';
 
 // Re-export types for convenience
 export type { Product, CreateProductRequest, UpdateProductRequest, PaginatedProducts };
@@ -186,8 +187,15 @@ export function useDeleteProduct() {
       return { previousData };
     },
     
-    onSuccess: () => {
+    onSuccess: (_answer, deletedId: string) => {
       toast.success({ title: 'Product deleted', message: 'Product has been removed' });
+      // Gone with it: its links, its recommendations, and the rules that applied to nothing else.
+      queryClient.invalidateQueries({ queryKey: integrationKeys.allLinkedProducts() });
+      queryClient.invalidateQueries({ queryKey: pricingKeys.all });
+      // The last trend analysis is kept and never read again (useLastTrendAnalysis): its price for the product goes.
+      queryClient.setQueriesData<TrendAnalysisResponse>({ queryKey: trendAnalysisKeys.lastAnalyses() }, (kept) =>
+        kept && { ...kept, opportunities: kept.opportunities.filter((found) => found.product_id !== deletedId) }
+      );
       
       setTimeout(() => {
         queryClient.invalidateQueries({ 

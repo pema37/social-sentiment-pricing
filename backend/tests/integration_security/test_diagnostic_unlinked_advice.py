@@ -11,7 +11,7 @@ links none of them) and "use POST /api/v1/product-sync/sync/bulk" (an API path).
 names what the merchant sees: reconnect first when the store is not connected, then Fix Now in
 the Integration Diagnostic, which links each store item to the product with the same SKU; a
 product the store does not have is added to the store with its SKU first (no page of the app
-pushes one product to a store: the product sync card is not mounted, BUG-462). Since BUG-573 the
+creates a product in a store: the card on the product's page leaves that out). Since BUG-573 the
 relink also links a Shopify item without a SKU to the product an earlier sync made for it
 (tests/test_r3b_sync_a_handler.py), and the advice says so. It does not conclude from a product
 that stays unlinked that the store does not have it (2026-12-23): a merchant who then added it
@@ -210,3 +210,42 @@ class TestManyProductsWithoutALink:
         assert bulk["type"] == "BULK_PRODUCTS_UNLINKED"
         assert_names_what_the_merchant_sees(bulk["suggestion"])
         assert "Reconnect it first" in bulk["suggestion"]
+
+
+class TestItemsLeftOutOfSyncs:
+    """
+    BUG-657: syncs leave out what the merchant unlinked, or deleted here. That is no issue, but the panel
+    says how much it is and offers the relink: no page shows a deleted product any more.
+    """
+
+    async def test_are_counted_for_each_active_store(self, api, merchant, db, tables):
+        other = await merchant.store()  # nothing left out of this one
+        store, inactive = await merchant.store(), await merchant.store("ERROR")
+        [widget] = await merchant.products(1)
+        for integration in (store, inactive):
+            integration.settings = {"unlinked_items": [["1", None, "gone"], ["2", "S", "gone"], ["3", "S", "gone"]]}
+        for shop, item_id, variant_id in (
+            (store, "3", "S"),  # linked again since
+            (other, "1", None),  # another item: each WooCommerce store numbers its own
+        ):
+            db.add(
+                tables.ProductIntegrationLink(
+                    product_id=widget.id,
+                    integration_id=shop.id,
+                    external_product_id=item_id,
+                    external_variant_id=variant_id,
+                )
+            )
+        await db.commit()
+
+        health = (await api.get(HEALTH)).json()
+
+        assert health["left_out"] == [{"integration_id": str(store.id), "store_url": store.store_url, "count": 2}]
+        assert {issue["type"] for issue in health["issues"]}.isdisjoint({"PRODUCT_NOT_LINKED"})
+
+    async def test_nothing_is_said_without_any(self, api, merchant):
+        await merchant.store()
+
+        health = (await api.get(HEALTH)).json()
+
+        assert (health["issues"], health["left_out"]) == ([], [])

@@ -355,7 +355,13 @@ class SyncService:
                 link.sync_enabled = False
                 link.updated_at = utc_now()
                 self.db.add(link)
-            if links:
+            forgotten = False
+            if integration.platform == EcommercePlatform.SHOPIFY:  # WooCommerce can restore it from its trash
+                from .unlinked_items import forget_store_product  # not at the top: see start_integration_sync
+
+                await self.db.flush()
+                forgotten = await forget_store_product(self.db, integration.id, external_product_id)
+            if links or forgotten:
                 await self.db.commit()
             return links[0] if links else None
 
@@ -753,8 +759,9 @@ async def start_integration_sync(
     products (POST /product-sync/sync/bulk). The task then links each item of the store to the
     merchant's existing product with the same SKU (ProductSyncHandler._refuse_adoption: never
     through a SKU made from a WooCommerce store's id, nor a product actively linked to another
-    store; one made from a Shopify id may, BUG-573), products the merchant unlinked included. A
-    routine sync never does, by the owner's decision
+    store; one made from a Shopify id may, BUG-573), products the merchant unlinked included, and
+    imports the items of products they deleted again: the notes about those go in the same
+    transaction as the claim (BUG-657). A routine sync never does, by the owner's decision
     (round 2b), and skips such items. The key is sent only when True: a routine start sends
     the task exactly as trigger_sync does.
 
@@ -776,12 +783,14 @@ async def start_integration_sync(
     log (its handlers close it by id); meanwhile the integration does not read "syncing".
     """
     # Here, not at the top: tests/test_sync_service.py imports this module over a stand-in
-    # sqlalchemy that has nothing but func.
+    # sqlalchemy that has nothing but func, and over stand-in models.
     from sqlalchemy import update
     from sqlalchemy.orm.attributes import set_committed_value
 
     # Before anything is written: a task that cannot be imported is not claimed for.
     from workers.tasks.sync_tasks import sync_integration_products
+
+    from .unlinked_items import forget_deleted_products
 
     now = utc_now()
     claim = (
@@ -796,6 +805,8 @@ async def start_integration_sync(
     sync_log = IntegrationSyncLog(integration_id=integration.id, sync_type="full", started_at=now)
     sync_log_id = str(sync_log.id)  # made on construction (uuid4)
     db.add(sync_log)
+    if adopt_by_sku:
+        await forget_deleted_products(db, integration.id)
     await db.commit()
     # The caller's object says what the row says, without a second UPDATE.
     set_committed_value(integration, "sync_status", "syncing")

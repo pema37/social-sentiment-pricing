@@ -377,7 +377,8 @@ class ProductService:
         user_id: UUID,
     ) -> bool:
         """
-        Delete a product and all related data.
+        Delete a product and all related data. It stays in the merchant's stores, and their syncs leave
+        it alone from now on, until the merchant relinks the store ("Import again", "Fix Now").
 
         Returns:
             True if deleted, False if not found / not authorized
@@ -387,6 +388,9 @@ class ProductService:
         if not product:
             return False
 
+        # Deferred import: tests import this module on stand-in models (test_product_service.py).
+        from services.integration.unlinked_items import linked_items, note_deleted_product
+
         try:
             # Locked as a push and an apply lock it, and before its related records. They write some of
             # those at their end, so the other way round each could wait for the other.
@@ -394,11 +398,16 @@ class ProductService:
             if not await self.session.get(Product, product_id, **locked):
                 return False  # deleted meanwhile
 
+            store_items = await linked_items(self.session, product_id)
+
             # Delete all related records first (FK constraints)
             deleted_counts = await cascade_delete_product(self.session, product_id)
 
             # Now delete the product itself
             await self.session.delete(product)
+            await self.session.flush()
+            # The next sync would import it again, without its rules, limits and history (BUG-657)
+            await note_deleted_product(self.session, product_id, store_items)
             await self.session.commit()
 
             logger.info(f"Deleted product {product_id} and {sum(deleted_counts.values())} related records")

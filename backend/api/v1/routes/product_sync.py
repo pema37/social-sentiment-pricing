@@ -27,6 +27,7 @@ from db.session import get_session
 from models.integration import Integration, IntegrationStatus, ProductIntegrationLink
 from models.product import Product
 from models.user import User
+from schemas.integration import IntegrationStatus as ConnectionStatus  # the one the API document has already
 from services.integration.product_sync_service import ProductSyncService
 from services.integration.sync_service import (
     SYNC_ALREADY_RUNNING_MESSAGE,
@@ -101,6 +102,9 @@ class SyncLinkResponse(BaseModel):
     integration_id: str
     platform: str
     store_url: str
+    integration_status: ConnectionStatus = Field(
+        ..., description="The store's connection. Prices are pushed only to an active store."
+    )
     external_product_id: str
     external_variant_id: str | None = None
     sync_enabled: bool
@@ -297,7 +301,8 @@ async def get_product_sync_status(
 
     Shows:
     - Which stores the product is linked to: every link, with its status ("active", or
-      "not_found" for a link disabled because the store did not have the product)
+      "not_found" for a link disabled because the store did not have the product) and its store's
+      (integration_status: the links of a paused or disconnected store stay)
     - Which integrations are available for syncing: the active stores without an active
       link, a store whose links are all not_found included (a push relinks or recreates)
     - Which store items the merchant unlinked from it (BUG-575)
@@ -316,6 +321,7 @@ async def get_product_sync_status(
         select(ProductIntegrationLink, Integration)
         .join(Integration, ProductIntegrationLink.integration_id == Integration.id)
         .where(ProductIntegrationLink.product_id == product_id)
+        .order_by(ProductIntegrationLink.created_at, ProductIntegrationLink.id)  # the card's rows keep their places
     )
     result = await db.execute(stmt)
     links_with_integrations = result.all()
@@ -333,6 +339,7 @@ async def get_product_sync_status(
                 integration_id=str(integration.id),
                 platform=integration.platform.value,
                 store_url=integration.store_url,
+                integration_status=ConnectionStatus(integration.status),
                 external_product_id=link.external_product_id,
                 external_variant_id=link.external_variant_id,
                 sync_enabled=link.sync_enabled,
@@ -547,9 +554,11 @@ async def bulk_import_from_store(
     SKU an item of the store has, except a further variant's: all variants of an item go to one
     product. A Shopify item without a SKU is linked to the product an earlier sync made for it
     (BUG-573), whose SKU is "SHOPIFY-<variant id>" or, from an older sync, "SHOPIFY-<product id>".
-    It never links through a SKU made from a WooCommerce store's id (post ids repeat between
-    sites), nor a product actively linked to another store (ProductSyncHandler._refuse_adoption);
-    the sync's log counts the items it skipped, by reason.
+    An item without a SKU goes back to the product the merchant unlinked it from (BUG-575), except in a
+    Shopify store of more than 100 products when that one has a SKU of its own (_create_or_link). It never
+    links through a SKU made from a WooCommerce store's id (post ids repeat between sites), nor a
+    product actively linked to another store (ProductSyncHandler._refuse_adoption); the sync's log
+    counts the items it skipped, by reason.
     A routine sync (POST /integrations/{id}/sync) never links by SKU (round 2b): this route's
     sync was a routine one until 2026-12-14, and linked none of those products while it
     answered that they would be linked.

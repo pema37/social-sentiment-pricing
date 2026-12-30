@@ -532,6 +532,15 @@ class TestUpdatePriceEvent:
 
 
 class TestDelete:
+    @pytest.fixture(autouse=True)
+    def store_items(self):
+        """What becomes of the product's items in the stores: integration_security/test_unlinked_items.py."""
+        with (
+            patch("services.integration.unlinked_items.linked_items", new_callable=AsyncMock, return_value={}),
+            patch("services.integration.unlinked_items.note_deleted_product", new_callable=AsyncMock),
+        ):
+            yield
+
     @pytest.mark.asyncio
     async def test_successful_delete(self):
         session = _make_session()

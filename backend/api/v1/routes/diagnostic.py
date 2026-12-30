@@ -26,6 +26,7 @@ from services.integration.exceptions import CredentialsInvalidError
 from services.integration.shopify_service import ShopifyService
 from services.integration.stored_credentials import credential_reader, record_reconnect_required
 from services.integration.token_manager import get_access_token
+from services.integration.unlinked_items import items_left_out, store_item
 from services.integration.woocommerce_service import WooCommerceService
 from services.pricing.ecommerce_push_service import variant_prices_differ
 
@@ -42,9 +43,9 @@ router = APIRouter(prefix="/diagnostic", tags=["diagnostic"])
 # A product can stay unlinked although the store has it (its item has no SKU, a further variant's
 # SKU: a sibling's link comes first, a store not relinked yet), so the advice never concludes that
 # it is missing. The panel shows "Fix Now" on BULK_PRODUCTS_UNLINKED, or else on the first
-# PRODUCT_NOT_LINKED issue. No page pushes a single product to a store (the product sync card is
-# not mounted, BUG-462): a product the store does not have is added to the store with its SKU,
-# then relinked.
+# PRODUCT_NOT_LINKED issue. No page creates a product in a store (the card on the product's page
+# leaves that out): a product the store does not have is added to the store with its SKU, then
+# relinked.
 _WHAT_FIX_NOW_DOES = (
     "it links the items of your store to your products with the same SKU, and a Shopify item without a SKU "
     "to the product an earlier sync made for it"
@@ -346,7 +347,24 @@ async def check_integration_health(
         "integrations": integration_summary,
         "products": product_platform_map,
         "issues": issues,
+        # Not an issue: the merchant wanted it so. The page offers to import them again (BUG-657).
+        "left_out": _left_out(integrations, links),
     }
+
+
+def _left_out(integrations: Iterable[Integration], links: Iterable[ProductIntegrationLink]) -> list[dict[str, Any]]:
+    """The active stores with items that syncs leave out, because the merchant unlinked them or deleted their product."""
+    linked: dict[UUID, list] = {}
+    for link in links:
+        linked.setdefault(link.integration_id, []).append(
+            store_item(link.external_product_id, link.external_variant_id)
+        )
+    left_out = []
+    for integration in integrations:
+        count = items_left_out(integration.settings, linked.get(integration.id, []))
+        if count and integration.status == IntegrationStatus.ACTIVE:
+            left_out.append({"integration_id": str(integration.id), "store_url": integration.store_url, "count": count})
+    return left_out
 
 
 @router.get("/product/{product_id}/push-status")

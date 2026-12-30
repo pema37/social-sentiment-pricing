@@ -35,7 +35,7 @@
 | POST | / | `ProductCreate` | `Product` | |
 | GET | /{id} | - | `Product` | |
 | PUT | /{id} | `ProductUpdate` | `Product` | |
-| DELETE | /{id} | - | `{ success }` | Cascades to links, history |
+| DELETE | /{id} | - | `{ success }` | Cascades to links, history; later syncs leave out the store items it was linked to |
 | GET | /{id}/sentiment | - | `SentimentData` | |
 | GET | /{id}/price-history | - | `PriceHistory[]` | |
 | GET | /{id}/price-suggestion | - | `PriceSuggestion` | AI-generated |
