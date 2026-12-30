@@ -8,6 +8,7 @@ application's. They had str(exc) of every exception and a traceback that ends wi
 library's text holds what the library was given: a statement's parameters, a URL with its key.
 """
 
+from traceback import walk_tb
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -24,6 +25,11 @@ logger = get_logger(__name__)
 # What a 422 says at most: a body can have hundreds of thousands of errors.
 MAX_ERRORS_REPORTED = 25
 MAX_ERROR_TEXT = 500
+
+# PostgreSQL's codes (SQLSTATE) for a text it cannot store: longer than its column, with a NUL character, and
+# with one inside JSON. It refuses the same request every time.
+_REFUSED_TEXTS = frozenset({"22001", "22021", "22P05"})
+TEXT_NOT_STORABLE = "A text is too long, or it has a character that cannot be saved."
 
 
 def _sendable(value: object) -> str:
@@ -84,11 +90,25 @@ async def http_exception_handler(request: Request, exc: HTTPException):
     )
 
 
+def _from_the_database(exc: Exception) -> bool:
+    """
+    Whether the error comes from asyncpg, the database's driver. SQLAlchemy wraps what a statement
+    raises, but not what connecting does (BUG-1126): a database that cannot be reached is no
+    SQLAlchemyError, but an error of asyncpg or a plain OSError (refused, timed out, unknown host).
+    Files and other services raise OSErrors too: what tells them apart is that the traceback of this
+    one goes through asyncpg.
+    """
+    return any(frame.f_globals.get("__name__", "").startswith("asyncpg.") for frame, _ in walk_tb(exc.__traceback__))
+
+
 async def unhandled_exception_handler(request: Request, exc: Exception):
     """
     Handle unhandled exceptions.
     Logs error, captures in Sentry, and sends alerts for critical errors.
     """
+    if _from_the_database(exc):
+        return await database_exception_handler(request, exc)
+
     correlation_id = get_correlation_id()
 
     # Log the full error
@@ -126,8 +146,21 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 
 async def database_exception_handler(request: Request, exc: Exception):
-    """Handle database exceptions with critical alerting."""
+    """
+    Handle database exceptions with critical alerting.
+
+    FIX (2026-12-29, BUG-1138): a text that no check of ours stopped and the database refuses is no
+    outage. It is answered with 422 and reported to Sentry, without an alert.
+    """
     correlation_id = get_correlation_id()
+
+    if getattr(getattr(exc, "orig", None), "sqlstate", None) in _REFUSED_TEXTS:
+        logger.warning("The database refused a text", error=describe_exception(exc), path=request.url.path)
+        capture_exception(exc, path=request.url.path, correlation_id=correlation_id)
+        return JSONResponse(
+            status_code=422,
+            content={"detail": TEXT_NOT_STORABLE, "error": TEXT_NOT_STORABLE, "correlation_id": correlation_id},
+        )
 
     logger.critical(
         "Database error",

@@ -22,6 +22,7 @@ The application is main.py's, built from the real modules (conftest.py), its dat
 replaced by SQLite. Nothing is sent over the network.
 """
 
+import asyncio
 import importlib
 import logging
 from types import SimpleNamespace
@@ -32,6 +33,7 @@ import pytest
 import pytest_asyncio
 import structlog
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
 
 # The class itself, kept before any test replaces httpx.AsyncClient (see conftest.network).
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -200,6 +202,109 @@ class TestTheHandler:
         body = response.json()
         assert response.status_code == 409
         assert body["detail"] == body["error"] == {"code": "ALREADY_LINKED", "message": "Already linked"}
+
+
+class TestAnUnexpectedError:
+    """
+    An error that no route answers, behind main.py's own middlewares (BUG-1124). Starlette calls the
+    handler for Exception outside all of them: its 500 had no CORS headers and no X-Correlation-ID, so
+    that no browser let the page read it.
+    """
+
+    @pytest_asyncio.fixture
+    async def failing(self, production):
+        """The application, a client's get(), the errors its handler was `told` of, and those `left` to the server."""
+        app, told, left, waiting = FastAPI(), [], [], asyncio.Event()
+        app.user_middleware = list(production.user_middleware)
+        app.state.limiter = production.state.limiter
+        for exception_class, handler in production.exception_handlers.items():
+            app.add_exception_handler(exception_class, handler)
+
+        async def tell(request, error):
+            told.append(error)
+            return await production.exception_handlers[Exception](request, error)
+
+        app.add_exception_handler(Exception, tell)
+
+        @app.get("/fine")
+        async def fine():
+            return {}
+
+        @app.get("/unexpected")
+        async def unexpected():
+            raise RuntimeError("not expected")
+
+        @app.get("/breaks-off")
+        async def breaks_off():
+            async def lines():
+                yield "the first line"
+                raise RuntimeError("not expected")
+
+            return StreamingResponse(lines())
+
+        @app.get("/waits")
+        async def waits():
+            waiting.set()
+            await asyncio.Event().wait()
+
+        async def server(scope, receive, send):
+            try:
+                await app(scope, receive, send)
+            except Exception as error:
+                left.append(error)
+                raise
+
+        app.state.limiter.reset()
+        transport = httpx.ASGITransport(app=server, raise_app_exceptions=False)
+        async with _REAL_ASYNC_CLIENT(transport=transport, base_url=BACKEND) as client:
+            yield SimpleNamespace(app=app, get=client.get, told=told, left=left, waiting=waiting)
+        app.state.limiter.reset()
+
+    async def test_has_the_headers_of_every_other_answer(self, failing):
+        origin = importlib.import_module("core.config").settings.cors_origins_list[0]
+        headers = {"Origin": origin, "X-Correlation-ID": "support-ticket-4711"}
+
+        usual = await failing.get("/fine", headers=headers)
+        response = await failing.get("/unexpected", headers=headers)
+
+        assert response.status_code == 500
+        assert response.json() == {"error": "Internal server error", "correlation_id": "support-ticket-4711"}
+        assert response.headers["access-control-allow-origin"] == origin
+        assert response.headers["access-control-expose-headers"] == "X-Correlation-ID"
+        assert response.headers["x-correlation-id"] == "support-ticket-4711"
+        usual.headers["content-length"] = response.headers["content-length"]
+        assert response.headers == usual.headers
+        assert [str(error) for error in failing.told] == ["not expected"]
+        assert failing.left == []
+
+    async def test_after_the_answer_has_begun_breaks_it_off(self, failing):
+        response = await failing.get("/breaks-off")
+
+        assert (response.status_code, response.text) == (200, "the first line")
+        assert [str(error) for error in failing.told] == ["not expected"]
+        assert failing.left == failing.told
+
+    async def test_of_a_middleware_outside_is_answered_by_starlette(self, failing):
+        @failing.app.middleware("http")
+        async def outside(request, call_next):
+            await call_next(request)
+            raise RuntimeError("not expected")
+
+        response = await failing.get("/fine")
+
+        assert (response.status_code, response.json()["error"]) == (500, "Internal server error")
+        assert [str(error) for error in failing.told] == ["not expected"]
+        assert failing.left == failing.told
+
+    async def test_is_not_what_a_cancelled_request_is(self, failing):
+        request = asyncio.create_task(failing.get("/waits"))
+        await failing.waiting.wait()
+        request.cancel()
+
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+        assert failing.told == failing.left == []
 
 
 # ---------------------------------------------------------------------------
