@@ -25,7 +25,7 @@ from .utils import (
     analyze_posting_times,
     compute_fuzzy_hash,
     detect_burst_activity,
-    jaccard_similarity,
+    similar_pairs,
 )
 
 logger = logging.getLogger(__name__)
@@ -223,44 +223,32 @@ class CampaignDetector:
         Detects groups of very similar content from different authors.
         """
         suspicious_content: set[str] = set()
-
-        # Compute fuzzy hashes for all content
-        hashes: list[tuple[str, set[str], str]] = []
-        for mention in mentions:
-            fuzzy_hash = compute_fuzzy_hash(mention.content)
-            hashes.append((mention.mention_id, fuzzy_hash, mention.author_id))
-
-        # Find similar pairs
-        similar_pairs: list[tuple[str, str, float]] = []
         authors_with_similar: set[str] = set()
+        pairs = 0
+        total_similarity = 0.0
 
-        for i in range(len(hashes)):
-            for j in range(i + 1, len(hashes)):
-                id1, hash1, author1 = hashes[i]
-                id2, hash2, author2 = hashes[j]
+        hashes = [compute_fuzzy_hash(mention.content) for mention in mentions]
+        for i, j, similarity in similar_pairs(hashes, self.content_similarity_threshold):
+            first, second = mentions[i], mentions[j]
 
-                # Skip if same author (self-similarity is expected)
-                if author1 == author2:
-                    continue
+            # Skip if same author (self-similarity is expected)
+            if first.author_id == second.author_id:
+                continue
 
-                similarity = jaccard_similarity(hash1, hash2)
+            pairs += 1
+            total_similarity += similarity
+            suspicious_content.update((first.mention_id, second.mention_id))
+            authors_with_similar.update((first.author_id, second.author_id))
 
-                if similarity >= self.content_similarity_threshold:
-                    similar_pairs.append((id1, id2, similarity))
-                    suspicious_content.add(id1)
-                    suspicious_content.add(id2)
-                    authors_with_similar.add(author1)
-                    authors_with_similar.add(author2)
-
-        if len(similar_pairs) >= 3:  # Need multiple similar pairs
-            avg_similarity = sum(p[2] for p in similar_pairs) / len(similar_pairs)
+        if pairs >= 3:  # Need multiple similar pairs
+            avg_similarity = total_similarity / pairs
 
             return CampaignSignal(
                 signal_type="content_similarity",
-                strength=min(1.0, avg_similarity * (len(similar_pairs) / 10)),
-                description=f"Found {len(similar_pairs)} pairs of highly similar content from different authors",
+                strength=min(1.0, avg_similarity * (pairs / 10)),
+                description=f"Found {pairs} pairs of highly similar content from different authors",
                 evidence={
-                    "similar_pairs": len(similar_pairs),
+                    "similar_pairs": pairs,
                     "avg_similarity": round(avg_similarity, 3),
                     "unique_authors": len(authors_with_similar),
                     "suspicious_posts": len(suspicious_content),
@@ -406,24 +394,21 @@ class CampaignDetector:
         # Find the burst window
         sorted_mentions = sorted(mentions, key=lambda m: m.published_at)
 
+        window = timedelta(minutes=self.burst_window_minutes)
         max_burst_count = 0
         burst_start_idx = 0
 
-        for i in range(len(sorted_mentions)):
-            count = 1
-            for j in range(i + 1, len(sorted_mentions)):
-                delta = (sorted_mentions[j].published_at - sorted_mentions[i].published_at).total_seconds()
-                if delta <= self.burst_window_minutes * 60:
-                    count += 1
-                else:
-                    break
+        end = 0  # behind the last post of the window that begins with the post at `start`
+        for start, mention in enumerate(sorted_mentions):
+            while end < len(sorted_mentions) and sorted_mentions[end].published_at - mention.published_at <= window:
+                end += 1
 
-            if count > max_burst_count:
-                max_burst_count = count
-                burst_start_idx = i
+            if end - start > max_burst_count:
+                max_burst_count = end - start
+                burst_start_idx = start
 
         # Get authors in burst
-        burst_end_time = sorted_mentions[burst_start_idx].published_at + timedelta(minutes=self.burst_window_minutes)
+        burst_end_time = sorted_mentions[burst_start_idx].published_at + window
         for m in sorted_mentions[burst_start_idx:]:
             if m.published_at <= burst_end_time:
                 suspicious_authors.add(m.author_id)

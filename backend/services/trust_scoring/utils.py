@@ -8,8 +8,13 @@ Contains pure functions for text analysis, hashing, and pattern detection.
 
 import hashlib
 import re
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Iterator
 from datetime import datetime
+
+# How much of a text is compared with other texts: a copied post is copied from its beginning. Without a bound, one
+# request with long texts kept the process busy for minutes, and what is remembered of them had no end (BUG-669).
+COMPARED_CHARACTERS = 1000
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Text Normalization
@@ -62,9 +67,9 @@ def compute_fuzzy_hash(text: str, shingle_size: int = 3) -> set[str]:
     """
     Compute a fuzzy hash (set of shingles) for similarity comparison.
 
-    Shingles are overlapping word sequences.
+    Shingles are overlapping word sequences, here those of the first COMPARED_CHARACTERS.
     """
-    normalized = normalize_text(text)
+    normalized = normalize_text(text)[:COMPARED_CHARACTERS]
     words = normalized.split()
 
     if len(words) < shingle_size:
@@ -93,9 +98,47 @@ def jaccard_similarity(set1: set[str], set2: set[str]) -> float:
         return 0.0
 
     intersection = len(set1 & set2)
-    union = len(set1 | set2)
 
-    return intersection / union if union > 0 else 0.0
+    return intersection / (len(set1) + len(set2) - intersection)
+
+
+# A shingle that more texts than this have in common is a bit in a number (similar_pairs).
+WIDESPREAD = 32
+
+
+def similar_pairs(hashes: list[set[str]], threshold: float) -> Iterator[tuple[int, int, float]]:
+    """
+    Every two of these fuzzy hashes whose Jaccard similarity reaches the threshold (above 0): their positions in the
+    list, and the similarity.
+
+    The same pairs as comparing each with each, in a fraction of the time. Texts are only compared if they have a
+    shingle in common. The shingles that few texts have lead from one text to the others, and are counted; those that
+    many have are the bits of one number for each text, so that two texts are compared in one step.
+    """
+    holders: dict[str, list[int]] = defaultdict(list)
+    for position, shingles in enumerate(hashes):
+        for shingle in shingles:
+            holders[shingle].append(position)
+
+    widespread = [0] * len(hashes)
+    bit = 1
+    for positions in holders.values():
+        if len(positions) > WIDESPREAD:
+            for position in positions:
+                widespread[position] |= bit
+            bit <<= 1
+
+    for second, shingles in enumerate(hashes):
+        shared: Counter[int] = Counter()
+        for shingle in shingles:
+            if len(holders[shingle]) <= WIDESPREAD:
+                shared.update(holders[shingle])
+        for first in range(second) if widespread[second] else shared:
+            if first < second:
+                intersection = shared.get(first, 0) + (widespread[first] & widespread[second]).bit_count()
+                similarity = intersection / (len(shingles) + len(hashes[first]) - intersection)
+                if similarity >= threshold:
+                    yield first, second, similarity
 
 
 def text_similarity(text1: str, text2: str) -> float:
@@ -175,7 +218,7 @@ def get_content_metrics(text: str) -> dict:
         "mention_count": len(extract_mentions(text)),
         "link_count": len(extract_urls(text)),
         "emoji_count": count_emojis(text),
-        "uppercase_ratio": sum(1 for c in text if c.isupper()) / max(len(text), 1),
+        "uppercase_ratio": sum(map(str.isupper, text)) / max(len(text), 1),
         "avg_word_length": sum(len(w) for w in words) / max(len(words), 1),
     }
 
@@ -228,10 +271,10 @@ def has_spam_phrases(text: str) -> bool:
 
 def has_excessive_caps(text: str, threshold: float = 0.5) -> bool:
     """Check if text has excessive uppercase (likely spam/shouting)."""
-    letters = [c for c in text if c.isalpha()]
+    letters = list(filter(str.isalpha, text))
     if len(letters) < 10:
         return False
-    uppercase_ratio = sum(1 for c in letters if c.isupper()) / len(letters)
+    uppercase_ratio = sum(map(str.isupper, letters)) / len(letters)
     return uppercase_ratio > threshold
 
 
@@ -259,14 +302,14 @@ def is_bot_username(username: str) -> bool:
     return any(re.match(pattern, username_lower) for pattern in BOT_USERNAME_PATTERNS)
 
 
-def calculate_spam_score(text: str, username: str | None = None) -> float:
+def calculate_spam_score(text: str, username: str | None = None, metrics: dict | None = None) -> float:
     """
     Calculate overall spam likelihood score (0-1).
 
-    Higher = more likely spam.
+    Higher = more likely spam. `metrics` is the text's get_content_metrics, if the caller has it.
     """
     score = 0.0
-    metrics = get_content_metrics(text)
+    metrics = metrics or get_content_metrics(text)
 
     # Spam phrase detection (major signal)
     if has_spam_phrases(text):

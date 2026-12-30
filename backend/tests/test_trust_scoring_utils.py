@@ -5,7 +5,9 @@ Pure utility functions for trust scoring, bot detection, text analysis,
 spam detection, and time pattern analysis.
 """
 
+import random
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
@@ -18,7 +20,9 @@ import pytest
 
 from services.trust_scoring.utils import (
     BOT_USERNAME_PATTERNS,
+    COMPARED_CHARACTERS,
     SPAM_PHRASES,
+    WIDESPREAD,
     analyze_posting_times,
     calculate_account_age_score,
     calculate_follower_score,
@@ -38,6 +42,7 @@ from services.trust_scoring.utils import (
     is_bot_username,
     jaccard_similarity,
     normalize_text,
+    similar_pairs,
     text_similarity,
 )
 
@@ -188,6 +193,13 @@ class TestComputeFuzzyHash:
         result = compute_fuzzy_hash("")
         assert result == {""}
 
+    def test_covers_the_beginning_of_a_long_text(self):
+        beginning = " ".join(f"word{i}" for i in range(400))
+
+        assert compute_fuzzy_hash(beginning + " and more" * 10_000) == compute_fuzzy_hash(beginning)
+        assert sum(map(len, compute_fuzzy_hash("a b " * 50_000))) <= 3 * COMPARED_CHARACTERS
+        assert sum(map(len, compute_fuzzy_hash("x" * 100_000))) == COMPARED_CHARACTERS
+
     def test_exact_shingle_size_words(self):
         # exactly 3 words with shingle_size=3 → 1 shingle
         result = compute_fuzzy_hash("one two three", shingle_size=3)
@@ -227,6 +239,54 @@ class TestJaccardSimilarity:
     def test_returns_float(self):
         result = jaccard_similarity({"a"}, {"a"})
         assert isinstance(result, float)
+
+
+# ──────────────────────────────────────────────
+# similar_pairs
+# ──────────────────────────────────────────────
+class TestSimilarPairs:
+    @staticmethod
+    def _each_with_each(hashes, threshold):
+        return [
+            (i, j, jaccard_similarity(hashes[i], hashes[j]))
+            for j in range(len(hashes))
+            for i in range(j)
+            if jaccard_similarity(hashes[i], hashes[j]) >= threshold
+        ]
+
+    @pytest.mark.parametrize("threshold", [0.1, 0.5, 0.8, 1.0])
+    @pytest.mark.parametrize("vocabulary", [6, 12, 60, 2000], ids=lambda words: f"{words}-words")
+    def test_are_those_of_comparing_each_with_each(self, vocabulary, threshold):
+        """From a shingle that all of the texts have, over those that some have, to texts with nothing in common."""
+        chance = random.Random(vocabulary)
+        words = [f"w{i}" for i in range(vocabulary)]
+        texts = [" ".join(chance.choices(words, k=chance.randint(1, 25))) for _ in range(2 * WIDESPREAD)]
+        copies = [f"{text} {chance.choice(words)}" for text in chance.choices(texts, k=2 * WIDESPREAD)]
+        everywhere = [f"{' '.join(words[:6])} {text}" for text in texts[: WIDESPREAD + 5]]
+        hashes = [compute_fuzzy_hash(text) for text in ["", *texts, *copies, *everywhere, ""]] + [set()]
+
+        found = sorted(similar_pairs(hashes, threshold))
+
+        assert found == sorted(self._each_with_each(hashes, threshold))
+        assert found
+
+    @pytest.mark.parametrize("copies", [2, WIDESPREAD, WIDESPREAD + 1])
+    def test_of_copies(self, copies):
+        assert sorted(similar_pairs([{"a", "b"}] * copies, 1.0)) == [
+            (first, second, 1.0) for first in range(copies) for second in range(first + 1, copies)
+        ]
+
+    def test_of_a_thousand_long_texts_take_seconds(self):
+        """Two minutes on the same machine before 2026-12-29, in one stretch that served nobody else (BUG-669)."""
+        chance = random.Random(1)
+        post = [f"w{chance.randrange(60_000)}" for _ in range(800)]
+        texts = [" ".join([*post[: i % 160], f"changed{i}", *post[i % 160 :]]) for i in range(1000)]
+
+        started = time.process_time()
+        found = sum(1 for _ in similar_pairs([compute_fuzzy_hash(text) for text in texts], 0.8))
+
+        assert found == 1000 * 999 / 2
+        assert time.process_time() - started < 30
 
 
 # ──────────────────────────────────────────────
@@ -507,6 +567,9 @@ class TestHasExcessiveCaps:
 
     def test_all_caps_long(self):
         assert has_excessive_caps("THIS IS ALL CAPS TEXT NOW") is True
+
+    def test_counts_the_letters_only(self):
+        assert has_excessive_caps("CALL US RIGHT NOW 555-0100 555-0101 555-0102 555-0103") is True
 
     def test_short_text_returns_false(self):
         # Less than 10 letters → always False

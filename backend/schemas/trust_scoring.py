@@ -10,13 +10,22 @@ Provides request/response models for:
 - Weighted sentiment calculation
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from schemas.common import at_most
+
+
+def _with_zone(moment: datetime) -> datetime:
+    """A time without a zone is UTC. The scoring compares the times with each other, and with now."""
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+Moment = Annotated[datetime, AfterValidator(_with_zone)]
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Enums
@@ -68,13 +77,13 @@ class AuthorScoreRequest(BaseModel):
             }
         }
     )
-    author_id: str = Field(..., description="Unique author identifier")
-    username: str = Field(..., description="Author's username")
-    source: str = Field(..., description="Platform source (twitter, reddit, etc.)")
+    author_id: str = Field(..., max_length=255, description="Unique author identifier")
+    username: str = Field(..., max_length=255, description="Author's username")
+    source: str = Field(..., max_length=255, description="Platform source (twitter, reddit, etc.)")
     follower_count: int | None = Field(None, ge=0, description="Number of followers")
     following_count: int | None = Field(None, ge=0, description="Number following")
     post_count: int | None = Field(None, ge=0, description="Total posts by author")
-    account_created_at: datetime | None = Field(None, description="Account creation date")
+    account_created_at: Moment | None = Field(None, description="Account creation date")
     is_verified: bool = Field(False, description="Whether account is verified")
 
 
@@ -154,9 +163,9 @@ class ContentAnalysisRequest(BaseModel):
             }
         }
     )
-    content_id: str = Field(..., description="Unique content identifier")
+    content_id: str = Field(..., max_length=255, description="Unique content identifier")
     text: str = Field(..., min_length=1, max_length=10000, description="Content text")
-    author_username: str | None = Field(None, description="Author's username")
+    author_username: str | None = Field(None, max_length=255, description="Author's username")
 
 
 class SpamIndicators(BaseModel):
@@ -227,12 +236,12 @@ class BatchContentAnalysisResponse(BaseModel):
 class MentionInput(BaseModel):
     """Input mention for campaign detection."""
 
-    mention_id: str
-    author_id: str
-    content: str
-    published_at: datetime
+    mention_id: str = Field(..., max_length=255)
+    author_id: str = Field(..., max_length=255)
+    content: str = Field(..., max_length=100_000)
+    published_at: Moment
     sentiment_score: float | None = Field(None, ge=-1, le=1)
-    source: str = "unknown"
+    source: str = Field("unknown", max_length=255)
 
 
 class CampaignDetectionRequest(BaseModel):
@@ -317,6 +326,15 @@ class CampaignDetectionResponse(BaseModel):
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+class AuthorMetadata(BaseModel):
+    """What the caller knows about the author of a mention."""
+
+    username: str | None = Field(None, max_length=255)
+    follower_count: int | None = Field(None, ge=0)
+    account_created_at: Moment | None = None
+    is_verified: bool | None = False
+
+
 class WeightedSentimentRequest(BaseModel):
     """Request for trust-adjusted sentiment calculation."""
 
@@ -353,7 +371,7 @@ class WeightedSentimentRequest(BaseModel):
     check_campaign: bool = Field(True, description="Whether to check for campaigns")
 
     # Optional author metadata (for better scoring)
-    author_metadata: Annotated[dict[str, dict[str, Any]], at_most(1000)] | None = Field(
+    author_metadata: Annotated[dict[str, AuthorMetadata], at_most(1000)] | None = Field(
         None, description="Map of author_id to metadata (follower_count, account_created_at, etc.)"
     )
 
@@ -431,7 +449,7 @@ class QuickSpamCheckRequest(BaseModel):
     """Quick spam check request."""
 
     text: str = Field(..., min_length=1, max_length=5000)
-    username: str | None = None
+    username: str | None = Field(None, max_length=255)
 
 
 class QuickSpamCheckResponse(BaseModel):
@@ -445,11 +463,11 @@ class QuickSpamCheckResponse(BaseModel):
 class QuickTrustCheckRequest(BaseModel):
     """Quick author trust check request."""
 
-    author_id: str
-    username: str
-    source: str
+    author_id: str = Field(..., max_length=255)
+    username: str = Field(..., max_length=255)
+    source: str = Field(..., max_length=255)
     follower_count: int | None = None
-    account_age_days: int | None = None
+    account_age_days: int | None = Field(None, ge=0, le=36_500)
 
 
 class QuickTrustCheckResponse(BaseModel):

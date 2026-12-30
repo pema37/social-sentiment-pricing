@@ -13,11 +13,15 @@ FIX (2026-12-11, auth-rv-2): a failure answered 500 with the exception's text, w
 frontend shows. It is logged with its traceback, and the answer is a fixed text.
 """
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from functools import partial, wraps
+from typing import Any
 
+from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter, Depends, HTTPException
 
-from core.deps import get_current_user
+from core.deps import get_current_user, get_user_and_release_connection
 from core.logging import get_logger
 from core.request_body import MIB, body_limit
 from models.user import User
@@ -69,6 +73,31 @@ router = APIRouter(prefix="/trust", tags=["Trust Scoring"])
 
 # A hundred texts of 10,000 characters, the most BatchContentAnalysisRequest takes, of up to 4 bytes each.
 MAX_TEXTS_BODY_BYTES = 5 * MIB
+_ONE_LIST = CapacityLimiter(1)
+# A list that waits is held in memory: about 15 MB for one of 5 MB.
+MAX_LISTS_WAITING = 8
+
+
+def list_by_list(work: Callable[..., Any]) -> Callable[..., Awaitable[Any]]:
+    """
+    For the routes that take a list of texts, which can keep them busy for seconds. The list is worked through in a
+    thread, so that the application answers everybody else meanwhile, and only when the list before it is done: the
+    analyzer compares a text with those right before it. Lists that wait keep nothing from others, neither a thread
+    nor, with get_user_and_release_connection, a database connection (BUG-669). When MAX_LISTS_WAITING of them do,
+    the next one is refused.
+    """
+
+    @wraps(work)
+    async def in_turn(**arguments: Any) -> Any:
+        if _ONE_LIST.statistics().tasks_waiting >= MAX_LISTS_WAITING:
+            raise HTTPException(
+                status_code=503,
+                detail="Too many lists of texts are waiting to be checked. Please try again in a minute.",
+                headers={"Retry-After": "60"},
+            )
+        return await to_thread.run_sync(partial(work, **arguments), limiter=_ONE_LIST)
+
+    return in_turn
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -250,9 +279,10 @@ async def analyze_content(
     description="Analyze multiple content pieces for spam and quality.",
 )
 @body_limit(MAX_TEXTS_BODY_BYTES)
-async def analyze_content_batch(
+@list_by_list
+def analyze_content_batch(
     request: BatchContentAnalysisRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_user_and_release_connection),
     service: TrustScoringService = Depends(get_service),
 ):
     """Analyze multiple pieces of content."""
@@ -319,9 +349,10 @@ async def analyze_content_batch(
     description="Analyze mentions for coordinated manipulation campaigns.",
 )
 @body_limit(MAX_TEXTS_BODY_BYTES)
-async def detect_campaign(
+@list_by_list
+def detect_campaign(
     request: CampaignDetectionRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_user_and_release_connection),
     service: TrustScoringService = Depends(get_service),
 ):
     """Detect coordinated campaign activity."""
@@ -385,9 +416,10 @@ async def detect_campaign(
     description="Calculate sentiment with bot/manipulation filtering applied.",
 )
 @body_limit(MAX_TEXTS_BODY_BYTES)
-async def calculate_weighted_sentiment(
+@list_by_list
+def calculate_weighted_sentiment(
     request: WeightedSentimentRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_user_and_release_connection),
     service: TrustScoringService = Depends(get_service),
 ):
     """Calculate trust-adjusted sentiment for mentions."""
@@ -407,13 +439,13 @@ async def calculate_weighted_sentiment(
 
             # Add author metadata if provided
             if request.author_metadata and m.author_id in request.author_metadata:
-                metadata = request.author_metadata[m.author_id]
+                author = request.author_metadata[m.author_id]
                 mention_dict.update(
                     {
-                        "username": metadata.get("username", m.author_id),
-                        "follower_count": metadata.get("follower_count"),
-                        "account_created_at": metadata.get("account_created_at"),
-                        "is_verified": metadata.get("is_verified", False),
+                        "username": author.username or m.author_id,
+                        "follower_count": author.follower_count,
+                        "account_created_at": author.account_created_at,
+                        "is_verified": bool(author.is_verified),
                     }
                 )
 

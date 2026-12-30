@@ -9,6 +9,10 @@ Aligned with actual service signatures:
 """
 
 import dataclasses
+import random
+from datetime import UTC, datetime, timedelta
+
+import pytest
 
 
 def _make_profile(**overrides):
@@ -193,28 +197,118 @@ class TestContentAnalyzer:
         )
         assert result.content_quality_score >= 0.3
 
+    def test_remembers_the_latest_contents_only(self):
+        """It lives as long as the application, and kept the shingles of every text it ever saw (BUG-669)."""
+        from services.trust_scoring.content_analyzer import ContentAnalyzer
+
+        analyzer = ContentAnalyzer()
+        analyzer._max_recent = 5
+        texts = [f"post number {n} about the serum with its own words {n * 7}" for n in range(9)]
+        for n, text in enumerate(texts):
+            analyzer.analyze(f"c{n}", text)
+
+        assert analyzer.get_stats() == {"hash_cache_size": 5, "fuzzy_cache_size": 5, "recent_content_size": 5}
+        assert analyzer.analyze("copy of the last", texts[8]).is_duplicate is True
+        assert analyzer.analyze("copy of the first", texts[0]).is_duplicate is False
+
+    def test_a_text_that_keeps_coming_is_not_forgotten(self):
+        """The latest contents: a copy counts as seen now, however long ago the first one was."""
+        from services.trust_scoring.content_analyzer import ContentAnalyzer
+
+        analyzer = ContentAnalyzer()
+        analyzer._max_recent = 5
+        analyzer.analyze("first", "buy this serum in my shop today")
+
+        copies = []
+        for n in range(4):
+            for other in range(3):
+                analyzer.analyze(f"c{n}-{other}", f"post number {n} {other} with its own words {n * 7 + other}")
+            copies.append(analyzer.analyze(f"copy {n}", "buy this serum in my shop today").duplicate_count)
+
+        assert copies == [2, 3, 4, 5]
+
+    def test_nor_is_one_that_is_sent_again_under_its_own_id(self):
+        from services.trust_scoring.content_analyzer import ContentAnalyzer
+
+        analyzer = ContentAnalyzer()
+        analyzer._max_recent = 5
+        serum = "buy this serum in my shop today"
+        for content_id, text in [
+            ("first", serum),
+            *((f"a{n}", f"post number {n} with its own words") for n in range(4)),
+        ]:
+            analyzer.analyze(content_id, text)
+
+        analyzer.analyze("first", serum)
+        for n in range(4):
+            analyzer.analyze(f"b{n}", f"another post, number {n}, with other words")
+
+        assert "first" in analyzer._fuzzy_cache
+        assert analyzer.analyze("copy", serum).is_duplicate is True
+
+    def test_a_huge_text_leaves_little_behind(self):
+        from services.trust_scoring.content_analyzer import ContentAnalyzer
+
+        analyzer = ContentAnalyzer()
+        analyzer.analyze("c1", "a very long post " * 10_000)
+
+        [(content_id, kept)] = analyzer._recent_content
+        assert content_id == "c1"
+        assert sum(map(len, kept)) <= 3000
+
 
 class TestCampaignDetector:
-    def test_empty_mentions_no_campaign(self):
+    @staticmethod
+    def _mentions(posts, minutes=lambda n: n * 60):
+        """(author, text) of each post, an hour apart unless said otherwise."""
+        from services.trust_scoring.campaign_detector import MentionData
+
+        start = datetime(2026, 12, 1, tzinfo=UTC)
+        return [
+            MentionData(f"m{n}", author, text, published_at=start + timedelta(minutes=minutes(n)))
+            for n, (author, text) in enumerate(posts)
+        ]
+
+    def test_copied_posts_of_different_authors(self):
+        from services.trust_scoring.campaign_detector import CampaignDetector
+
+        copied = "this serum changed my skin in two weeks and everybody asks me what I use for it now"
+        posts = [
+            ("anna", copied),
+            ("anna", copied),  # her own copy counts with the others' posts, not with her own
+            ("ben", copied + " honestly"),
+            ("carl", copied),
+            ("dora", "the bottle leaked and the shop sent me a new one after I wrote to them twice"),
+            ("emil", "does anybody know whether this works together with retinol or should I alternate"),
+        ]
+
+        result = CampaignDetector().detect(self._mentions(posts))
+
+        [signal] = [s for s in result.signals if s.signal_type == "content_similarity"]
+        assert signal.evidence == {
+            "similar_pairs": 5,
+            "avg_similarity": round((2 + 3 * 16 / 17) / 5, 3),
+            "unique_authors": 3,
+            "suspicious_posts": 4,
+        }
+        assert signal.strength == pytest.approx((2 + 3 * 16 / 17) / 5 * 0.5)
+        assert sorted(result.suspicious_content_ids) == ["m0", "m1", "m2", "m3"]
+
+    def test_the_first_of_the_largest_bursts(self):
+        """A burst is the half hour that begins with a post, its end included."""
         from services.trust_scoring.campaign_detector import CampaignDetector
 
         detector = CampaignDetector()
-        result = detector.detect([])
-        assert result.is_campaign_detected is False
+        detector.burst_threshold = 4
+        chance = random.Random(3)
+        for at in ([0, 10, 20, 30, 31, 40, 50, 60, 200, 210, 220, 230], [chance.randrange(300) for _ in range(150)]):
+            posts = [(f"author{n}", f"post {n}") for n in range(len(at))]
 
-    def test_detector_initializes(self):
-        from services.trust_scoring.campaign_detector import CampaignDetector
+            signal, authors = detector._detect_burst_activity(self._mentions(posts, minutes=at.__getitem__))
 
-        detector = CampaignDetector()
-        assert detector is not None
-
-    def test_result_has_fields(self):
-        from services.trust_scoring.campaign_detector import CampaignDetector
-
-        detector = CampaignDetector()
-        result = detector.detect([])
-        assert hasattr(result, "is_campaign_detected")
-        assert hasattr(result, "campaign_confidence")
+            count, first = max((sum(1 for t in at if first <= t <= first + 30), -first) for first in at)
+            assert signal.evidence["burst_count"] == count
+            assert authors == {f"author{n}" for n, t in enumerate(at) if -first <= t <= -first + 30}
 
 
 class TestTrustScoringService:

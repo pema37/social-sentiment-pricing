@@ -103,6 +103,26 @@ class TestAuthorScoreRequest:
         with pytest.raises(ValidationError):
             AuthorScoreRequest(author_id="u1", username="test")
 
+    @pytest.mark.parametrize("field", ["author_id", "username", "source"])
+    def test_max_length(self, field):
+        author = {"author_id": "u1", "username": "test", "source": "twitter"}
+        assert AuthorScoreRequest(**{**author, field: "u" * 255})
+        with pytest.raises(ValidationError):
+            AuthorScoreRequest(**{**author, field: "u" * 256})
+
+    def test_a_time_without_a_zone_is_utc(self):
+        """The scoring compares it with now, which has a zone: the answer was 500."""
+        r = AuthorScoreRequest(
+            author_id="u1", username="test", source="twitter", account_created_at="2026-01-16T10:00:00"
+        )
+        assert r.account_created_at == datetime(2026, 1, 16, 10, tzinfo=UTC)
+
+    def test_a_time_keeps_its_zone(self):
+        r = AuthorScoreRequest(
+            author_id="u1", username="test", source="twitter", account_created_at="2026-01-16T10:00:00-05:00"
+        )
+        assert r.account_created_at == datetime(2026, 1, 16, 15, tzinfo=UTC)
+
     def test_negative_follower_count_raises(self):
         with pytest.raises(ValidationError):
             AuthorScoreRequest(
@@ -273,6 +293,12 @@ class TestContentAnalysisRequest:
         with pytest.raises(ValidationError):
             ContentAnalysisRequest(text="test")
 
+    def test_content_id_max_length(self):
+        """The analyzer remembers the ids of a thousand contents."""
+        assert ContentAnalysisRequest(content_id="p" * 255, text="test")
+        with pytest.raises(ValidationError):
+            ContentAnalysisRequest(content_id="p" * 256, text="test")
+
 
 # =====================================================================
 # SpamIndicators
@@ -417,6 +443,21 @@ class TestMentionInput:
                 sentiment_score=-1.5,
             )
 
+    def test_a_time_without_a_zone_is_utc(self):
+        """Posts with and without one cannot be put in order: the answer was 500."""
+        m = MentionInput(mention_id="m", author_id="a", content="x", published_at="2026-01-16T10:00:00")
+        assert m.published_at == datetime(2026, 1, 16, 10, tzinfo=UTC)
+
+    @pytest.mark.parametrize(
+        ("field", "most"), [("mention_id", 255), ("author_id", 255), ("source", 255), ("content", 100_000)]
+    )
+    def test_max_length(self, field, most):
+        """One content of 5 MB kept everybody else waiting for up to 1.8 seconds at a stretch."""
+        mention = {"mention_id": "m", "author_id": "a", "content": "x", "published_at": NOW}
+        assert MentionInput(**{**mention, field: "i" * most})
+        with pytest.raises(ValidationError):
+            MentionInput(**{**mention, field: "i" * (most + 1)})
+
 
 # =====================================================================
 # CampaignDetection
@@ -529,6 +570,22 @@ class TestWeightedSentimentRequest:
         assert r.period_hours == 24
         assert r.check_campaign is True
         assert r.author_metadata is None
+
+    def test_what_is_known_about_an_author(self):
+        mention = {"mention_id": "m1", "author_id": "a1", "content": "x", "published_at": NOW}
+
+        def author(**metadata):
+            return WeightedSentimentRequest(mentions=[mention], author_metadata={"a1": metadata}).author_metadata["a1"]
+
+        assert author().is_verified is False
+        assert author(account_created_at="2026-01-16T10:00:00Z").account_created_at == datetime(
+            2026, 1, 16, 10, tzinfo=UTC
+        )
+        assert author(username="u" * 255, follower_count=0)
+        assert author(username=None, follower_count=None, account_created_at=None, is_verified=None)  # not known
+        for wrong in ({"username": "u" * 256}, {"follower_count": -1}, {"account_created_at": "last year"}):
+            with pytest.raises(ValidationError):
+                author(**wrong)
 
     def test_min_mentions(self):
         with pytest.raises(ValidationError):

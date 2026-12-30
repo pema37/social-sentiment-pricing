@@ -11,6 +11,7 @@ Analyzes social media content for:
 """
 
 import logging
+import threading
 from datetime import UTC, datetime
 
 from .schemas import (
@@ -47,6 +48,11 @@ class ContentAnalyzer:
     def __init__(self, config: TrustScoringConfig | None = None):
         self.config = config or TrustScoringConfig()
 
+        # What was analyzed last, to compare the next content with. The application has one analyzer for as long as it
+        # runs, so each of the three keeps the latest _max_recent contents, and of a text only its hashes.
+        self._max_recent = 1000
+        self._lock = threading.Lock()  # the routes that take a list run in threads
+
         # Content hash cache for duplicate detection
         # Maps hash -> (content_id, timestamp, count)
         self._hash_cache: dict[str, tuple[str, datetime, int]] = {}
@@ -56,8 +62,7 @@ class ContentAnalyzer:
         self._fuzzy_cache: dict[str, set[str]] = {}
 
         # Recent content for similarity comparison (sliding window)
-        self._recent_content: list[tuple[str, str, set[str], datetime]] = []
-        self._max_recent = 1000
+        self._recent_content: list[tuple[str, set[str]]] = []
 
     def analyze(
         self,
@@ -117,7 +122,7 @@ class ContentAnalyzer:
         originality_score = self._calculate_originality_score(is_duplicate, duplicate_count, similarity_to_recent)
 
         # 5. Store for future comparison
-        self._store_content(content_id, text, content_hash, fuzzy_hash)
+        self._store_content(content_id, content_hash, fuzzy_hash)
 
         return ContentAnalysis(
             content_id=content_id,
@@ -166,12 +171,14 @@ class ContentAnalyzer:
 
         Returns (is_duplicate, count_of_duplicates).
         """
-        if content_hash in self._hash_cache:
-            existing_id, timestamp, count = self._hash_cache[content_hash]
-            if existing_id != content_id:
-                # Update count
-                self._hash_cache[content_hash] = (existing_id, timestamp, count + 1)
-                return True, count + 1
+        with self._lock:
+            if content_hash in self._hash_cache:
+                existing_id, timestamp, count = self._hash_cache[content_hash]
+                if existing_id != content_id:
+                    # Update count, at the end again: a text that keeps coming is not the oldest
+                    del self._hash_cache[content_hash]
+                    self._hash_cache[content_hash] = (existing_id, timestamp, count + 1)
+                    return True, count + 1
 
         return False, 0
 
@@ -190,7 +197,7 @@ class ContentAnalyzer:
 
         max_similarity = 0.0
 
-        for recent_id, _recent_text, recent_hash, _timestamp in self._recent_content[-100:]:
+        for recent_id, recent_hash in self._recent_content[-100:]:
             if recent_id == content_id:
                 continue
 
@@ -227,7 +234,7 @@ class ContentAnalyzer:
             score -= 0.1
 
         # Penalize spam indicators
-        spam_score = calculate_spam_score(text, username)
+        spam_score = calculate_spam_score(text, username, metrics)
         score -= spam_score * 0.3
 
         # Bonus for substantive content
@@ -268,26 +275,28 @@ class ContentAnalyzer:
     def _store_content(
         self,
         content_id: str,
-        text: str,
         content_hash: str,
         fuzzy_hash: set[str],
     ) -> None:
         """Store content for future duplicate/similarity detection."""
-        now = datetime.now(UTC)
+        with self._lock:
+            # Store exact hash. One that is known keeps its first content, and goes to the end like a new one
+            known = self._hash_cache.pop(content_hash, None)
+            self._hash_cache[content_hash] = known or (content_id, datetime.now(UTC), 1)
 
-        # Store exact hash
-        if content_hash not in self._hash_cache:
-            self._hash_cache[content_hash] = (content_id, now, 1)
+            # Store fuzzy hash
+            self._fuzzy_cache.pop(content_id, None)
+            self._fuzzy_cache[content_id] = fuzzy_hash
 
-        # Store fuzzy hash
-        self._fuzzy_cache[content_id] = fuzzy_hash
+            # Add to recent content
+            self._recent_content.append((content_id, fuzzy_hash))
 
-        # Add to recent content
-        self._recent_content.append((content_id, text, fuzzy_hash, now))
-
-        # Trim if too large
-        if len(self._recent_content) > self._max_recent:
-            self._recent_content = self._recent_content[-self._max_recent :]
+            # Trim if too large, the oldest first
+            if len(self._recent_content) > self._max_recent:
+                self._recent_content = self._recent_content[-self._max_recent :]
+            for cache in (self._hash_cache, self._fuzzy_cache):
+                if len(cache) > self._max_recent:
+                    del cache[next(iter(cache))]
 
     def find_duplicates(
         self,
@@ -302,7 +311,7 @@ class ContentAnalyzer:
         fuzzy_hash = compute_fuzzy_hash(text)
         results = []
 
-        for content_id, cached_hash in self._fuzzy_cache.items():
+        for content_id, cached_hash in list(self._fuzzy_cache.items()):
             similarity = jaccard_similarity(fuzzy_hash, cached_hash)
             if similarity >= threshold:
                 results.append((content_id, similarity))
@@ -328,9 +337,10 @@ class ContentAnalyzer:
 
     def clear_cache(self) -> None:
         """Clear all caches."""
-        self._hash_cache.clear()
-        self._fuzzy_cache.clear()
-        self._recent_content.clear()
+        with self._lock:
+            self._hash_cache.clear()
+            self._fuzzy_cache.clear()
+            self._recent_content.clear()
 
     def get_stats(self) -> dict[str, int]:
         """Get analyzer statistics."""
