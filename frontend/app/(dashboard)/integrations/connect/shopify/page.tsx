@@ -9,9 +9,11 @@
  * URL: /integrations/connect/shopify
  */
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Image from 'next/image';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { useShopifyEmbedded } from '@/lib/context/shopify-embedded';
 import { useInitOAuth } from '@/lib/hooks/use-integrations';
 
 // ==================== Types ====================
@@ -24,11 +26,19 @@ interface FormErrors {
 // ==================== Component ====================
 
 export default function ShopifyConnectPage() {
+  const router = useRouter();
+  const { isEmbedded } = useShopifyEmbedded();
 
   const initOAuth = useInitOAuth();
   
   const [storeUrl, setStoreUrl] = useState('');
   const [errors, setErrors] = useState<FormErrors>({});
+
+  // Inside the Shopify admin an app must not ask for a shop's address (App Store requirement
+  // 2.3.1). The admin's own store is on the integrations page, with its Reconnect (BUG-1131).
+  useEffect(() => {
+    if (isEmbedded) router.replace('/integrations');
+  }, [isEmbedded, router]);
 
   /**
    * Validate store URL format
@@ -118,6 +128,8 @@ export default function ShopifyConnectPage() {
       setErrors((prev) => ({ ...prev, store_url: undefined }));
     }
   };
+
+  if (isEmbedded) return null;
 
   return (
     <div className="mx-auto max-w-lg">
