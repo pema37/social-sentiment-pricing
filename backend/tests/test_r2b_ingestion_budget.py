@@ -38,8 +38,10 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import Insert
 
 import models  # noqa: F401  -- every table, so SQLAlchemy can configure the mappers
+from models.social_mention import SocialMention
 from workers.celery_app import celery_app
 from workers.tasks import ingestion_tasks
 
@@ -52,6 +54,11 @@ NOW = 1_765_400_000.0
 # =====================================================================
 # Stand-ins
 # =====================================================================
+
+
+def search_error() -> type[Exception]:
+    """Imported when a test runs, never while this file is collected (see the fixture `reddit`)."""
+    return importlib.import_module("services.ingestion.reddit_service").RedditSearchError
 
 
 class Refused(Exception):
@@ -153,7 +160,10 @@ class Session:
     def __init__(self, world):
         self.world = world
 
-    async def execute(self, statement):
+    async def execute(self, statement, rows=()):
+        if isinstance(statement, Insert):  # the mentions of fetch_for_product: each is stored
+            self.world.added.extend(SocialMention(**row) for row in rows)
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [row["id"] for row in rows]))
         if any(column.get("name") == "source_id" for column in statement.column_descriptions):
             stored = [mention.source_id for mention in self.world.stored]
             return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: stored))
@@ -294,16 +304,14 @@ class TestARun:
         world.product("red widget", name="Red Widget")
         reddit.answers[first_search()] = error
 
-        result = await world.run()
+        with pytest.raises(search_error()):  # it ended as a success for whoever watches the schedule (BUG-940)
+            await world.run()
 
         world.queued.assert_not_called()
         world.delayed.assert_not_called()
         assert reddit.searches == [(first_search(), 1, "new")]
-        assert (result["status"], result["reason"], result["products_queued"]) == ("error", "reddit_search_failed", 0)
-        assert (result["error_type"], result["http_status"]) == (type(error).__name__, status)
-        answer = f" (HTTP {status})" if status else ""
-        assert result["providers_failed"] == [f"reddit: {type(error).__name__}{answer}"]
-        assert "SECRET" not in json.dumps(result) and "SECRET" not in world.logged()
+        assert f"({type(error).__name__}, HTTP status {status})" in world.logged()
+        assert "SECRET" not in world.logged()
 
     async def test_a_products_keywords_cannot_stop_the_run(self, world, reddit):
         """The first search is not a merchant's keyword: one Reddit cannot search stops no other product's fetch."""
@@ -373,7 +381,8 @@ class TestAfterARefusal:
         world.product("blue widget")
         red = world.product("red widget", name="Red Widget")
         reddit.answers[first_search()] = Refused(401)
-        await world.run()
+        with pytest.raises(search_error()):
+            await world.run()
 
         result = await world.fetch(red)
 

@@ -148,14 +148,14 @@ class TaskSession:
         self.real = real
         self.products = products
 
-    async def execute(self, statement):
-        if any(column.get("entity") is Product for column in statement.column_descriptions):
+    async def execute(self, statement, *rows):
+        if any(column.get("entity") is Product for column in getattr(statement, "column_descriptions", ())):
             products = self.products
             return SimpleNamespace(
                 scalar_one_or_none=lambda: products[0] if products else None,
                 scalars=lambda: SimpleNamespace(all=lambda: list(products)),
             )
-        return await self.real.execute(statement)
+        return await self.real.execute(statement, *rows)
 
     def add(self, obj) -> None:
         self.real.add(obj)
@@ -385,6 +385,22 @@ class TestTheMentionsFound:
         store.broadcast.assert_awaited_once()
         assert [mention.source_id for mention in store.broadcast.await_args.args[1]] == ["p1", "p2"]
 
+    async def test_a_character_the_database_refuses_does_not_lose_the_posts(self, store, reddit, credentials):
+        """A NUL character and halves of a surrogate pair are left out of the text (BUG-839)."""
+        reddit.answers["blue widget"] = [
+            Submission("p1", "Blue Widget arrived \U0001f600"),
+            Submission("p2", "Blue\x00 Widget \ud83d broke", "Terrible\udc00 quality, naïve \U0001f600."),
+        ]
+        reddit.answers["blue widget"][1].author = "some\x00one\ud83d"
+
+        result = await fetch(store.product())
+
+        assert [(mention.content, mention.author) for mention in await store.mentions()] == [
+            ("Blue Widget arrived \U0001f600", "someone"),
+            ("Blue Widget  broke\n\nTerrible quality, naïve \U0001f600.", "someone"),
+        ]
+        assert (result["status"], result["mentions_saved"]) == ("success", 2)
+
     async def test_a_post_stored_already_is_not_stored_again(self, store, reddit, credentials):
         product = store.product()
         reddit.answers["blue widget"] = [Submission("p1", "Blue Widget arrived today")]
@@ -408,6 +424,49 @@ class TestTheMentionsFound:
         assert len(await store.mentions()) == 1
         assert (again["status"], again["mentions_saved"], again["mentions_skipped"]) == ("success", 0, 1)
         store.broadcast.assert_awaited_once()  # the first run's
+
+    async def test_a_post_another_fetch_stores_at_the_same_moment_is_passed_over(
+        self, store, reddit, credentials, monkeypatch
+    ):
+        """
+        Two fetches of a product at once (one started by hand while the beat's runs): both look, then both
+        store. The database takes a post once (BUG-546), and the second fetch keeps its other posts.
+        """
+        product = store.product()
+        reddit.answers["blue widget"] = [
+            Submission("p1", "First"),
+            Submission("both", "Both"),
+            Submission("p2", "Last"),
+        ]
+        look = ingestion_tasks._new_mentions
+
+        async def look_and_be_overtaken(session, product_id, collected):
+            found = await look(session, product_id, collected)
+            async with store.sessions() as other:
+                other.add(
+                    SocialMention(
+                        user_id=product.user_id,
+                        product_id=product_id,
+                        source="reddit",
+                        source_id="both",
+                        content="by the other fetch",
+                        author="someone",
+                    )
+                )
+                await other.commit()
+            return found
+
+        monkeypatch.setattr(ingestion_tasks, "_new_mentions", look_and_be_overtaken)
+
+        result = await fetch(product)
+
+        assert [(mention.source_id, mention.content) for mention in await store.mentions()] == [
+            ("both", "by the other fetch"),
+            ("p1", "First"),
+            ("p2", "Last"),
+        ]
+        assert (result["status"], result["mentions_saved"], result["mentions_skipped"]) == ("success", 2, 1)
+        assert [mention.source_id for mention in store.broadcast.await_args.args[1]] == ["p1", "p2"]
 
     async def test_a_post_found_by_two_keywords_is_stored_once(self, store, reddit, credentials):
         product = store.product(keywords=["blue widget", "widget shop"])

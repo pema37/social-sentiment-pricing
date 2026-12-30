@@ -3,13 +3,25 @@
 import uuid as uuid_lib
 from datetime import UTC, datetime
 
-from sqlalchemy import JSON, Column, DateTime, ForeignKey, Text
+from sqlalchemy import JSON, Column, DateTime, ForeignKey, Index, Text, text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlmodel import Field, SQLModel
 
 
 class SocialMention(SQLModel, table=True):
     __tablename__ = "social_mentions"
+    # A post is stored once for a product (BUG-546). Left out are the made-up posts of an old version
+    # (BUG-1111): a database that still has them has most of them many times.
+    __table_args__ = (
+        Index(
+            "uq_social_mentions_product_source_post",
+            "product_id",
+            "source",
+            "source_id",
+            unique=True,
+            postgresql_where=text(r"source_id NOT LIKE 'mock\_%'"),
+        ),
+    )
 
     id: uuid_lib.UUID = Field(
         default_factory=uuid_lib.uuid4,

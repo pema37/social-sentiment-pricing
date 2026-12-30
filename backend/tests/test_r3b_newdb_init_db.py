@@ -11,6 +11,7 @@ child processes get the address from here and do not read the env file. Without 
 programs (initdb, pg_ctl) these tests are skipped.
 """
 
+import ast
 import importlib
 import os
 import pkgutil
@@ -193,6 +194,27 @@ def test_every_table_and_view_a_migration_makes_is_there(database):
     assert returned == 0, output
     tables, views, _ = database.holds()
     assert made - GONE - tables - views == set()
+
+
+def dropped_by(migration: Path) -> set[str]:
+    """The tables that its upgrade() drops."""
+    code = ast.parse(migration.read_text(encoding="utf-8")).body
+    [upgrade] = [node for node in code if isinstance(node, ast.FunctionDef) and node.name == "upgrade"]
+    nodes = list(ast.walk(upgrade))
+    calls = [node for node in nodes if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "drop_table"]
+    sql = [node.value for node in nodes if isinstance(node, ast.Constant) and isinstance(node.value, str)]
+    names = re.findall(r"DROP TABLE (?:IF EXISTS )?(\w+)", " ".join(sql), re.IGNORECASE)
+    return {call.args[0].value for call in calls} | set(names)
+
+
+def test_no_migration_drops_a_table_in_use():
+    """BUG-320: `alembic revision --autogenerate` drops every table that no model holds, and once that was applied."""
+    in_use = tables_of_the_models() | {"bandit_state", "audit_requests"}
+    found = {path.name.split("_")[0]: dropped_by(path) & in_use for path in VERSIONS.glob("*.py")}
+
+    # restore_tables_001 makes these again
+    known = {"eb1b1cb111ad": {"prospect_audit_events", "bandit_state", "audit_requests"}}
+    assert {revision: names for revision, names in found.items() if names} == known
 
 
 def test_a_second_run_changes_nothing(database):

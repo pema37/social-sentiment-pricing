@@ -45,8 +45,10 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import Insert
 
 import models  # noqa: F401  -- every table, so SQLAlchemy can configure the mappers
+from models.social_mention import SocialMention
 from workers.tasks import ingestion_tasks
 
 pytestmark = pytest.mark.timeout(60)
@@ -421,7 +423,10 @@ class Session:
     def __init__(self, world):
         self.world = world
 
-    async def execute(self, statement):
+    async def execute(self, statement, rows=()):
+        if isinstance(statement, Insert):  # the mentions of fetch_for_product: each is stored
+            self.world.added.extend(SocialMention(**row) for row in rows)
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [row["id"] for row in rows]))
         if any(column.get("name") == "source_id" for column in statement.column_descriptions):
             stored = [mention.source_id for mention in self.world.stored]
             return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: stored))
