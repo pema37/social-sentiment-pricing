@@ -58,6 +58,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+import redis
 from celery.exceptions import SoftTimeLimitExceeded
 from sqlmodel import select
 
@@ -1213,11 +1214,57 @@ class TestMigrationOfAShopOfSeveralAccounts:
             assert await session.get(tables.Product, product.id) is not None
 
 
+class FakeRedis:
+    """What the token migration keeps in Redis. With `error` no command gets an answer, and each takes `seconds`."""
+
+    def __init__(self):
+        self.values, self.lifetimes, self.commands = {}, {}, 0
+        self.error, self.seconds, self.now, self.closed = None, 0, 0.0, False
+
+    def _answer(self):
+        self.commands += 1
+        self.now += self.seconds
+        if self.error:
+            raise self.error
+
+    def mget(self, keys):
+        self._answer()
+        return [self.values.get(key) for key in keys]
+
+    def set(self, key, value, ex):
+        self._answer()
+        self.values[key], self.lifetimes[key] = value, ex
+
+    def delete(self, key):
+        self._answer()
+        self.values.pop(key, None)
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture
+def marks(monkeypatch):
+    fake = FakeRedis()
+
+    def from_url(_url, *, socket_connect_timeout, socket_timeout, **_):
+        assert (socket_connect_timeout, socket_timeout) == (2, 2)
+        fake.closed = False
+        return fake
+
+    monkeypatch.setattr(redis.Redis, "from_url", from_url)
+    return fake
+
+
+REDIS_FROM_URL = redis.Redis.from_url
+
+
 class TestMigrationTask:
     @pytest.fixture
-    def tasks(self, session_factory, monkeypatch):
+    def tasks(self, session_factory, monkeypatch, marks):
         module = importlib.import_module("workers.tasks.sync_verification_tasks")
         monkeypatch.setattr(module, "get_task_session_maker", lambda: session_factory)
+        monkeypatch.setattr(module, "logger", logging.getLogger(module.__name__))  # so that caplog has its lines
         return module
 
     async def test_the_active_paused_and_error_integrations_holding_a_token_are_the_candidates(
@@ -1271,7 +1318,7 @@ class TestMigrationTask:
         assert stored.status == tables.IntegrationStatus.ERROR
 
     async def test_when_every_exchange_fails_each_run_stops_on_the_same_integrations(
-        self, tasks, db, tables, network, session_factory, monkeypatch
+        self, tasks, marks, db, tables, network, session_factory, monkeypatch
     ):
         # 2026-12-16: an answer that cannot be read means Shopify processed the exchange and
         # invalidated the old token. Each run must stop on the integrations that failed
@@ -1292,6 +1339,7 @@ class TestMigrationTask:
         assert await tasks._migrate_shopify_tokens_to_expiring() == {"candidates": 4, "failed": 2, "stopped": "failed"}
 
         assert sorted(set(network.sent)) == sorted(("POST", token_url(row.store_url)) for row in first_two)
+        assert not marks.values
 
     async def test_candidates_are_taken_in_id_order_up_to_the_limit(
         self, tasks, db, tables, network, session_factory, monkeypatch
@@ -1307,6 +1355,127 @@ class TestMigrationTask:
         assert report == {"candidates": 2, "migrated": 2}
         first_two = sorted(rows, key=lambda row: row.id)[:2]
         assert sorted(network.sent) == sorted(("POST", token_url(row.store_url)) for row in first_two)
+
+    @pytest.mark.parametrize(
+        ("answer", "outcome"),
+        [
+            ((400, {"error": "invalid_subject_token"}), "dead"),
+            ((402, None), "declined"),
+            ((400, {"error": "a_reason_of_this_shop_alone"}), "refused"),
+        ],
+    )
+    async def test_stores_that_cannot_be_migrated_do_not_keep_the_others_waiting(
+        self, tasks, marks, db, tables, network, session_factory, monkeypatch, answer, outcome
+    ):
+        """BUG-808: they filled every run, because each kept its place in the id order."""
+        monkeypatch.setattr(tasks, "MAX_TOKEN_MIGRATIONS_PER_RUN", 3)
+        monkeypatch.setattr(tasks, "MAX_REFUSED_TOKEN_MIGRATIONS", 3)
+        rows = [await add(db, tables, **non_expiring(store_url=f"shop-{index}.myshopify.com")) for index in range(5)]
+        *stuck, last, newest = sorted(rows, key=lambda row: row.id)
+        for row in stuck:
+            network.answer("POST", token_url(row.store_url), httpx.Response(answer[0], json=answer[1]))
+        for row in (last, newest):
+            network.answer("POST", token_url(row.store_url), pair_answer())
+        stopped = {"stopped": "refused"} if outcome == "refused" else {}
+
+        assert await tasks._migrate_shopify_tokens_to_expiring() == {"candidates": 3, outcome: 3, **stopped}
+        assert await tasks._migrate_shopify_tokens_to_expiring() == {"candidates": 3, "migrated": 2, outcome: 1}
+
+        for row in (last, newest):
+            assert (await reload(session_factory, tables, row.id)).refresh_token_encrypted
+        # The places that are left go to them, in id order; after a day each has its old place again.
+        assert [url for _, url in network.sent][-1] == token_url(stuck[0].store_url)
+        assert set(marks.lifetimes.values()) == {24 * 3600}
+
+    @pytest.fixture
+    async def three_dead(self, db, tables, network):
+        """Three integrations whose token Shopify takes no more, and the requests a run sends for them in id order."""
+        rows = [await add(db, tables, **non_expiring(store_url=f"shop-{index}.myshopify.com")) for index in range(3)]
+        for row in rows:
+            answer = httpx.Response(400, json={"error": "invalid_subject_token"})
+            network.answer("POST", token_url(row.store_url), answer)
+        return [("POST", token_url(row.store_url)) for row in sorted(rows, key=lambda row: row.id)]
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            redis.ConnectionError("Error 61 connecting to redis.internal:6379."),
+            redis.TimeoutError("Timeout reading from redis.internal:6379"),
+            redis.ResponseError("OOM command not allowed: redis.internal"),
+            ConnectionResetError("redis.internal"),
+        ],
+        ids=lambda error: type(error).__name__,
+    )
+    async def test_without_redis_the_run_takes_the_id_order(self, tasks, marks, three_dead, network, caplog, error):
+        marks.error = error
+
+        assert await tasks._migrate_shopify_tokens_to_expiring() == {"candidates": 3, "dead": 3}
+
+        assert network.sent == three_dead
+        assert marks.commands == 1  # a run does not wait for it again
+        assert f"Redis did not answer ({type(error).__name__})" in caplog.text and "redis.internal" not in caplog.text
+
+    async def test_nor_does_an_address_of_redis_nobody_can_read_end_the_run(
+        self, tasks, three_dead, network, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(redis.Redis, "from_url", REDIS_FROM_URL)
+        monkeypatch.setattr(tasks, "settings", SimpleNamespace(REDIS_URL="redis.internal:6379"))
+
+        assert await tasks._migrate_shopify_tokens_to_expiring() == {"candidates": 3, "dead": 3}
+        assert network.sent == three_dead
+        assert "Redis did not answer (ValueError)" in caplog.text and "redis.internal" not in caplog.text
+
+    async def test_a_run_waits_five_seconds_for_a_slow_redis_and_no_longer(self, tasks, marks, three_dead, monkeypatch):
+        monkeypatch.setattr(tasks, "monotonic", lambda: marks.now)
+        marks.seconds = 1.9
+        await tasks._migrate_shopify_tokens_to_expiring()
+        assert marks.commands == 3  # the question and two marks: 5.7 s
+
+        marks.seconds = 0.1  # the next run asks again
+        await tasks._migrate_shopify_tokens_to_expiring()
+        assert marks.commands == 3 + 1 + 2 + 3  # the question, two old marks taken away, three set
+        assert marks.closed
+
+    async def test_an_exchange_that_is_lost_has_its_place_in_front_again(
+        self, tasks, marks, db, tables, network, monkeypatch
+    ):
+        """BUG-808: it kept the mark of a day before. Shopify may have ended the old token, and only the same
+        exchange sent again gets the new pair."""
+        rows = [await add(db, tables, **non_expiring(store_url=f"shop-{index}.myshopify.com")) for index in range(3)]
+        first, *others = [token_url(row.store_url) for row in sorted(rows, key=lambda row: row.id)]
+        network.answer("POST", first, httpx.Response(402))
+        for url in others:
+            network.answer("POST", url, httpx.Response(503))
+
+        async def order():
+            network.requests.clear()
+            await tasks._migrate_shopify_tokens_to_expiring()
+            return list(dict.fromkeys(url for _, url in network.sent))
+
+        assert await order() == [first, *others]  # frozen: set aside
+        network.answer("POST", first, httpx.Response(503))
+        assert await order() == [*others, first]  # its turn comes last, and its answer is lost
+        assert await order() == [first, *others]
+
+    async def test_which_outcomes_are_set_aside(self, tasks, marks, db, tables, monkeypatch):
+        outcomes = ["dead", "refused", "declined", "undecryptable", "contested", "superseded", "skipped"]
+        others = ["migrated", "failed"]
+        token_manager = importlib.import_module("services.integration.token_manager")
+        rows = [
+            await add(db, tables, **non_expiring(store_url=f"shop-{index}.myshopify.com"))
+            for index in range(len(outcomes + others))
+        ]
+        by_id = dict(zip([row.id for row in rows], outcomes + others, strict=True))
+
+        async def migrate(_session, integration_id):
+            return SimpleNamespace(outcome=by_id[integration_id])
+
+        monkeypatch.setattr(token_manager, "migrate_integration_token", migrate)
+        await tasks._migrate_shopify_tokens_to_expiring()
+
+        assert sorted(marks.values.values()) == sorted(outcomes)
+        for integration_id, outcome in by_id.items():
+            assert (f"shopify:token_migration:set_aside:{integration_id}" in marks.values) == (outcome in outcomes)
 
     @pytest.mark.parametrize("cause", ["invalid_client", "no_secret"])
     async def test_a_run_stops_when_the_apps_credentials_are_refused(
@@ -1597,7 +1766,7 @@ class TestSoftTimeLimit:
     """
 
     @pytest.fixture
-    def tasks(self, session_factory, monkeypatch):
+    def tasks(self, session_factory, monkeypatch, marks):
         module = importlib.import_module("workers.tasks.sync_verification_tasks")
         monkeypatch.setattr(module, "get_task_session_maker", lambda: session_factory)
         return module
