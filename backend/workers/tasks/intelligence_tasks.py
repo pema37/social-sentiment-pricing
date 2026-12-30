@@ -125,11 +125,12 @@ def _failed(task_name: str, reason: str, error_type: str) -> dict:
     return {"status": "failed", "reason": reason, "error_type": error_type}
 
 
-async def _read_outcomes(session_maker, lookback_days: int, *, with_scout_evidence: bool = False) -> list:
+async def _read_outcomes(session_maker, lookback_days: int, **which: bool) -> list:
+    """The rows of fetch_decided_outcomes(). which: its with_scout_evidence and measured_only."""
     from services.scoring.learning.outcome_records import fetch_decided_outcomes
 
     async with session_maker() as db:
-        return await fetch_decided_outcomes(db, lookback_days, with_scout_evidence=with_scout_evidence)
+        return await fetch_decided_outcomes(db, lookback_days, **which)
 
 
 def _by_category(records) -> dict[str, list]:
@@ -171,7 +172,7 @@ def _task_wrapper(task_name: str, fn, *args, **kwargs) -> dict[str, Any]:
             "[IE] Task %s failed after %.0fms: %s",
             task_name,
             duration_ms,
-            exc,
+            type(exc).__name__,
             exc_info=True,
         )
         # Re-raise so Celery sees the failure and can trigger retry logic
@@ -412,10 +413,10 @@ def weekly_calibration_impl(session_maker=None) -> dict:
 
 async def _weekly_calibration(session_maker) -> dict:
     from services.scoring.learning.calibrator import Calibrator
-    from services.scoring.learning.outcome_records import is_measured, to_calibration_record
+    from services.scoring.learning.outcome_records import to_calibration_record
 
-    rows = await _read_outcomes(session_maker, LEARNING_LOOKBACK_DAYS)
-    records = [to_calibration_record(row) for row in rows if is_measured(row)]
+    rows = await _read_outcomes(session_maker, LEARNING_LOOKBACK_DAYS, measured_only=True)
+    records = [to_calibration_record(row) for row in rows]
     if not records:
         return _skipped("weekly_calibration", SKIP_NO_MEASURED_OUTCOMES)
 

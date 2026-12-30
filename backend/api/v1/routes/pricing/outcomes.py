@@ -34,7 +34,7 @@ from schemas.pricing import (
 )
 from services.pricing.outcome_benchmarks import OutcomeBenchmarkService
 from services.pricing.outcome_calibration import OutcomeCalibrationService
-from services.pricing.outcome_service import OutcomeService
+from services.pricing.outcome_service import ANSWERED, OutcomeService
 
 router = APIRouter()
 
@@ -78,19 +78,19 @@ async def list_outcomes(
     product_id: UUID | None = Query(default=None),
     rule_id: UUID | None = Query(default=None),
     outcome_label: OutcomeLabel | None = Query(default=None),
-    days: int = Query(default=30, le=365),
+    days: int = Query(default=30, ge=1, le=365),
     pagination: PaginationParams = Depends(),
     db: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
-    """List recommendation outcomes."""
+    """List recommendation outcomes, without those of recommendations that ran out unanswered."""
     cutoff = datetime.now(UTC) - timedelta(days=days)
 
     query = (
         select(RecommendationOutcome)
         .join(PriceRecommendation)
         .where(PriceRecommendation.user_id == current_user.id)
-        .where(RecommendationOutcome.measured_at >= cutoff)
+        .where(RecommendationOutcome.measured_at >= cutoff, ANSWERED)
     )
 
     if product_id:
@@ -135,7 +135,7 @@ async def list_outcomes(
 @router.get("/accuracy", response_model=AccuracyStatsResponse)
 async def get_accuracy_stats(
     request: Request,
-    days: int = Query(default=30, le=365),
+    days: int = Query(default=30, ge=1, le=365),
     db: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
@@ -148,7 +148,7 @@ async def get_accuracy_stats(
 async def get_rule_performance(
     request: Request,
     rule_id: UUID,
-    days: int = Query(default=90, le=365),
+    days: int = Query(default=90, ge=1, le=365),
     db: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):

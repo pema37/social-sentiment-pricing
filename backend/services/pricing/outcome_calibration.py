@@ -25,8 +25,9 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
+from sqlmodel import func, select
 
+from models.price_recommendation import PriceRecommendation
 from models.recommendation_outcome import (
     MerchantDecision,
     OutcomeLabel,
@@ -388,9 +389,17 @@ class OutcomeCalibrationService:
 
         The Strategist multiplies its raw recommendation magnitude by
         preference_prior to pre-calibrate for merchant behavior.
+
+        The rates are shares of the recommendations the merchant answered (total_decisions).
+        expired_count: how many ran out without an answer (recorded since 2026-12-29, BUG-925).
         """
         cutoff = datetime.now(UTC) - timedelta(days=days)
 
+        expired_stmt = select(func.count()).where(
+            RecommendationOutcome.user_id == user_id,
+            RecommendationOutcome.created_at >= cutoff,
+            RecommendationOutcome.merchant_decision == MerchantDecision.EXPIRED.value,
+        )
         stmt = select(RecommendationOutcome).where(
             RecommendationOutcome.user_id == user_id,
             RecommendationOutcome.created_at >= cutoff,
@@ -403,14 +412,17 @@ class OutcomeCalibrationService:
             ),
         )
         if product_category:
+            expired_stmt = expired_stmt.where(RecommendationOutcome.product_category == product_category)
             stmt = stmt.where(RecommendationOutcome.product_category == product_category)
 
+        expired_count = (await self.db.execute(expired_stmt)).scalar_one()
         result = await self.db.execute(stmt)
         outcomes = list(result.scalars().all())
 
         if not outcomes:
             return {
                 "total_decisions": 0,
+                "expired_count": expired_count,
                 "acceptance_rate": None,
                 "modification_rate": None,
                 "rejection_rate": None,
@@ -442,6 +454,7 @@ class OutcomeCalibrationService:
 
         return {
             "total_decisions": total,
+            "expired_count": expired_count,
             "acceptance_rate": round(accepted / total * 100, 2),
             "modification_rate": round(modified / total * 100, 2),
             "rejection_rate": round(rejected / total * 100, 2),
@@ -460,12 +473,15 @@ class OutcomeCalibrationService:
 
         Surfaces why merchants reject recommendations so the Strategist
         can learn patterns (e.g., "too aggressive", "wrong timing",
-        "competitor context missing").
+        "competitor context missing"). The reason is read from the
+        recommendation, the one place that stores it. Nothing calls this
+        yet: it waits for the learning loop (BUG-925, BUG-319).
         """
         cutoff = datetime.now(UTC) - timedelta(days=days)
 
         stmt = (
-            select(RecommendationOutcome)
+            select(RecommendationOutcome, PriceRecommendation.rejection_reason)
+            .join(PriceRecommendation, PriceRecommendation.id == RecommendationOutcome.recommendation_id)
             .where(
                 RecommendationOutcome.user_id == user_id,
                 RecommendationOutcome.created_at >= cutoff,
@@ -476,18 +492,18 @@ class OutcomeCalibrationService:
         )
 
         result = await self.db.execute(stmt)
-        outcomes = list(result.scalars().all())
 
         return [
             {
                 "outcome_id": str(o.id),
                 "product_id": str(o.product_id),
                 "product_category": o.product_category,
+                "reason": reason,
                 "suggested_change_percent": float(o.price_change_percent),
                 "confidence": float(o.original_confidence),
                 "decided_at": o.decided_at.isoformat() if o.decided_at else None,
             }
-            for o in outcomes
+            for o, reason in result.all()
         ]
 
     # ──────────────────────────────────────────────

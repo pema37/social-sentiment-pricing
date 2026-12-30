@@ -21,6 +21,8 @@ They are imported from there, so the tests' parameters of the same names are no 
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from unittest.mock import Mock
 
 import pytest
 from celery.exceptions import SoftTimeLimitExceeded
@@ -101,6 +103,16 @@ async def first_store(sessions) -> uuid.UUID:
     """The id of the `store` fixture's store."""
     async with sessions() as db:
         return (await db.execute(select(Integration.id).where(Integration.store_url == FIRST_STORE))).scalar_one()
+
+
+ASKS_TO_RECONNECT = (IntegrationStatus.ERROR, CredentialsInvalidError.DEFAULT_MESSAGE)
+
+
+async def state(sessions) -> tuple[IntegrationStatus, str | None]:
+    """Of the merchant's only store."""
+    async with sessions() as db:
+        integration = (await db.execute(select(Integration))).scalar_one()
+        return integration.status, integration.error_message
 
 
 async def set_status(sessions, integration_id: uuid.UUID, status: IntegrationStatus) -> None:
@@ -288,12 +300,31 @@ async def test_the_outcomes_of_a_store_that_is_not_connected_wait_for_it(session
     assert (await stored(sessions, due)).measurement_status == "measured_7d"
 
 
+async def test_credentials_lost_between_the_baseline_and_its_window_save_neither(
+    sessions, shop, store, asked, monkeypatch
+):
+    """The store's new state is committed at once, and half a measurement must not go with it."""
+    outcome_id = await store("boots", applied_days_ago=DUE)
+    sells(shop, "boots")
+    readable_once = Mock(side_effect=["test-access-token", ValueError("Token decryption failed")])
+    monkeypatch.setattr(tasks, "decrypt_token", readable_once)
+
+    assert (await tasks._measure_outcomes("7d"))["skipped"] == 1
+
+    assert asked == [(FIRST_STORE, "boots")]
+    assert await state(sessions) == ASKS_TO_RECONNECT
+    row = await stored(sessions, outcome_id)
+    assert (row.measurement_status, row.measurement_window_hours) == ("decision_recorded", 0)
+    assert (row.revenue_before, row.units_sold_before) == (Decimal("0"), 0)
+
+
 @pytest.mark.parametrize(
     "error",
     [
         TokenRefreshUnavailableError(store_url=FIRST_STORE, integration_id="i"),
         CredentialsInvalidError(store_url=FIRST_STORE, integration_id="i"),
         InvalidToken("ciphertext"),
+        ValueError("the store's address is no shop"),
     ],
     ids=lambda error: type(error).__name__,
 )
@@ -325,8 +356,29 @@ async def test_the_outcomes_of_a_store_whose_token_cannot_be_used_wait_for_it(
     # The log names the error's type, never its text.
     assert any(type(error).__name__ in line for line in lines)
     assert not any(str(error) in line for line in lines)
+    # Only a reconnect helps one that is refused, and only a store in ERROR can be reconnected (BUG-012).
+    refused = isinstance(error, CredentialsInvalidError)
+    assert await state(sessions) == (ASKS_TO_RECONNECT if refused else (IntegrationStatus.ACTIVE, None))
 
     assert (await tasks._measure_outcomes("7d"))["measured"] == 2
+
+
+async def test_a_store_whose_saved_token_cannot_be_read_asks_to_be_reconnected(
+    sessions, shop, store, asked, monkeypatch
+):
+    """It stayed ACTIVE until the next health poll. The outcome waits, and what it has got so far stays."""
+
+    def unreadable(ciphertext):
+        raise ValueError("Token decryption failed")
+
+    monkeypatch.setattr(tasks, "decrypt_token", unreadable)
+    outcome_id = await store("boots", applied_days_ago=DUE)
+
+    result = await tasks._measure_outcomes("7d")
+
+    assert (result["measured"], result["failed"], result["skipped"], asked) == (0, 0, 1, [])
+    assert await state(sessions) == ASKS_TO_RECONNECT
+    assert (await stored(sessions, outcome_id)).measurement_status == "decision_recorded"
 
 
 # ---------------------------------------------------------------------------

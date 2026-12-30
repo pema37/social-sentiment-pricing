@@ -9,9 +9,13 @@ Intelligence environment methods split into sibling modules:
 
 FIX (2026-02-17): Added record_merchant_decision() for feedback loop entry point.
 FIX (2026-02-17): Typed evidence extraction with backward compat for old recommendations.
+FIX (2026-12-29, BUG-925): A recommendation that ran out without a decision has an outcome too (EXPIRED).
+It is for the learning jobs only: the merchant's lists and figures leave it out (ANSWERED).
 """
 
+import contextlib
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from math import sqrt
@@ -42,6 +46,14 @@ APPLIED_DECISIONS = (
     MerchantDecision.MODIFIED.value,
     MerchantDecision.AUTO_APPLIED.value,
 )
+
+# The outcomes a merchant sees and is given figures of: not those of recommendations nobody answered,
+# which soon outnumber the others and have nothing to show.
+ANSWERED = RecommendationOutcome.merchant_decision != MerchantDecision.EXPIRED.value
+
+# How many expired recommendations are recorded per round trip, and how long after they ran out.
+_EXPIRED_BATCH = 200
+_EXPIRED_LOOKBACK = timedelta(days=2)
 
 
 class OutcomeService:
@@ -332,7 +344,7 @@ class OutcomeService:
         cutoff = datetime.now(UTC) - timedelta(days=days)
 
         stmt = select(RecommendationOutcome).where(
-            RecommendationOutcome.user_id == user_id, RecommendationOutcome.created_at >= cutoff
+            RecommendationOutcome.user_id == user_id, RecommendationOutcome.created_at >= cutoff, ANSWERED
         )
 
         if product_id:
@@ -375,7 +387,7 @@ class OutcomeService:
         user_id: UUID,
         merchant_decision: str,
         actual_price_set: Decimal | None = None,
-        rejection_reason: str | None = None,
+        price_applied_in: dict | None = None,
     ) -> RecommendationOutcome:
         """
         Record a merchant's decision on a recommendation — IMMEDIATELY.
@@ -389,11 +401,13 @@ class OutcomeService:
 
         For rejections: measurement_status = MEASURED_30D (terminal state,
         nothing to measure, but we track the decision for merchant pattern
-        analysis → Strategist guardrail calibration).
+        analysis → Strategist guardrail calibration). The merchant's reason
+        stays on the recommendation (rejection_reason), where
+        get_merchant_rejection_reasons() reads it.
 
         For accepted/modified/auto_applied: measurement_status =
         DECISION_RECORDED → Celery task picks up and measures at
-        7d, 14d, 30d windows.
+        7d, 14d, 30d windows, in the stores that price_applied_in names.
         """
         # ── Validate recommendation exists + ownership ──
         recommendation = await self.db.get(PriceRecommendation, recommendation_id)
@@ -413,6 +427,7 @@ class OutcomeService:
                 existing.decided_at = datetime.now(UTC)
                 if actual_price_set is not None:
                     existing.actual_price_set = actual_price_set
+                existing.price_applied_in = price_applied_in
                 existing.measurement_status = (
                     MeasurementStatus.MEASURED_30D.value
                     if merchant_decision == MerchantDecision.REJECTED.value
@@ -432,6 +447,96 @@ class OutcomeService:
             if rule:
                 rule_type = rule.rule_type.value if hasattr(rule.rule_type, "value") else str(rule.rule_type)
 
+        # ── Get product category for cross-merchant intelligence ──
+        product_category = None
+        if recommendation.product_id:
+            product = await self.db.get(Product, recommendation.product_id)
+            if product:
+                product_category = getattr(product, "category", None)
+
+        outcome = self._outcome_of_decision(
+            recommendation, merchant_decision, actual_price_set, rule_type=rule_type, product_category=product_category
+        )
+
+        outcome.price_applied_in = price_applied_in
+        # In a savepoint: the recommendation can be deleted by now, with its product. The caller then
+        # goes on with this session and with what it has loaded.
+        async with self.db.begin_nested():
+            self.db.add(outcome)
+        await self.db.commit()
+        await self.db.refresh(outcome)
+
+        logger.info(
+            f"Recorded merchant decision for rec {recommendation_id}: "
+            f"decision={outcome.merchant_decision}, status={outcome.measurement_status}"
+        )
+
+        return outcome
+
+    async def record_expired(self) -> None:
+        """
+        Record the outcomes of the recommendations that ran out before anyone answered them (BUG-925):
+        of the EXPIRED ones of the last _EXPIRED_LOOKBACK, those without an outcome. One the merchant
+        approved (reviewed_at) and no store took was not left lying: it gets none. An approval that
+        was refused before any store was asked, for the price's limits, counts as no answer.
+
+        Commits after each batch, and comes after the commit that expires them: an outcome names a
+        pricing rule, and whoever deletes the rule waits for the recommendations with the rule locked.
+        A batch that cannot be written is logged and left for the next run.
+        """
+        missing = await self.db.execute(
+            select(PriceRecommendation.id)
+            .outerjoin(RecommendationOutcome, RecommendationOutcome.recommendation_id == PriceRecommendation.id)
+            .where(
+                PriceRecommendation.status == RecommendationStatus.EXPIRED,
+                PriceRecommendation.valid_until > datetime.now(UTC) - _EXPIRED_LOOKBACK,
+                PriceRecommendation.reviewed_at.is_(None),
+                RecommendationOutcome.id.is_(None),
+            )
+        )
+        recommendation_ids = missing.scalars().all()
+        for start in range(0, len(recommendation_ids), _EXPIRED_BATCH):
+            batch = recommendation_ids[start : start + _EXPIRED_BATCH]
+            try:
+                await self._add_expired(batch)
+                await self.db.commit()
+            except Exception as e:
+                logger.error(f"No outcome recorded for {len(batch)} expired recommendations: {type(e).__name__}")
+                with contextlib.suppress(Exception):
+                    await self.db.rollback()
+
+    async def _add_expired(self, recommendation_ids: Sequence[UUID]) -> None:
+        """One batch of record_expired(). The recommendations stay until it is committed: a deletion of
+        the product waits for them, and then finds their outcomes."""
+        rows = await self.db.execute(
+            select(PriceRecommendation, PricingRule.rule_type, Product.category)
+            .join(Product, Product.id == PriceRecommendation.product_id)
+            .outerjoin(PricingRule, PricingRule.id == PriceRecommendation.triggered_rule_id)
+            .outerjoin(RecommendationOutcome, RecommendationOutcome.recommendation_id == PriceRecommendation.id)
+            .where(PriceRecommendation.id.in_(recommendation_ids), RecommendationOutcome.id.is_(None))
+            .with_for_update(read=True, key_share=True, of=PriceRecommendation)
+        )
+        self.db.add_all(
+            self._outcome_of_decision(
+                recommendation,
+                MerchantDecision.EXPIRED.value,
+                rule_type=getattr(rule_type, "value", rule_type),
+                product_category=category,
+            )
+            for recommendation, rule_type, category in rows.all()
+        )
+        await self.db.flush()
+
+    @staticmethod
+    def _outcome_of_decision(
+        recommendation: PriceRecommendation,
+        merchant_decision: str,
+        actual_price_set: Decimal | None = None,
+        *,
+        rule_type: str | None,
+        product_category: str | None,
+    ) -> RecommendationOutcome:
+        """The outcome of a decision, not yet added to the session: no sales, nothing measured."""
         # ── Extract evidence from recommendation.factors ──
         #
         # Two paths:
@@ -525,13 +630,6 @@ class OutcomeService:
             data_completeness_val = typed_analyst.get("data_completeness")
             competitive_position_index_val = typed_analyst.get("competitive_position_index")
 
-        # ── Get product category for cross-merchant intelligence ──
-        product_category = None
-        if recommendation.product_id:
-            product = await self.db.get(Product, recommendation.product_id)
-            if product:
-                product_category = getattr(product, "category", None)
-
         # ── Calculate modification percent ──
         merchant_modification_percent = None
         effective_decision = merchant_decision
@@ -545,22 +643,23 @@ class OutcomeService:
                 effective_decision = MerchantDecision.MODIFIED.value
 
         # ── Determine measurement status ──
-        needs_measurement = effective_decision in (
-            MerchantDecision.ACCEPTED.value,
-            MerchantDecision.MODIFIED.value,
-            MerchantDecision.AUTO_APPLIED.value,
-        )
         measurement_status = (
-            MeasurementStatus.DECISION_RECORDED.value if needs_measurement else MeasurementStatus.MEASURED_30D.value
+            MeasurementStatus.DECISION_RECORDED.value
+            if effective_decision in APPLIED_DECISIONS
+            else MeasurementStatus.MEASURED_30D.value
         )
 
         effective_price = actual_price_set or recommendation.recommended_price
         now = datetime.now(UTC)
 
+        # Nobody decided: it ran out. The evidence is not copied, it stays on the recommendation.
+        if effective_decision == MerchantDecision.EXPIRED.value:
+            scout_evidence = analyst_evidence = strategist_evidence = None
+
         # ── Build outcome record ──
-        outcome = RecommendationOutcome(
-            user_id=user_id,
-            recommendation_id=recommendation_id,
+        return RecommendationOutcome(
+            user_id=recommendation.user_id,
+            recommendation_id=recommendation.id,
             product_id=recommendation.product_id,
             rule_id=recommendation.triggered_rule_id,
             rule_type=rule_type,
@@ -620,17 +719,6 @@ class OutcomeService:
             measured_at=now,
         )
 
-        self.db.add(outcome)
-        await self.db.commit()
-        await self.db.refresh(outcome)
-
-        logger.info(
-            f"Recorded merchant decision for rec {recommendation_id}: "
-            f"decision={effective_decision}, status={measurement_status}"
-        )
-
-        return outcome
-
     # ──────────────────────────────────────────────
     # RULE PERFORMANCE
     # ──────────────────────────────────────────────
@@ -645,7 +733,7 @@ class OutcomeService:
         cutoff = datetime.now(UTC) - timedelta(days=days)
 
         stmt = select(RecommendationOutcome).where(
-            RecommendationOutcome.rule_id == rule_id, RecommendationOutcome.created_at >= cutoff
+            RecommendationOutcome.rule_id == rule_id, RecommendationOutcome.created_at >= cutoff, ANSWERED
         )
         result = await self.db.execute(stmt)
         outcomes = list(result.scalars().all())
@@ -672,10 +760,7 @@ class OutcomeService:
         neutral = sum(1 for o in outcomes if o.outcome_label == OutcomeLabel.NEUTRAL)
 
         total = len(outcomes)
-        success_rate = Decimal(str(positive / total * 100)).quantize(Decimal("0.01"))
-
-        avg_score = sum(o.outcome_score for o in outcomes) / total
-        avg_score = avg_score.quantize(Decimal("0.01"))
+        conclusive = _conclusive(outcomes)
 
         revenue_changes = [o.revenue_change_percent for o in outcomes if o.revenue_change_percent is not None]
         avg_revenue_change = None
@@ -703,8 +788,8 @@ class OutcomeService:
             "positive_outcomes": positive,
             "negative_outcomes": negative,
             "neutral_outcomes": neutral,
-            "success_rate": success_rate,
-            "avg_outcome_score": avg_score,
+            "success_rate": _success_rate(conclusive),
+            "avg_outcome_score": _average_score(conclusive),
             "avg_revenue_change_percent": avg_revenue_change,
             "total_revenue_impact": total_revenue_impact,
             "avg_confidence": avg_confidence,
@@ -721,7 +806,7 @@ class OutcomeService:
         cutoff = datetime.now(UTC) - timedelta(days=days)
 
         stmt = select(RecommendationOutcome).where(
-            RecommendationOutcome.user_id == user_id, RecommendationOutcome.created_at >= cutoff
+            RecommendationOutcome.user_id == user_id, RecommendationOutcome.created_at >= cutoff, ANSWERED
         )
         result = await self.db.execute(stmt)
         outcomes = list(result.scalars().all())
@@ -746,16 +831,8 @@ class OutcomeService:
         positive = sum(1 for o in outcomes if o.outcome_label == OutcomeLabel.POSITIVE)
         negative = sum(1 for o in outcomes if o.outcome_label == OutcomeLabel.NEGATIVE)
         neutral = sum(1 for o in outcomes if o.outcome_label == OutcomeLabel.NEUTRAL)
-        inconclusive = sum(1 for o in outcomes if o.outcome_label == OutcomeLabel.INCONCLUSIVE)
-
         total = len(outcomes)
-        conclusive = total - inconclusive
-
-        success_rate = Decimal("0")
-        if conclusive > 0:
-            success_rate = Decimal(str(positive / conclusive * 100)).quantize(Decimal("0.01"))
-
-        avg_score = (sum(o.outcome_score for o in outcomes) / total).quantize(Decimal("0.01"))
+        conclusive = _conclusive(outcomes)
 
         total_revenue_impact = sum(o.revenue_change for o in outcomes)
 
@@ -764,46 +841,42 @@ class OutcomeService:
         if revenue_changes:
             avg_revenue_change = (sum(revenue_changes) / len(revenue_changes)).quantize(Decimal("0.01"))
 
-        by_rule_type: dict = {}
+        of_type: dict[str, list[RecommendationOutcome]] = {}
         for o in outcomes:
-            rt = o.rule_type or "unknown"
-            if rt not in by_rule_type:
-                by_rule_type[rt] = {"count": 0, "positive": 0, "revenue_impact": Decimal("0")}
-            by_rule_type[rt]["count"] += 1
-            if o.outcome_label == OutcomeLabel.POSITIVE:
-                by_rule_type[rt]["positive"] += 1
-            by_rule_type[rt]["revenue_impact"] += o.revenue_change
+            of_type.setdefault(o.rule_type or "unknown", []).append(o)
+        by_rule_type = {
+            rule_type: {
+                "count": len(its),
+                "positive": sum(1 for o in its if o.outcome_label == OutcomeLabel.POSITIVE),
+                "inconclusive": len(its) - len(_conclusive(its)),
+                "revenue_impact": float(sum(o.revenue_change for o in its)),
+                "success_rate": float(_success_rate(_conclusive(its))),
+            }
+            for rule_type, its in of_type.items()
+        }
 
-        for stats in by_rule_type.values():
-            stats["success_rate"] = float(
-                Decimal(str(stats["positive"] / stats["count"] * 100)).quantize(Decimal("0.01"))
-            )
-            stats["revenue_impact"] = float(stats["revenue_impact"])
-
-        rule_scores: dict = {}
-        for o in outcomes:
+        # A rule without a conclusive outcome has no average: it is in neither list
+        of_rule: dict[UUID, list[RecommendationOutcome]] = {}
+        for o in conclusive:
             if o.rule_id:
-                if o.rule_id not in rule_scores:
-                    rule_scores[o.rule_id] = {"scores": [], "rule_type": o.rule_type}
-                rule_scores[o.rule_id]["scores"].append(o.outcome_score)
+                of_rule.setdefault(o.rule_id, []).append(o)
 
         # Batch-fetch all referenced rules in a single query
-        rule_ids = list(rule_scores.keys())
+        rule_ids = list(of_rule)
         rule_name_map: dict = {}
         if rule_ids:
             result = await self.db.execute(select(PricingRule.id, PricingRule.name).where(PricingRule.id.in_(rule_ids)))
             rule_name_map = {row[0]: row[1] for row in result.all()}
 
         rule_averages: list[dict] = []
-        for rule_id, data in rule_scores.items():
-            avg = sum(data["scores"]) / len(data["scores"])
+        for rule_id, its in of_rule.items():
             rule_averages.append(
                 {
                     "rule_id": str(rule_id),
                     "rule_name": rule_name_map.get(rule_id, "Unknown"),
-                    "rule_type": data["rule_type"],
-                    "avg_score": float(avg.quantize(Decimal("0.01"))),
-                    "outcome_count": len(data["scores"]),
+                    "rule_type": its[0].rule_type,
+                    "avg_score": float(_average_score(its)),
+                    "outcome_count": len(its),
                 }
             )
 
@@ -815,9 +888,9 @@ class OutcomeService:
             "positive_count": positive,
             "negative_count": negative,
             "neutral_count": neutral,
-            "inconclusive_count": inconclusive,
-            "overall_success_rate": success_rate,
-            "avg_outcome_score": avg_score,
+            "inconclusive_count": total - len(conclusive),
+            "overall_success_rate": _success_rate(conclusive),
+            "avg_outcome_score": _average_score(conclusive),
             "total_revenue_impact": total_revenue_impact,
             "avg_revenue_change_percent": avg_revenue_change,
             "by_rule_type": by_rule_type,
@@ -854,6 +927,33 @@ class OutcomeService:
             return Decimal("0.5")
 
         return (Decimal(positive) / labelled).quantize(Decimal("0.01"))
+
+
+# ──────────────────────────────────────────────
+# RATES AND AVERAGES
+#
+# Of the outcomes that have a result. One that was rejected, is not measured yet or had too few
+# sales is INCONCLUSIVE, with the score 0: until 2026-12-29 (BUG-1099) it lowered a rule's success
+# rate like a failure, and drew every average towards 0.
+# ──────────────────────────────────────────────
+
+
+def _conclusive(outcomes: Sequence[RecommendationOutcome]) -> list[RecommendationOutcome]:
+    return [o for o in outcomes if o.outcome_label != OutcomeLabel.INCONCLUSIVE]
+
+
+def _success_rate(conclusive: Sequence[RecommendationOutcome]) -> Decimal:
+    """Percent. 0 without any: the counts beside it tell that from "none succeeded"."""
+    if not conclusive:
+        return Decimal("0")
+    positive = sum(1 for o in conclusive if o.outcome_label == OutcomeLabel.POSITIVE)
+    return (Decimal(positive) * 100 / len(conclusive)).quantize(Decimal("0.01"))
+
+
+def _average_score(conclusive: Sequence[RecommendationOutcome]) -> Decimal:
+    if not conclusive:
+        return Decimal("0")
+    return (sum(o.outcome_score for o in conclusive) / len(conclusive)).quantize(Decimal("0.01"))
 
 
 # ──────────────────────────────────────────────

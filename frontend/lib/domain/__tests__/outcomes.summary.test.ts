@@ -8,6 +8,8 @@
 //   backend's "Inconclusive" in the Result column, which says a measurement happened.
 //   outcomeResultCell gives them a dash read out as "Not measured".
 // - The strip's failed-refresh notice.
+//
+// BUG-1099: without a conclusive outcome the average score read "0.00", beside a dash for the rate.
 
 import { describe, it, expect } from 'vitest';
 import {
@@ -16,6 +18,7 @@ import {
   RESULT_NOT_RECORDED,
   describeOutcomeMeasurement,
   SUMMARY_REFRESH_FAILED,
+  formatAverageScore,
   formatRevenueImpact,
   formatSuccessRate,
   outcomeResultCell,
@@ -47,6 +50,27 @@ describe('formatSuccessRate', () => {
     for (const bad of ['', '  ', 'n/a', 'NaN', 'Infinity']) {
       expect(rateOf(bad)).toEqual({ text: '—', srText: 'Success rate not recorded' });
     }
+  });
+});
+
+describe('formatAverageScore', () => {
+  const scoreOf = (avg_outcome_score: string, total_outcomes = 10, inconclusive_count = 2) =>
+    formatAverageScore({ avg_outcome_score, total_outcomes, inconclusive_count });
+
+  it('shows the score with two decimals', () => {
+    expect(scoreOf('0.21')).toEqual({ text: '0.21', srText: null });
+    expect(scoreOf('-0.4')).toEqual({ text: '-0.40', srText: null });
+    expect(scoreOf('0.00')).toEqual({ text: '0.00', srText: null });
+    expect(scoreOf('-0.00')).toEqual({ text: '0.00', srText: null });
+  });
+
+  it('is a dash, read out, when no outcome was conclusive (the API then sends "0")', () => {
+    expect(scoreOf('0', 4, 4)).toEqual({ text: '—', srText: 'No conclusive outcomes yet' });
+    expect(scoreOf('0', 0, 0)).toEqual({ text: '—', srText: 'No conclusive outcomes yet' });
+  });
+
+  it('is a dash, read out, for a score it cannot read', () => {
+    expect(scoreOf('')).toEqual({ text: '—', srText: 'Average score not recorded' });
   });
 });
 

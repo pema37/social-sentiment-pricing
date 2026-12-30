@@ -35,6 +35,7 @@ Not recorded anywhere, so the learning inputs keep their defaults (the gaps):
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -55,6 +56,8 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
     from sqlalchemy.sql import ColumnElement, Select
 
+logger = logging.getLogger(__name__)
+
 # merchant_decision -> the learning modules' action ("accepted", "modified", "rejected", "ignored").
 ACTIONS = {
     MerchantDecision.ACCEPTED.value: "accepted",
@@ -69,6 +72,11 @@ UNKNOWN_CATEGORY = "unknown"
 
 # The learning modules' measurement window.
 _WINDOW_HOURS = 7 * 24
+
+# The most outcomes one job reads, the newest. A row takes about 2 KB of the worker's memory, and
+# since 2026-12-29 every recommendation that runs out leaves one (BUG-925). A job that uses the
+# measured ones only asks for those (measured_only), or the others would take their places.
+MAX_OUTCOMES = 50_000
 
 _COLUMNS = (
     RecommendationOutcome.recommendation_id,
@@ -104,14 +112,17 @@ _COLUMNS = (
 # ──────────────────────────────────────────────────────────
 
 
-def decided_outcomes_query(cutoff: datetime | ColumnElement, *, with_scout_evidence: bool = False) -> Select:
+def decided_outcomes_query(
+    cutoff: datetime | ColumnElement, *, with_scout_evidence: bool = False, measured_only: bool = False
+) -> Select:
     """Every merchant's decided outcomes created at or after `cutoff`, newest first.
 
     One row per outcome with the columns the converters below read (and scout_evidence when
     asked for), its recommendation's recommended_price joined from price_recommendations.
+    measured_only: those whose price was applied and whose 7-day revenue change is measured.
     """
     columns = (*_COLUMNS, RecommendationOutcome.scout_evidence) if with_scout_evidence else _COLUMNS
-    return (
+    query = (
         select(*columns)
         .select_from(RecommendationOutcome)
         .outerjoin(PriceRecommendation, PriceRecommendation.id == RecommendationOutcome.recommendation_id)
@@ -122,6 +133,12 @@ def decided_outcomes_query(cutoff: datetime | ColumnElement, *, with_scout_evide
         )
         .order_by(RecommendationOutcome.created_at.desc())
     )
+    if measured_only:
+        applied = [decision for decision, action in ACTIONS.items() if action in ACTED_ON]
+        query = query.where(
+            RecommendationOutcome.merchant_decision.in_(applied), RecommendationOutcome.revenue_lift_7d.is_not(None)
+        )
+    return query
 
 
 async def fetch_decided_outcomes(
@@ -130,11 +147,20 @@ async def fetch_decided_outcomes(
     *,
     now: datetime | None = None,
     with_scout_evidence: bool = False,
+    measured_only: bool = False,
 ) -> list[Any]:
-    """The rows of decided_outcomes_query() for the last `lookback_days` days."""
+    """The rows of decided_outcomes_query() for the last `lookback_days` days, at most MAX_OUTCOMES."""
     cutoff = (now or datetime.now(UTC)) - timedelta(days=lookback_days)
-    result = await db.execute(decided_outcomes_query(cutoff, with_scout_evidence=with_scout_evidence))
-    return list(result.all())
+    query = decided_outcomes_query(cutoff, with_scout_evidence=with_scout_evidence, measured_only=measured_only)
+    rows = list((await db.execute(query.limit(MAX_OUTCOMES))).all())
+    if len(rows) == MAX_OUTCOMES:
+        logger.warning(
+            "Learning: read only the newest %d outcomes of the last %d days, back to %s",
+            MAX_OUTCOMES,
+            lookback_days,
+            rows[-1].created_at,
+        )
+    return rows
 
 
 # ──────────────────────────────────────────────────────────
@@ -149,11 +175,6 @@ def action_of(row: Any) -> str:
 def is_acted_on(row: Any) -> bool:
     """The price was applied: accepted (or auto-applied) or modified."""
     return action_of(row) in ACTED_ON
-
-
-def is_measured(row: Any) -> bool:
-    """Applied, and its 7-day revenue change is measured."""
-    return is_acted_on(row) and _row(row).revenue_lift_7d is not None
 
 
 def to_outcome_record(row: Any) -> OutcomeRecord:

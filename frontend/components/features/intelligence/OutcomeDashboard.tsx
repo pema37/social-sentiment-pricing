@@ -24,6 +24,7 @@ import {
   OUTCOME_WINDOWS,
   SUMMARY_REFRESH_FAILED,
   describeOutcomeMeasurement,
+  formatAverageScore,
   formatRevenueImpact,
   formatSuccessRate,
   merchantDecisionText,
@@ -206,7 +207,7 @@ function AccuracySummaryItems({ stats }: { stats: AccuracyStats }) {
     },
     {
       label: 'Avg Score',
-      value: stats.avg_outcome_score,
+      value: figure(formatAverageScore(stats)),
       icon: TrendingUp,
       color: 'text-amber-600',
       bg: 'bg-amber-50',

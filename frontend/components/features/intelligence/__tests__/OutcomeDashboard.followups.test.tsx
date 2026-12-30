@@ -205,14 +205,15 @@ describe('OutcomeDashboard summary strip: what the figures are (R9-F)', () => {
     expect(await screen.findByText('-96.50')).toBeTruthy();
   });
 
-  it('shows a dash read out as "No conclusive outcomes yet", not "0.0%", when every outcome is inconclusive', async () => {
+  it('shows dashes read out as "No conclusive outcomes yet", not "0.0%" and "0.00", when every outcome is inconclusive', async () => {
     backendAnswers(() =>
-      HttpResponse.json({ ...ACCURACY, total_outcomes: 3, positive_count: 0, negative_count: 0, neutral_count: 0, inconclusive_count: 3, overall_success_rate: '0' }),
+      HttpResponse.json({ ...ACCURACY, total_outcomes: 3, positive_count: 0, negative_count: 0, neutral_count: 0, inconclusive_count: 3, overall_success_rate: '0', avg_outcome_score: '0' }),
     );
 
     renderDashboard();
 
-    expect(await screen.findByText('No conclusive outcomes yet')).toBeTruthy();
+    // The success rate, and the average score (BUG-1099)
+    expect(await screen.findAllByText('No conclusive outcomes yet')).toHaveLength(2);
     expect(within(summaryStrip()).queryByText('0.0%')).toBeNull();
     expect(within(summaryStrip()).queryByText('0')).toBeNull();
   });

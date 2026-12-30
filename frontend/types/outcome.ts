@@ -302,6 +302,8 @@ export interface MerchantModificationPattern {
   rejection_rate: number | null;
   avg_modification_percent: number | null;
   preference_prior: number | null;
+  /** Recommendations that ran out unanswered (BUG-925). Not in total_decisions, nor in the rates. */
+  expired_count: number;
 }
 
 export interface CategoryBenchmark {
@@ -346,6 +348,8 @@ export interface AccuracyStats {
   by_rule_type: Record<string, {
     count: number;
     positive: number;
+    /** Of count: those no sales figures can judge. success_rate leaves them out. */
+    inconclusive: number;
     success_rate: number;
     revenue_impact: number;
   }>;

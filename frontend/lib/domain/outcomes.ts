@@ -318,6 +318,13 @@ function twoDecimals(n: number): string {
   return n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
+/** Whether every outcome is inconclusive, or there is none: the API's rate and average are then "0". */
+function hasNoConclusiveOutcome(stats: Pick<AccuracyStats, 'total_outcomes' | 'inconclusive_count'>): boolean {
+  const total = decimalOf(stats.total_outcomes);
+  const inconclusive = decimalOf(stats.inconclusive_count);
+  return total !== null && inconclusive !== null && total - inconclusive <= 0;
+}
+
 /**
  * The strip's success rate (R9-F). The API sends `overall_success_rate` as a percentage string,
  * positive / conclusive × 100 to two decimals ("59.70"; outcome_service.get_accuracy_stats), and it
@@ -329,14 +336,23 @@ function twoDecimals(n: number): string {
 export function formatSuccessRate(
   stats: Pick<AccuracyStats, 'overall_success_rate' | 'total_outcomes' | 'inconclusive_count'>,
 ): SummaryFigure {
-  const total = decimalOf(stats.total_outcomes);
-  const inconclusive = decimalOf(stats.inconclusive_count);
-  if (total !== null && inconclusive !== null && total - inconclusive <= 0) {
-    return dashFigure('No conclusive outcomes yet');
-  }
+  if (hasNoConclusiveOutcome(stats)) return dashFigure('No conclusive outcomes yet');
   const rate = decimalOf(stats.overall_success_rate);
   if (rate === null) return dashFigure('Success rate not recorded');
   return { text: `${rate.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`, srText: null };
+}
+
+/**
+ * The strip's average score, -1 to 1, of the conclusive outcomes. FIXED (2026-12-29, BUG-1099): with
+ * none it read "0.00", as if they had changed nothing. A dash now, like the success rate beside it.
+ */
+export function formatAverageScore(
+  stats: Pick<AccuracyStats, 'avg_outcome_score' | 'total_outcomes' | 'inconclusive_count'>,
+): SummaryFigure {
+  if (hasNoConclusiveOutcome(stats)) return dashFigure('No conclusive outcomes yet');
+  const score = decimalOf(stats.avg_outcome_score);
+  if (score === null) return dashFigure('Average score not recorded');
+  return { text: twoDecimals(score || 0), srText: null }; // "-0.00" is 0.00
 }
 
 /**
