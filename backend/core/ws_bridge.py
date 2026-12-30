@@ -45,6 +45,13 @@ WS_CHANNEL = "ws:events"
 # a bound a Redis that stopped answering held the publishing request or task forever.
 PUBLISH_SOCKET_TIMEOUT_SECONDS = 5.0
 
+# After how long without a message the subscriber sends a PING, and how long it waits for that
+# answer (and for any other one) before it connects again. A Redis whose host moves or crashes
+# closes no connection: a subscriber that only listens then hears nothing any more, without an
+# error, and no open dashboard has a live update until the API is started again (BUG-1125).
+SUBSCRIBE_QUIET_SECONDS = 30.0
+SUBSCRIBE_ANSWER_SECONDS = 15.0
+
 # The publish client, made on first use, and the event loop it was made on. A Redis
 # connection belongs to the loop that opened it. Until 2026-12-10 one client served the
 # whole process while Celery task modules ran each task on a loop of their own and
@@ -91,7 +98,7 @@ async def close_publish_client() -> None:
     try:
         await client.aclose()
     except Exception as e:
-        logger.warning("ws_bridge: closing the publish client failed: %r", e)
+        logger.warning("ws_bridge: closing the publish client failed: %s", type(e).__name__)
 
 
 def _json_value(value: object) -> object:
@@ -139,28 +146,46 @@ async def _dispatch(envelope: dict[str, Any]) -> None:
             await manager.broadcast_sentiment(**kwargs)
         else:
             logger.warning("ws_bridge: unknown method %r in envelope", method)
-    except TypeError as e:
-        logger.exception("ws_bridge: bad kwargs for method=%s: %s", method, e)
+    except TypeError:
+        logger.exception("ws_bridge: bad kwargs for method=%s", method)
     except Exception:
         logger.exception("ws_bridge: dispatch failed for method=%s", method)
 
 
 async def _safe_close(pubsub, client) -> None:
+    # Without an UNSUBSCRIBE: Redis ends the subscription with the connection. To send one after the
+    # connection is lost, redis-py would open another one, and could wait there for ever (BUG-1125).
     if pubsub is not None:
-        try:
-            await pubsub.unsubscribe(WS_CHANNEL)
+        with contextlib.suppress(Exception):
             await pubsub.close()
-        except Exception:
-            pass
     if client is not None:
         with contextlib.suppress(Exception):
             await client.close()
 
 
+async def _next_message(pubsub) -> dict[str, Any]:
+    """
+    The next message of the subscription, or the answer to the PING that a quiet one is tested
+    with. Raises TimeoutError when Redis does not answer.
+
+    redis-py cannot tell a quiet subscription from a dead one: with health_check_interval it
+    sends PINGs, but does not miss an answer, and with socket_timeout listen() ends on both.
+    """
+    # Around everything: when Redis closes the connection, get_message() opens another one first, and
+    # its own timeout does not count there.
+    async with asyncio.timeout(SUBSCRIBE_QUIET_SECONDS + SUBSCRIBE_ANSWER_SECONDS):
+        message = await pubsub.get_message(timeout=SUBSCRIBE_QUIET_SECONDS)
+        if message is None:
+            await pubsub.ping()
+            message = await pubsub.get_message(timeout=None)
+        return message
+
+
 async def subscribe_loop() -> None:
     """
     Long-running subscriber. Run as a FastAPI background task via lifespan.
-    Reconnects on Redis errors with exponential backoff. Cancellable.
+    Reconnects on Redis errors, and when Redis does not answer any more, with exponential
+    backoff. Cancellable.
     """
     backoff = 1.0
     max_backoff = 30.0
@@ -169,13 +194,19 @@ async def subscribe_loop() -> None:
         client = None
         pubsub = None
         try:
-            client = aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+            # Without socket_timeout: redis-py then sends through asyncio.wait_for(), which up to Python 3.11
+            # can lose the cancellation that ends this loop, and main.py waits for that end.
+            client = aioredis.from_url(
+                settings.REDIS_URL, decode_responses=True, socket_connect_timeout=SUBSCRIBE_ANSWER_SECONDS
+            )
             pubsub = client.pubsub()
-            await pubsub.subscribe(WS_CHANNEL)
+            async with asyncio.timeout(SUBSCRIBE_ANSWER_SECONDS):
+                await pubsub.subscribe(WS_CHANNEL)
             logger.info("ws_bridge: subscribed to %s", WS_CHANNEL)
             backoff = 1.0  # reset after successful connect
 
-            async for message in pubsub.listen():
+            while True:
+                message = await _next_message(pubsub)
                 if message.get("type") != "message":
                     continue
                 try:

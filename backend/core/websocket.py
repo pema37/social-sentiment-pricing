@@ -237,7 +237,7 @@ PUBLISH_TIMEOUT_SECONDS = 2.0
 # best effort: an open dashboard that misses one catches up at its next refetch.
 #
 # What trips it: this helper's own timeout, a Redis timeout or a Redis ConnectionError (the
-# client retries a refused connection, with backoff, before it raises one), and any other
+# bridge's client tries once: the first refused connection raises one), and any other
 # failure once the publish had waited PUBLISH_STALLED_SECONDS, the cancellation by a
 # caller's own cap included. The callers' caps (1 s) are shorter than
 # PUBLISH_TIMEOUT_SECONDS, so a stall mostly shows up here as a cancellation; one that
@@ -267,9 +267,9 @@ def _pause_publishing_after(loop: asyncio.AbstractEventLoop, started: float, err
         return False
     _paused_loop, _paused_until = loop, loop.time() + PUBLISH_PAUSE_SECONDS
     logger.warning(
-        "ws broadcast publish failed after %.1f s (%r): broadcasts are skipped for the next %.0f s",
+        "ws broadcast publish failed after %.1f s (%s): broadcasts are skipped for the next %.0f s",
         waited,
-        error,
+        type(error).__name__,
         PUBLISH_PAUSE_SECONDS,
     )
     return True

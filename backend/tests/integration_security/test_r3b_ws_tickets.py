@@ -548,7 +548,7 @@ class TestTheTicketStore:
             assert elsewhere is not client
             assert options["socket_connect_timeout"] == options["socket_timeout"] == tickets.STORE_TIMEOUT_SECONDS
             assert 0 < tickets.STORE_TIMEOUT_SECONDS <= tickets.STORE_CALL_TIMEOUT_SECONDS <= 2
-            # One immediate retry, not redis-py's three with backoff: a handshake is waiting.
+            # One immediate retry, and no more: a handshake is waiting.
             assert options["retry"]._retries == 1
             assert isinstance(options["retry"]._backoff, NoBackoff)
         finally:
