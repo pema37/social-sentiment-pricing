@@ -20,7 +20,7 @@ from sqlmodel import select
 from core.config import settings
 from models.payment import Payment
 from models.product import Product
-from models.subscription import TIER_LIMITS_STR, Subscription
+from models.subscription import TIER_LIMITS_STR, Subscription, SubscriptionStatus
 from models.user import User
 from schemas.payment import (
     ConfirmPaymentResponse,
@@ -323,13 +323,15 @@ class SubscriptionService:
     # =========================================================================
 
     async def get_user_subscription(self, user: User) -> SubscriptionInfo:
-        """Get current subscription for a user."""
-        result = await self.session.execute(
-            select(Subscription).where(Subscription.user_id == user.id).where(Subscription.status == "active")
-        )
+        """
+        Get current subscription for a user: the free plan without an active one. When Shopify has put
+        a paid plan on hold, on_hold_tier names it (BUG-1114).
+        """
+        result = await self.session.execute(select(Subscription).where(Subscription.user_id == user.id))
         subscription = result.scalar_one_or_none()
 
-        if not subscription:
+        if not subscription or subscription.status != SubscriptionStatus.ACTIVE:
+            on_hold = subscription is not None and subscription.status == SubscriptionStatus.FROZEN
             return SubscriptionInfo(
                 tier="free",
                 status="active",
@@ -337,6 +339,7 @@ class SubscriptionService:
                 current_period_end=None,
                 product_limit=self.get_product_limit("free"),
                 products_used=await self._products_used(user.id),
+                on_hold_tier=subscription.tier if on_hold and subscription.tier != "free" else None,
             )
 
         return SubscriptionInfo(

@@ -43,6 +43,8 @@ interface ApiSubscription {
   product_limit: number;
   products_used: number;
   message?: string | null;
+  billed_through?: Subscription['billed_through'];
+  on_hold_tier?: string | null;
 }
 
 interface ApiPayment {
@@ -174,6 +176,8 @@ function transformApiSubscription(apiSub: ApiSubscription): Subscription {
     },
     features: config.features,
     message: apiSub.message,
+    billed_through: apiSub.billed_through,
+    on_hold_tier: apiSub.on_hold_tier,
   };
 }
 

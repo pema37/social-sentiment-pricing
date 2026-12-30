@@ -20,6 +20,7 @@ import {
   downgradeToFree,
   getPayment,
   getPaymentHistory,
+  getSubscription,
   paymentNetworkOf,
   subscribe,
   transactionExplorerUrl,
@@ -86,6 +87,17 @@ it('hands on what the merchant still has to do after a change to Free', async ()
   );
 
   expect(await downgradeToFree()).toMatchObject({ tier: 'free', message });
+});
+
+it('hands on who bills the plan, and the plan that is on hold (BUG-1114)', async () => {
+  const billing = { billed_through: 'store', on_hold_tier: 'professional' };
+  server.use(
+    http.get(`${API}/api/v1/payments/subscription`, () =>
+      HttpResponse.json({ tier: 'free', status: 'active', product_limit: 5, products_used: 3, ...billing })
+    )
+  );
+
+  expect(await getSubscription()).toMatchObject({ tier: 'free', ...billing });
 });
 
 it('reads a payment from its own path (it asked /payments/payments/{id}, a 404)', async () => {

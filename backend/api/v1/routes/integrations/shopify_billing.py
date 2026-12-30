@@ -401,8 +401,9 @@ async def get_shopify_billing_status(
     When this store does not pay for the account's plan, plan_paid_in says who does: another
     store of the account ("another_store", BUG-980), which paying_store names unless several may
     be it and Shopify could not be asked, or one that is no longer connected here
-    ("unconnected_store", BUG-986). account_tier is the plan that is paid there. All three are
-    null otherwise, and when this store could not be asked about it.
+    ("unconnected_store", BUG-986). A plan paid with MNEE is "outside_shopify" (BUG-1114).
+    account_tier is the plan that is paid there. All three are null otherwise, and when this
+    store could not be asked about it.
     """
     service = ShopifyBillingService(db)
     try:

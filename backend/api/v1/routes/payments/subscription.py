@@ -21,6 +21,9 @@ free, POST /subscribe answers 503 NO_PAYMENT_AMOUNT_FREE and makes nothing.
 FIX (2026-12-29, BUG-1113): a plan that Shopify bills was changed here only. Its charge went on, for
 a plan that was Free or next to one paid with MNEE, and when it ended, that plan ended with it. Such
 a plan is not changed here while a store is known that may be billed for it (BILLED_BY_SHOPIFY).
+
+FIX (2026-12-30, BUG-1114): GET /subscription says that Shopify bills the plan, and which plan is on
+hold there. The pages named MNEE as its payment method, and showed a plan on hold as Free.
 """
 
 import re
@@ -87,6 +90,9 @@ FREE_AND_MAYBE_BILLED = (
     "Uninstall ActualPrice there to end the charge."
 )
 
+# What GET /subscription says of the store that pays (shopify_store_that_pays).
+_BILLED_THROUGH = {"known": "store", "unconnected": "unconnected_store"}
+
 # An address the payments page can pay (viem's isAddress; it also checks the case of the letters).
 _ETHEREUM_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 
@@ -137,9 +143,20 @@ async def get_plans():
 async def get_subscription(
     current_user: User = Depends(get_current_user),
     service: SubscriptionService = Depends(get_subscription_service),
+    session: AsyncSession = Depends(get_session),
 ):
-    """Get current user's subscription."""
-    return await service.get_user_subscription(current_user)
+    """
+    Get current user's subscription.
+
+    `billed_through` says that Shopify bills the plan, so that the pages do not offer to change or pay
+    for it here, where that is refused (BUG-1113). `on_hold_tier` names a plan that is on hold there.
+    """
+    plan = await service.get_user_subscription(current_user)
+    paying_store = await shopify_store_that_pays(session, current_user.id)
+    plan.billed_through = _BILLED_THROUGH.get(paying_store)
+    if paying_store != "known":  # a plan on hold whose store is gone: any plan can be chosen here
+        plan.on_hold_tier = None
+    return plan
 
 
 @router.post("/downgrade-to-free", response_model=SubscriptionInfo)

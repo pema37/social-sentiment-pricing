@@ -9,6 +9,9 @@ Now the page leaves such a plan as it is while a store is known that Shopify may
 there is none, only Free can be chosen, and the answer says that the store may go on being billed.
 A plan that the page shows as Free already (Free, or on hold at Shopify) can be left for any other.
 
+Until 2026-12-30 (BUG-1114) the page named MNEE as the payment method of such a plan, offered every
+other one, and showed a plan on hold as Free without a word: GET /subscription says both now.
+
 The real routes and services on SQLite, with the fixtures and helpers of
 test_r2b_payments_confirm_retry.py; only Etherscan is replaced.
 """
@@ -119,6 +122,14 @@ def merchant(shop, db, tables):
     return Merchant()
 
 
+async def shown(shop):
+    """What GET /subscription tells the page: the plan, who bills it, and the plan that is on hold."""
+    response = await shop.client.get(PLAN)
+    assert response.status_code == 200, response.text
+    plan = response.json()
+    return plan["tier"], plan["billed_through"], plan["on_hold_tier"]
+
+
 async def said(shop, path, body=None):
     response = await shop.client.post(path, json=body or {})
     return response.status_code, response.json()
@@ -155,6 +166,44 @@ async def test_without_the_store_that_paid_only_free_can_be_chosen(shop, merchan
 
     assert (await said(shop, SUBSCRIBE, {"tier": "starter"}))[0] == 200
     assert (await shop.client.get(PLAN)).json()["message"] is None
+
+
+@pytest.mark.parametrize(
+    ("tier", "plan_status", "while_billed", "without_the_store"),
+    [
+        ("professional", "active", ("professional", "store", None), ("professional", "unconnected_store", None)),
+        ("professional", "frozen", ("free", "store", "professional"), ("free", None, None)),
+        ("free", "active", ("free", "store", None), ("free", None, None)),
+        ("professional", "past_due", ("free", "store", None), ("free", None, None)),
+    ],
+    ids=["paid", "on-hold", "free-with-a-charge-left", "neither"],
+)
+class TestThePageIsToldThatShopifyBillsThePlan:
+    @pytest.mark.parametrize(("status", "token"), MAY_BE_BILLED)
+    async def test_while_a_store_may_be_billed(
+        self, shop, merchant, status, token, tier, plan_status, while_billed, without_the_store
+    ):
+        await merchant.has_plan(tier, status=plan_status)
+        await merchant.has_store(status, token)
+
+        assert await shown(shop) == while_billed
+
+    @pytest.mark.parametrize("left", NOTHING_TO_BILL.values(), ids=NOTHING_TO_BILL)
+    async def test_when_no_store_can_be(self, shop, merchant, left, tier, plan_status, while_billed, without_the_store):
+        await merchant.has_plan(tier, status=plan_status)
+        if left is not None:
+            await merchant.has_store(**left)
+
+        assert await shown(shop) == without_the_store
+
+
+@pytest.mark.parametrize("tier", [None, "free", "enterprise"])
+async def test_the_page_is_told_nothing_of_a_plan_that_shopify_does_not_bill(shop, merchant, tier):
+    if tier is not None:
+        await merchant.has_plan(tier, charge=None)
+    await merchant.has_store()
+
+    assert await shown(shop) == (tier or "free", None, None)
 
 
 @pytest.mark.parametrize("wanted", ["starter", "enterprise"])

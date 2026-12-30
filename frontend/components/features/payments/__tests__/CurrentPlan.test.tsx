@@ -1,11 +1,11 @@
 // frontend/components/features/payments/__tests__/CurrentPlan.test.tsx
 
 /**
- * The plan card names every subscription status the backend stores.
+ * The plan card says how the subscription stands.
  *
- * The Shopify billing webhook stores 'frozen' when Shopify puts the app subscription on hold
- * (backend models/subscription.py SubscriptionStatus.FROZEN). The card showed it as "Inactive",
- * with no word on why (2026-12-10).
+ * When Shopify puts the app subscription on hold, the backend answers with the free plan, and with
+ * on_hold_tier (BUG-1114). Before, it answered with the free plan alone, and the card read "Free" and
+ * "Active", with no word on why: its text for the status 'frozen' was never reached.
  */
 
 import { describe, it, expect, vi } from 'vitest';
@@ -20,7 +20,7 @@ vi.mock('@/lib/hooks/use-payments', () => ({
 
 import { CurrentPlan } from '@/components/features/payments/CurrentPlan';
 
-function renderWithStatus(status: SubscriptionStatus) {
+function renderWithStatus(status: SubscriptionStatus, fields: Partial<Subscription> = {}) {
   mocks.subscription = {
     tier: 'starter',
     name: 'Starter',
@@ -30,17 +30,37 @@ function renderWithStatus(status: SubscriptionStatus) {
     current_period_end: '2026-12-31T00:00:00Z',
     limits: { products: 100, competitors: 5, api_calls: 1000 },
     features: ['Daily price checks'],
+    ...fields,
   };
   render(<CurrentPlan />);
 }
 
 describe('CurrentPlan', () => {
   it('shows a subscription Shopify put on hold as on hold, and says why', () => {
-    renderWithStatus('frozen');
+    renderWithStatus('active', {
+      tier: 'free',
+      current_period_start: null,
+      billed_through: 'store',
+      on_hold_tier: 'professional',
+    });
 
     expect(screen.getByText('On Hold')).toBeTruthy();
     expect(screen.getByText('Subscription On Hold')).toBeTruthy();
-    expect(screen.queryByText('Inactive')).toBeNull();
+    expect(screen.getByText(/^Shopify has put your Professional plan on hold/)).toBeTruthy();
+    expect(screen.queryByText('Active')).toBeNull();
+  });
+
+  it.each<[string, Partial<Subscription>, string]>([
+    ['a plan Shopify bills', { billed_through: 'store' }, 'Billed through Shopify'],
+    ['the free plan while Shopify bills a store', { tier: 'free', billed_through: 'store' }, 'Billed through Shopify'],
+    ['the free plan', { tier: 'free' }, 'Free plan - no billing'],
+    ['a plan from an older backend', {}, 'No active billing period'],
+  ])('says who bills %s that has no period', (_plan, fields, billing) => {
+    renderWithStatus('active', { current_period_start: null, ...fields });
+
+    expect(screen.getByText(billing)).toBeTruthy();
+    expect(screen.getByText('Active')).toBeTruthy();
+    expect(screen.queryByText('Subscription On Hold')).toBeNull();
   });
 
   it('still shows a past-due subscription as past due', () => {

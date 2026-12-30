@@ -27,6 +27,7 @@ import type {
   SentimentSummary,
   ShopifyBillingStatusResponse,
   SocialMention,
+  Subscription,
   SyncLogsResponse,
 } from '@/types';
 import type { useRealtimePrices, useRealtimeSentiment } from '@/lib/ws/hooks';
@@ -104,6 +105,14 @@ describe('the billing status says where the plan is paid as the backend does (BU
     expectTypeOf<Pick<ShopifyBillingStatusResponse, WhereThePlanIsPaid>>().toEqualTypeOf<
       Pick<Backend, WhereThePlanIsPaid>
     >();
+  });
+});
+
+describe('the subscription says who bills the plan as the backend does (BUG-1114)', () => {
+  it('in the answer of GET /api/v1/payments/subscription', () => {
+    type Backend = GetOk<'/api/v1/payments/subscription'>;
+    type WhoBillsThePlan = 'billed_through' | 'on_hold_tier';
+    expectTypeOf<Pick<Subscription, WhoBillsThePlan>>().toEqualTypeOf<Pick<Backend, WhoBillsThePlan>>();
   });
 });
 

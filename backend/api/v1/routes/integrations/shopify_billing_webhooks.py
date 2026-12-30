@@ -313,9 +313,9 @@ async def handle_subscription_update(
         # ── FROZEN — store's own billing is paused by Shopify ─────────────
         elif new_status == "FROZEN":
             # Store is frozen — don't downgrade yet, but mark it (SubscriptionStatus.FROZEN).
-            # Nothing reads "frozen" itself: SubscriptionService.get_user_subscription looks
-            # up active subscriptions only, so while frozen the account reads as the free
-            # plan. Shopify sends ACTIVE (re-activated above) or CANCELLED when resolved.
+            # Until Shopify sends ACTIVE (re-activated above) or CANCELLED, the account has the
+            # limits of the free plan, and SubscriptionService.get_user_subscription names the
+            # plan that is on hold (BUG-1114).
             subscription.status = SubscriptionStatus.FROZEN
             subscription.updated_at = now
             logger.info(f"Billing webhook: subscription frozen for user {user_id} (shop={x_shopify_shop_domain})")

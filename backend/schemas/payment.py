@@ -47,6 +47,16 @@ class SubscriptionInfo(BaseModel):
     product_limit: int
     products_used: int = 0
     message: str | None = Field(None, description="After a change to Free: what the merchant still has to do")
+    billed_through: Literal["store", "unconnected_store"] | None = Field(
+        None,
+        description="Set when Shopify bills the plan: 'store' while a store of the merchant may be billed for it "
+        "(only that store's Shopify admin changes the plan), 'unconnected_store' when it is no longer connected",
+    )
+    on_hold_tier: str | None = Field(
+        None,
+        description="The plan that Shopify has put on hold because a payment is outstanding. "
+        "Until it goes through, tier is free",
+    )
 
 
 class SubscribeRequest(BaseModel):

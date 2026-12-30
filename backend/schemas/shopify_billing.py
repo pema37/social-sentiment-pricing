@@ -147,8 +147,9 @@ class ShopifyBillingCallbackResponse(BaseModel):
 
 
 # Where the account's one plan is paid when the store that was asked does not pay for it: another
-# of its stores (BUG-980), or one that was deleted here or has uninstalled the app (BUG-986).
-PlanPaidIn = Literal["another_store", "unconnected_store"]
+# of its stores (BUG-980), one that was deleted here or has uninstalled the app (BUG-986), or not
+# through Shopify at all: with MNEE on the website (BUG-1114).
+PlanPaidIn = Literal["another_store", "unconnected_store", "outside_shopify"]
 
 
 class ShopifyBillingStatusResponse(BaseModel):
@@ -167,7 +168,7 @@ class ShopifyBillingStatusResponse(BaseModel):
     test: bool = False
     price: str | None = None
     currency: str | None = None
-    # None: no plan with a Shopify charge, this store's charge, or it could not be found out.
+    # None: no paid plan, this store's charge, or it could not be found out.
     plan_paid_in: PlanPaidIn | None = None
     # The other store that pays, as <name>.myshopify.com: known from Shopify, or the only one of the
     # connected stores that may be it.

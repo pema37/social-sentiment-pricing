@@ -4,6 +4,7 @@
 
 import { CreditCard, Calendar, CheckCircle2, AlertCircle } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
+import { PlanOnHold } from './BilledByShopify';
 import { useSubscription } from '@/lib/hooks/use-payments';
 import { formatLocaleDate } from '@/lib/domain/dates';
 
@@ -35,6 +36,9 @@ export function CurrentPlan() {
 
   const getStatusBadge = () => {
     const baseClasses = 'px-2 py-1 text-xs font-medium rounded-full';
+    if (subscription.on_hold_tier) {
+      return <span className={`${baseClasses} bg-yellow-100 text-yellow-800`}>On Hold</span>;
+    }
     switch (subscription.status) {
       case 'active':
         return <span className={`${baseClasses} bg-green-100 text-green-800`}>Active</span>;
@@ -44,8 +48,6 @@ export function CurrentPlan() {
         return <span className={`${baseClasses} bg-red-100 text-red-800`}>Cancelled</span>;
       case 'trialing':
         return <span className={`${baseClasses} bg-blue-100 text-blue-800`}>Trialing</span>;
-      case 'frozen':
-        return <span className={`${baseClasses} bg-yellow-100 text-yellow-800`}>On Hold</span>;
       default:
         return <span className={`${baseClasses} bg-gray-100 text-gray-800`}>Inactive</span>;
     }
@@ -117,7 +119,9 @@ export function CurrentPlan() {
             </div>
           ) : (
             <p className="text-sm text-gray-500 mt-2">
-              {subscription.tier === 'free'
+              {subscription.billed_through === 'store'
+                ? 'Billed through Shopify'
+                : subscription.tier === 'free'
                 ? 'Free plan - no billing'
                 : 'No active billing period'}
             </p>
@@ -152,18 +156,7 @@ export function CurrentPlan() {
         </div>
       )}
 
-      {subscription.status === 'frozen' && (
-        <div className="mt-4 bg-yellow-50 border border-yellow-200 rounded-lg p-4 flex items-start gap-3">
-          <AlertCircle className="h-5 w-5 text-yellow-600 shrink-0" />
-          <div>
-            <p className="font-medium text-yellow-800">Subscription On Hold</p>
-            <p className="text-sm text-yellow-700">
-              Shopify has put this subscription on hold because a payment is outstanding.
-              It becomes active again once the payment goes through.
-            </p>
-          </div>
-        </div>
-      )}
+      <PlanOnHold subscription={subscription} />
 
       {subscription.status === 'cancelled' && (
         <div className="mt-4 bg-red-50 border border-red-200 rounded-lg p-4 flex items-start gap-3">

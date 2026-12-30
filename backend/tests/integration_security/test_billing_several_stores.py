@@ -17,6 +17,8 @@ refused now, and GET /status says which store pays. When the store that paid had
 a change to Free or a cancellation did not say that Shopify may go on billing it (BUG-986): the
 answer does now, and GET /status tells that no connected store pays.
 
+It also tells of a plan that is not paid through Shopify, but with MNEE (BUG-1114, 2026-12-30).
+
 Everything first-party is real (see conftest.py); each store has a fake Shopify behind the network.
 """
 
@@ -205,11 +207,11 @@ async def account(make_app, routes, network, session_factory, db, tables, user_i
             row = (await session.execute(mine)).scalar_one()
             return row.tier, row.shopify_charge_id
 
-    async def set_plan(tier, charge, name=None, ends=None):
+    async def set_plan(tier, charge, name=None, ends=None, status="active"):
         async with session_factory() as session:
             row = (await session.execute(mine)).scalar_one()
             row.tier, row.shopify_charge_id, row.shopify_plan_name = tier, charge, name
-            row.current_period_end = ends
+            row.current_period_end, row.status = ends, status
             await session.commit()
 
     client = make_app(routes.shopify_billing, session=session_factory, user=SimpleNamespace(id=user_id))
@@ -611,9 +613,33 @@ class TestTheStatusSaysWhoPays:
         assert who_pays(await account.status(PAYS)) == NOT_SAID
         assert here.asked == ["active", "charge"]
 
-    @pytest.mark.parametrize("tier", ["free", "starter"])
-    async def test_not_when_shopify_bills_none_and_nothing_more_is_asked(self, account, tier):
-        await account.set_plan(tier, None)
+    @pytest.mark.parametrize("own", OWN)
+    @pytest.mark.parametrize("ends", [None, timedelta(days=3)], ids=["no-end", "paid-time-runs"])
+    async def test_a_plan_paid_with_mnee(self, account, ends, own):
+        """The page said "No active subscription", and a plan begun there was paid for besides it (BUG-1114)."""
+        await account.set_plan("starter", None, ends=ends and datetime.now(UTC) + ends)
+        await account.add(PAYS)
+        other = await account.add(OTHER, charges=own)
+
+        status = await account.status(OTHER)
+
+        assert who_pays(status) == ("outside_shopify", None, "starter")
+        assert status["has_active_subscription"] is bool(own)
+        assert other.asked == ["active"]
+
+    async def test_the_plan_the_account_has_whatever_name_an_old_charge_left(self, account):
+        await account.set_plan("enterprise", None, "ActualPrice Starter")
+        await account.add(PAYS)
+
+        assert who_pays(await account.status(PAYS)) == ("outside_shopify", None, "enterprise")
+
+    @pytest.mark.parametrize(
+        ("tier", "ends", "plan_status"),
+        [("free", None, "active"), ("starter", timedelta(minutes=-1), "active"), ("starter", None, "cancelled")],
+        ids=["free", "paid-time-over", "cancelled"],
+    )
+    async def test_not_when_nobody_pays_and_nothing_more_is_asked(self, account, tier, ends, plan_status):
+        await account.set_plan(tier, None, ends=ends and datetime.now(UTC) + ends, status=plan_status)
         await account.add(PAYS)
         other = await account.add(OTHER)
 

@@ -1,15 +1,19 @@
 // frontend/lib/domain/__tests__/shopify-billing.test.ts
 //
 // BUG-980, BUG-986: an account has one plan, and Shopify bills it in one of the account's stores.
-// What the billing page says in a store that does not pay for the plan, and after a change.
+// What the billing page says in a store that does not pay for the plan, and after a change. BUG-1114:
+// what it says of a plan paid with MNEE, and the website's pages of one that Shopify bills.
 
 import { describe, expect, it } from 'vitest';
-import type { ShopifyBillingStatusResponse } from '@/types/payment';
+import type { ShopifyBillingStatusResponse, Subscription } from '@/types/payment';
 import {
+  billedByShopifyTexts,
   cancelTexts,
+  lockedByShopify,
   paidElsewhereWarning,
   paidInAnotherStoreText,
   planChangeMessage,
+  planOnHoldText,
   type PlanChangeAnswer,
 } from '../shopify-billing';
 
@@ -42,6 +46,7 @@ const UNCONNECTED_STORE: StatusFields = {
   paying_store: null,
   account_tier: 'professional',
 };
+const OUTSIDE_SHOPIFY: StatusFields = { plan_paid_in: 'outside_shopify', paying_store: null, account_tier: 'professional' };
 const OWN_SUBSCRIPTION: StatusFields = {
   has_active_subscription: true,
   tier: 'starter',
@@ -100,6 +105,25 @@ describe('paidElsewhereWarning', () => {
     );
   });
 
+  it('says so too when the plan is not paid through Shopify', () => {
+    expect(paidElsewhereWarning(statusWith(OUTSIDE_SHOPIFY, OWN_SUBSCRIPTION))).toEqual({
+      title: 'You pay for ActualPrice twice',
+      text:
+        'Your Professional plan is not paid through Shopify. ' +
+        'This store also has a subscription of its own (ActualPrice Starter). ' +
+        "You can cancel this store's subscription below.",
+    });
+  });
+
+  it('warns of a second payment before a plan is started besides one that is not paid through Shopify', () => {
+    expect(paidElsewhereWarning(statusWith(OUTSIDE_SHOPIFY))).toEqual({
+      title: 'You already have a plan',
+      text:
+        'Your Professional plan is not paid through Shopify, and it covers this store too. ' +
+        'Any plan you choose here replaces it, even a smaller one, and the time you have already paid for is lost.',
+    });
+  });
+
   it('warns of a second charge before a plan is started while an unconnected store may be billed', () => {
     expect(paidElsewhereWarning(statusWith(UNCONNECTED_STORE))).toEqual({
       title: 'Shopify may still bill another store',
@@ -132,12 +156,13 @@ describe('paidElsewhereWarning', () => {
 });
 
 describe('cancelTexts', () => {
-  it("says that only this store's subscription ends while another store pays for the plan", () => {
-    const ends =
-      "Only this store's subscription ends. " +
-      'Your Professional plan does not change: it is billed through other-store.myshopify.com.';
+  it.each([
+    ['another store pays for the plan', ANOTHER_STORE, 'it is billed through other-store.myshopify.com.'],
+    ['the plan is not paid through Shopify', OUTSIDE_SHOPIFY, 'it is not paid through Shopify.'],
+  ])("says that only this store's subscription ends while %s", (_case, elsewhere, why) => {
+    const ends = `Only this store's subscription ends. Your Professional plan does not change: ${why}`;
 
-    expect(cancelTexts(statusWith(ANOTHER_STORE, OWN_SUBSCRIPTION))).toEqual({
+    expect(cancelTexts(statusWith(elsewhere, OWN_SUBSCRIPTION))).toEqual({
       description: ends,
       question: `Are you sure you want to cancel? ${ends}`,
     });
@@ -151,6 +176,55 @@ describe('cancelTexts', () => {
     ['a plan paid through an unconnected store', statusWith(OWN_SUBSCRIPTION, UNCONNECTED_STORE)],
   ])('speaks of the free plan for %s', (_case, status) => {
     expect(cancelTexts(status)).toEqual(USUAL_CANCEL_TEXTS);
+  });
+});
+
+describe("the website's pages (BUG-1114)", () => {
+  type Plan = Pick<Subscription, 'billed_through' | 'on_hold_tier'> & Partial<Pick<Subscription, 'tier'>>;
+  const NOT_BILLED_BY_SHOPIFY: Array<[string, Plan | undefined]> = [
+    ['no plan yet', undefined],
+    ['an older backend', {}],
+    ['a plan that Shopify does not bill', { billed_through: null, on_hold_tier: null }],
+    ['a value this page does not know', { billed_through: 'elsewhere' } as unknown as Plan],
+  ];
+
+  it('say that Shopify bills the plan, and where it is changed', () => {
+    const plan: Plan = { billed_through: 'store' };
+
+    const title = 'Shopify bills one of your stores for ActualPrice';
+    const text = "The plan covers all your stores. To change it, open ActualPrice in that store's Shopify admin.";
+    expect(billedByShopifyTexts({ ...plan, tier: 'starter' })).toEqual({
+      title,
+      text: `${text} Enterprise is not sold there: change to Free there first, then choose it here.`,
+    });
+    expect(billedByShopifyTexts({ ...plan, tier: 'enterprise' })).toEqual({ title, text });
+    expect(['free', 'starter', 'enterprise'].map((tier) => lockedByShopify(plan, tier))).toEqual([true, true, true]);
+  });
+
+  it('say how to end the charge and to change the plan once the store is no longer connected', () => {
+    const plan: Plan = { billed_through: 'unconnected_store' };
+
+    expect(billedByShopifyTexts(plan)).toEqual({
+      title: 'Shopify may still bill your plan',
+      text:
+        'Your plan was paid through a Shopify store that is no longer connected here. ' +
+        'If ActualPrice is still installed in that store, Shopify goes on billing it: uninstall it there to end ' +
+        'the charge. To choose another plan here, downgrade to Free first.',
+    });
+    expect(['free', 'starter', 'enterprise'].map((tier) => lockedByShopify(plan, tier))).toEqual([false, true, true]);
+  });
+
+  it.each(NOT_BILLED_BY_SHOPIFY)('say and lock nothing for %s', (_case, plan) => {
+    expect(billedByShopifyTexts(plan)).toBeNull();
+    expect(planOnHoldText(plan)).toBeNull();
+    expect(lockedByShopify(plan, 'starter')).toBe(false);
+  });
+
+  it('name the plan that is on hold, and what the account has meanwhile', () => {
+    expect(planOnHoldText({ billed_through: 'store', on_hold_tier: 'starter' })).toBe(
+      'Shopify has put your Starter plan on hold because a payment is outstanding. ' +
+        'Until it goes through, you have the limits of the Free plan.',
+    );
   });
 });
 

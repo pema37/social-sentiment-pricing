@@ -14,8 +14,6 @@ import {
   Star,
   RefreshCw,
   Calendar,
-  Receipt,
-  ExternalLink,
   AlertCircle,
   CheckCircle2,
   Sparkles,
@@ -41,7 +39,14 @@ import {
 import { verifyShopifyCharge } from '@/lib/api/shopify-billing';
 import type { ShopifyPlanInfo } from '@/lib/api/shopify-billing';
 import { formatLocaleDate } from '@/lib/domain/dates';
-import { PLANS_CHANGE_ELSEWHERE_TEXT, planChangeMessage, type PlanChangeAnswer } from '@/lib/domain/shopify-billing';
+import {
+  PLANS_CHANGE_ELSEWHERE_TEXT,
+  lockedByShopify,
+  planChangeMessage,
+  type PlanChangeAnswer,
+} from '@/lib/domain/shopify-billing';
+import { BilledByShopify, PlanOnHold } from '@/components/features/payments/BilledByShopify';
+import { ManagedByShopify } from '@/components/features/settings/ManagedByShopify';
 import { ShopifyBillingStatusAlert, PLANS_NEED_STATUS_TEXT } from '@/components/features/settings/ShopifyBillingStatusAlert';
 import { ShopifyCancelCard } from '@/components/features/settings/ShopifyCancelCard';
 import { ShopifyPlanChangeMessage } from '@/components/features/settings/ShopifyPlanChangeMessage';
@@ -247,7 +252,7 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
         </div>
       )}
 
-      {justInstalled && verifyState.status === 'idle' && !isLoading && !plansLocked && (
+      {justInstalled && verifyState.status === 'idle' && !isLoading && !plansLocked && !status?.plan_paid_in && (
         <div className="p-4 bg-blue-50 border border-blue-200 rounded-lg flex items-center gap-3">
           <Sparkles className="w-5 h-5 text-blue-600" />
           <div>
@@ -450,24 +455,7 @@ function ShopifyBillingPage({ shop }: { shop: string | null }) {
         <ShopifyCancelCard status={status} onCancel={handleCancel} isCancelling={cancelMutation.isPending} />
       )}
 
-      {/* Billing managed by Shopify notice */}
-      <Card>
-        <div className="flex items-center gap-3 text-sm text-gray-500">
-          <Receipt className="w-5 h-5 text-gray-400" />
-          <p>
-            Billing is managed through your Shopify account.
-            View invoices and receipts in your{' '}
-            <a
-              href="https://admin.shopify.com/settings/billing"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="text-blue-600 hover:underline"
-            >
-              Shopify billing settings <ExternalLink className="w-3 h-3 inline" />
-            </a>
-          </p>
-        </div>
-      </Card>
+      {(hasActiveSub || status?.plan_paid_in !== 'outside_shopify') && <ManagedByShopify />}
     </div>
   );
 }
@@ -487,8 +475,9 @@ function MneeBillingPage() {
 
   const isLoading = subLoading || plansLoading;
   const currentTier: SubscriptionTier = subscription?.tier || 'free';
-  const isActive = subscription?.status === 'active';
+  const isActive = subscription?.status === 'active' && !subscription.on_hold_tier;
   const plans = (plansData as PlansResponse)?.plans || [];
+  const billedByShopifyId = useId();
 
   const formatPrice = (price: string | undefined | null) => {
     if (!price) return '$0';
@@ -575,6 +564,7 @@ function MneeBillingPage() {
             </div>
           )}
         </div>
+        <PlanOnHold subscription={subscription} />
       </Card>
 
       {/* Available Plans */}
@@ -591,6 +581,8 @@ function MneeBillingPage() {
             </Button>
           </Link>
         </div>
+
+        <BilledByShopify subscription={subscription} id={billedByShopifyId} className="mt-4" />
 
         <div className="mt-6 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           {plans.map((plan) => {
@@ -647,6 +639,10 @@ function MneeBillingPage() {
                   <Button variant="secondary" size="sm" className="w-full" disabled>
                     Current Plan
                   </Button>
+                ) : lockedByShopify(subscription, planTier) ? (
+                  <Button variant="secondary" size="sm" className="w-full" disabled aria-describedby={billedByShopifyId}>
+                    Unavailable
+                  </Button>
                 ) : (
                   <Link href="/payments" className="block">
                     <Button variant="primary" size="sm" className="w-full">
@@ -660,24 +656,30 @@ function MneeBillingPage() {
         </div>
       </Card>
 
-      {/* Payment Method */}
-      <Card>
-        <CardTitle>Payment Method</CardTitle>
-        <p className="text-sm text-gray-500 mt-1">Manage your payment information</p>
-        <div className="mt-6 p-4 border border-dashed border-gray-300 rounded-lg text-center">
-          <CreditCard className="w-8 h-8 text-gray-400 mx-auto mb-2" />
-          <p className="text-sm text-gray-600">Payment via MNEE stablecoin</p>
-          <p className="text-xs text-gray-500 mt-1">
-            Connect your wallet on the Payments page to subscribe
-          </p>
-          <Link href="/payments">
-            <Button variant="secondary" size="sm" className="mt-4">
-              Go to Payments
-            </Button>
-          </Link>
-        </div>
-      </Card>
+      {!isLoading && subscription?.billed_through === 'store' && <ManagedByShopify />}
+      {!isLoading && !subscription?.billed_through && <MneePaymentMethod />}
     </div>
+  );
+}
+
+function MneePaymentMethod() {
+  return (
+    <Card>
+      <CardTitle>Payment Method</CardTitle>
+      <p className="text-sm text-gray-500 mt-1">Manage your payment information</p>
+      <div className="mt-6 p-4 border border-dashed border-gray-300 rounded-lg text-center">
+        <CreditCard className="w-8 h-8 text-gray-400 mx-auto mb-2" />
+        <p className="text-sm text-gray-600">Payment via MNEE stablecoin</p>
+        <p className="text-xs text-gray-500 mt-1">
+          Connect your wallet on the Payments page to subscribe
+        </p>
+        <Link href="/payments">
+          <Button variant="secondary" size="sm" className="mt-4">
+            Go to Payments
+          </Button>
+        </Link>
+      </div>
+    </Card>
   );
 }
 

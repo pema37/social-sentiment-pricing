@@ -9600,7 +9600,7 @@ export interface components {
             /** Currency */
             currency?: string | null;
             /** Plan Paid In */
-            plan_paid_in?: ("another_store" | "unconnected_store") | null;
+            plan_paid_in?: ("another_store" | "unconnected_store" | "outside_shopify") | null;
             /** Paying Store */
             paying_store?: string | null;
             /** Account Tier */
@@ -9871,6 +9871,16 @@ export interface components {
              * @description After a change to Free: what the merchant still has to do
              */
             message?: string | null;
+            /**
+             * Billed Through
+             * @description Set when Shopify bills the plan: 'store' while a store of the merchant may be billed for it (only that store's Shopify admin changes the plan), 'unconnected_store' when it is no longer connected
+             */
+            billed_through?: ("store" | "unconnected_store") | null;
+            /**
+             * On Hold Tier
+             * @description The plan that Shopify has put on hold because a payment is outstanding. Until it goes through, tier is free
+             */
+            on_hold_tier?: string | null;
         };
         /**
          * SupportChatRequest

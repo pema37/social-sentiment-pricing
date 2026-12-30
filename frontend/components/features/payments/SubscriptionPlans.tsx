@@ -1,15 +1,17 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useId, useRef } from 'react';
 import { Check, Star, Zap, Building2, Sparkles } from 'lucide-react';
 import { useAccount } from 'wagmi';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
+import { BilledByShopify } from './BilledByShopify';
 import { PayWithMNEE } from './PayWithMNEE';
 import { SentPaymentPanel } from './SentPaymentPanel';
 import { usePlans, useSubscription, useSubscribe, useDowngradeToFree } from '@/lib/hooks/use-payments';
 import { useToast } from '@/lib/hooks/use-toast';
 import { DEFAULT_PAYMENT_NETWORK } from '@/lib/api/payments';
+import { lockedByShopify } from '@/lib/domain/shopify-billing';
 import { useAuthStore } from '@/lib/stores/auth-store';
 import { mayBePaid, sentPayments, updateSentPayment, useSentPayments } from '@/lib/web3/sentPayments';
 import type { PaymentRequest, SubscriptionPlan, SubscriptionTier } from '@/types/payment';
@@ -43,6 +45,8 @@ interface PlanCardProps {
   isLoading: boolean;
   /** No plan can be chosen meanwhile (a payment is being sent or checked). */
   disabled?: boolean;
+  /** Shopify bills the account's plan, so this one cannot be chosen: the id of the text that says so. */
+  lockedBy?: string;
 }
 
 /** The server hands a request out again for an hour. */
@@ -52,7 +56,7 @@ const REQUEST_REUSED_MS = 60 * 60 * 1000;
 // Plan Card Component
 // =============================================================================
 
-function PlanCard({ plan, currentTier, onSelect, isLoading, disabled = false }: PlanCardProps) {
+function PlanCard({ plan, currentTier, onSelect, isLoading, disabled = false, lockedBy }: PlanCardProps) {
   const isCurrentPlan = plan.id === currentTier;
   const isProfessional = plan.id === 'professional';
   
@@ -95,7 +99,7 @@ function PlanCard({ plan, currentTier, onSelect, isLoading, disabled = false }: 
           <span className="text-3xl font-bold">${plan.monthly_price}</span>
           <span className="text-gray-500">/month</span>
         </div>
-        {plan.id !== 'free' && (
+        {plan.id !== 'free' && !lockedBy && (
           <p className="text-sm text-gray-500 mt-1">
             Paid in MNEE (1 MNEE = $1 USD)
           </p>
@@ -139,13 +143,16 @@ function PlanCard({ plan, currentTier, onSelect, isLoading, disabled = false }: 
 
       <Button
         onClick={() => onSelect(plan.id)}
-        disabled={isCurrentPlan || isLoading || isLowerPaidTier || disabled}
+        disabled={isCurrentPlan || isLoading || isLowerPaidTier || disabled || lockedBy !== undefined}
+        aria-describedby={lockedBy}
         variant={isProfessional ? 'primary' : 'secondary'}
         className={`w-full ${isProfessional ? 'bg-purple-600 hover:bg-purple-700' : ''}`}
         isLoading={isLoading}
       >
         {isCurrentPlan
           ? 'Current Plan'
+          : lockedBy
+          ? 'Unavailable'
           : isLowerPaidTier
           ? 'Lower Tier'
           : plan.id === 'free'
@@ -369,9 +376,12 @@ export function SubscriptionPlans() {
   const isChoosing = subscribeMutation.isPending || downgradeToFreeMutation.isPending;
   const plans = plansData?.plans || [];
   const currentTier = subscription?.tier || 'free';
+  const billedByShopifyId = useId();
 
   return (
     <div className="space-y-6">
+      <BilledByShopify subscription={subscription} id={billedByShopifyId} />
+
       {/* Plan Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
         {isLoading && [1, 2, 3, 4].map((i) => (
@@ -389,6 +399,7 @@ export function SubscriptionPlans() {
             onSelect={handleSelectPlan}
             isLoading={isChoosing && selectedTier === plan.id}
             disabled={isChoosing || isSending || sentPayment !== undefined}
+            lockedBy={lockedByShopify(subscription, plan.id) ? billedByShopifyId : undefined}
           />
         ))}
       </div>

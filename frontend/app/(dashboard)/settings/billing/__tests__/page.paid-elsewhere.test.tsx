@@ -6,6 +6,8 @@
 // change to Free answered that Shopify may go on billing it, and the page threw the answer away.
 // GET /status now says where the plan is paid (plan_paid_in, paying_store, account_tier), and the
 // page shows the API's message after a change that is done.
+// BUG-1114: it said "No active subscription" of a plan paid with MNEE too, and a plan begun in the
+// store was paid for besides it. The status tells such a plan now.
 //
 // The real billing hooks, API functions and client run; msw answers like the backend.
 
@@ -75,12 +77,20 @@ const PAID_IN_UNCONNECTED_STORE: StatusFromApi = {
   account_tier: 'professional',
 };
 
+const PAID_OUTSIDE_SHOPIFY: StatusFromApi = {
+  plan_paid_in: 'outside_shopify',
+  paying_store: null,
+  account_tier: 'professional',
+};
+
 // The backend's texts (services/integration/shopify_billing.py)
 const FREE_NOW = 'Your plan is Free now.';
 const CANCELLED = 'Subscription cancelled successfully.';
 const CANCELLED_HERE_ONLY =
   'The subscription of this store was cancelled. Your plan is unchanged: ' +
   'it is paid through another of your Shopify stores.';
+const CANCELLED_NOT_THE_PLAN =
+  'The subscription of this store was cancelled. Your plan is unchanged: it is not paid through Shopify.';
 const PAID_BY_ANOTHER_STORE =
   'Your plan is paid through another of your Shopify stores, so it was not changed. ' +
   'To change it, open ActualPrice in the Shopify admin of that store. ' +
@@ -376,6 +386,59 @@ describe('Billing page when the store that paid is no longer connected here (BUG
     expect(planButton('Professional').disabled).toBe(false);
     // Here a cancellation does end the plan.
     expect(screen.getByText(CANCEL_TEXT)).toBeTruthy();
+  });
+});
+
+describe('Billing page when the plan is not paid through Shopify (BUG-1114)', () => {
+  it('warns of a second payment before a plan is started, and still offers the plans', async () => {
+    mocks.query = 'installed=true';
+    backendAnswers({ ...NO_SUBSCRIPTION, ...PAID_OUTSIDE_SHOPIFY });
+
+    await renderPageWithPlans();
+
+    expect(screen.getByText('You already have a plan')).toBeTruthy();
+    expect(
+      screen.getByText(
+        'Your Professional plan is not paid through Shopify, and it covers this store too. ' +
+          'Any plan you choose here replaces it, even a smaller one, and the time you have already paid for is lost.',
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText(/^Billing is managed through your Shopify account/)).toBeNull();
+    expect(screen.getByText('No active subscription in this store')).toBeTruthy();
+    expect(screen.queryByText('Welcome to ActualPrice!')).toBeNull(); // "Choose a plan below to get started."
+    expect(PLANS.map(({ name }) => planButton(name).textContent)).toEqual([
+      'Downgrade to Free',
+      'Start Free Trial',
+      'Start Free Trial',
+    ]);
+    expect(PLANS.map(({ name }) => planButton(name).disabled)).toEqual([false, false, false]);
+  });
+
+  it("warns of a subscription of this store's own, and says that only that one is cancelled", async () => {
+    const onlyThisStore =
+      "Only this store's subscription ends. " +
+      'Your Professional plan does not change: it is not paid through Shopify.';
+    backendAnswers(
+      { ...OWN_STARTER, ...PAID_OUTSIDE_SHOPIFY },
+      { answer: cancelled(CANCELLED_NOT_THE_PLAN), status: { ...NO_SUBSCRIPTION, ...PAID_OUTSIDE_SHOPIFY } },
+    );
+
+    await renderPageWithPlans();
+
+    expect(screen.getByText('You pay for ActualPrice twice')).toBeTruthy();
+    expect(screen.getByText(/^This store has a subscription to the/).textContent).toBe(
+      'This store has a subscription to the starter plan',
+    );
+    expect(screen.getByText(onlyThisStore)).toBeTruthy();
+    expect(screen.getByText(/^Billing is managed through your Shopify account/)).toBeTruthy();
+
+    cancelSubscription(`Are you sure you want to cancel? ${onlyThisStore}`, 'Confirm');
+
+    await pageSays(CANCELLED_NOT_THE_PLAN);
+    expect(changes).toEqual([{ action: 'cancel', body: { prorate: true, shop_domain: SHOP } }]);
+    // The status was read again by then.
+    expect(screen.queryByText('You pay for ActualPrice twice')).toBeNull();
+    expect(screen.getByText('You already have a plan')).toBeTruthy();
   });
 });
 

@@ -11,10 +11,11 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import type { SubscriptionPlan } from '@/types/payment';
+import type { Subscription, SubscriptionPlan } from '@/types/payment';
 
 const mocks = vi.hoisted(() => ({
   tier: 'free',
+  billing: {} as Pick<Subscription, 'billed_through' | 'on_hold_tier'>,
   subscribe: vi.fn(),
   downgrade: vi.fn(),
   toastSuccess: vi.fn(),
@@ -38,7 +39,7 @@ const FREE: SubscriptionPlan = { ...STARTER, id: 'free', name: 'Free', monthly_p
 
 vi.mock('@/lib/hooks/use-payments', () => ({
   usePlans: () => ({ data: { plans: [FREE, STARTER] }, isLoading: false }),
-  useSubscription: () => ({ data: { tier: mocks.tier }, isLoading: false, refetch: mocks.refetch }),
+  useSubscription: () => ({ data: { tier: mocks.tier, ...mocks.billing }, isLoading: false, refetch: mocks.refetch }),
   useSubscribe: () => ({ mutateAsync: mocks.subscribe, isPending: false }),
   useDowngradeToFree: () => ({ mutateAsync: mocks.downgrade, isPending: false }),
 }));
@@ -166,5 +167,58 @@ describe('SubscriptionPlans change to Free', () => {
 
     await waitFor(() => expect(mocks.toastWarning).toHaveBeenCalledWith({ title: 'Plan Changed', message, duration: 0 }));
     expect(mocks.toastSuccess).not.toHaveBeenCalled();
+  });
+});
+
+// Every other plan could be chosen, "Paid in MNEE", and the server refused each choice (BUG-1114).
+describe('SubscriptionPlans while Shopify bills the plan', () => {
+  beforeEach(() => {
+    mocks.subscribe.mockReset();
+    mocks.downgrade.mockReset().mockResolvedValue({});
+  });
+  afterEach(() => {
+    mocks.tier = 'free';
+    mocks.billing = {};
+  });
+
+  it('offers no plan, and says where the plan is changed', () => {
+    mocks.tier = 'professional';
+    mocks.billing = { billed_through: 'store' };
+    render(<SubscriptionPlans />);
+
+    const locked = screen.getAllByRole('button', { name: 'Unavailable' });
+    expect(locked).toHaveLength(2);
+    for (const button of locked) {
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+      const note = document.getElementById(button.getAttribute('aria-describedby') ?? '');
+      expect(note?.textContent).toMatch(/^Shopify bills one of your stores.*open ActualPrice in that store's Shopify admin/);
+      expect(note?.textContent).toMatch(/Enterprise is not sold there: change to Free there first, then choose it here\./);
+      expect(note?.textContent).toMatch(/delete the store under Integrations\. Then you can change the plan here\.$/);
+    }
+    expect(screen.getByRole('link', { name: 'Integrations' }).getAttribute('href')).toBe('/integrations');
+    expect(document.body.textContent).not.toMatch(/MNEE/);
+  });
+
+  it('offers the free plan alone once the store that paid is no longer connected', async () => {
+    mocks.tier = 'professional';
+    mocks.billing = { billed_through: 'unconnected_store' };
+    render(<SubscriptionPlans />);
+
+    expect(screen.getByText('Shopify may still bill your plan')).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Unavailable' }).disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Downgrade to Free' }));
+
+    await waitFor(() => expect(mocks.downgrade).toHaveBeenCalledTimes(1));
+    expect(mocks.subscribe).not.toHaveBeenCalled();
+  });
+
+  it('says nothing of Shopify while it does not bill the plan', () => {
+    mocks.billing = { billed_through: null, on_hold_tier: null };
+    render(<SubscriptionPlans />);
+
+    expect(document.body.textContent).not.toMatch(/Shopify/);
+    expect(screen.getByText('Paid in MNEE (1 MNEE = $1 USD)')).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Upgrade to Starter' }).disabled).toBe(false);
   });
 });

@@ -20,6 +20,11 @@ const mocks = vi.hoisted(() => ({
   push: vi.fn(),
   plansProps: [] as unknown[],
   walletLoaded: vi.fn(),
+  billedThrough: undefined as string | null | undefined,
+}));
+
+vi.mock('@/lib/hooks/use-payments', () => ({
+  useSubscription: () => ({ data: { tier: 'starter', billed_through: mocks.billedThrough } }),
 }));
 
 vi.mock('@/lib/context/shopify-embedded', () => ({
@@ -66,6 +71,7 @@ describe('PaymentsPage', { timeout: 120_000 }, () => {
   beforeEach(() => {
     mocks.isEmbedded = false;
     mocks.push.mockReset();
+    mocks.billedThrough = undefined;
     mocks.plansProps = [];
   });
 
@@ -95,6 +101,20 @@ describe('PaymentsPage', { timeout: 120_000 }, () => {
     expect(screen.getByText('Payment history card')).toBeTruthy();
     expect(screen.getByText(/Pay using MNEE tokens on Ethereum/)).toBeTruthy();
     expect(screen.getByText('0x8ccedbAe4916b79da7F3F612EfB2EB93A2bFD6cF')).toBeTruthy();
+  });
+
+  // BUG-1114: "Pay with MNEE stablecoin" stood above a plan that Shopify bills.
+  it.each([
+    ['store', false],
+    ['unconnected_store', true], // once the plan is Free, another one is paid with MNEE
+    [null, true],
+  ])('speaks of MNEE only where a plan can be paid with it (billed through: %s)', async (billedThrough, speaks) => {
+    mocks.billedThrough = billedThrough;
+    await renderWithPayments();
+    await theWallet();
+
+    expect(/MNEE/.test(document.body.textContent ?? '')).toBe(speaks);
+    expect(screen.getByText('Subscription plans card')).toBeTruthy();
   });
 
   it('offers no BSV payment: no BSV choice, banner, wallet card or wallet advice', async () => {

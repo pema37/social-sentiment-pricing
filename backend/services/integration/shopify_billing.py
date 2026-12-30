@@ -1382,16 +1382,19 @@ class ShopifyBillingService:
     async def _with_where_the_plan_is_paid(self, read: _SubscriptionsRead) -> ShopifyBillingStatusResponse:
         """
         The status in `read`, an answer read in full, with plan_paid_in, account_tier and
-        paying_store when this store does not pay for the account's plan (_plan_paid_elsewhere).
+        paying_store when this store does not pay for the account's plan (_plan_paid_elsewhere),
+        or when that plan is paid with MNEE: a plan chosen here would replace it (BUG-1114).
         Shopify is asked more only if the plan has another charge than this store's active one:
         this store for it, then the account's other ACTIVE stores until one knows it. Never
         raises: a failure is logged by its type, and the status is answered without the three.
         """
         try:
             paid_in, store = await self._plan_paid_elsewhere(read.integration, read.status.shopify_subscription_id)
-            if paid_in is None:
-                return read.status
             plan = await self._plan_of(read.integration)
+            if paid_in is None:
+                if not _paid_with_mnee(plan) or plan.status != "active":
+                    return read.status
+                return read.status.model_copy(update={"plan_paid_in": "outside_shopify", "account_tier": plan.tier})
             # What the charge pays for: until BUG-1113 a change of plan under Payments (MNEE) left it.
             tier = self._tier_from_plan_name(plan.shopify_plan_name or "") or plan.tier
             return read.status.model_copy(update={"plan_paid_in": paid_in, "paying_store": store, "account_tier": tier})

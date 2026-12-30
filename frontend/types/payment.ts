@@ -87,6 +87,14 @@ export interface Subscription {
   features: string[];
   /** After a change to Free: what the merchant still has to do. */
   message?: string | null;
+  /**
+   * Set when Shopify bills the plan (BUG-1114): 'store' while a store of the merchant may be billed for
+   * it, 'unconnected_store' when that store is no longer connected. An older backend sends neither this
+   * nor on_hold_tier.
+   */
+  billed_through?: 'store' | 'unconnected_store' | null;
+  /** The plan Shopify has put on hold because a payment is outstanding: tier is free until it goes through. */
+  on_hold_tier?: string | null;
 }
 
 // ============================================
@@ -255,10 +263,10 @@ export interface ShopifyBillingStatusResponse {
   currency: string | null;
   /**
    * Where the account's plan is paid when this store does not pay for it: in another store of the
-   * account (BUG-980), or in one that is no longer connected here (BUG-986). An older backend sends
-   * none of the last three fields.
+   * account (BUG-980), in one that is no longer connected here (BUG-986), or not through Shopify at
+   * all (BUG-1114). An older backend sends none of the last three fields.
    */
-  plan_paid_in?: 'another_store' | 'unconnected_store' | null;
+  plan_paid_in?: 'another_store' | 'unconnected_store' | 'outside_shopify' | null;
   /** The store that pays (<name>.myshopify.com), when it is known which one. */
   paying_store?: string | null;
   /** The plan that is paid there, whenever plan_paid_in is set. */
