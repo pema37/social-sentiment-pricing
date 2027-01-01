@@ -62,13 +62,17 @@ no vendor.
 FIXED (2026-12-29, BUG-667): Shopify takes a second product with the SKU of another, which
 WooCommerce refuses. A product that nothing links to its item in the store (one unlinked, or
 imported from a file) was created there again. Shopify is now asked for the SKU first.
+
+FIXED (2026-12-31, BUG-841 and BUG-842): a store item is linked once. A push whose webhook had
+linked the new item before it takes that link over. WooCommerce is asked for the item that a sync
+has made a product's SKU of: the item has none itself, so WooCommerce did not refuse a second one.
 """
 
 import hashlib
 import json
 import logging
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -142,6 +146,7 @@ SHOPIFY_SKU_SEARCH_PAGES = 10
 # The SKU a sync gives an item without one: its variant's id, or its product's in older ones
 # (ProductSyncHandler._generate_sku). The store's item still has none.
 _SKU_FROM_SHOPIFY_ID = re.compile(r"SHOPIFY-([0-9]+)")
+_SKU_FROM_WOOCOMMERCE_ID = re.compile(r"WOOCOMMERCE-([0-9]+)")
 # What a request Shopify throttled is reported as.
 SHOPIFY_THROTTLED = "Shopify is rate limiting this app's requests to the store"
 # The extensions.code values of top-level GraphQL errors by which Shopify refuses a request
@@ -436,21 +441,22 @@ class ProductSyncService:
             reconnect (record_reconnect_required), and nothing is sent. One that was
             reconnected since `integration` was read is asked again, with the new token.
         """
+        product_id, integration_id = product.id, integration.id  # an error can leave the two unreadable
         async with store_turn(self.db):  # the lock keeps a connection while the store answers
             try:
-                await self._wait_for_other_pushes(product.id, integration.id)
+                await self._wait_for_other_pushes(product_id, integration_id)
                 result = await self._gone_meanwhile(product, integration)
                 if result is None:
                     result = await self._push_or_ask_for_a_reconnect(product, integration)
             except Exception as e:
-                logger.error(f"Failed to push product {product.id} to store: {type(e).__name__}")
+                logger.error(f"Failed to push product {product_id} to store: {type(e).__name__}")
                 # A fixed text: the exception can carry SQL or a remote answer.
                 result = {
                     "success": False,
                     "error": "Could not push the product to the store",
                     "error_code": "PUSH_FAILED",
                 }
-            await self._end_push_transaction(product.id, integration.id)
+            await self._end_push_transaction(product_id, integration_id)
         return result
 
     async def _push_or_ask_for_a_reconnect(
@@ -606,6 +612,8 @@ class ProductSyncService:
 
         # CredentialsInvalidError is push_product_to_store's to handle.
         api_keys = credential_reader(integration, decrypt_token)(integration.access_token_encrypted)
+        if refusal := await self._woocommerce_still_has_it(product, integration):
+            return refusal
         try:
             consumer_key, consumer_secret = parse_credentials(api_keys)
 
@@ -707,6 +715,33 @@ class ProductSyncService:
                 "error": "Could not push the product to WooCommerce",
                 "error_code": "UNKNOWN_ERROR",
             }
+
+    async def _woocommerce_still_has_it(self, product: Product, integration: Integration) -> dict[str, Any] | None:
+        """
+        Why a product is not created again: a sync made its SKU of the id of an item without one, and the
+        store still has that item, or does not say (BUG-842). None for every other product.
+
+        Ids repeat between WooCommerce stores: an item with another name is not the product's.
+        """
+        made_of = _SKU_FROM_WOOCOMMERCE_ID.fullmatch(product.sku or "")
+        if made_of is None:
+            return None
+        state, item = await self._store_product_state(integration, made_of[1])
+        if state == STORE_ANSWER_UNCLEAR:
+            return {
+                "success": False,
+                "error": (
+                    "Could not check whether the store already has this product. Nothing was created: try again later."
+                ),
+                "error_code": "STORE_CHECK_FAILED",
+            }
+        if state == STORE_HAS_PRODUCT and (item.title or "").split() == product.name.split():
+            return {
+                "success": False,
+                "error": f"This product already exists in WooCommerce: {product.name}",
+                "error_code": "DUPLICATE_SKU",
+            }
+        return None
 
     async def _push_to_shopify(
         self,
@@ -1293,28 +1328,128 @@ class ProductSyncService:
         external_variant_id: str | None = None,
         external_price: float | None = None,
     ) -> ProductIntegrationLink:
-        """Create a new integration link.
+        """
+        Link the product to a store item that a push has just created. When the store's webhook, or a
+        sync, has linked the item before, the product gets that link (_take_over_link).
 
         FIX: external_price uses float (matching model field), not Decimal.
         FIX: Removed last_synced_at — field doesn't exist on model.
               Model has last_price_pull_at instead.
         """
+        # Imported here: see _wait_for_other_pushes.
+        from sqlalchemy.exc import IntegrityError
+
+        now = datetime.now(UTC)
+        values = {
+            "product_id": product_id,
+            # FIX: Model field is Optional[float], not Decimal
+            "external_price": external_price,
+            "sync_enabled": True,
+            # FIX: Was last_synced_at which doesn't exist on model.
+            # Correct field is last_price_pull_at.
+            "last_price_pull_at": now,
+            "updated_at": now,
+        }
         link = ProductIntegrationLink(
-            product_id=product_id,
             integration_id=integration_id,
             external_product_id=external_product_id,
             external_variant_id=external_variant_id,
-            # FIX: Model field is Optional[float], not Decimal
-            external_price=external_price,
-            sync_enabled=True,
-            # FIX: Was last_synced_at which doesn't exist on model.
-            # Correct field is last_price_pull_at.
-            last_price_pull_at=datetime.now(UTC),
+            **values,
         )
-        self.db.add(link)
+        try:
+            async with self.db.begin_nested():
+                self.db.add(link)
+        except IntegrityError:
+            async with self.db.begin_nested():
+                link = await self._take_over_link(integration_id, external_product_id, external_variant_id, values)
+            if link is None:
+                raise  # it was not the item: the product or the store is gone
         await self.db.commit()
         await self.db.refresh(link)
         return link
+
+    async def _take_over_link(
+        self,
+        integration_id: UUID,
+        external_product_id: str,
+        external_variant_id: str | None,
+        values: dict[str, Any],
+    ) -> ProductIntegrationLink | None:
+        """
+        Give the link of an item that a push has just created these values, its product among them;
+        None when the item has none (BUG-841).
+        """
+        item = (integration_id, external_product_id, external_variant_id)
+        link = await self._link_of_item(*item)
+        its_product = None
+        if link is not None and link.product_id != values["product_id"]:
+            # The product before its link, as everyone who writes both locks them; then the link as it is now.
+            lock = {"populate_existing": True, "with_for_update": {"key_share": True}}
+            its_product = await self.db.get(Product, link.product_id, **lock)
+            link = await self._link_of_item(*item)
+        if link is None:
+            return None
+        for name, value in values.items():
+            setattr(link, name, value)
+        await self.db.flush()
+        if its_product is not None:
+            await self._delete_a_copy(its_product, link)
+        return link
+
+    async def _delete_a_copy(self, product: Product, link: ProductIntegrationLink) -> None:
+        """
+        Delete the product that had this link, when the store's webhook or a sync has made it of the item,
+        seconds ago: the item had no link and no SKU yet. Without a link, the next push of all products would
+        create a second item of it. Every other product stays, and so does one that cannot be deleted now.
+        """
+        # Imported here: see _wait_for_other_pushes; tests/test_product_sync_service.py has stand-ins for the models.
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from services.products.cascade_delete import cascade_delete_product
+
+        product_id = product.id
+        # As ProductSyncHandler._generate_sku makes them
+        made_up_skus = {
+            f"{platform.value.upper()}-{store_id}"
+            for platform in EcommercePlatform
+            for store_id in (link.external_product_id, link.external_variant_id)
+            if store_id
+        }
+        made_with_the_link = abs(link.created_at - product.created_at) < timedelta(minutes=1)
+        if product.sku not in made_up_skus or not made_with_the_link or await self._has_a_link(product_id):
+            return
+        try:
+            async with self.db.begin_nested():
+                await cascade_delete_product(self.db, product_id)
+                await self.db.delete(product)
+        except SQLAlchemyError as e:
+            logger.warning("Product %s stays, a copy of a pushed product: %s", product_id, type(e).__name__)
+        else:
+            logger.info("Deleted product %s: a sync had made it of an item that a push created", product_id)
+
+    async def _has_a_link(self, product_id: UUID) -> bool:
+        stmt = select(ProductIntegrationLink.id).where(ProductIntegrationLink.product_id == product_id).limit(1)
+        return (await self.db.execute(stmt)).first() is not None
+
+    async def _link_of_item(
+        self, integration_id: UUID, external_product_id: str, external_variant_id: str | None
+    ) -> ProductIntegrationLink | None:
+        """
+        The link of this store item, whichever product it belongs to, as the database has it now. The
+        older links of items without variants have the item's own id as their variant.
+        """
+        variant = ProductIntegrationLink.external_variant_id
+        without_variants = variant.is_(None) | (variant == external_product_id)
+        stmt = (
+            select(ProductIntegrationLink)
+            .where(
+                ProductIntegrationLink.integration_id == integration_id,
+                ProductIntegrationLink.external_product_id == external_product_id,
+                (variant == external_variant_id) if external_variant_id else without_variants,
+            )
+            .execution_options(populate_existing=True)
+        )
+        return (await self.db.execute(stmt)).scalars().first()
 
     async def _get_links(self, product_id: UUID, integration_id: UUID) -> list[ProductIntegrationLink]:
         """Every link of this product to this store (one per variant), enabled or not, as the database has them now."""
@@ -1542,22 +1677,35 @@ class ProductSyncService:
         link at it. Also at a product the push left half made (_names_a_store_product); the
         result then stays a failure.
         """
+        # Imported here: see _wait_for_other_pushes.
+        from sqlalchemy.exc import IntegrityError
+
         result = await self._create_store_product(product, integration)
         if not self._names_a_store_product(result):
             return result
 
         stale_external_id = link.external_product_id
         now = datetime.now(UTC)
-        link.external_product_id = result["external_product_id"]
-        link.external_variant_id = result.get("external_variant_id")
-        link.external_price = self._pushed_price(product, result)
-        # Both described the store product that is gone.
-        link.external_compare_at_price = None
-        link.last_price_push_at = None
-        link.last_price_pull_at = now
-        link.sync_enabled = True
-        link.updated_at = now
-        self.db.add(link)
+        try:
+            async with self.db.begin_nested():
+                link.external_product_id = result["external_product_id"]
+                link.external_variant_id = result.get("external_variant_id")
+                link.external_price = self._pushed_price(product, result)
+                # Both described the store product that is gone.
+                link.external_compare_at_price = None
+                link.last_price_push_at = None
+                link.last_price_pull_at = now
+                link.sync_enabled = True
+                link.updated_at = now
+        except IntegrityError:
+            # The store's webhook has linked the new item already: that link is used, and this one stays off.
+            link = await self._create_integration_link(
+                product_id=product.id,
+                integration_id=integration.id,
+                external_product_id=result["external_product_id"],
+                external_variant_id=result.get("external_variant_id"),
+                external_price=self._pushed_price(product, result),
+            )
         await self.db.commit()
 
         result["link_id"] = str(link.id)
@@ -1755,9 +1903,15 @@ class ProductSyncService:
     ) -> dict[str, Any]:
         """Manually link an SSP product to an external product/variant.
 
+        Refused when the item is linked to another product (BUG-841): a second link would give the item
+        two products, and each price push of the one would overwrite the other's price in the store.
+
         FIX: Passes external_variant_id to _get_existing_link so it won't
         accidentally overwrite a different variant's link.
         """
+        # Imported here: see _wait_for_other_pushes.
+        from sqlalchemy.exc import IntegrityError
+
         stmt = select(Product).where(Product.id == product_id)
         result = await self.db.execute(stmt)
         product = result.scalars().first()
@@ -1770,33 +1924,43 @@ class ProductSyncService:
         if not integration:
             return {"success": False, "error": "Integration not found"}
 
+        # An item without variants: its own id stands for one in older links.
+        variant_id = external_variant_id or None
+        if variant_id == external_product_id:
+            variant_id = None
+        item = (integration_id, external_product_id, variant_id)
+        existing = await self._link_of_item(*item)
+        already_linked = {"success": False, "error": "This external product variant is already linked"}
+        if existing and existing.product_id != product_id:
+            return already_linked
         # FIX: Pass variant_id to avoid overwriting a different variant's link
-        existing = await self._get_existing_link(product_id, integration_id, external_variant_id=external_variant_id)
-        if existing:
-            existing.external_product_id = external_product_id
-            existing.external_variant_id = external_variant_id
-            existing.sync_enabled = True
-            existing.last_price_pull_at = datetime.now(UTC)
-            existing.updated_at = datetime.now(UTC)
-            self.db.add(existing)
-            await self.db.commit()
-            return {
-                "success": True,
-                "link_id": str(existing.id),
-                "message": "Updated existing link",
-            }
-
-        link = await self._create_integration_link(
-            product_id=product_id,
-            integration_id=integration_id,
-            external_product_id=external_product_id,
-            external_variant_id=external_variant_id,
-            external_price=float(product.current_price) if product.current_price else None,
+        existing = existing or await self._get_existing_link(
+            product_id, integration_id, external_variant_id=external_variant_id
         )
+        link = existing or ProductIntegrationLink(product_id=product_id, integration_id=integration_id)
+        now = datetime.now(UTC)
+        try:
+            async with self.db.begin_nested():
+                if existing is None or existing.external_product_id != external_product_id:
+                    # What a link says about its item, it said about another one.
+                    link.external_price = float(product.current_price) if product.current_price else None
+                    link.external_compare_at_price = None
+                    link.last_price_push_at = None
+                link.external_product_id = external_product_id
+                link.external_variant_id = variant_id
+                link.sync_enabled = True
+                link.last_price_pull_at = now
+                link.updated_at = now
+                self.db.add(link)
+        except IntegrityError:
+            if await self._link_of_item(*item) is None:
+                raise  # it was not the item: the product or the store is gone
+            return already_linked  # by another request, at this moment
+        await self.db.commit()
         return {
             "success": True,
             "link_id": str(link.id),
-            "message": "Created new link",
+            "message": "Updated existing link" if existing else "Created new link",
         }
 
     async def bulk_push_products(

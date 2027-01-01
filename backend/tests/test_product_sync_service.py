@@ -111,6 +111,8 @@ for _name, _mod in _stubs.items():
 
 def _make_service(db=None):
     db = db or AsyncMock()
+    db.begin_nested = MagicMock(return_value=AsyncMock())  # not a coroutine
+    db.begin_nested.return_value.__aexit__.return_value = False
     return ProductSyncService(db), db
 
 
@@ -354,6 +356,7 @@ class TestLinkExistingProduct:
         calls[0].scalars.return_value.first.return_value = product
         calls[1].scalars.return_value.first.return_value = integ
         db.execute = AsyncMock(side_effect=calls)
+        svc._link_of_item = AsyncMock(return_value=None)
         svc._get_existing_link = AsyncMock(return_value=existing_link)
 
         result = await svc.link_existing_product(product.id, integ.id, "ext-1")

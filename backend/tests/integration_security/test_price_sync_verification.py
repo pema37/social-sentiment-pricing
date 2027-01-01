@@ -499,8 +499,8 @@ async def test_each_product_is_compared_with_its_price_of_that_moment(tasks, sto
 
 
 async def test_two_products_linked_to_one_store_product_keep_their_own_price(tasks, stores, tables):
-    await stores.link(STORE_A, "101")
-    await stores.link(STORE_A, "101")
+    await stores.link(STORE_A, "101", "11")
+    await stores.link(STORE_A, "101", "12")
     product = tables.Product
     other = update(product).where(product.id == stores.last_product.id)
     await stores.write(other.values(current_price=Decimal("12.50")))

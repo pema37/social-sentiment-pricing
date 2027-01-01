@@ -38,12 +38,12 @@ DAY = datetime(2026, 12, 1, tzinfo=UTC)
 INDEX = "SELECT indexdef FROM pg_indexes WHERE indexname = 'uq_social_mentions_product_source_post'"
 
 
-def set_up(database) -> None:
-    """A new database that no migration after mentions_once_001 has touched, as far as Alembic knows."""
+def set_up(database, last: str = "mentions_once_001") -> None:
+    """A new database that no migration after `last` has touched, as far as Alembic knows."""
     returned, output = database.run("init_db.py")
     assert returned == 0, output
     assert database.sql(INDEX), "the model has no unique index"
-    database.sql("UPDATE alembic_version SET version_num = 'mentions_once_001'")
+    database.sql(f"UPDATE alembic_version SET version_num = '{last}'")
 
 
 def alembic(database, *command: str) -> None:
@@ -153,15 +153,16 @@ def test_no_migration_waits_with_the_table_of_another_one_locked(database):
     """The running version uses the tables in an order of its own. In one transaction, the upgrade and the hourly
     pricing job waited for each other. PostgreSQL ended the upgrade, and the new version started without the
     column it reads at every sign-in."""
-    tables = ["users", "recommendation_outcomes", "sentiments", "social_mentions"]  # as the migrations come to them
-    set_up(database)
+    # As the migrations come to them
+    tables = ["users", "recommendation_outcomes", "sentiments", "social_mentions", "product_integration_links"]
+    set_up(database, "links_once_001")
     alembic(database, "downgrade", "restore_tables_001")
     jobs = [database.connect() for _ in tables]  # each has written to one of the tables, and is not at its end
     for table, job in zip(tables, jobs, strict=True):
         job.autocommit = False
         job.cursor().execute(f"LOCK TABLE {table} IN ROW EXCLUSIVE MODE")
 
-    migration = database.start("alembic", "upgrade", "mentions_once_001")
+    migration = database.start("alembic", "upgrade", "links_once_001")
     for number, table in enumerate(tables):
         waits = f"SELECT 1 FROM pg_locks WHERE NOT granted AND relation = '{table}'::regclass"
         while migration.poll() is None and not database.sql(waits):
@@ -172,7 +173,7 @@ def test_no_migration_waits_with_the_table_of_another_one_locked(database):
     output, _ = migration.communicate(timeout=300)
 
     assert migration.returncode == 0, output
-    assert database.holds()[2] == [("mentions_once_001",)]
+    assert database.holds()[2] == [("links_once_001",)]
 
 
 @pytest.mark.parametrize("ends", ["at its own time limit", "from outside"])

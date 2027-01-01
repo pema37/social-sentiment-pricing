@@ -32,9 +32,11 @@ from sqlalchemy import (
 from sqlalchemy import (
     DateTime,
     ForeignKey,
+    Index,
     LargeBinary,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlmodel import JSON, Column, Field, Relationship, SQLModel
@@ -236,7 +238,8 @@ class ProductIntegrationLink(SQLModel, table=True):
     Enables two-way sync between SSP and Shopify/WooCommerce.
 
     One SSP Product can have multiple links (one per variant per platform).
-    Upsert key: (integration_id, external_product_id, external_variant_id)
+    Upsert key: (integration_id, external_product_id, external_variant_id); the variant is NULL for
+    a store product without variants.
     """
 
     __tablename__ = "product_integration_links"
@@ -247,6 +250,15 @@ class ProductIntegrationLink(SQLModel, table=True):
             "external_product_id",
             "external_variant_id",
             name="uq_link_integration_product_variant",
+        ),
+        # To the key above two NULLs differ: an item without variants could be linked twice (BUG-841).
+        Index(
+            "uq_link_integration_item_without_variant",
+            "integration_id",
+            "external_product_id",
+            unique=True,
+            postgresql_where=text("external_variant_id IS NULL"),
+            sqlite_where=text("external_variant_id IS NULL"),
         ),
     )
 

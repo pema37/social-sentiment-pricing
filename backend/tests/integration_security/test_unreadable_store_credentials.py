@@ -141,8 +141,8 @@ def merchant(session_factory, tables, user_id):
             await session.commit()
             return row
 
-    async def product(*stores, enabled=True):
-        """A product at 10.00, linked to each of `stores` (an external price of 12.00)."""
+    async def product(*stores, enabled=True, item="101"):
+        """A product at 10.00, linked to `item` of each of `stores` (an external price of 12.00)."""
         async with session_factory() as session:
             row = tables.Product(
                 user_id=user_id,
@@ -158,7 +158,7 @@ def merchant(session_factory, tables, user_id):
                     tables.ProductIntegrationLink(
                         product_id=row.id,
                         integration_id=linked.id,
-                        external_product_id="101",
+                        external_product_id=item,
                         external_price=12.0,
                         sync_enabled=enabled,
                     )
@@ -453,14 +453,14 @@ class TestPendingPrices:
         self, price_push, merchant, db, network, tables, user_id, platform, stored, caplog
     ):
         store = await merchant.store(platform, stored)
-        products = [await merchant.product(store) for _ in range(2)]
-        for number, product in enumerate(products):  # each has a second variant in the store
+        for item in ("101", "102"):  # each has a second variant in the store
+            product = await merchant.product(store, item=item)
             db.add(
                 tables.ProductIntegrationLink(
                     product_id=product.id,
                     integration_id=store.id,
-                    external_product_id="101",
-                    external_variant_id=str(number),
+                    external_product_id=item,
+                    external_variant_id="2",
                     external_price=12.0,
                 )
             )
