@@ -41,7 +41,8 @@ def drawn_text(pdf: bytes) -> list[str]:
     shown: list[str] = []
     for raw in _STREAM.findall(pdf):
         try:
-            content = zlib.decompress(raw)
+            # Not zlib.decompress(): the pattern takes a checksum's last byte for the line end when it is "\r".
+            content = zlib.decompressobj().decompress(raw)
         except zlib.error:
             continue  # not a compressed content stream (fonts, images)
         for chunk in _SHOWN.findall(content):
