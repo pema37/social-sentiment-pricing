@@ -14,8 +14,8 @@ import type { CompetitorProduct } from '@/types';
 interface CompetitorProductCardProps {
   competitorProduct: CompetitorProduct;
   competitorName?: string;
-  yourProductName?: string;
-  yourPrice?: string;
+  yourProductName?: string | null;
+  yourPrice?: string | null;
 }
 
 export function CompetitorProductCard({
@@ -52,9 +52,9 @@ export function CompetitorProductCard({
     ? parseFloat(yourPrice) - parseFloat(competitorProduct.current_price)
     : null;
 
-  const priceDiffPercent = priceDiff !== null && competitorProduct.current_price
-    ? (priceDiff / parseFloat(competitorProduct.current_price)) * 100
-    : null;
+  // No percentage of a price of 0, which a link can have.
+  const theirPrice = parseFloat(price ?? '');
+  const priceDiffPercent = priceDiff !== null && theirPrice > 0 ? (priceDiff / theirPrice) * 100 : null;
 
   return (
     <div className={`bg-white rounded-lg border p-4 ${

@@ -478,6 +478,30 @@ async def test_the_competitor_products_say_the_stores_currency(
     assert differences == {"CAD": ("CAD", "2.00"), "EUR": ("CAD", None)}
 
 
+async def test_the_list_says_which_product_each_one_is_linked_to(
+    make_app, competitor_products, merchant, competitor_price
+):
+    """BUG-1157: the page of a competitor shows the list, and could not say which of your products it is about."""
+    mug, bowl = await merchant.product(), await merchant.product()
+    async with merchant.sessions() as session:
+        row = await session.get(merchant.tables.Product, bowl)
+        row.name, row.current_price = "Bowl", Decimal("24.50")
+        session.add(row)
+        await session.commit()
+    for product, price in ((mug, "8.00"), (bowl, "20.00")):
+        await competitor_price(product, price, "")
+    client = make_app(competitor_products, session=merchant.sessions, user=SimpleNamespace(id=merchant.id))
+
+    answer = (await client.get("/api/v1/integrations/products/")).json()
+
+    fields = ("current_price", "your_product_name", "your_current_price")
+    assert sorted(tuple(item[field] for field in fields) for item in answer["items"]) == [
+        ("20.00", "Bowl", "24.50"),
+        ("8.00", "Mug", "10.00"),
+    ]
+    assert answer["total"] == 2
+
+
 async def test_a_recommendation_reads_no_price_in_another_currency(merchant, competitor_price):
     product = await merchant.product(await merchant.store("CAD"))
     for price, currency in (("8.00", "CAD"), ("9.00", "EUR")):

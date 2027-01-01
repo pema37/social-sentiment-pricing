@@ -134,6 +134,9 @@ class CompetitorProductResponse(CompetitorProductBase):
     # The currency of your own price, when your store has said it: a price in another one is not
     # compared with it (BUG-625). Only the lists and the details have it.
     store_currency: str | None = None
+    # Your own product, which this one is linked to, and its price. The list and the details have them (BUG-1157).
+    your_product_name: str | None = None
+    your_current_price: Decimal | None = None
 
 
 class CompetitorProductWithDetails(CompetitorProductResponse):

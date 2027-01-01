@@ -183,6 +183,8 @@ export default function CompetitorDetailPage() {
                 key={product.id}
                 competitorProduct={product}
                 competitorName={competitor.name}
+                yourProductName={product.your_product_name}
+                yourPrice={product.your_current_price}
               />
             ))}
           </div>

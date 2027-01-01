@@ -45,6 +45,9 @@ vi.mock('@/lib/hooks/use-competitors', () => ({
   useCompetitor: () => ({ data: mocks.competitor, isLoading: false, error: null }),
   useCompetitorProducts: () => mocks.linked,
   useUpdateCompetitor: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  // CompetitorProductCard's actions.
+  useDeleteCompetitorProduct: () => ({ mutateAsync: vi.fn(), isPending: false }),
+  useScrapeCompetitorPrice: () => ({ mutate: vi.fn(), isPending: false }),
   useCreateCompetitorProduct: () => ({
     mutateAsync: mocks.createLink,
     isPending: mocks.createPending,
@@ -129,6 +132,29 @@ describe('CompetitorDetailPage: the linked products', () => {
     expect(screen.queryByText('No products linked yet')).toBeNull();
     fireEvent.click(within(message).getByRole('button', { name: 'Try again' }));
     expect(refetch).toHaveBeenCalledOnce();
+  });
+
+  it('say which of your products each one is linked to, and how far its price is from yours (BUG-1157)', () => {
+    const link = {
+      id: 'cp-1',
+      competitor_product_name: 'Acme Widget XL',
+      current_price: '8.00',
+      currency: 'CAD',
+      store_currency: 'CAD',
+      is_active: true,
+      your_product_name: 'Widget',
+      your_current_price: '10.00',
+    };
+    // The form that links a product takes a price of 0. There is no percentage of it.
+    const given = { ...link, id: 'cp-2', competitor_product_name: 'Acme Sample', current_price: '0.00' };
+    mocks.linked = { data: { items: [link, given] }, isLoading: false, isError: false };
+    render(<CompetitorDetailPage />);
+
+    expect(screen.getByText('Acme Widget XL')).toBeTruthy();
+    expect(screen.getAllByText('vs. Widget')).toHaveLength(2);
+    const texts = (label: string) => screen.getAllByText(label).map((shown) => shown.parentElement?.textContent);
+    expect(texts('Your Price')).toEqual(['Your PriceCAD 10.00', 'Your PriceCAD 10.00']);
+    expect(texts('Difference')).toEqual(['Difference+2.00(+25.0%)', 'Difference+10.00']);
   });
 
   it('are said to be none when there are none', () => {

@@ -7000,6 +7000,10 @@ export interface components {
             updated_at: string;
             /** Store Currency */
             store_currency?: string | null;
+            /** Your Product Name */
+            your_product_name?: string | null;
+            /** Your Current Price */
+            your_current_price?: string | null;
         };
         /**
          * CompetitorProductUpdate
@@ -7093,12 +7097,12 @@ export interface components {
             updated_at: string;
             /** Store Currency */
             store_currency?: string | null;
-            /** Competitor Name */
-            competitor_name: string;
             /** Your Product Name */
             your_product_name: string;
             /** Your Current Price */
             your_current_price: string;
+            /** Competitor Name */
+            competitor_name: string;
             /** Price Difference */
             price_difference?: string | null;
             /** Price Difference Percent */

@@ -88,6 +88,8 @@ export interface CompetitorProduct {
   created_at: string;
   updated_at: string;
   store_currency?: string | null;      // Of your own price; null when your store has not said it
+  your_product_name?: string | null;   // Your product that it is linked to: the list and the details have it
+  your_current_price?: string | null;  // Decimal as string
 }
 
 /**

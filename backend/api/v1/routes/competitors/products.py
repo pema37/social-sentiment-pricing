@@ -103,10 +103,17 @@ async def list_competitor_products(
     # A fixed order, or a product can be on two pages and another on none.
     query = query.order_by(CompetitorProduct.created_at.desc(), CompetitorProduct.id)
     query = query.offset(pagination.offset).limit(pagination.page_size)
-    result = await db.execute(query)
-    rows = result.scalars().all()
-    own = await product_currencies(db, {cp.product_id for cp in rows})
-    items = [CompetitorProductResponse(**cp.model_dump(), store_currency=own.get(cp.product_id)) for cp in rows]
+    rows = (await db.execute(query.add_columns(Product.name, Product.current_price))).all()
+    own = await product_currencies(db, {cp.product_id for cp, _, _ in rows})
+    items = [
+        CompetitorProductResponse(
+            **cp.model_dump(),
+            store_currency=own.get(cp.product_id),
+            your_product_name=product_name,
+            your_current_price=product_price,
+        )
+        for cp, product_name, product_price in rows
+    ]
 
     total_pages = (total + pagination.page_size - 1) // pagination.page_size
 

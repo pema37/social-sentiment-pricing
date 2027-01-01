@@ -101,6 +101,7 @@ export function useCompetitorProducts(params?: {
     queryKey: [...competitorKeys.products(params?.competitor_id), params] as const,
     queryFn: () => allPages((page) => competitorsApi.getProducts({ ...params, ...page })),
     staleTime: 30 * 1000,
+    refetchOnMount: 'always', // It holds the prices of your own products, which change on other pages.
   });
 }
 

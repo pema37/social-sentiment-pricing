@@ -70,3 +70,29 @@ describe('the lists that have no pages on the screen (BUG-658)', () => {
     expect(asked).toEqual(['1', '2', '3'].map((page) => ({ ...params, page, page_size: '100' })));
   });
 });
+
+describe('the products linked to a competitor (BUG-1157)', () => {
+  it('are asked for each time their page is opened: your own price may have changed on another', async () => {
+    let price = '10.00';
+    server.use(
+      http.get(`${API}/api/v1/competitors/products/`, () =>
+        HttpResponse.json({ items: [{ id: '1', your_current_price: price }], total: 1, page: 1, page_size: 100, total_pages: 1 })
+      )
+    );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const open = () =>
+      renderHook(() => useCompetitorProducts({ competitor_id: 'c-1' }), {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+        ),
+      });
+    const first = open();
+    await waitFor(() => expect(first.result.current.data?.items[0].your_current_price).toBe('10.00'));
+    first.unmount();
+
+    price = '12.00';
+    const second = open();
+
+    await waitFor(() => expect(second.result.current.data?.items[0].your_current_price).toBe('12.00'));
+  });
+});

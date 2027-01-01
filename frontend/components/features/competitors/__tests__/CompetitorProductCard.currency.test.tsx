@@ -56,7 +56,7 @@ describe('CompetitorProductCard and currencies (BUG-625)', () => {
     expect(screen.getByText(NOT_COMPARED).textContent).toBe('Not compared with your price: your store sells in CAD.');
     expect(screen.queryByText('Difference')).toBeNull();
 
-    // The competitor's page lists its products without the merchant's price.
+    // Also when the merchant's price is not there.
     unmount();
     show('EUR', 'CAD');
     screen.getByText(NOT_COMPARED);
