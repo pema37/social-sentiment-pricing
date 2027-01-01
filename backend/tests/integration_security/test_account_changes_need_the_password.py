@@ -39,6 +39,8 @@ import pytest_asyncio
 from fastapi import FastAPI, HTTPException
 from slowapi.errors import RateLimitExceeded
 
+from core.common_passwords import COMMON_PASSWORD
+
 # The class itself, kept before any test replaces httpx.AsyncClient (see conftest.network).
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
 
@@ -690,6 +692,7 @@ class TestANewPassword:
         [
             pytest.param(PASSWORD, "New password must be different from current password", id="same"),
             pytest.param("seven-7", "New password must be at least 8 characters", id="short"),
+            pytest.param("Password123!", COMMON_PASSWORD, id="common"),  # BUG-731
             # As POST /auth/reset-password; the last two were a 500.
             pytest.param("x" * 129, "New password must be at most 128 characters", id="long"),
             pytest.param(f"{ANOTHER}\x00", UNUSABLE, id="nul"),
@@ -700,10 +703,12 @@ class TestANewPassword:
         response = await self.change(signed_in.client, PASSWORD, new)
 
         assert (response.status_code, response.json()["detail"]) == (400, answer)
-        assert self.no_error_and_no_password_logged(caplog)
+        assert self.no_error_and_no_password_logged(caplog) and new not in caplog.text
         assert await self.signs_in_with(site, PASSWORD)
 
-    @pytest.mark.parametrize("new", ["8-chars!", "x" * 128, "pässwörd-mit-ümlauten"], ids=["8", "128", "umlauts"])
+    @pytest.mark.parametrize(
+        "new", ["8-chars!", "long " * 25 + "end", "pässwörd-mit-ümlauten"], ids=["8", "128", "umlauts"]
+    )
     async def test_replaces_the_old_one(self, site, signed_in, new):
         response = await self.change(signed_in.client, PASSWORD, new)
 

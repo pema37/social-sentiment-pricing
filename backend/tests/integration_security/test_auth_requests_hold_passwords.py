@@ -26,6 +26,7 @@ from urllib.parse import quote_plus
 import pytest
 from sqlmodel import select
 
+from core.common_passwords import COMMON_PASSWORD
 from tests.integration_security.test_r3_mail_c_refresh_revocation import (  # noqa: F401  fixtures and helpers
     FORM_LOGIN,
     LOGIN,
@@ -123,7 +124,8 @@ class TestAPasswordTheHasherRaisesFor:
         assert (await db.execute(select(tables.User).where(tables.User.email == NEWCOMER))).first() is None
         assert PASSWORD not in logged(caplog)
 
-    async def test_resets_nothing_and_leaves_the_link_usable(self, site, people, store, caplog):
+    @pytest.mark.parametrize("unusable", [NUL, "password123"], ids=["nul", "common"])
+    async def test_resets_nothing_and_leaves_the_link_usable(self, site, people, store, caplog, unusable):
         """A 422, as for a password of another length: the reset page takes a 400 for a dead link."""
         security = importlib.import_module("core.security")
         now = int(time.time())
@@ -133,14 +135,18 @@ class TestAPasswordTheHasherRaisesFor:
             algorithm=security.ALGORITHM,
         )
 
-        refused = await post(site.browser(), RESET, {"token": token, "new_password": NUL})
+        refused = await post(site.browser(), RESET, {"token": token, "new_password": unusable})
         written = list(store.calls)
         accepted = await post(site.browser(), RESET, {"token": token, "new_password": "Another-Horse-8"})
 
         assert refused.status_code == 422, refused.text
-        assert refused.json() == {"detail": "New password has characters that cannot be used"}
+        if unusable == NUL:
+            assert refused.json() == {"detail": "New password has characters that cannot be used"}
+        else:  # BUG-731: the reset page knows it by its type
+            assert [error["type"] for error in refused.json()["detail"]] == ["common_password"]
         assert written == []  # no session was ended
         assert accepted.status_code == 200, accepted.text
+        assert unusable not in refused.text and unusable not in logged(caplog)
         assert PASSWORD not in logged(caplog) and token not in logged(caplog)
 
     @pytest.mark.parametrize(
@@ -164,9 +170,45 @@ class TestAPasswordTheHasherRaisesFor:
 class TestThePasswordOfANewAccount:
     @pytest.mark.parametrize(("length", "status"), [(1, 422), (7, 422), (8, 201), (128, 201), (129, 422), (5000, 422)])
     async def test_has_8_to_128_characters(self, site, length, status):
-        response = await post(site.browser(), REGISTER, {"email": NEWCOMER, "password": "x" * length})
+        password = ("four seldom kettles whistle, " * 200)[:length]  # one that nobody else has
+
+        response = await post(site.browser(), REGISTER, {"email": NEWCOMER, "password": password})
 
         assert response.status_code == status, response.text
+
+    @pytest.mark.parametrize("password", ["password123", "Password1!", "P@ssw0rd2026", "12345678"])
+    async def test_is_none_that_too_many_people_use(self, site, db, tables, caplog, password):
+        """BUG-731. The sign-up page shows the text of the error as it is."""
+        caplog.set_level(logging.DEBUG)
+
+        response = await post(site.browser(), REGISTER, {"email": NEWCOMER, "password": password})
+
+        assert response.status_code == 422, response.text
+        assert [(error["type"], error["loc"], error["msg"]) for error in response.json()["detail"]] == [
+            ("common_password", ["body", "password"], COMMON_PASSWORD)
+        ]
+        assert password not in response.text and password not in logged(caplog)
+        assert (await db.execute(select(tables.User).where(tables.User.email == NEWCOMER))).first() is None
+
+    async def test_a_common_one_does_not_tell_whether_the_address_has_an_account(self, site, people):
+        answers = [
+            await post(site.browser(), REGISTER, {"email": email, "password": "password123"})
+            for email in (people.merchant.email, NEWCOMER)
+        ]
+
+        assert answers[0].status_code == 422
+        assert answers[0].text == answers[1].text
+
+    async def test_an_older_account_signs_in_with_a_common_one(self, site, people, db, tables):
+        """The rule is for new passwords: nobody is locked out by it."""
+        security = importlib.import_module("core.security")
+        user = (await db.execute(select(tables.User).where(tables.User.id == people.merchant.id))).scalar_one()
+        user.hashed_password = security.hash_password("password123")
+        await db.commit()
+
+        response = await post(site.browser(), LOGIN, {"email": people.merchant.email, "password": "password123"})
+
+        assert response.status_code == 200, response.text
 
     async def test_a_sign_in_has_no_rule_of_length(self, site, people):
         """An older account may have a password of another length."""

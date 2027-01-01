@@ -106,6 +106,17 @@ describe('RegisterPage checks the password as the API does', () => {
     expect(mocks.register).not.toHaveBeenCalled();
   });
 
+  // Only the API has the list of common passwords (BUG-731): its 422 brings the reason.
+  it('shows why the API refused one, and stays', async () => {
+    mocks.register.mockResolvedValue({ success: false, error: 'Too many people use this password.' });
+    render(<RegisterPage />);
+
+    fillAndSubmit('password123');
+
+    expect(await screen.findByText('Too many people use this password.')).toBeTruthy();
+    expect(mocks.push).not.toHaveBeenCalled();
+  });
+
   it('takes one of 128 characters', async () => {
     render(<RegisterPage />);
 

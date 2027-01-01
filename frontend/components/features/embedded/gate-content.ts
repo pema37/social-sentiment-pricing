@@ -12,6 +12,7 @@ import {
   type InstallFailureStatus,
   type InstallProgress,
 } from '@/lib/domain/embedded-session';
+import { RESET_MESSAGES } from '@/lib/domain/password-reset';
 
 /**
  * What a card's button does:
@@ -151,13 +152,15 @@ export const ACCOUNT_LINK_TEXTS = {
   adminAccount: 'Administrator accounts cannot be used inside Shopify. Sign in with another account, or create one.',
   tooManyAttempts: 'Too many attempts. Wait a minute, then try again.',
   /** The sign-in's 429: a minute's limit for this network, or up to 15 minutes after wrong passwords. */
-  signInTooMany: 'Too many attempts. Try again in a few minutes, or reset your password.',
+  signInTooMany:
+    'Too many attempts. Try again in a few minutes, or reset your password and open the emailed link on this device.',
   signInFailed: 'Signing in did not work. Check your connection and try again.',
   emailTaken: 'An account with this email already exists. Sign in instead.',
   registerInvalid: 'Check the email address and the password.',
   registerFailed: 'Creating the account did not work. Check your connection and try again.',
   passwordsDiffer: 'The two passwords do not match.',
   passwordTooShort: 'Use at least 8 characters for the password.',
+  passwordTooCommon: RESET_MESSAGES.passwordTooCommon,
   registeredSignIn: 'Your account was created. Sign in to link this store.',
   previewFailed: 'The store connection could not be read. Sign in again to try once more.',
   claimFailed: 'Linking the store did not work. Sign in again to try once more.',

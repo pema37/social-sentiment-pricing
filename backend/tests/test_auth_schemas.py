@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
+from core.common_passwords import COMMON_PASSWORD
 from schemas.auth import (
     ConfirmEmailRequest,
     ForgotPasswordRequest,
@@ -24,6 +25,12 @@ from schemas.auth import (
     UserResponse,
 )
 
+
+def password_of(length: int) -> str:
+    """One that nobody else has."""
+    return ("four seldom kettles whistle, " * 5)[:length]
+
+
 # =====================================================================
 # RegisterRequest
 # =====================================================================
@@ -32,22 +39,22 @@ from schemas.auth import (
 class TestRegisterRequest:
     def test_valid_minimal(self):
         """Email + password is enough (full_name is optional)."""
-        req = RegisterRequest(email="user@example.com", password="secret123")
+        req = RegisterRequest(email="user@example.com", password="a-secret-of-mine")
         assert req.email == "user@example.com"
-        assert req.password == "secret123"
+        assert req.password == "a-secret-of-mine"
         assert req.full_name is None
 
     def test_valid_with_full_name(self):
         req = RegisterRequest(
             email="user@example.com",
-            password="secret123",
+            password="a-secret-of-mine",
             full_name="Shaw Test",
         )
         assert req.full_name == "Shaw Test"
 
     def test_missing_email_raises(self):
         with pytest.raises(ValidationError) as exc:
-            RegisterRequest(password="secret123")
+            RegisterRequest(password="a-secret-of-mine")
         assert "email" in str(exc.value).lower()
 
     def test_missing_password_raises(self):
@@ -57,26 +64,68 @@ class TestRegisterRequest:
 
     def test_invalid_email_raises(self):
         with pytest.raises(ValidationError):
-            RegisterRequest(email="not-an-email", password="secret123")
+            RegisterRequest(email="not-an-email", password="a-secret-of-mine")
 
     def test_empty_email_raises(self):
         with pytest.raises(ValidationError):
-            RegisterRequest(email="", password="secret123")
+            RegisterRequest(email="", password="a-secret-of-mine")
 
     @pytest.mark.parametrize("length", [0, 1, 7, 129])
     def test_password_of_another_length_raises(self, length):
         """8 to 128 characters, as the sign-up form and ResetPasswordRequest."""
         with pytest.raises(ValidationError):
-            RegisterRequest(email="user@example.com", password="x" * length)
+            RegisterRequest(email="user@example.com", password=password_of(length))
 
     @pytest.mark.parametrize("length", [8, 128])
     def test_password_of_8_to_128_characters(self, length):
-        assert len(RegisterRequest(email="user@example.com", password="x" * length).password) == length
+        assert len(RegisterRequest(email="user@example.com", password=password_of(length)).password) == length
 
     def test_email_normalized(self):
         """Pydantic EmailStr lowercases domain."""
-        req = RegisterRequest(email="User@EXAMPLE.COM", password="secret123")
+        req = RegisterRequest(email="User@EXAMPLE.COM", password="a-secret-of-mine")
         assert "example.com" in req.email
+
+
+# =====================================================================
+# A common password (BUG-731)
+# =====================================================================
+
+
+class TestACommonPassword:
+    @pytest.mark.parametrize(
+        ("request_class", "field", "others"),
+        [
+            pytest.param(RegisterRequest, "password", {"email": "user@example.com"}, id="sign-up"),
+            pytest.param(ResetPasswordRequest, "new_password", {"token": "abc123"}, id="reset"),
+        ],
+    )
+    def test_is_refused_with_the_reason(self, request_class, field, others):
+        """The sign-up page shows the text as it is: no "Value error, " in front. The type is for the frontend."""
+        with pytest.raises(ValidationError) as refusal:
+            request_class(**others, **{field: "password123"})
+
+        assert [(e["type"], e["loc"], e["msg"]) for e in refusal.value.errors()] == [
+            ("common_password", (field,), COMMON_PASSWORD)
+        ]
+
+    def test_that_is_too_short_as_well_is_called_too_short(self):
+        with pytest.raises(ValidationError) as refusal:
+            RegisterRequest(email="user@example.com", password="qwerty")
+
+        assert [e["type"] for e in refusal.value.errors()] == ["string_too_short"]
+
+    def test_still_signs_in(self):
+        """An account made before the rule."""
+        assert LoginRequest(email="user@example.com", password="password123").password == "password123"
+
+    @pytest.mark.parametrize(
+        ("request_class", "field"), [(RegisterRequest, "password"), (ResetPasswordRequest, "new_password")]
+    )
+    def test_the_documented_rule_is_the_length(self, request_class, field):
+        """The frontend's types are generated from the OpenAPI document."""
+        rule = request_class.model_json_schema()["properties"][field]
+
+        assert (rule["type"], rule["minLength"], rule["maxLength"]) == ("string", 8, 128)
 
 
 # =====================================================================
@@ -284,14 +333,14 @@ class TestForgotPasswordRequest:
 
 class TestResetPasswordRequest:
     def test_valid(self):
-        req = ResetPasswordRequest(token="abc123", new_password="newpassword")
+        req = ResetPasswordRequest(token="abc123", new_password="a-new-one-of-mine")
         assert req.token == "abc123"
-        assert req.new_password == "newpassword"
+        assert req.new_password == "a-new-one-of-mine"
 
     def test_password_at_min_length_accepted(self):
         """Exactly 8 characters is the shortest accepted password."""
-        req = ResetPasswordRequest(token="abc123", new_password="newpass1")
-        assert req.new_password == "newpass1"
+        req = ResetPasswordRequest(token="abc123", new_password="new-1-of")
+        assert req.new_password == "new-1-of"
 
     def test_password_below_min_length_raises(self):
         """BUG-157: the 8-character minimum is enforced by the schema, not the route."""
@@ -306,7 +355,7 @@ class TestResetPasswordRequest:
 
     def test_missing_token_raises(self):
         with pytest.raises(ValidationError) as exc:
-            ResetPasswordRequest(new_password="newpassword")
+            ResetPasswordRequest(new_password="a-new-one-of-mine")
         assert [(e["loc"], e["type"]) for e in exc.value.errors()] == [(("token",), "missing")]
 
     def test_missing_password_raises(self):

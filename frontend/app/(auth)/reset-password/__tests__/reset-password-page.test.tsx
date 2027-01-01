@@ -150,6 +150,29 @@ describe('ResetPasswordPage', () => {
     expect(screen.getByLabelText('New password')).toBeTruthy();
   });
 
+  it('says why a common password is refused, and sends the next one with the same link', async () => {
+    const answers = [
+      () =>
+        HttpResponse.json(
+          { detail: [{ type: 'common_password', loc: ['body', 'new_password'], msg: 'backend text' }] },
+          { status: 422 }
+        ),
+      () => HttpResponse.json({ message: 'Password reset successfully' }),
+    ];
+    const bodies = serveReset(() => answers.shift()!());
+    openAt(`?token=${TOKEN}`);
+
+    typePasswords('password123');
+    expect(await screen.findByText(RESET_MESSAGES.passwordTooCommon)).toBeTruthy();
+    typePasswords('new-password-2');
+
+    await waitFor(() => expect(mocks.replace).toHaveBeenCalledExactlyOnceWith('/login?reset=true'));
+    expect(bodies).toEqual([
+      { token: TOKEN, new_password: 'password123' },
+      { token: TOKEN, new_password: 'new-password-2' },
+    ]);
+  });
+
   it.each([
     ['no token', ''],
     ['an empty token', '?token='],

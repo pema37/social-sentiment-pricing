@@ -20,13 +20,13 @@
 ### Auth (`/api/v1/auth`)
 | Method | Path | Request | Response | Notes |
 |--------|------|---------|----------|-------|
-| POST | /register | `{ email, password, full_name }` | `{ user, access_token, refresh_token }` | |
+| POST | /register | `{ email, password, full_name }` | `{ user, access_token, refresh_token }` | 422 with the error type `common_password` for a password that too many people use |
 | POST | /login | `{ email, password }` | `{ user, access_token, refresh_token }` | |
 | POST | /logout | - | `{ success }` | |
 | POST | /refresh | `{ refresh_token }` | `{ access_token }` | |
 | GET | /me | - | `User` | Requires auth |
 | POST | /forgot-password | `{ email }` | `{ message }` | |
-| POST | /reset-password | `{ token, new_password }` | `{ success }` | |
+| POST | /reset-password | `{ token, new_password }` | `{ success }` | 422 as `/register`; the link stays usable |
 
 ### Products (`/api/v1/products`)
 | Method | Path | Request | Response | Notes |

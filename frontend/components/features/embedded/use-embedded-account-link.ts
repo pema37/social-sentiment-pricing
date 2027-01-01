@@ -37,6 +37,7 @@ import { authApi } from '@/lib/api/auth';
 import { ApiError } from '@/lib/api/client';
 import { withinTheLimit } from '@/lib/auth/sign-in-call';
 import { claimIntegration, getClaimPreview, type ClaimPreview } from '@/lib/api/integrations';
+import { isCommonPasswordRefusal } from '@/lib/domain/password-reset';
 import { ACCOUNT_LINK_TEXTS, CLAIM_REVIEW_TEXTS } from './gate-content';
 
 /** The shortest password the sign-up accepts (the register page's rule). */
@@ -103,7 +104,9 @@ function registerRefusal(error: unknown): string {
     case 409:
       return ACCOUNT_LINK_TEXTS.emailTaken;
     case 422:
-      return ACCOUNT_LINK_TEXTS.registerInvalid;
+      return isCommonPasswordRefusal(error)
+        ? ACCOUNT_LINK_TEXTS.passwordTooCommon
+        : ACCOUNT_LINK_TEXTS.registerInvalid;
     case 429:
       return ACCOUNT_LINK_TEXTS.tooManyAttempts;
     default:

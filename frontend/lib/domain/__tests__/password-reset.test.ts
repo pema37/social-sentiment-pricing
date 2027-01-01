@@ -19,6 +19,7 @@ import {
   RESET_TOKEN_MAX_LENGTH,
   forgotErrorMessage,
   isAfterPasswordReset,
+  isCommonPasswordRefusal,
   isUnusableResetLink,
   readResetToken,
   resetErrorMessage,
@@ -139,10 +140,48 @@ describe('resetErrorMessage', () => {
     expect(isUnusableResetLink(error)).toBe(false);
   });
 
+  // What the backend sends for one (NewPassword in backend/schemas/auth.py), as the API client keeps it.
+  it('says why a password that too many people use is refused, and what to choose', () => {
+    const error = new ApiError(422, 'backend text', undefined, {
+      detail: [{ type: 'common_password', loc: ['body', 'new_password'], msg: 'backend text' }],
+    });
+
+    expect(resetErrorMessage(error)).toBe(RESET_MESSAGES.passwordTooCommon);
+    expect(RESET_MESSAGES.passwordTooCommon).toMatch(/easy to guess.*choose another/i);
+    expect(isUnusableResetLink(error)).toBe(false);
+  });
+
   it('has a message for anything else', () => {
     expect(resetErrorMessage(new Error('boom'))).toBe(RESET_MESSAGES.generic);
     expect(resetErrorMessage(null)).toBe(RESET_MESSAGES.generic);
     expect(isUnusableResetLink(new Error('boom'))).toBe(false);
+  });
+});
+
+describe('isCommonPasswordRefusal', () => {
+  const refusal = (status: number, details?: unknown) =>
+    new ApiError(status, 'backend text', undefined, details);
+  const common = { type: 'common_password', loc: ['body', 'password'], msg: 'backend text' };
+  const tooShort = { type: 'string_too_short', loc: ['body', 'password'], msg: 'backend text' };
+
+  it('is true when that is the only thing wrong', () => {
+    expect(isCommonPasswordRefusal(refusal(422, { detail: [common] }))).toBe(true);
+  });
+
+  it.each([
+    ['another reason', refusal(422, { detail: [tooShort] })],
+    ['a second thing wrong', refusal(422, { detail: [{ ...tooShort, loc: ['body', 'email'] }, common] })],
+    ['an empty list', refusal(422, { detail: [] })],
+    ['another status', refusal(400, { detail: [common] })],
+    ['a text for the reason', refusal(422, { detail: 'New password has characters that cannot be used' })],
+    ['an answer that is no object', refusal(422, 'common_password')],
+    ['an empty answer', refusal(422, null)],
+    ['a list with nothing in it', refusal(422, { detail: [null] })],
+    ['no details', refusal(422)],
+    ['no answer at all', new Error('boom')],
+    ['nothing', null],
+  ])('is false for %s', (_what, error) => {
+    expect(isCommonPasswordRefusal(error)).toBe(false);
   });
 });
 

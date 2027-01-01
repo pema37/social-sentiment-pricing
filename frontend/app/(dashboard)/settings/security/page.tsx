@@ -55,6 +55,8 @@ export default function SecuritySettingsPage() {
           setNewPassword('');
           setConfirmPassword('');
         },
+        // The toast goes after some seconds; the reason has to stay beside the form.
+        onError: (error: Error) => setValidationError(error.message),
       }
     );
   };
@@ -200,7 +202,7 @@ export default function SecuritySettingsPage() {
             <div>
               <p className="text-sm font-medium text-gray-900">Use a strong password</p>
               <p className="text-xs text-gray-500">
-                Combine uppercase, lowercase, numbers, and special characters
+                Three or four unrelated words are hard to guess and easy to remember
               </p>
             </div>
           </div>

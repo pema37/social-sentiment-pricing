@@ -292,6 +292,7 @@ class TestTheCallerOfAChange:
             pytest.param({"current_password": "a-guess", "new_password": NEW_PASSWORD}, id="wrong-password"),
             pytest.param({"current_password": PASSWORD, "new_password": "short"}, id="unusable-new-one"),
             pytest.param({"current_password": PASSWORD, "new_password": f"{NEW_PASSWORD}\x00"}, id="nul"),
+            pytest.param({"current_password": PASSWORD, "new_password": "password123"}, id="common"),
         ],
     )
     async def test_a_refused_change_ends_nothing(self, site, people, store, clock, body):

@@ -41,6 +41,8 @@ export const RESET_MESSAGES = {
   passwordTooLong: `Password must be at most ${PASSWORD_MAX_LENGTH} characters.`,
   passwordsDiffer: 'Passwords do not match.',
   passwordRule: `The new password must be ${PASSWORD_MIN_LENGTH} to ${PASSWORD_MAX_LENGTH} characters long.`,
+  passwordTooCommon:
+    'Too many people use this password, or one very like it, so it is easy to guess. Choose another one, such as three or four unrelated words.',
   tooManyAttempts: 'Too many attempts. Please wait a minute and try again.',
   unreachable: 'Unable to connect to the server. Please check your connection and try again.',
   serverError: 'Something went wrong on our side. Please try again in a moment.',
@@ -86,7 +88,8 @@ export function isAfterPasswordReset(search: { get(name: string): string | null 
 }
 
 /**
- * What is wrong with a new password typed twice, or null when the backend will take it.
+ * What is wrong with a new password typed twice, or null when the backend will take it, unless too
+ * many people use it: only the backend has that list (isCommonPasswordRefusal).
  * Characters are counted as the backend counts them (code points, not UTF-16 units).
  */
 export function validateNewPassword(password: string, confirm: string): string | null {
@@ -112,6 +115,24 @@ function statusOf(error: unknown): number | null {
   return null;
 }
 
+/**
+ * True when the sign-up or the reset refused the new password, and nothing else, because too many
+ * people use it: a 422 with an error of the type `common_password` (NewPassword in
+ * backend/schemas/auth.py, BUG-731). Only the backend has the list.
+ */
+export function isCommonPasswordRefusal(error: unknown): boolean {
+  if (statusOf(error) !== 422) {
+    return false;
+  }
+  const { details } = error as { details?: { detail?: unknown } | null };
+  const problems: unknown = details?.detail;
+  return (
+    Array.isArray(problems) &&
+    problems.length > 0 &&
+    problems.every((problem: { type?: unknown } | null) => problem?.type === 'common_password')
+  );
+}
+
 /** True when POST /auth/reset-password refused the token: the link is dead, a new one is needed. */
 export function isUnusableResetLink(error: unknown): boolean {
   return statusOf(error) === 400;
@@ -121,6 +142,7 @@ export function isUnusableResetLink(error: unknown): boolean {
 export function resetErrorMessage(error: unknown): string {
   const status = statusOf(error);
   if (status === 400) return RESET_MESSAGES.unusableLink;
+  if (isCommonPasswordRefusal(error)) return RESET_MESSAGES.passwordTooCommon;
   if (status === 422) return RESET_MESSAGES.passwordRule;
   if (status === 429) return RESET_MESSAGES.tooManyAttempts;
   if (status === 0) return RESET_MESSAGES.unreachable;

@@ -327,7 +327,10 @@ describe('needs_account: sign in, confirm, claim with the linking token, exchang
 
   it.each([
     [403, ACCOUNT_LINK_TEXTS.accountInactive],
-    [429, 'Too many attempts. Try again in a few minutes, or reset your password.'],
+    [
+      429,
+      'Too many attempts. Try again in a few minutes, or reset your password and open the emailed link on this device.',
+    ],
     [500, ACCOUNT_LINK_TEXTS.signInFailed],
   ])('a sign-in answered %s shows its fixed text', async (status, text) => {
     answer('POST', LOGIN, () => jsonAnswer(status, { detail: 'server words' }));
@@ -604,6 +607,33 @@ describe('needs_account: create an account, then sign in', () => {
     expect(valueOf('Password')).toBe('');
     expect(valueOf('Confirm Password')).toBe('');
     expect(requests()).toEqual([`POST ${REGISTER}`]);
+  });
+
+  it('a sign-up with a password that too many people use says so, in a fixed text', async () => {
+    const problem = { type: 'common_password', loc: ['body', 'password'], msg: 'server words' };
+    answer('POST', REGISTER, () => jsonAnswer(422, { detail: [problem] }));
+    renderGate();
+    openRegister();
+
+    fillRegister();
+
+    expect(await screen.findByText(ACCOUNT_LINK_TEXTS.passwordTooCommon)).toBeTruthy();
+    expect(screen.queryByText('server words')).toBeNull();
+    expect((screen.getByLabelText('Email Address') as HTMLInputElement).value).toBe(EMAIL);
+  });
+
+  it('a sign-up with that password and a wrong e-mail address names both fields', async () => {
+    const problems = [
+      { type: 'value_error', loc: ['body', 'email'], msg: 'server words' },
+      { type: 'common_password', loc: ['body', 'password'], msg: 'server words' },
+    ];
+    answer('POST', REGISTER, () => jsonAnswer(422, { detail: problems }));
+    renderGate();
+    openRegister();
+
+    fillRegister();
+
+    expect(await screen.findByText(ACCOUNT_LINK_TEXTS.registerInvalid)).toBeTruthy();
   });
 });
 

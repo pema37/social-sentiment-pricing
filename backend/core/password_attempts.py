@@ -18,9 +18,13 @@ Counts and known clients hang on the stored password. A new one starts every cou
 strangers of all clients but the one it came from. So whoever knew the old one has nothing left, and
 "forgot password" is the way in for a merchant on a new device while strangers use up their count.
 
-An address without an account is counted and answered like one with an account. The counts and the
-known networks are in the limiter's storage (Redis; in this process while it fails), under keyed hashes:
-no e-mail address and no network address can be read from it.
+An address without an account is counted and answered like one with an account. The answer comes sooner,
+though: there is no hash to compare the password with (BUG-732). And one thing shows in the merchant's own
+network, which has a count of its own if the account knows it: when the strangers' count is full and /login
+still looks at a password from there, the account exists.
+
+The counts and the known networks are in the limiter's storage (Redis; in this process while it fails),
+under keyed hashes: no e-mail address and no network address can be read from it.
 """
 
 import hashlib

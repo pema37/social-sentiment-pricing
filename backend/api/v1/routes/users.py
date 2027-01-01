@@ -14,7 +14,7 @@ address and the deactivation need the account's current password, at the pace of
 FIXED (2026-12-23): POST /me/change-password answered 500 for a password the hasher raises for (a
 NUL, more than 4096 characters, text with no UTF-8 form), as the current or the new one. It is a
 400 like any other wrong or unusable password. A new one has at most 128 characters, as on
-POST /auth/reset-password.
+POST /auth/reset-password, and is none that too many people use (2026-12-30, BUG-731).
 
 SECURITY (2026-12-23, BUG-590): POST /me/change-password ends the account's other sessions, as
 POST /auth/reset-password does, and signs its caller in anew.
@@ -45,6 +45,7 @@ from api.v1.routes.auth import (
     start_session,
     store_new_password,
 )
+from core.common_passwords import COMMON_PASSWORD, is_common_password
 from core.deps import get_current_user, get_user_and_release_connection
 from core.rate_limit import AUTH_RATE_LIMIT, WRITE_RATE_LIMIT, get_client_key, limiter
 from core.routing import NoInputInErrorsRoute
@@ -67,7 +68,7 @@ _PASSWORD_NEEDED_TO_DEACTIVATE = "Enter your current password to deactivate your
 _TOO_MANY_CONFIRMATIONS = "Too many confirmation e-mails were requested. Please try again later."
 _CONFIRMATION_NOT_SENT = "The confirmation e-mail could not be sent. Please try again later."
 
-# As schemas/auth.py ResetPasswordRequest: bcrypt reads the first 72 bytes only.
+# As schemas/auth.py NewPassword: bcrypt reads the first 72 bytes only.
 _NEW_PASSWORD_MAX_LENGTH = 128
 
 
@@ -337,6 +338,9 @@ async def change_my_password(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"New password must be at most {_NEW_PASSWORD_MAX_LENGTH} characters",
         )
+
+    if is_common_password(payload.new_password):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=COMMON_PASSWORD)
 
     try:
         hashed_password = hash_password(payload.new_password)

@@ -57,7 +57,8 @@ RESET = "/api/v1/auth/reset-password"
 
 EMAIL = "forgetful.owner@example.com"
 OLD_PASSWORD = "old-password-1"
-NEW_PASSWORD = "new-password-2"
+NEW_PASSWORD = "the-merchants-new-one"
+LONG = "four seldom kettles whistle, " * 200  # its first 8, 9, 10 ... characters are passwords that nobody else has
 REFUSED = {"detail": "Invalid or expired reset token"}
 
 API_KEY = "SG.test-key-never-real"
@@ -514,7 +515,7 @@ async def test_every_other_token_is_refused_with_a_400(api, accounts, app_module
 
 @pytest.mark.parametrize(
     ("new_password", "status"),
-    [("x" * 7, 422), ("x" * 8, 200), ("x" * 128, 200), ("x" * 129, 422), ("x" * 5000, 422)],
+    [(LONG[:7], 422), (LONG[:8], 200), (LONG[:128], 200), (LONG[:129], 422), (LONG[:5000], 422)],
     ids=["7", "8", "128", "129", "5000"],
 )
 async def test_the_new_password_is_8_to_128_characters(api, accounts, app_modules, new_password, status):
