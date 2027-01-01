@@ -20,6 +20,7 @@ import type { EmbeddedSession, EmbeddedSessionStatus } from '@/lib/hooks/use-emb
 import { SIGN_IN_CALL_TIMEOUT_MS, embeddedSessionMessage, retryActionOf } from '@/lib/domain/embedded-session';
 import { clearEmbeddedBearer, getEmbeddedBearer, registerEmbeddedRenewer, renewEmbeddedSession, setSessionMode } from '@/lib/auth/embedded-session';
 import * as token from '@/lib/auth/token';
+import { PASSWORD_MAX_LENGTH, RESET_MESSAGES } from '@/lib/domain/password-reset';
 import { EmbeddedGate, EmbeddedSessionBanner } from '../EmbeddedGate';
 import {
   ACCOUNT_LINK_STEP_TEXTS,
@@ -560,9 +561,10 @@ describe('needs_account: create an account, then sign in', () => {
   });
 
   it.each([
-    ['short', 'short', ACCOUNT_LINK_TEXTS.passwordTooShort],
-    [PASSWORD, `${PASSWORD}!`, ACCOUNT_LINK_TEXTS.passwordsDiffer],
-  ])('checks the password before sending anything (%s / %s)', async (password, confirm, text) => {
+    ['too short', 'short', 'short', RESET_MESSAGES.passwordTooShort],
+    ['too long', 'x'.repeat(PASSWORD_MAX_LENGTH + 1), 'x'.repeat(PASSWORD_MAX_LENGTH + 1), RESET_MESSAGES.passwordTooLong],
+    ['not the same twice', PASSWORD, `${PASSWORD}!`, RESET_MESSAGES.passwordsDiffer],
+  ])('checks the password before sending anything: %s', async (_name, password, confirm, text) => {
     renderGate();
     openRegister();
 
@@ -1007,7 +1009,7 @@ describe('the keyboard focus follows what the merchant did', () => {
 
     press(submit);
 
-    expect(await screen.findByText(ACCOUNT_LINK_TEXTS.passwordTooShort)).toBeTruthy();
+    expect(await screen.findByText(RESET_MESSAGES.passwordTooShort)).toBeTruthy();
     expect(document.activeElement).toBe(submit);
   });
 });

@@ -36,12 +36,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { authApi } from '@/lib/api/auth';
 import { ApiError } from '@/lib/api/client';
 import { withinTheLimit } from '@/lib/auth/sign-in-call';
+import { validateNewPassword } from '@/lib/domain/password-reset';
 import { claimIntegration, getClaimPreview, type ClaimPreview } from '@/lib/api/integrations';
 import { isCommonPasswordRefusal } from '@/lib/domain/password-reset';
 import { ACCOUNT_LINK_TEXTS, CLAIM_REVIEW_TEXTS } from './gate-content';
-
-/** The shortest password the sign-up accepts (the register page's rule). */
-export const MIN_PASSWORD_LENGTH = 8;
 
 export type AccountLinkForm = 'sign_in' | 'register';
 
@@ -234,12 +232,10 @@ export function useEmbeddedAccountLink({
   const register = useCallback(
     (name: string, signUpEmail: string, password: string, confirmPassword: string) => {
       if (phase !== 'form') return;
-      if (password.length < MIN_PASSWORD_LENGTH) {
-        setNotice(ACCOUNT_LINK_TEXTS.passwordTooShort);
-        return;
-      }
-      if (password !== confirmPassword) {
-        setNotice(ACCOUNT_LINK_TEXTS.passwordsDiffer);
+      // The register page's rule, its upper end included (BUG-1150).
+      const problem = validateNewPassword(password, confirmPassword);
+      if (problem) {
+        setNotice(problem);
         return;
       }
       const flow = flows.start();

@@ -158,8 +158,6 @@ export const ACCOUNT_LINK_TEXTS = {
   emailTaken: 'An account with this email already exists. Sign in instead.',
   registerInvalid: 'Check the email address and the password.',
   registerFailed: 'Creating the account did not work. Check your connection and try again.',
-  passwordsDiffer: 'The two passwords do not match.',
-  passwordTooShort: 'Use at least 8 characters for the password.',
   passwordTooCommon: RESET_MESSAGES.passwordTooCommon,
   registeredSignIn: 'Your account was created. Sign in to link this store.',
   previewFailed: 'The store connection could not be read. Sign in again to try once more.',
