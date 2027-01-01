@@ -184,20 +184,9 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
     setFormState(prev => ({ ...prev, [field]: !prev[field] }));
   }, []);
 
-  const handleApplyGenerated = useCallback((fields: {
-    description?: string;
-    seo_title?: string;
-    meta_description?: string;
-    keywords?: string[];
-  }) => {
-    if (fields.description) {
-      setFormState(prev => ({ ...prev, description: fields.description! }));
-      setErrors(prev => ({ ...prev, description: undefined }));
-    }
-    if (fields.keywords) {
-      setFormState(prev => ({ ...prev, keywords_string: fields.keywords!.join(', ') }));
-      setErrors(prev => ({ ...prev, keywords: undefined }));
-    }
+  const handleApplyDescription = useCallback((description: string) => {
+    setFormState(prev => ({ ...prev, description }));
+    setErrors(prev => ({ ...prev, description: undefined }));
   }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -376,7 +365,8 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
           onClose={() => setShowGenerateModal(false)}
           productId={product.id}
           productName={product.name}
-          onApply={handleApplyGenerated}
+          onApply={handleApplyDescription}
+          savesLater
         />
       )}
     </>

@@ -9,7 +9,7 @@
 // app could unlink a product.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { server, fakeProduct } from '@/lib/testing';
@@ -126,5 +126,39 @@ describe('ProductDetailPage: the price suggestion of a store-linked product (BUG
 
     expect(await screen.findByRole('button', { name: /apply suggested price/i }, { timeout: 20_000 })).toBeTruthy();
     expect(await screen.findByText('Not linked to any stores', undefined, { timeout: 20_000 })).toBeTruthy();
+  });
+
+  // It wrote over the product's keywords, too, which are what Reddit is searched for (BUG-737).
+  it('saves only the description of the generated texts, and does not call it applied before', async () => {
+    const sent: unknown[] = [];
+    let status = 503;
+    serveProduct(false);
+    server.use(
+      http.post(`${API}/api/v1/products/p-1/generate-description`, () =>
+        HttpResponse.json({
+          description: 'A mug for every morning.',
+          seo_title: 'Blue Mug',
+          meta_description: 'Buy the Blue Mug.',
+          suggested_keywords: ['buy blue mug online'],
+        })
+      ),
+      http.patch(`${API}/api/v1/products/p-1`, async ({ request }) => {
+        sent.push(await request.json());
+        return HttpResponse.json(status === 200 ? fakeProduct({ id: 'p-1' }) : { detail: 'Not now' }, { status });
+      })
+    );
+    await openProductPage();
+    fireEvent.click(screen.getByRole('button', { name: 'AI Description' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Generate' }));
+    const apply = () => screen.findByRole<HTMLButtonElement>('button', { name: 'Apply Description' }, { timeout: 20_000 });
+
+    fireEvent.click(await apply());
+    await waitFor(() => expect(sent).toHaveLength(1), { timeout: 20_000 });
+    expect((await apply()).disabled).toBe(false); // not saved: offered again
+
+    status = 200;
+    fireEvent.click(await apply());
+    expect(await screen.findByRole('button', { name: 'Description Applied' }, { timeout: 20_000 })).toBeTruthy();
+    expect(sent).toEqual([{ description: 'A mug for every morning.' }, { description: 'A mug for every morning.' }]);
   });
 });

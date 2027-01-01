@@ -7,7 +7,6 @@ import Link from 'next/link';
 import { ArrowLeft, Edit, Trash2, AlertCircle, RefreshCw, Sparkles, Search } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { useProduct, useUpdateProduct } from '@/lib/hooks/use-products';
-import type { UpdateProductRequest } from '@/types';
 import {
   ProductInfoCard,
   AutoPricingCard,
@@ -131,24 +130,8 @@ export default function ProductDetailPage() {
     router.push('/products');
   };
 
-  const handleApplyGenerated = async (fields: {
-    description?: string;
-    seo_title?: string;
-    meta_description?: string;
-    keywords?: string[];
-  }) => {
-    try {
-      const updateData: Record<string, unknown> = {};
-      if (fields.description) updateData.description = fields.description;
-      if (fields.keywords) updateData.keywords = fields.keywords;
-      
-      if (Object.keys(updateData).length > 0) {
-        await updateProduct({ id: productId, data: updateData as UpdateProductRequest });
-      }
-    } catch (err) {
-      console.error('Failed to update product:', err);
-    }
-  };
+  // The hook says when it was not saved.
+  const handleApplyDescription = (description: string) => updateProduct({ id: productId, data: { description } });
 
   if (isLoading) {
     return <PageSkeleton />;
@@ -205,7 +188,7 @@ export default function ProductDetailPage() {
         onClose={() => setShowGenerateModal(false)}
         productId={productId}
         productName={product.name}
-        onApply={handleApplyGenerated}
+        onApply={handleApplyDescription}
       />
     </div>
   );

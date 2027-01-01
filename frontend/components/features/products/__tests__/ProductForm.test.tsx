@@ -207,6 +207,29 @@ describe('ProductForm', () => {
     expect(sent[0]).toMatchObject({ cost: null });
   });
 
+  // It put the generated search phrases in the place of the keywords, which are what Reddit is searched for (BUG-737).
+  it('takes over a generated description, and leaves the keywords alone', async () => {
+    server.use(
+      http.post(`${API}/api/v1/products/p-1/generate-description`, () =>
+        HttpResponse.json({
+          description: 'A mug for every morning.',
+          seo_title: 'Blue Mug',
+          meta_description: 'Buy the Blue Mug.',
+          suggested_keywords: ['buy blue mug online'],
+        })
+      )
+    );
+    showForm({ ...MUG, keywords: ['blue mug'] });
+    fireEvent.click(screen.getByRole('button', { name: 'AI Generate' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Generate' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Apply Description' }));
+    expect(await screen.findByText('In the form, not saved yet')).toBeTruthy(); // the dialog, until "Save Changes"
+    expect(screen.queryByText(/Applied/)).toBeNull();
+    save();
+
+    await waitFor(() => expect(sent).toEqual([{ description: 'A mug for every morning.' }]));
+  });
+
   it('refuses a cost below 0', async () => {
     showForm(MUG);
     type('cost', '-1');
