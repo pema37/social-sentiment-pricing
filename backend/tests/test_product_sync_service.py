@@ -358,10 +358,12 @@ class TestLinkExistingProduct:
         db.execute = AsyncMock(side_effect=calls)
         svc._link_of_item = AsyncMock(return_value=None)
         svc._get_existing_link = AsyncMock(return_value=existing_link)
+        svc.look_up_store_item = AsyncMock(return_value=MagicMock(price=12.5, compare_at_price=None))
 
         result = await svc.link_existing_product(product.id, integ.id, "ext-1")
         assert result["success"] is True
         assert "Updated" in result["message"]
+        assert existing_link.external_price == 12.5
 
 
 class TestBulkPushProducts:

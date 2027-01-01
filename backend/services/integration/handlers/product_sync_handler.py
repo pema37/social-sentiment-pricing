@@ -454,6 +454,10 @@ class ProductSyncHandler:
         self._unlinked_ids: set[str] = set()  # the store products counted for it in `skipped`
         # What is stored after the other items (_OnlyAGuessError); None: it is stored at once
         self._guesses: list[ExternalProduct] | None = None
+        # The stored form of the token or keys sync_all_products uses, once it has them: what a refusal is
+        # about. The row can hold others later on: note_store_currency reads it again, and the merchant may
+        # have reconnected the store meanwhile.
+        self.stored_token = b""
         self._reads_whole_store = False  # not a chunk
         # The products stored together (upsert_products), and which of their SKUs the merchant's products
         # have (_is_in_use): read when the first new one is met
@@ -537,6 +541,7 @@ class ProductSyncHandler:
         access_token = await get_access_token(
             self.db, integration, decrypt=credential_reader(integration, decrypt_token)
         )
+        self.stored_token = integration.access_token_encrypted  # a pair refreshed just now included
 
         created, updated, deleted = 0, 0, 0
         began = utc_now()
@@ -550,7 +555,7 @@ class ProductSyncHandler:
         cursor = integration.sync_cursor if sync_type == "incremental" else None
         currency = await self._ask_for_the_currency(service, integration, access_token)
         if currency_code(currency):
-            await take_back_an_earlier_reconnect(self.db, integration.id, integration.access_token_encrypted)
+            await take_back_an_earlier_reconnect(self.db, integration.id, self.stored_token)
 
         pages = 0
         has_more = True
@@ -566,7 +571,7 @@ class ProductSyncHandler:
 
             if not result.success:
                 self._raise_fetch_failure(integration, result.error)
-            await take_back_an_earlier_reconnect(self.db, integration.id, integration.access_token_encrypted)
+            await take_back_an_earlier_reconnect(self.db, integration.id, self.stored_token)
 
             page_keys = self._link_keys(result.products)
             if page_keys and page_keys <= seen_link_keys:
@@ -730,7 +735,7 @@ class ProductSyncHandler:
         answer = await service.fetch_products_by_id(integration.store_url, access_token, product_ids)
         if not answer.success:
             self._raise_fetch_failure(integration, answer.error)
-        await take_back_an_earlier_reconnect(self.db, integration.id, integration.access_token_encrypted)
+        await take_back_an_earlier_reconnect(self.db, integration.id, self.stored_token)
         return answer.products
 
     @staticmethod

@@ -89,5 +89,17 @@ class ProductFetchError(IntegrationError):
         super().__init__(type(failure).__name__)
 
 
+class ItemNotLinkedError(IntegrationError):
+    """
+    A store item is not linked to a product by hand (ProductSyncService.look_up_store_item):
+    what the routes answer. detail is a fixed text for the merchant.
+    """
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        self.status_code = status_code
+        self.detail = detail
+        super().__init__(detail)
+
+
 class SyncError(IntegrationError):
     """Raised when a sync operation fails for a recoverable reason."""

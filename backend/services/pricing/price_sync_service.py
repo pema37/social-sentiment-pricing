@@ -23,6 +23,9 @@ It was read from the product's next store, and stored as the product's price.
 FIX (2026-12-24, BUG-726): get_live_price ends the transaction before it asks the store. The request
 kept one of the API's database connections until the store had answered, generate-all for each of its
 products.
+FIX (2026-12-30, BUG-1065): a price that was changed here while the store answered is no longer taken for
+the store's own change. A store has the price of an apply before the apply is committed: whoever read
+the store just then wrote a second history row for it, reason SYNC.
 """
 
 import logging
@@ -82,10 +85,24 @@ class PriceSyncService:
             logger.warning(f"Failed to fetch live price for product {product.id} ({type(e).__name__})")
             return None
 
+    async def as_in_the_store(self, product: Product, user_id: UUID) -> Product:
+        """
+        The product with the price its store shows now, for a request that stores nothing: itself, or a
+        copy that belongs to no session. A generation writes that price first (sync_product_price).
+        """
+        live_price = await self.get_live_price(product, user_id)
+        if live_price is None or live_price == product.current_price:
+            return product
+        return Product(**product.model_dump(exclude={"current_price"}), current_price=live_price)
+
     async def sync_product_price(self, product: Product, user_id: UUID) -> bool:
         """
         Sync product price from store to DB if different, with the PriceHistory row of
         the change (reason SYNC) in the same commit.
+
+        Nothing is changed when the price was changed here while the store answered (by an apply,
+        or the merchant): the answer may be older than that change, or be its price. The next run
+        asks the store again.
 
         Returns:
             True if price was updated, False otherwise
@@ -96,11 +113,16 @@ class PriceSyncService:
             return False
 
         if live_price != product.current_price:
-            logger.info(
-                f"Product {product.id} ({product.name}) price mismatch: "
-                f"DB=${product.current_price}, Store=${live_price}. Updating."
-            )
             product_id, owner_id, old_price = product.id, product.user_id, product.current_price
+            # The price as it is now, with the row locked as an apply locks it (ApprovalService._hold_price):
+            # one that is at this product is waited for, as the change below would wait for it.
+            now = await self.db.get(Product, product_id, populate_existing=True, with_for_update={"key_share": True})
+            if now is None or now.current_price != old_price:
+                await self.db.commit()  # gives the row free
+                return False
+            logger.info(
+                f"Product {product_id} ({product.name}) price mismatch: DB=${old_price}, Store=${live_price}. Updating."
+            )
             product.current_price = live_price
             self.db.add(product)
             # Nothing is recorded when the prices differ beyond the cent only.

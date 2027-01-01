@@ -382,7 +382,7 @@ class TestASuccessfulSyncOfAStoreInError:
 
     def test_the_chord_body_makes_it_active_again(self, sync_tasks, database, tasks_use, monkeypatch):
         store = database.a_store()
-        set_status(database, store, IntegrationStatus.ERROR, RECONNECT)
+        set_status(database, store, IntegrationStatus.ERROR, UNREACHABLE)
         tasks_use(database)
         logger = a_logger(sync_tasks, monkeypatch)
 

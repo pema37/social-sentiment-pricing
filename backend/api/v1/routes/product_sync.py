@@ -28,7 +28,8 @@ from models.integration import Integration, IntegrationStatus, ProductIntegratio
 from models.product import Product
 from models.user import User
 from schemas.integration import IntegrationStatus as ConnectionStatus  # the one the API document has already
-from services.integration.product_sync_service import ProductSyncService
+from services.integration.exceptions import ItemNotLinkedError
+from services.integration.product_sync_service import STORE_NOT_CONNECTED, ProductSyncService
 from services.integration.sync_service import (
     SYNC_ALREADY_RUNNING_MESSAGE,
     SYNC_NOT_QUEUED_MESSAGE,
@@ -251,6 +252,9 @@ async def link_product_to_store(
     - The product already exists in both systems
     - Auto-sync failed and you want to manually specify the mapping
     - You imported products separately and need to connect them
+
+    The store is asked for the item first: 404 when it has none with this ID, 503 when it gives
+    no answer, 400 when it is not connected. No link is made or changed then.
     """
     # Verify product ownership
     stmt = select(Product).where(Product.id == product_id, Product.user_id == current_user.id)
@@ -269,12 +273,15 @@ async def link_product_to_store(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Integration not found")
 
     sync_service = ProductSyncService(db)
-    link_result = await sync_service.link_existing_product(
-        product_id=product_id,
-        integration_id=request.integration_id,
-        external_product_id=request.external_product_id,
-        external_variant_id=request.external_variant_id,
-    )
+    try:
+        link_result = await sync_service.link_existing_product(
+            product_id=product_id,
+            integration_id=request.integration_id,
+            external_product_id=request.external_product_id,
+            external_variant_id=request.external_variant_id,
+        )
+    except ItemNotLinkedError as refused:
+        raise HTTPException(status_code=refused.status_code, detail=refused.detail) from None
 
     if not link_result["success"]:
         raise HTTPException(
@@ -419,10 +426,7 @@ async def _unlinked_items_of(
 # Another user's integration gets the same 404 as an id that does not exist.
 _BULK_SYNC_REFUSALS = {
     "INTEGRATION_NOT_FOUND": (status.HTTP_404_NOT_FOUND, "Integration not found"),
-    "INTEGRATION_NOT_ACTIVE": (
-        status.HTTP_400_BAD_REQUEST,
-        "Integration is not active. Reconnect the store, then try again.",
-    ),
+    "INTEGRATION_NOT_ACTIVE": (status.HTTP_400_BAD_REQUEST, STORE_NOT_CONNECTED),
 }
 
 

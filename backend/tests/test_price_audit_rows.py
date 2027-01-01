@@ -38,7 +38,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import DateTime, event, select
+from sqlalchemy import DateTime, delete, event, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.dialects.sqlite import DATETIME as SQLITE_DATETIME
@@ -505,6 +505,45 @@ class TestPriceSyncService:
         async with sessions() as db:
             product = await db.get(Product, shop.product_id)
             assert await self.service(fresh, db, live_price).sync_product_price(product, shop.user_id) is False
+
+        assert await history(sessions) == []
+
+    @pytest.mark.parametrize("changed_to", [Decimal("42.00"), Decimal("44.00")])
+    async def test_a_price_changed_here_while_the_store_answered_is_kept(self, sessions, shop, fresh, changed_to):
+        """By an apply, or by the merchant (BUG-1065): the store has the price of an apply at once."""
+        async with sessions() as db:
+            service = self.service(fresh, db, None)
+
+            async def the_store_answers(product, user_id):
+                await db.commit()  # as get_live_price does before it asks
+                async with sessions() as other:
+                    (await other.get(Product, shop.product_id)).current_price = changed_to
+                    await other.commit()
+                return Decimal("42.00")
+
+            service.get_live_price = the_store_answers
+            product = await db.get(Product, shop.product_id)
+            assert await service.sync_product_price(product, shop.user_id) is False
+            assert product.current_price == changed_to  # what the generation goes on with
+
+        assert await history(sessions) == []
+        assert await price_of(sessions, shop.product_id) == changed_to
+
+    async def test_a_product_deleted_while_the_store_answered_is_left_alone(self, sessions, shop, fresh):
+        async with sessions() as db:
+            service = self.service(fresh, db, None)
+
+            async def the_store_answers(product, user_id):
+                await db.commit()
+                async with sessions() as other:
+                    await other.execute(delete(ProductIntegrationLink))
+                    await other.execute(delete(Product).where(Product.id == shop.product_id))
+                    await other.commit()
+                return Decimal("42.00")
+
+            service.get_live_price = the_store_answers
+            product = await db.get(Product, shop.product_id)
+            assert await service.sync_product_price(product, shop.user_id) is False
 
         assert await history(sessions) == []
 

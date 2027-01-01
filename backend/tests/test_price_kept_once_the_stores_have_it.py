@@ -16,6 +16,7 @@ And an apply that claims a recommendation while expire_old_recommendations() run
 
 And PricePushService beside an apply (BUG-1005): it pushes what a product's price is once it has the
 product locked, so the store and ActualPrice end up with one price, whichever of the two comes first.
+So does a generation that reads the store's price just then (BUG-1065): it waits for the apply.
 
 On a real AsyncSession: SQLite, and the PostgreSQL of DATABASE_URL when that is a local one (CI's),
 in a schema of its own. A failed statement ends a transaction on PostgreSQL only, and only it has
@@ -935,6 +936,35 @@ async def test_a_push_and_an_apply_of_one_product_follow_each_other(app, session
         (OLD, first_price),
         (first_price, Decimal(str(last_price))),
     ]
+
+
+@pytest.mark.parametrize("database", ["postgres"], indirect=True)
+async def test_an_applied_price_read_from_the_store_is_no_change_of_the_stores(app, sessions, stores):
+    """The store has the new price while the apply's transaction is still open: whoever reads the store
+    just then waits for it, and writes no second history row (BUG-1065)."""
+    shop = await a_shop(sessions)
+    recommendation_id = await shop.recommendation()
+    reads, waited = [], []
+
+    async def read_the_store():
+        async with sessions() as db:
+            service = app.price_sync.PriceSyncService(db)
+            service.get_live_price = AsyncMock(return_value=NEW)
+            product = await db.get(Product, shop.product_id)
+            await db.commit()
+            return await service.sync_product_price(product, shop.user_id), product.current_price
+
+    async def a_generation_begins():
+        reads.append(asyncio.create_task(read_the_store()))
+        waited.append(await waits(sessions, reads[0]))
+
+    stores.then = a_generation_begins
+    assert await press(app, sessions, shop, APPROVE, recommendation_id) is None
+
+    assert (waited, await reads[0]) == ([True], (False, NEW))
+    async with sessions() as db:
+        rows = (await db.execute(select(PriceHistory))).scalars().all()
+    assert [(row.old_price, row.new_price, row.change_reason) for row in rows] == [(OLD, NEW, "recommendation_applied")]
 
 
 @pytest.mark.parametrize("database", ["postgres"], indirect=True)

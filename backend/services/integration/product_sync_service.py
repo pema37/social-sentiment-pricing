@@ -89,8 +89,8 @@ from models.integration import (
     ProductIntegrationLink,
 )
 from models.product import Product
-from services.integration.exceptions import CredentialsInvalidError
-from services.integration.schemas import ExternalProduct
+from services.integration.exceptions import CredentialsInvalidError, ItemNotLinkedError
+from services.integration.schemas import ExternalProduct, ExternalProductVariant
 from services.integration.shopify_auth import InvalidShopDomainError
 from services.integration.store_turns import store_turn
 from services.integration.stored_credentials import credential_reader, record_reconnect_required
@@ -112,6 +112,16 @@ CREDENTIALS_UNREADABLE = "The store's saved credentials could not be read. Recon
 ACCESS_NOT_RENEWED = (
     "The store's access could not be renewed just now. Nothing was created: try again in a few minutes."
 )
+
+# Why an item is not linked by hand (look_up_store_item).
+NO_SUCH_STORE_PRODUCT = "The store has no product with this ID"
+NO_SUCH_STORE_VARIANT = "This product of the store has no variant with this ID"
+STORE_NOT_ASKED = (
+    "The store could not be asked for this product just now. Nothing was linked: try again in a few minutes."
+)
+STORE_NOT_CONNECTED = "Integration is not active. Reconnect the store, then try again."
+# Both platforms number their products and variants. As a sync writes the number, so no zero in front.
+_STORE_ID = re.compile(r"[1-9][0-9]{0,17}")
 
 # What a store says about a product a disabled link points to (_store_product_state).
 STORE_HAS_PRODUCT = "present"
@@ -1901,7 +1911,7 @@ class ProductSyncService:
         external_product_id: str,
         external_variant_id: str | None = None,
     ) -> dict[str, Any]:
-        """Manually link an SSP product to an external product/variant.
+        """Manually link an SSP product to an external product/variant the store has (look_up_store_item).
 
         Refused when the item is linked to another product (BUG-841): a second link would give the item
         two products, and each price push of the one would overwrite the other's price in the store.
@@ -1924,6 +1934,8 @@ class ProductSyncService:
         if not integration:
             return {"success": False, "error": "Integration not found"}
 
+        in_the_store = await self.look_up_store_item(product, integration, external_product_id, external_variant_id)
+
         # An item without variants: its own id stands for one in older links.
         variant_id = external_variant_id or None
         if variant_id == external_product_id:
@@ -1942,12 +1954,11 @@ class ProductSyncService:
         try:
             async with self.db.begin_nested():
                 if existing is None or existing.external_product_id != external_product_id:
-                    # What a link says about its item, it said about another one.
-                    link.external_price = float(product.current_price) if product.current_price else None
-                    link.external_compare_at_price = None
-                    link.last_price_push_at = None
+                    link.last_price_push_at = None  # that push was to another item
                 link.external_product_id = external_product_id
                 link.external_variant_id = variant_id
+                link.external_price = in_the_store.price
+                link.external_compare_at_price = in_the_store.compare_at_price
                 link.sync_enabled = True
                 link.last_price_pull_at = now
                 link.updated_at = now
@@ -1962,6 +1973,91 @@ class ProductSyncService:
             "link_id": str(link.id),
             "message": "Updated existing link" if existing else "Created new link",
         }
+
+    async def look_up_store_item(
+        self,
+        product: Product,
+        integration: Integration,
+        external_product_id: str,
+        external_variant_id: str | None = None,
+    ) -> ExternalProduct | ExternalProductVariant:
+        """
+        Ask the store for the item that `product` is to be linked to by hand: what holds the item's
+        price there, the variant when one is named. A sync takes the ids from the store; these
+        come with the request, and every later price goes to what they name.
+
+        ItemNotLinkedError when the store does not have the item or cannot be asked. Ends the
+        transaction, so that no connection is held while the store answers, and reads the product
+        and the store again afterwards.
+        """
+        if integration.status not in (IntegrationStatus.ACTIVE, IntegrationStatus.ERROR):
+            raise ItemNotLinkedError(400, STORE_NOT_CONNECTED)
+        if not _STORE_ID.fullmatch(external_product_id):
+            raise ItemNotLinkedError(404, NO_SUCH_STORE_PRODUCT)
+
+        await self.db.commit()
+        try:
+            item = await self._ask_for_item(integration, external_product_id, external_variant_id)
+        except CredentialsInvalidError:
+            logger.error("Link to integration %s: its saved credentials cannot be used", integration.id)
+            await record_reconnect_required(self.db, integration)
+            await self.db.commit()
+            raise ItemNotLinkedError(400, CREDENTIALS_UNREADABLE) from None
+
+        gone = await self._gone_meanwhile(product, integration)
+        if gone and gone["error_code"] == "INTEGRATION_NOT_ACTIVE":
+            raise ItemNotLinkedError(400, STORE_NOT_CONNECTED)
+        if gone:
+            raise ItemNotLinkedError(404, gone["error"])
+        return item
+
+    async def _ask_for_item(
+        self, integration: Integration, external_product_id: str, external_variant_id: str | None
+    ) -> ExternalProduct | ExternalProductVariant:
+        """look_up_store_item's question to the store. CredentialsInvalidError: see _store_product_state."""
+        state, store_product = await self._store_product_state(integration, external_product_id)
+        if state == STORE_LACKS_PRODUCT:
+            raise ItemNotLinkedError(404, NO_SUCH_STORE_PRODUCT)
+        if store_product is None:
+            raise ItemNotLinkedError(503, STORE_NOT_ASKED)
+        if external_variant_id in (None, "", external_product_id):  # (X, X): see unlinked_items.store_item
+            return store_product
+        if integration.platform == EcommercePlatform.WOOCOMMERCE:
+            return await self._woocommerce_variation(integration, external_product_id, external_variant_id)
+        for variant in store_product.variants or []:
+            if variant.id == external_variant_id:
+                return variant
+        if store_product.variants_complete:
+            raise ItemNotLinkedError(404, NO_SUCH_STORE_VARIANT)
+        raise ItemNotLinkedError(503, STORE_NOT_ASKED)
+
+    async def _woocommerce_variation(
+        self, integration: Integration, external_product_id: str, variation_id: str
+    ) -> ExternalProduct:
+        """A variation, at its own address: its product names it by id only."""
+        if not _STORE_ID.fullmatch(variation_id):
+            raise ItemNotLinkedError(404, NO_SUCH_STORE_VARIANT)
+        access_token = await get_access_token(
+            self.db, integration, decrypt=credential_reader(integration, decrypt_token)
+        )
+        try:
+            variation = await self._platform_service(EcommercePlatform.WOOCOMMERCE).fetch_single_product(
+                store_url=integration.store_url,
+                access_token=access_token,
+                external_product_id=f"{external_product_id}/variations/{variation_id}",
+                raise_on_failure=True,
+            )
+        except Exception as e:
+            logger.warning(
+                "Could not check a variation of product %s in the store of integration %s: %s",
+                external_product_id,
+                integration.id,
+                type(e).__name__,
+            )
+            raise ItemNotLinkedError(503, STORE_NOT_ASKED) from None
+        if variation is None:
+            raise ItemNotLinkedError(404, NO_SUCH_STORE_VARIANT)
+        return variation
 
     async def bulk_push_products(
         self,

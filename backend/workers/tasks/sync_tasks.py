@@ -180,6 +180,16 @@ Patch history:
     * A store that was paused, disconnected or uninstalled while its sync ran keeps its text, whatever
       the sync failed for (is_still_synced): only the token's refusal looked at the status.
 
+  2026-12-30, a reconnect asked for while a sync runs:
+    * Each page a chunk gets takes it back, as in the single pass: it outlived a chord that failed for
+      another reason. After a refused chunk and a page the store gave later on, the sync ends as failed,
+      with FETCH_FAILED_MESSAGE and the store ACTIVE.
+    * So one that is there when a sync has succeeded is newer than the store's last answer, and stays
+      (_reactivate_after_success).
+    * The single pass asks for one only when the token it used is still the store's
+      (ProductSyncHandler.stored_token). It compared the row as read again on the way: keys saved while
+      it ran were taken for the refused ones.
+
 Three layers of stuck-sync defense:
   Layer 1 — SyncBaseTask.on_failure (the orchestrator): fires on any unhandled exception.
             For the chunks of a chord: the chord's errback (mark_sync_failed).
@@ -204,7 +214,7 @@ from sqlmodel import select
 from core.encryption import decrypt_token
 from core.logging import get_logger
 from services.integration.circuit_breaker import CircuitOpenError
-from services.integration.exceptions import CredentialsInvalidError, RateLimitedError
+from services.integration.exceptions import RECONNECT_TEXTS, CredentialsInvalidError, RateLimitedError
 from services.integration.shopify_auth import NO_TOKEN_VALUES, holds_token
 from services.integration.stored_credentials import (
     asks_for_a_reconnect,
@@ -515,24 +525,32 @@ async def _reactivate_after_success(db, integration_id: str) -> None:
     token migration, an app uninstall, a connection that failed) keeps its status and the text
     that says why. The sync used the token it had read before; the store has none now.
 
+    So does one that asks for a reconnect: the store has given no answer since it was asked for
+    (take_back_an_earlier_reconnect).
+
     The caller calls this only for its own successful sync while that sync is still the
     integration's newest.
     """
-    from sqlalchemy import update
+    from sqlalchemy import or_, update
 
     from models.integration import Integration, IntegrationStatus
 
-    holding_a_token = (
+    works = (
         update(Integration)
         .where(
             Integration.id == UUID(integration_id),
             Integration.access_token_encrypted.not_in(list(NO_TOKEN_VALUES)),
+            or_(
+                Integration.status != IntegrationStatus.ERROR,
+                Integration.error_message.is_(None),
+                Integration.error_message.not_in(RECONNECT_TEXTS),
+            ),
         )
         .execution_options(synchronize_session=False)
     )
-    await db.execute(holding_a_token.values(error_message=None))
+    await db.execute(works.values(error_message=None))
     result = await db.execute(
-        holding_a_token.where(Integration.status == IntegrationStatus.ERROR).values(status=IntegrationStatus.ACTIVE)
+        works.where(Integration.status == IntegrationStatus.ERROR).values(status=IntegrationStatus.ACTIVE)
     )
     if result.rowcount:
         logger.info("sync succeeded: the integration was in ERROR and is ACTIVE again", integration_id=integration_id)
@@ -1291,6 +1309,7 @@ async def _sync_chunk(
                 # The single pass's rule (2026-12-23, sync-c): refused credentials raise
                 # CredentialsInvalidError, anything else SyncError with a fixed text, retried below.
                 ProductSyncHandler._raise_fetch_failure(integration, sync_result.error)
+            await take_back_an_earlier_reconnect(db, integration.id, integration.access_token_encrypted)
 
             product_repo = ProductRepository(db)
             link_repo = LinkRepository(db)
@@ -1499,11 +1518,13 @@ async def _mark_sync_complete(
                 elif refused and integration.status == IntegrationStatus.ERROR:
                     # The refused chunk wrote the reconnect state itself (_sync_chunk). The code is
                     # written again over what came since: a health check that could not reach the
-                    # store says that. A reconnect sets ACTIVE and stays.
+                    # store says that. A reconnect sets ACTIVE and stays, and so does a page the store
+                    # gave after the refusal.
                     integration.error_message = CredentialsInvalidError.DEFAULT_MESSAGE
                 elif failed and not integration.error_message and is_still_synced(integration):
-                    # The store was reconnected, or paused and resumed, before the chord ended. A failed
-                    # sync says so on the store: here with the single pass's text for the same case.
+                    # The store was reconnected, took its token again, or was paused and resumed, before the
+                    # chord ended. A failed sync says so on the store: here with the single pass's text
+                    # for the same case.
                     from services.integration.handlers.product_sync_handler import FETCH_FAILED_MESSAGE
 
                     integration.error_message = FETCH_FAILED_MESSAGE
@@ -1806,7 +1827,9 @@ async def _sync_single_pass(
         )
         try:
             refused = isinstance(exc, CredentialsInvalidError)
-            refused_token = integration.access_token_encrypted if refused else None  # the rollback can expire it
+            # The handler's while it has one, not the row's by now; read before the rollback, which can expire it
+            used_token = handler.stored_token if handler is not None else b""
+            refused_token = (used_token or integration.access_token_encrypted) if refused else None
             await db.rollback()
             if refused:
                 result = await _record_invalid_credentials(db, integration_id, sync_log_id, refused_token)

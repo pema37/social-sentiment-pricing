@@ -12,7 +12,9 @@ stays, after either: nothing was learned about the credentials. It stays after a
 the time limit included.
 
 Not in a store that has taken its credentials in this sync (2026-12-29): the first answer to them takes
-back a reconnect that was asked for before.
+back a reconnect that was asked for before. One that is asked for after the last answer stays, also when
+the sync succeeds, and keys that the merchant saves while a sync runs are not judged by what the store
+answers to the ones the sync began with (2026-12-30).
 
 Real: the sync task's coroutine, the store clients with their breaker, get_access_token and an
 AsyncSession (SQLite). The network is conftest.py's.
@@ -315,6 +317,20 @@ def asks_for_a_reconnect_now(session_factory, tables):
     return write
 
 
+@pytest.fixture
+def gets_new_keys(session_factory, tables):
+    """What a reconnect saves, here while a sync of the store waits for an answer."""
+
+    async def write(store):
+        async with session_factory() as other:
+            row = await other.get(tables.Integration, store.id)
+            row.access_token_encrypted = importlib.import_module("core.encryption").encrypt_token("ck_new:cs_new")
+            row.status, row.error_message = tables.IntegrationStatus.ACTIVE, None
+            await other.commit()
+
+    return write
+
+
 @pytest.mark.parametrize("before", [None, RECONNECT])
 @pytest.mark.parametrize("pages", [1, 2])
 async def test_a_reconnect_asked_for_during_the_sync_stays_until_the_stores_next_answer(
@@ -414,3 +430,90 @@ async def test_keys_replaced_while_the_shop_refused_the_old_ones_need_no_reconne
     state, _ = await sync(store)
 
     assert state == ("ERROR", FETCH_FAILED, "error")
+
+
+@pytest.mark.parametrize("saved", ["with the currency", "with the first page"])
+@pytest.mark.parametrize("refused", ["the second page", "the missing products"])
+async def test_new_keys_are_not_refused_with_the_ones_the_sync_began_with(
+    add_store, sync, gets_new_keys, monkeypatch, db, tables, saved, refused
+):
+    """Storing the first page notes the store's currency, for which the store is read again, new keys included."""
+    schemas = importlib.import_module("services.integration.schemas")
+    store = await add_store("WOOCOMMERCE", None)
+    cup = tables.Product(user_id=store.user_id, name="Cup", current_price=10)
+    db.add(cup)
+    await db.flush()
+    db.add(tables.ProductIntegrationLink(product_id=cup.id, integration_id=store.id, external_product_id="7"))
+    await db.commit()
+    refusal = schemas.ProductSyncResult(success=False, error="Unauthorized")  # the client's word for HTTP 401
+
+    async def currency(*_):
+        if saved == "with the currency":
+            await gets_new_keys(store)
+        return "EUR"
+
+    async def page(*_, cursor, **__):
+        if cursor:
+            return refusal
+        if saved == "with the first page":
+            await gets_new_keys(store)
+        mug = schemas.ExternalProduct(id="1", title="Mug", price=10.0)
+        more = refused == "the second page"
+        return schemas.ProductSyncResult(success=True, products=[mug], has_more=more, next_cursor="2" if more else None)
+
+    service = "services.integration.woocommerce_service.WooCommerceService"
+    monkeypatch.setattr(f"{service}.fetch_currency", currency)
+    monkeypatch.setattr(f"{service}.fetch_products", page)
+    monkeypatch.setattr(f"{service}.fetch_products_by_id", AsyncMock(return_value=refusal))
+
+    state, log = await sync(store)
+
+    assert state == ("ACTIVE", FETCH_FAILED, "error")
+    assert log.error_details == FETCH_FAILED
+
+
+async def test_an_answer_to_the_old_keys_takes_back_no_reconnect_asked_for_with_the_new_ones(
+    add_store, sync, gets_new_keys, asks_for_a_reconnect_now, monkeypatch
+):
+    """The new keys are wrong: a health check says so while the store still takes the old ones."""
+    schemas = importlib.import_module("services.integration.schemas")
+    store = await add_store("WOOCOMMERCE", None)
+
+    async def page(*_, cursor, **__):
+        await (asks_for_a_reconnect_now if cursor else gets_new_keys)(store)
+        product = schemas.ExternalProduct(id=cursor or "1", title="Mug", price=10.0)
+        return schemas.ProductSyncResult(
+            success=True, products=[product], has_more=not cursor, next_cursor=None if cursor else "2"
+        )
+
+    service = "services.integration.woocommerce_service.WooCommerceService"
+    monkeypatch.setattr(f"{service}.fetch_currency", AsyncMock(return_value="EUR"))
+    monkeypatch.setattr(f"{service}.fetch_products", page)
+
+    state, log = await sync(store)
+
+    assert state == ("ERROR", RECONNECT_TEXTS[2], "idle")
+    assert log.success is True
+
+
+async def test_a_reconnect_asked_for_after_the_last_answer_outlives_a_sync_that_succeeds(
+    woocommerce, add_store, sync, asks_for_a_reconnect_now, monkeypatch
+):
+    """A health check was refused while the only page was being stored."""
+    handler = importlib.import_module("services.integration.handlers.product_sync_handler").ProductSyncHandler
+    store_fetched = handler._store_fetched
+    store = await add_store("WOOCOMMERCE", None)
+
+    async def and_a_health_check(self, *page):
+        counts = await store_fetched(self, *page)
+        await self.db.commit()  # one connection: see session_factory
+        await asks_for_a_reconnect_now(store)
+        return counts
+
+    monkeypatch.setattr(handler, "_store_fetched", and_a_health_check)
+    woocommerce(NO_CURRENCY, a_page(1))
+
+    state, log = await sync(store)
+
+    assert state == ("ERROR", RECONNECT_TEXTS[2], "idle")
+    assert log.success is True

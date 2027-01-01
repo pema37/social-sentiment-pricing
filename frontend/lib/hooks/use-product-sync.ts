@@ -159,7 +159,10 @@ export interface LinkProductParams {
   externalVariantId?: string;
 }
 
-/** POST /{id}/link: the backend answers 400 instead when it could not make the link. */
+/**
+ * POST /{id}/link: an error instead when no link was made. The store is asked for the item first: 404
+ * when it does not have it, 503 when it gives no answer, 400 when it is not connected.
+ */
 export interface LinkProductResult {
   product_id: string;
   product_name: string;

@@ -29,10 +29,19 @@ class PriceHistory(SQLModel, table=True):
 
     id: UUID = Field(default_factory=uuid4, sa_column=Column(PG_UUID(as_uuid=True), primary_key=True))
 
-    # Ownership
-    user_id: UUID = Field(sa_column=Column(PG_UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True))
+    # Ownership. The names of the two constraints are those of the migration batch24_001.
+    user_id: UUID = Field(
+        sa_column=Column(
+            PG_UUID(as_uuid=True), ForeignKey("users.id", name="fk_price_history_user_id"), nullable=False, index=True
+        )
+    )
     product_id: UUID = Field(
-        sa_column=Column(PG_UUID(as_uuid=True), ForeignKey("products.id"), nullable=False, index=True)
+        sa_column=Column(
+            PG_UUID(as_uuid=True),
+            ForeignKey("products.id", name="fk_price_history_product_id"),
+            nullable=False,
+            index=True,
+        )
     )
 
     # Price data

@@ -192,6 +192,19 @@ class TestOneLinkPerItem:
 
     ALREADY_LINKED = {"success": False, "error": "This external product variant is already linked"}
 
+    @pytest.fixture(autouse=True)
+    def the_store_has_these(self, network):
+        """A link by hand is made only to an item the store has, and takes its prices (look_up_store_item)."""
+        for item, price, regular in ((4710, "5.00", "8.00"), (4711, "19.99", "19.99"), (4712, "19.99", "19.99")):
+            answer = {
+                "id": item,
+                "name": "Widget",
+                "price": price,
+                "regular_price": regular,
+                "on_sale": price != regular,
+            }
+            network.answer("GET", f"{PRODUCTS_URL}/{item}", httpx.Response(200, json=answer))
+
     @pytest_asyncio.fixture
     async def pushed(self, every_table, shop, network, session_factory, tables, monkeypatch):
         """A push whose webhook is handled first; the item has no SKU that says whose it is."""

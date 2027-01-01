@@ -37,6 +37,8 @@ After the review of the above (the same day):
 * A failed sync always says why: a store reconnected before the chord ended read nothing at all.
 * The reconnect text stays, or is written again, whoever wrote over it or wrote it: the health check
   has two texts of its own for it, and recover_stuck_syncs writes "Sync was interrupted".
+* A page the store gives takes back a reconnect asked for before it, as in the one-pass sync, so one
+  that is there when the sync has succeeded is newer, and stays (2026-12-30).
 tests/integration_security/test_r3b_sync_c_refused_store.py runs the same with the real Shopify client,
 circuit breaker, health check and recover_stuck_syncs.
 
@@ -586,8 +588,8 @@ class TestTheEndOfASyncWithARefusedChunk:
         tasks_use(database)
         pages = {
             None: a_page(schemas, "A-1", "A-2"),
-            "cursor-2": a_failed_fetch(schemas),
             "cursor-3": a_page(schemas, "C-1"),
+            "cursor-2": a_failed_fetch(schemas),
         }
         shopify.fetch_products = AsyncMock(side_effect=lambda **call: pages[call["cursor"]])
         task = ChunkTask()
@@ -608,6 +610,25 @@ class TestTheEndOfASyncWithARefusedChunk:
         assert (log.success, log.products_created, log.products_deleted) == (False, 3, 0)
         assert log.completed_at is not None
         assert log.error_details == f"1 of 3 chunks failed ({RECONNECT})"
+
+    def test_it_asks_for_none_when_the_store_took_its_token_after_the_refusal(
+        self, sync_tasks, shopify, handlers, schemas, database, tasks_use
+    ):
+        """The sync has failed all the same: it lacks a page."""
+        store = database.a_store()
+        tasks_use(database)
+        pages = {None: a_failed_fetch(schemas), "cursor-2": a_page(schemas, "B-1")}
+        shopify.fetch_products = AsyncMock(side_effect=lambda **call: pages[call["cursor"]])
+
+        results = [
+            database.run(sync_tasks._sync_chunk(ChunkTask(), store.integration, store.user, cursor, 100))
+            for cursor in pages
+        ]
+        summary = the_chord_ends(sync_tasks, database, store, results)
+
+        assert (summary["success"], summary["chunks_failed"], summary["total_created"]) == (False, 1, 1)
+        assert state_of(database, store) == (IntegrationStatus.ACTIVE, FETCH_FAILED, "error")
+        assert database.get(IntegrationSyncLog, store.log).error_details == f"1 of 2 chunks failed ({RECONNECT})"
 
     def test_a_sync_refused_from_its_first_chunk_leaves_the_last_syncs_count(self, sync_tasks, database, tasks_use):
         """As a chord that fails and a one-pass sync that is refused: products_synced went to 0."""
@@ -753,6 +774,18 @@ class TestTheEndOfASyncWithARefusedChunk:
         )
 
         assert state_of(database, store) == (IntegrationStatus.ERROR, RECONNECT, "error")
+
+    @ASKS_FOR_A_RECONNECT
+    def test_also_when_the_sync_has_succeeded(self, sync_tasks, database, tasks_use, text):
+        """The closing task is queued after the last chunk. It made the store ACTIVE and cleared the text."""
+        store = database.a_store()
+        set_status(database, store, IntegrationStatus.ERROR, text)
+        tasks_use(database)
+
+        summary = the_chord_ends(sync_tasks, database, store, [SAVED, SAVED])
+
+        assert summary["success"] is True
+        assert state_of(database, store) == (IntegrationStatus.ERROR, text, "idle")
 
 
 class TestTheStoresRowIsLockedForTheEnd:
@@ -1006,6 +1039,49 @@ class TestAReconnectAskedForBeforeTheSync:
 
         assert orchestrate(sync_tasks, database, store)["chunks_dispatched"] == 2
         assert state_of(database, store) == (status, text, "syncing")
+
+
+class TestAReconnectAskedForWhileTheChunksRan:
+    """By a health check, or by a chunk that was refused."""
+
+    @ASKS_FOR_A_RECONNECT
+    def test_the_next_page_the_store_gives_takes_it_back(
+        self, sync_tasks, shopify, handlers, schemas, database, tasks_use, text
+    ):
+        store = database.a_store()
+        set_status(database, store, IntegrationStatus.ERROR, text)
+        tasks_use(database)
+        shopify.fetch_products = AsyncMock(return_value=a_page(schemas, "A-1"))
+
+        assert run_a_chunk(sync_tasks, database, store, ChunkTask())["created"] == 1
+        assert state_of(database, store) == (IntegrationStatus.ACTIVE, None, "syncing")
+
+        the_chord_fails(sync_tasks, database, store)  # another chunk failed for good, for another reason
+        assert state_of(database, store) == (IntegrationStatus.ACTIVE, sync_tasks.SYNC_FAILED_MESSAGE, "error")
+
+    @pytest.mark.parametrize(
+        ("text", "token"),
+        [
+            pytest.param(UNREACHABLE, b"ciphertext", id="another-error"),
+            pytest.param(RECONNECT, b"the new token", id="asked-for-with-another-token"),
+        ],
+    )
+    def test_a_page_takes_back_nothing_else(
+        self, sync_tasks, shopify, handlers, schemas, database, monkeypatch, text, token
+    ):
+        """The store was given another token while the chunk waited for its page, and that one was refused."""
+        store = database.a_store()
+        written = {"status": IntegrationStatus.ERROR, "error_message": text, "access_token_encrypted": token}
+        write_it = another_process_writes(sync_tasks, database, monkeypatch, store, **written)
+
+        async def fetch_products(**_):
+            await write_it()
+            return a_page(schemas, "A-1")
+
+        shopify.fetch_products = AsyncMock(side_effect=fetch_products)
+
+        assert run_a_chunk(sync_tasks, database, store, ChunkTask())["created"] == 1
+        assert state_of(database, store) == (IntegrationStatus.ERROR, text, "syncing")
 
 
 # =====================================================================

@@ -92,12 +92,14 @@ ENCRYPTED_TOKEN = "gAAAAA-encrypted-token"
 ACCESS_TOKEN = "shpat-decrypted-token"
 
 
-def make_mock_db():
+def make_mock_db(product=None):
+    """product: the one the database has, for a change of its price."""
     db = AsyncMock()
     db.execute = AsyncMock()
     db.add = MagicMock()
     db.commit = AsyncMock()
     db.refresh = AsyncMock()
+    db.get = AsyncMock(return_value=product)
     return db
 
 
@@ -297,10 +299,10 @@ class TestGetLivePrice:
 class TestSyncProductPrice:
     @pytest.mark.asyncio
     async def test_updates_when_price_differs(self):
-        db = make_mock_db()
+        product = make_product(current_price=Decimal("100"))
+        db = make_mock_db(product)
         svc = PriceSyncService(db)
 
-        product = make_product(current_price=Decimal("100"))
         svc.get_live_price = AsyncMock(return_value=Decimal("110"))
 
         result = await svc.sync_product_price(product, USER_ID)
@@ -344,10 +346,9 @@ class TestSyncProductPrice:
 
     @pytest.mark.asyncio
     async def test_updates_product_object_in_place(self):
-        db = make_mock_db()
-        svc = PriceSyncService(db)
-
         product = make_product(current_price=Decimal("50"))
+        svc = PriceSyncService(make_mock_db(product))
+
         svc.get_live_price = AsyncMock(return_value=Decimal("75"))
 
         await svc.sync_product_price(product, USER_ID)
@@ -355,10 +356,10 @@ class TestSyncProductPrice:
 
     @pytest.mark.asyncio
     async def test_commits_and_refreshes(self):
-        db = make_mock_db()
+        product = make_product(current_price=Decimal("100"))
+        db = make_mock_db(product)
         svc = PriceSyncService(db)
 
-        product = make_product(current_price=Decimal("100"))
         svc.get_live_price = AsyncMock(return_value=Decimal("95"))
 
         await svc.sync_product_price(product, USER_ID)
@@ -367,11 +368,11 @@ class TestSyncProductPrice:
 
     @pytest.mark.asyncio
     async def test_a_synced_price_sends_one_price_update_after_the_commit(self, price_updates):
-        db = make_mock_db()
+        product = make_product(current_price=Decimal("100.00"))
+        db = make_mock_db(product)
         db.commit = AsyncMock(side_effect=lambda: price_updates.append("commit"))
         svc = PriceSyncService(db)
 
-        product = make_product(current_price=Decimal("100.00"))
         svc.get_live_price = AsyncMock(return_value=Decimal("94.50"))
 
         await svc.sync_product_price(product, USER_ID)

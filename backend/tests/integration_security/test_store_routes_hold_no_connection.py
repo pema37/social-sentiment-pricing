@@ -101,6 +101,11 @@ WAITS = [
     ("GET", "/api/v1/diagnostic/integration-health", {}),
     ("GET", "/api/v1/diagnostic/product/{product_id}/push-status", {}),
     ("GET", "/api/v1/integrations/{integration_id}/health", {}),
+    (
+        "POST",
+        "/api/v1/products/{product_id}/link",
+        {"json": {"integration_id": str(WOO), "external_product_id": "77", "external_variant_id": "79"}},
+    ),
     ("PATCH", "/api/v1/integrations/{integration_id}", {"json": KEYS}),
     ("DELETE", "/api/v1/integrations/{integration_id}", {}),
     (
@@ -181,7 +186,7 @@ _ASKS_OUTSIDE = re.compile(
     r"|ShopifyBillingService|_activate_an_approved_charge|get_mnee_service|clean_up_stores|send_audit_pdf"
     r"|PriceSyncService|generate_recommendation\w*|push_product_to_store|bulk_push_products|store_turn"
     r"|auto_approve_and_apply|apply_price|process_auto_approvals|confirm_payment|exchange_code"
-    r"|send_confirmation_email|read_item_prices)\("
+    r"|send_confirmation_email|read_item_prices|link_existing_product)\("
 )
 
 
@@ -277,6 +282,8 @@ class Outside:
             if sent:  # a new price
                 self._product["price"] = self._product["regular_price"] = json.loads(sent)["regular_price"]
             return httpx.Response(200, json=self._product)
+        if path == "/products/77/variations/79":
+            return httpx.Response(200, json={**WOO_PRODUCT, "id": 79})
         return httpx.Response(200, json=[], headers={"X-WP-TotalPages": "1"})
 
 
