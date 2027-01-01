@@ -1569,6 +1569,16 @@ def _configured_headers(config: dict) -> dict[str, str]:
     return usable
 
 
+def _country_with(currency: str | None) -> str | None:
+    """
+    A country that pays in this currency: a currency's code begins with its country's (ISO 4217). The largest one of
+    the euro's; None for the other currencies of several countries ("XOF").
+    """
+    if currency == "EUR":
+        return "DE"
+    return currency[:2] if currency and not currency.startswith("X") else None
+
+
 _SCHEME = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 
@@ -1625,6 +1635,7 @@ class CompetitorScraperService:
         competitor: Competitor,
         our_product_price: Decimal | None = None,  # NEW: Added parameter
         last_entry: CompetitorPriceHistory | None = None,
+        our_currency: str | None = None,
     ) -> ScrapeResult:
         """
         Scrape the current price for a competitor product.
@@ -1634,6 +1645,8 @@ class CompetitorScraperService:
             competitor: The competitor entity (contains scraping config)
             our_product_price: Our product's current price (for validation)
             last_entry: The newest entry of the listing's price history (for validation)
+            our_currency: The currency our product is sold in: a shop that sells in several countries is
+                asked for the price in one of its countries
 
         Returns:
             ScrapeResult with price or error. `error` is one of this module's fixed
@@ -1650,7 +1663,7 @@ class CompetitorScraperService:
                     _check_configured(config[key])
 
             # Fetch the page (ScrapeError when it cannot be had)
-            page = await self._fetch_page(url, config)
+            page = await self._fetch_page(url, config, _country_with(currency_code(our_currency)))
 
             # Decode and parse it and look for the price and the availability, off the event loop
             price, raw_text, is_available, currency = await self._read_page(page, config)
@@ -1779,7 +1792,7 @@ class CompetitorScraperService:
 
     # ========== END NEW ==========
 
-    async def _fetch_page(self, url: str, config: dict) -> safe_fetch.FetchResult:
+    async def _fetch_page(self, url: str, config: dict, country: str | None = None) -> safe_fetch.FetchResult:
         """
         The page, fetched with core.safe_fetch (every hop checked and pinned, at most
         MAX_REDIRECTS redirects, MAX_PAGE_BYTES, one deadline of self.timeout seconds for
@@ -1789,9 +1802,15 @@ class CompetitorScraperService:
         Retried, up to max_retries attempts while time remains: a failed connection, a
         timeout and a 5xx answer. Not retried: a URL or an answer safe_fetch refuses
         (the same next time) and any other status.
+
+        A Shopify shop with several markets shows the prices of the visitor's country: the one chosen in
+        the shop, which this cookie holds, else the one the request comes from. For us that is where our
+        server stands: a shop's dollars came as euros, and could not be compared (BUG-683).
         """
         url = page_url(url)
         headers = {name.lower(): value for name, value in self.DEFAULT_HEADERS.items() if name != "User-Agent"}
+        if country:
+            headers["cookie"] = f"localization={country}"
         headers.update(_configured_headers(config))
         loop = asyncio.get_running_loop()
         give_up_at = loop.time() + self.timeout

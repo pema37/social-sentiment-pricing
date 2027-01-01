@@ -17,6 +17,7 @@ from models.competitor import Competitor
 from models.competitor_price_history import CompetitorPriceHistory
 from models.competitor_product import CompetitorProduct
 from services.competitor_scraper import ScrapeResult, competitor_scraper
+from services.integration.store_currency import product_currencies
 
 
 class ListingChangedError(Exception):
@@ -37,8 +38,9 @@ async def _last_entry(db: AsyncSession, listing_id: UUID) -> CompetitorPriceHist
 async def read_page(db: AsyncSession, listing: CompetitorProduct, competitor: Competitor) -> ScrapeResult:
     """What the listing's page shows now. Ends the session's transaction before."""
     last_entry = await _last_entry(db, listing.id)
+    ours = (await product_currencies(db, [listing.product_id])).get(listing.product_id)
     await db.commit()  # the connection goes back to the pool while the page is read (BUG-726)
-    return await competitor_scraper.scrape_price(listing, competitor, last_entry=last_entry)
+    return await competitor_scraper.scrape_price(listing, competitor, last_entry=last_entry, our_currency=ours)
 
 
 async def store_reading(

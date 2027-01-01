@@ -126,6 +126,29 @@ async def test_a_page_is_read_and_its_price_stored(job, listings, network):
     assert await job._read_prices() == {}  # until tomorrow
 
 
+async def test_a_shop_is_asked_for_the_prices_of_the_merchants_country(job, listings, network, tables):
+    """A Shopify shop shows a visitor from the Netherlands euros; the merchant's own store sells in Canadian dollars."""
+    store = tables.Integration(
+        user_id=listings.product.user_id,
+        store_url="mug-store.myshopify.com",
+        access_token_encrypted=b"x",
+        platform=tables.EcommercePlatform.SHOPIFY,
+        status=tables.IntegrationStatus.ACTIVE,
+        settings={"store_currency": "CAD"},
+    )
+    listing = await listings.link(currency="EUR")
+    await listings.add(store)
+    network.resolve("shop.example")
+    network.answer("GET", f"{SHOP}/robots.txt", httpx.Response(404))
+    network.answer("GET", PAGE, shows("44.00 CAD"))
+
+    assert await job._read_prices() == {"new price": 1}
+
+    assert [request.headers.get("cookie") for request in network.requests] == [None, "localization=CA"]
+    row, _ = await listings.now(listing)
+    assert (row.current_price, row.currency) == (44, "CAD")
+
+
 async def test_a_page_that_the_shop_forbids_is_not_asked_for(job, listings, network):
     listing = await listings.link()
     network.resolve("shop.example")
@@ -175,7 +198,7 @@ def pages(job, monkeypatch):
     reader = importlib.import_module("services.competitor_scraper")
     state = SimpleNamespace(shows={}, asked=[], rules={})
 
-    async def scrape_price(listing, competitor, our_product_price=None, last_entry=None):
+    async def scrape_price(listing, _competitor, **_known):
         address, began = listing.competitor_product_url, time.monotonic()
         shown = state.shows.get(address, Decimal("40.00"))
         if callable(shown):

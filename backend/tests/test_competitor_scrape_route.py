@@ -181,8 +181,8 @@ def redirect(location: str) -> httpx.Response:
 class Rows:
     """
     Stands in for the request's AsyncSession: the route's five SELECTs get the product link, the competitor
-    and the newest entry of the price history, and once the page is read the link and that entry again. Of
-    its two commits the first gives the connection back before the page is read (BUG-726), the second saves
+    and the newest entry of the price history, and once the page is read the link and that entry again (the
+    currency of the merchant's store is not asked for: see `scrape`). Of its two commits the first gives the connection back before the page is read (BUG-726), the second saves
     what came of it.
     """
 
@@ -223,9 +223,14 @@ def stored(route):
 
 
 @pytest.fixture
-async def scrape(route, stored):
+async def scrape(route, stored, monkeypatch):
     """scrape(url) -> (response, Rows): POST the scrape route for a link storing `url`."""
     clients = []
+
+    async def not_known(_db, _product_ids):
+        return {}
+
+    monkeypatch.setattr(route.scraping.competitor_prices, "product_currencies", not_known)
 
     async def call(url: str):
         stored.link.competitor_product_url = url

@@ -106,7 +106,7 @@ async def job(database, monkeypatch):
     async def read_rules(_address):
         return EVERYTHING
 
-    async def scrape_price(listing, _competitor, our_product_price=None, last_entry=None):
+    async def scrape_price(listing, _competitor, **_known):
         asked.append(listing.competitor_product_url)
         await asyncio.sleep(0)
         return ScrapeResult(success=True, price=Decimal("44.00"), currency="USD")
@@ -143,7 +143,7 @@ async def test_a_run_waits_for_the_merchants_change_and_sees_it(database, job, m
     change = database.connect()
     change.autocommit = False
 
-    async def scrape_price(_listing, _competitor, our_product_price=None, last_entry=None):
+    async def scrape_price(_listing, _competitor, **_known):
         change.cursor().execute(
             "UPDATE competitor_products SET competitor_product_url = 'https://shop.example/cup', last_checked_at = NULL"
         )
@@ -165,7 +165,7 @@ async def test_a_run_waits_for_the_merchants_change_and_sees_it(database, job, m
 async def test_a_failure_leaves_the_age_of_the_price(database, job, monkeypatch):
     [listing] = set_up(database, "https://shop.example/mug")
 
-    async def scrape_price(_listing, _competitor, our_product_price=None, last_entry=None):
+    async def scrape_price(_listing, _competitor, **_known):
         return ScrapeResult(success=False, error="HTTP 403")
 
     monkeypatch.setattr(competitor_tasks.competitor_prices.competitor_scraper, "scrape_price", scrape_price)

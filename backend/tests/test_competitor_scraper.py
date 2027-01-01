@@ -1465,6 +1465,33 @@ class TestConfiguredHeaders:
         assert headers["accept-language"] == CompetitorScraperService.DEFAULT_HEADERS["Accept-Language"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("our_currency", "cookie"),
+        [
+            ("USD", "localization=US"),
+            ("CAD", "localization=CA"),
+            ("EUR", "localization=DE"),
+            ("XOF", None),  # eight countries pay in it
+            ("$", None),
+            (None, None),
+        ],
+    )
+    async def test_a_shopify_shop_is_asked_for_the_prices_of_a_country_with_our_currency(
+        self, dns, net, our_currency, cookie
+    ):
+        dns.answers("shop.example", [PUBLIC])
+        net.handler = lambda request: page()
+        listing = make_competitor_product(url="https://shop.example/p", current_price=Decimal("39.99"))
+
+        for config in (None, {"headers": {"Accept-Language": "de-DE", "Cookie": "localization=FR; consent=yes"}}):
+            result = await CompetitorScraperService().scrape_price(
+                listing, make_competitor(config), our_currency=our_currency
+            )
+            assert result.success is True
+
+        assert [request.headers.get("cookie") for request in net.requests] == [cookie, "localization=FR; consent=yes"]
+
+    @pytest.mark.asyncio
     async def test_a_header_value_with_a_line_break_is_not_sent(self, dns, net):
         dns.answers("shop.example", [PUBLIC])
         net.handler = lambda request: page()

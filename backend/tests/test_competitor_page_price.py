@@ -40,6 +40,7 @@ from sqlmodel import SQLModel, select
 from models.competitor import Competitor
 from models.competitor_price_history import CompetitorPriceHistory
 from models.competitor_product import CompetitorProduct
+from models.integration import Integration, ProductIntegrationLink
 from models.product import Product
 from models.user import User
 
@@ -52,7 +53,18 @@ ROUTES = Path(__file__).resolve().parents[1] / "api" / "v1" / "routes"
 # Loaded as this package, without api/v1/routes/__init__.py (which imports every router).
 ROUTES_PACKAGE = "competitor_page_price_tests_routes"
 API = "/api/v1/competitors"
-TABLES = [model.__table__ for model in (User, Product, Competitor, CompetitorProduct, CompetitorPriceHistory)]
+TABLES = [
+    model.__table__
+    for model in (
+        User,
+        Product,
+        Integration,
+        ProductIntegrationLink,
+        Competitor,
+        CompetitorProduct,
+        CompetitorPriceHistory,
+    )
+]
 
 
 @compiles(JSONB, "sqlite")
@@ -156,7 +168,7 @@ async def listing(app, sessions, monkeypatch):
     app.rate_limit.limiter.reset()
     shown = {}
 
-    async def fetch(url, config):
+    async def fetch(url, _config, _country):
         return url
 
     async def read_page(page, config):
