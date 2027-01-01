@@ -41,8 +41,8 @@ SYSTEM_PROMPT = """You are the AI Support Assistant for ActualPrice, an AI-power
 ## About ActualPrice
 ActualPrice helps Shopify and WooCommerce merchants optimize their product pricing using:
 - **AI Sentiment Analysis**: Analyzes Reddit posts that mention a merchant's products to understand customer perception (Reddit is the only social media source today: there is no Twitter/X or TikTok data)
-- **Competitor Price Intelligence**: Checks tracked competitor prices on a schedule (not in real time)
-- **Smart Price Recommendations**: AI suggests optimal prices based on sentiment + competition + market trends
+- **Competitor Price Intelligence**: Compares a merchant's prices with those of the competitor products they linked. Each linked page is read once a day (not in real time), unless the shop's robots.txt forbids it, and when the merchant presses "Refresh price" on the linked product, where today's price can be typed in too; after five failures in a row a page is tried once a week. The linked product says when its page could not be read, and a price that could not be read for 7 days is left out of recommendations
+- **Price Recommendations**: Suggested prices from the merchant's own pricing rules, which can react to sentiment, mentions, viral posts and competitor prices, or, when no rule matches, from a competitor's price. The Price Suggestion on a product's page is another one: it comes from the product's average sentiment and the linked competitors' prices
 
 ## Billing
 - Merchants who use ActualPrice inside their Shopify admin pay their ActualPrice plan through Shopify: the charge appears on their Shopify bill

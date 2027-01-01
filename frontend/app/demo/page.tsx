@@ -241,8 +241,8 @@ export default function DemoIndexPage() {
 
             {/* Subtitle — bumped to #C4C7D4 for WCAG AA on dark bg */}
             <p className="text-lg md:text-xl text-[#C4C7D4] max-w-155 mx-auto mb-8 leading-relaxed">
-              AI-powered dynamic pricing that watches social sentiment, tracks competitors,
-              and automatically adjusts your prices in real-time.
+              AI-powered pricing that watches social sentiment, checks your competitors&apos; prices
+              once a day, and recommends prices that you approve or have applied for you.
             </p>
 
             {/* Powered by */}
@@ -303,7 +303,7 @@ export default function DemoIndexPage() {
                 </div>
                 <div className="flex gap-4">
                   <div className="w-8 h-8 rounded-full bg-blue-500/20 flex items-center justify-center text-blue-400 font-bold text-sm shrink-0">2</div>
-                  <p><strong className="text-white">AI monitors signals</strong> — Social sentiment, competitor prices, market trends</p>
+                  <p><strong className="text-white">Signals come together</strong> — Social sentiment, competitor prices, market trends</p>
                 </div>
                 <div className="flex gap-4">
                   <div className="w-8 h-8 rounded-full bg-violet-500/20 flex items-center justify-center text-violet-400 font-bold text-sm shrink-0">3</div>

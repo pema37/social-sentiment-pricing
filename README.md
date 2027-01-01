@@ -37,7 +37,7 @@ The multi-agent and market-trend features use **streaming responses** for real-t
 Continuously monitors Reddit for product mentions, brand sentiment, and viral moments. When buzz spikes, you know immediately.
 
 ### 📊 Competitor Tracking
-Track competitor prices automatically. When they move, you see it in your dashboard alongside the context—are they responding to the same trend you're seeing?
+Link your competitors' products. Their prices are read once a day, count in your recommendations, and can alert you when they change.
 
 ### 🤖 Pricing Recommendations
 Your own pricing rules react to sentiment, mentions and competitor prices and recommend new prices. When no rule matches, a competitor's price does. Each recommendation includes a confidence score and plain-English reasoning.

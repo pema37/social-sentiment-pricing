@@ -191,6 +191,16 @@ class TestSystemPromptClaimsOnlyWhatExists:
     def test_no_real_time_competitor_claim(self):
         assert "in real-time" not in SYSTEM_PROMPT
 
+    def test_how_often_a_competitors_page_is_read(self):
+        """BUG-1146: it said "on a schedule" while no job read one."""
+        assert "Each linked page is read once a day (not in real time)" in SYSTEM_PROMPT
+        assert "a price that could not be read for 7 days is left out of recommendations" in SYSTEM_PROMPT
+
+    def test_the_recommendations_are_not_said_to_come_from_ai(self):
+        """BUG-1146: their price comes from a pricing rule, or from a competitor's price."""
+        assert "AI suggests optimal prices" not in SYSTEM_PROMPT
+        assert "from the merchant's own pricing rules" in SYSTEM_PROMPT
+
     def test_the_payments_topic_offers_only_plan_billing(self):
         """2026-12-16 follow-up: the payments topic still said "Ethereum/BSV", offered "Check MNEE
         Balance" and suggested "How do I accept MNEE payments?" (no store can accept MNEE)."""

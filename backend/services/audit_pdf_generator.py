@@ -425,7 +425,7 @@ def generate_audit_pdf(audit: RetrospectiveAuditResponse) -> bytes:
     pdf.cell(0, 8, "Stop leaving money on the table.", ln=True)
     pdf.set_x(15)
     pdf.set_font("Helvetica", "", 10)
-    pdf.cell(0, 5, "ActualPrice monitors your competitors 24/7 and shows you exactly when to adjust prices.", ln=True)
+    pdf.cell(0, 5, "ActualPrice checks your competitors' prices once a day and shows where to adjust yours.", ln=True)
     pdf.set_x(15)
     pdf.set_font("Helvetica", "B", 10)
     pdf.cell(0, 6, "Book a demo: https://cal.com/actualprice/demo", ln=True)

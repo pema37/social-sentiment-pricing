@@ -236,7 +236,7 @@ export function LinkProductForm({
                 className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
               />
               <p className="text-xs text-gray-500 mt-1">
-                Used for automatic price scraping
+                The price is read from this page once a day, and when you refresh it
               </p>
             </div>
 

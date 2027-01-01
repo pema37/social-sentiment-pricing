@@ -591,7 +591,7 @@ export default function FreeAuditPage() {
                   <span className="font-medium">PDF downloaded! Check your downloads folder.</span>
                 </div>
                 <p className="text-sm text-gray-500 mt-3">
-                  Want to automatically track these prices 24/7?{' '}
+                  Want to track these prices automatically, once a day?{' '}
                   <a href="https://cal.com/actualprice/demo" onClick={() => trackEvent('demo_clicked')} className="text-blue-600 font-medium hover:underline">
                     Book a demo →
                   </a>
@@ -634,7 +634,7 @@ export default function FreeAuditPage() {
           {/* Final CTA */}
           <div className="text-center py-8">
             <p className="text-gray-500 text-sm">
-              ActualPrice monitors your competitors 24/7 and shows you exactly when to adjust prices.
+              ActualPrice checks your competitors&apos; prices once a day and shows where to adjust yours.
             </p>
             <a
               href="https://cal.com/actualprice/demo"

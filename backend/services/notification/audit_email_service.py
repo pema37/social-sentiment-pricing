@@ -221,7 +221,7 @@ class AuditEmailService:
                     Book a 15-min Demo
                 </a>
                 <p style="color: #9ca3af; font-size: 12px; margin-top: 8px;">
-                    See how ActualPrice can automate this for you 24/7
+                    See how ActualPrice can do this for you every day
                 </p>
             </div>
 

@@ -70,7 +70,7 @@ SHOPIFY_PLANS: dict[str, ShopifyPlanConfig] = {
         product_limit=500,
         features=[
             "Up to 500 products",
-            "Real-time competitor tracking",
+            "Daily competitor price checks",
             "Advanced sentiment + crisis detection",
             "Hourly pricing recommendations",
             "Slack & email alerts",
