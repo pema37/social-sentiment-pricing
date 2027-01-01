@@ -59,14 +59,14 @@ interface ApiErrorResponse {
 }
 
 /**
- * The text for a store that refused ActualPrice's credentials (Bug 313.01): the merchant has to
+ * The text for a store whose saved credentials can't be used (Bug 313.01): the merchant has to
  * reconnect the store, and retrying does not help.
  */
 export const RECONNECT_STORE_MESSAGE =
-  "Your store refused ActualPrice's credentials. Reconnect your store under Integrations.";
+  "ActualPrice can't use the saved credentials of your store. Reconnect your store under Integrations.";
 
 /**
- * The backend's codes for a store that refused ActualPrice's credentials: the approval routes'
+ * The backend's codes for a store whose saved credentials can't be used: the approval routes'
  * CREDENTIALS_INVALID_RECONNECT_REQUIRED, and the push and sync results' INVALID_CREDENTIALS.
  * Whatever message comes with them (a store's own text, for a push result), the reconnect
  * message is shown.
@@ -88,7 +88,7 @@ export interface StructuredError {
  *
  * The message is the server's own, shown as it is (it is written for the merchant: "This
  * recommendation is already being applied...", the OUT_OF_BOUNDS bounds, VARIANT_PRICES_DIFFER),
- * except for the codes of a refused store credential, which get RECONNECT_STORE_MESSAGE. Null
+ * except for the codes of a store credential that can't be used, which get RECONNECT_STORE_MESSAGE. Null
  * for anything else: a text, a list, or an object without a message to show.
  */
 export function structuredErrorOf(value: unknown): StructuredError | null {
@@ -214,7 +214,7 @@ function mapBackendErrorCode(backendCode: string, status: number): ErrorCode {
     'PRICE_PUSH_FAILED': ErrorCodes.PRICE_PUSH_FAILED,
     'UNAUTHORIZED': ErrorCodes.UNAUTHORIZED,
     'VALIDATION_ERROR': ErrorCodes.VALIDATION_ERROR,
-    // A store that refused ActualPrice's credentials: reconnect it (see RECONNECT_ERROR_CODES).
+    // A store whose saved credentials can't be used: reconnect it (see RECONNECT_ERROR_CODES).
     'CREDENTIALS_INVALID_RECONNECT_REQUIRED': ErrorCodes.INTEGRATION_NOT_ACTIVE,
     'INVALID_CREDENTIALS': ErrorCodes.INTEGRATION_NOT_ACTIVE,
   };

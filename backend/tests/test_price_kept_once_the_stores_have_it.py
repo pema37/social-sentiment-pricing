@@ -74,7 +74,7 @@ EXPIRED = RecommendationStatus.EXPIRED
 
 NOT_RECORDED = "The store took the new price, but ActualPrice could not record the push. Try again."
 PUSH_FAILED = "Failed to update price in your store. Please try again."
-RECONNECT = "Your store refused ActualPrice's credentials. Reconnect your store under Integrations."
+RECONNECT = "ActualPrice can't use the saved credentials of your store. Reconnect your store under Integrations."
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
 

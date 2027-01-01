@@ -374,7 +374,7 @@ function messageForErrorText(text: string, status: number, endpoint: string): st
  * approval routes send, fell back to the status text too: a second click on Apply (409
  * APPLY_IN_PROGRESS) read "This email is already registered.", and the store that refused its
  * credentials (502) "Server is starting up". Its message is shown as it is (structuredErrorOf:
- * the reconnect message for a refused credential), not through messageForErrorText, whose
+ * the reconnect message for a credential that can't be used), not through messageForErrorText, whose
  * rules are for the auth texts. The status texts stay for an answer without a usable body;
  * the 409 one names the email for the sign-up endpoint only.
  */

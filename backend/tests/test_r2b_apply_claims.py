@@ -755,7 +755,7 @@ STORE_TEXT = "HTTP 500 from test-store.myshopify.com (request id 7f3a)"
         pytest.param(
             "INVALID_CREDENTIALS",
             "CREDENTIALS_INVALID_RECONNECT_REQUIRED",
-            "Your store refused ActualPrice's credentials. Reconnect your store under Integrations.",
+            "ActualPrice can't use the saved credentials of your store. Reconnect your store under Integrations.",
             id="the store refused the credentials",
         ),
     ],

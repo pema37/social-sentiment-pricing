@@ -87,7 +87,7 @@ PRICE_UNKNOWN_TEXT = (
 )
 SYNC_OFF_TEXT = "Price sync is turned off for this product link. Turn it on to push prices to it."
 PUSH_FAILED_TEXT = "The price could not be updated in every linked store. Check your store and try again."
-RECONNECT_TEXT = "Your store refused ActualPrice's credentials. Reconnect your store under Integrations."
+RECONNECT_TEXT = "ActualPrice can't use the saved credentials of your store. Reconnect your store under Integrations."
 RATE_LIMITED_TEXT = (
     "Your store is limiting how fast ActualPrice can send it changes, so the new price could not be applied. "
     "Wait a few minutes, then try again."

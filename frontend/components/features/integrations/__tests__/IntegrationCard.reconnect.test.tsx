@@ -255,7 +255,7 @@ describe('IntegrationCard stored error text (R8-F1)', () => {
     );
 
     expect(screen.queryByText('CREDENTIALS_INVALID_RECONNECT_REQUIRED')).toBeNull();
-    expect(screen.getByText(/Your store refused ActualPrice's saved credentials\. Reconnect this store/)).toBeTruthy();
+    expect(screen.getByText(/ActualPrice can't use the saved credentials of your store\. Reconnect this store/)).toBeTruthy();
     expect(reconnectButton()?.textContent).toBe('↻ Reconnect this store');
   });
 

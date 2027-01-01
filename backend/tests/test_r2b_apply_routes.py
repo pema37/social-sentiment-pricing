@@ -108,7 +108,7 @@ PRICE_UNKNOWN = (
     "apply the new price. Sync the store under Integrations, then try again. If it has no price in your store, "
     "set one there first."
 )
-RECONNECT = "Your store refused ActualPrice's credentials. Reconnect your store under Integrations."
+RECONNECT = "ActualPrice can't use the saved credentials of your store. Reconnect your store under Integrations."
 PUSH_FAILED = "Failed to update price in your store. Please try again."
 
 

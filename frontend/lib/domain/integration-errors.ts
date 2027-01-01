@@ -19,12 +19,12 @@
 // anything else becomes one generic sentence: an unknown code or an exception's text is not
 // shown (R8-F1, 2026-12-16).
 
-/** The code a store that refused the stored credentials leaves in error_message. */
+/** The code a store whose saved credentials can't be used leaves in error_message. */
 export const CREDENTIALS_INVALID_CODE = 'CREDENTIALS_INVALID_RECONNECT_REQUIRED';
 
-/** The sentence for a store that refused the stored credentials: the merchant must reconnect. */
+/** The sentence for a store whose saved credentials can't be used: the merchant must reconnect. */
 export const RECONNECT_REQUIRED_SENTENCE =
-  "Your store refused ActualPrice's saved credentials. Reconnect this store to resume syncing products and prices.";
+  "ActualPrice can't use the saved credentials of your store. Reconnect this store to resume syncing products and prices.";
 
 /** The sentence for a sync stopped by the worker's time limit. */
 export const SYNC_TOOK_TOO_LONG_SENTENCE =

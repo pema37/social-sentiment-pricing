@@ -40,7 +40,7 @@ pytestmark = pytest.mark.timeout(300)
 
 RECOMMENDED = Decimal("10.90")
 UNREADABLE_TOKEN = {"access_token_encrypted": UNREADABLE["encrypted-under-another-key"]}
-RECONNECT_TEXT = "Your store refused ActualPrice's credentials. Reconnect your store under Integrations."
+RECONNECT_TEXT = "ActualPrice can't use the saved credentials of your store. Reconnect your store under Integrations."
 
 
 @pytest.fixture

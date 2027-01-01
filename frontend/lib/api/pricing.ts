@@ -67,7 +67,7 @@ function approvalErrorOf(body: unknown): ApprovalError | null {
  * FIXED (2026-12-11): the body was looked for in `error.detail`, but ApiError keeps it in
  * `details`, so no ApprovalError was ever built: every approval error became an Error with the
  * status text (409 APPLY_IN_PROGRESS read "This email is already registered."). The message is
- * the server's (structuredErrorOf: the reconnect message for a refused store credential).
+ * the server's (structuredErrorOf: the reconnect message for a store credential that can't be used).
  * What is thrown carries no HTTP status: app/providers.tsx would take a 410 (an expired
  * recommendation) for an expired session and send the merchant to sign in.
  */

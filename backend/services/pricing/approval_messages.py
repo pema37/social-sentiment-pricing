@@ -91,7 +91,7 @@ APPROVAL_ERROR_MESSAGES: dict[str, str] = {
     METADATA_FLUSH_FAILED: METADATA_FLUSH_FAILED_MESSAGE,
     "STORE_ERROR": "Your store returned an error. Please check your store connection.",
     "CREDENTIALS_INVALID_RECONNECT_REQUIRED": (
-        "Your store refused ActualPrice's credentials. Reconnect your store under Integrations."
+        "ActualPrice can't use the saved credentials of your store. Reconnect your store under Integrations."
     ),
     "UNAUTHORIZED": _NOT_YOURS,
     "NOT_OWNER": _NOT_YOURS,

@@ -724,7 +724,7 @@ async def test_a_store_that_rejects_the_credentials_answers_502_asking_to_reconn
 
     assert response.status_code == 502, response.text
     assert response.json()["detail"] == {
-        "message": "Your store refused ActualPrice's credentials. Reconnect your store under Integrations.",
+        "message": "ActualPrice can't use the saved credentials of your store. Reconnect your store under Integrations.",
         "error_code": "CREDENTIALS_INVALID_RECONNECT_REQUIRED",
     }
     async with session_factory() as db:
