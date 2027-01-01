@@ -15,7 +15,12 @@ interface WalletResponse {
   bsv_wallet_address: string | null;
 }
 
-export function EthWalletCard() {
+interface EthWalletCardProps {
+  /** False where nothing can be paid with MNEE: no wallet is asked for, and one that is there can be seen and removed. */
+  canPay?: boolean;
+}
+
+export function EthWalletCard({ canPay = true }: EthWalletCardProps) {
   const { address: connectedAddress, isConnected } = useAccount();
   const { disconnect } = useDisconnect();
   const { openConnectModal } = useConnectModal();
@@ -172,6 +177,8 @@ export function EthWalletCard() {
     return num.toFixed(2);
   };
   const balanceText = balanceError ? null : formatBalance(balance);
+
+  if (!canPay && !displayAddress && !isEditing) return null;
 
   return (
     <Card className="p-6">
@@ -360,7 +367,7 @@ export function EthWalletCard() {
           )}
 
           {/* Manual mode info */}
-          {isManualMode && (
+          {isManualMode && canPay && (
             <div className="bg-yellow-50 border border-yellow-200 rounded-lg p-3">
               <p className="text-xs text-yellow-800">
                 <strong>View-only mode:</strong> Connect a wallet to see your balance and make payments.
@@ -393,20 +400,23 @@ export function EthWalletCard() {
               Disconnect Wallet
             </Button>
           ) : (
-            <div className="flex gap-2">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={handleConnect}
-                className="flex-1"
-                disabled={!isRainbowKitReady}
-              >
-                {isRainbowKitReady ? 'Connect Wallet' : 'Loading...'}
-              </Button>
+            <div className="flex justify-end gap-2">
+              {canPay && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={handleConnect}
+                  className="flex-1"
+                  disabled={!isRainbowKitReady}
+                >
+                  {isRainbowKitReady ? 'Connect Wallet' : 'Loading...'}
+                </Button>
+              )}
               <Button
                 variant="ghost"
                 size="sm"
                 onClick={handleClearAddress}
+                aria-label="Remove wallet address"
                 className="text-gray-500 hover:text-red-600"
               >
                 <X className="w-4 h-4" />

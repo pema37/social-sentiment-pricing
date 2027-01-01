@@ -5,14 +5,15 @@
  * balance of "0.00 MNEE", which a merchant reads as an empty wallet.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import type { UseMNEEReturn } from '@/lib/web3';
 
 type MneeState = Pick<UseMNEEReturn, 'balance' | 'isLoadingBalance' | 'balanceError' | 'refetchBalance'>;
 
 const mocks = vi.hoisted(() => ({
   wallet: '0x1111111111111111111111111111111111111111' as const,
+  isConnected: true,
   mnee: {
     balance: '0',
     isLoadingBalance: false,
@@ -24,7 +25,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('wagmi', () => ({
-  useAccount: () => ({ address: mocks.wallet, isConnected: true }),
+  useAccount: () => ({ address: mocks.isConnected ? mocks.wallet : undefined, isConnected: mocks.isConnected }),
   useDisconnect: () => ({ disconnect: () => {} }),
   useChainId: () => 11155111,
 }));
@@ -48,6 +49,45 @@ vi.mock('@/lib/api/client', () => ({
 import { EthWalletCard } from '@/components/features/payments/EthWalletCard';
 
 const WALLET = mocks.wallet;
+
+describe('EthWalletCard where nothing can be paid with MNEE (BUG-1142)', () => {
+  beforeEach(() => {
+    mocks.isConnected = false;
+    mocks.apiGet.mockReset();
+    mocks.apiPut.mockReset();
+  });
+  afterEach(() => {
+    mocks.isConnected = true;
+  });
+
+  it('asks for no wallet', async () => {
+    mocks.apiGet.mockResolvedValue({ eth_wallet_address: null, bsv_wallet_address: null });
+    const { container, rerender } = render(<EthWalletCard canPay={false} />);
+
+    await waitFor(() => expect(mocks.apiGet).toHaveBeenCalled());
+    expect(container.textContent).toBe('');
+
+    rerender(<EthWalletCard canPay />);
+    expect(container.textContent).toContain('Connect your Ethereum wallet to pay with MNEE ERC-20 tokens.');
+  });
+
+  it('shows a saved wallet, which can be removed, and asks for no connection', async () => {
+    mocks.apiGet.mockResolvedValue({ eth_wallet_address: WALLET, bsv_wallet_address: null });
+    mocks.apiPut.mockResolvedValue({ eth_wallet_address: null, bsv_wallet_address: null });
+    const { container, rerender } = render(<EthWalletCard canPay />);
+    expect(await screen.findByRole('button', { name: 'Connect Wallet' })).toBeTruthy();
+    expect(container.textContent).toContain('Connect a wallet to see your balance and make payments.');
+
+    rerender(<EthWalletCard canPay={false} />);
+    expect(screen.getByText('Wallet Address')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Connect Wallet' })).toBeNull();
+    expect(container.textContent).not.toContain('make payments');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove wallet address' }));
+    await waitFor(() => expect(container.textContent).toBe(''));
+    expect(mocks.apiPut).toHaveBeenCalledWith('/api/v1/users/me/wallet', { eth_wallet_address: null });
+  });
+});
 
 describe('EthWalletCard MNEE balance', () => {
   beforeEach(() => {

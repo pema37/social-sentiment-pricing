@@ -33,8 +33,10 @@ function WalletPlansAndPayments() {
   // Payments go to this contract, whatever chain the wallet is on.
   const mneeContract = getMneeContractAddress(mainnet.id);
   const networkName = getNetworkName(mainnet.id);
-  // While Shopify bills the plan, nothing can be paid with MNEE (BUG-1114).
-  const paysWithMnee = useSubscription().data?.billed_through !== 'store';
+  // While Shopify bills the plan, nothing can be paid with MNEE (BUG-1114). Until the plan is
+  // read, the page does not know who bills it, and does not say how to pay with MNEE either (BUG-1142).
+  const { data: subscription } = useSubscription();
+  const paysWithMnee = subscription !== undefined && subscription.billed_through !== 'store';
 
   return (
     <div className="space-y-8">
@@ -57,7 +59,7 @@ function WalletPlansAndPayments() {
 
       {/* Wallet and Current Plan */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <EthWalletCard />
+        <EthWalletCard canPay={paysWithMnee} />
         <CurrentPlan />
       </div>
 
