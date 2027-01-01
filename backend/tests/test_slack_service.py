@@ -623,7 +623,7 @@ class TestBuildPayload:
         context = result["blocks"][2]
         assert context["type"] == "context"
         assert "HIGH" in context["elements"][0]["text"]
-        assert "Social Sentiment Pricing" in context["elements"][0]["text"]
+        assert "*Source:* ActualPrice" in context["elements"][0]["text"]
 
     def test_divider_at_end(self):
         svc = self._make_service()

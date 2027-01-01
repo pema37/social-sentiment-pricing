@@ -104,7 +104,7 @@ class NotificationDispatcher:
                 await self._send_email(
                     result=result,
                     recipient_email=recipient_email,
-                    subject=email_subject or f"[SSP Alert] {alert_title}",
+                    subject=email_subject or f"[ActualPrice] {alert_title}",
                     alert_title=alert_title,
                     alert_message=alert_message,
                     severity=severity,

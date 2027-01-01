@@ -680,7 +680,7 @@ class WooCommerceService(EcommerceService):
                             webhooks_url,
                             auth=auth,
                             json={
-                                "name": f"SSP - {name}",
+                                "name": f"ActualPrice - {name}",
                                 "topic": topic,
                                 "delivery_url": callback_url,
                                 "secret": secret,

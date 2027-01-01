@@ -277,9 +277,7 @@ class SlackService:
             {"type": "section", "text": {"type": "mrkdwn", "text": self._as_text(message, MAX_SLACK_SECTION_CHARS)}},
             {
                 "type": "context",
-                "elements": [
-                    {"type": "mrkdwn", "text": f"*Severity:* {severity.upper()} | *Source:* Social Sentiment Pricing"}
-                ],
+                "elements": [{"type": "mrkdwn", "text": f"*Severity:* {severity.upper()} | *Source:* ActualPrice"}],
             },
         ]
 

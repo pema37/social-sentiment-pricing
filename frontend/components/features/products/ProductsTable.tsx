@@ -127,9 +127,9 @@ const columns: ColumnConfig[] = [
   { key: 'base_price', label: 'Base Price', sortField: 'base_price' },
   { 
     key: 'current_price', 
-    label: 'SSP Price',
+    label: 'Current Price',
     sortField: 'current_price',
-    tooltip: 'Price set by SSP auto-pricing (may differ from your store until synced)'
+    tooltip: 'The price in ActualPrice. Your store may still have another one.'
   },
   { key: 'auto_pricing', label: 'Auto-Pricing' },
   { key: 'status', label: 'Status', sortField: 'status' },

@@ -228,7 +228,7 @@ export function ProductInfoCard({ product }: ProductInfoCardProps) {
       {/* Price Grid */}
       <div className="mt-6 grid grid-cols-2 md:grid-cols-3 gap-4">
         <PriceGridItem
-          label="SSP Price"
+          label="Current Price"
           value={formatCurrency(product.current_price)}
           subValue={priceChangeText}
           subValueColor={priceChangeColor}

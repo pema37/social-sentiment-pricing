@@ -45,7 +45,7 @@ export function ProductsFilterBar({ search, onSearch, platform, onPlatform, sort
         <div className="text-sm text-gray-500 flex items-center gap-1">
           <span>Sorted by:</span>
           <span className="font-medium text-gray-700 capitalize">
-            {sort.field === 'current_price' ? 'SSP Price' : sort.field.replace('_', ' ')}
+            {sort.field.replace('_', ' ')}
           </span>
           <span className="text-gray-400">({sort.order === 'asc' ? '↑' : '↓'})</span>
         </div>

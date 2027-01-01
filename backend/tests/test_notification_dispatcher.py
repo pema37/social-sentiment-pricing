@@ -534,7 +534,7 @@ class TestDispatchMixed:
             recipient_email="u@t.com",
         )
         call_kw = d.email_service.send_alert_email.call_args[1]
-        assert call_kw["subject"] == "[SSP Alert] My Alert"
+        assert call_kw["subject"] == "[ActualPrice] My Alert"
 
     @pytest.mark.asyncio
     async def test_custom_email_subject(self):

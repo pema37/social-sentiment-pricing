@@ -107,7 +107,7 @@ describe('ProductsPage: the store filter and the order', () => {
   });
 
   it('orders the whole list, and shows it in the order it is sent', async () => {
-    const byPrice = () => fireEvent.click(screen.getByRole('columnheader', { name: /SSP Price/ }));
+    const byPrice = () => fireEvent.click(screen.getByRole('columnheader', { name: /Current Price/ }));
 
     byPrice();
     await waitFor(() => expect(shown().slice(0, 2)).toEqual(['Item 25', 'Item 24']), WAIT);

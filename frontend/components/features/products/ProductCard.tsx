@@ -148,7 +148,7 @@ export function ProductCard({ product, onPriceSuggestion, onDelete }: ProductCar
           <p className="font-medium text-gray-700">{formatCurrency(basePrice)}</p>
         </div>
         <div>
-          <p className="text-xs text-gray-500 uppercase">SSP Price</p>
+          <p className="text-xs text-gray-500 uppercase">Current Price</p>
           <div className="flex items-center gap-1">
             <span className="font-medium text-gray-900">{formatCurrency(currentPrice)}</span>
             {change !== 0 && (

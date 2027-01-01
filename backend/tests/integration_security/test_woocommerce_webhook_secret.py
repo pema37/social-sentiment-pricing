@@ -338,10 +338,10 @@ class TestAConnectedStore:
             if request.method == "POST" and request.url.path.endswith("/webhooks")
         ]
         assert [(webhook["name"], webhook["topic"], webhook["status"]) for webhook in created] == [
-            ("SSP - Created", "product.created", "active"),
-            ("SSP - Updated", "product.updated", "active"),
-            ("SSP - Deleted", "product.deleted", "active"),
-            ("SSP - Restored", "product.restored", "active"),
+            ("ActualPrice - Created", "product.created", "active"),
+            ("ActualPrice - Updated", "product.updated", "active"),
+            ("ActualPrice - Deleted", "product.deleted", "active"),
+            ("ActualPrice - Restored", "product.restored", "active"),
         ]
 
     async def test_the_secret_is_the_apps_own_random_and_stored_encrypted(self, app, store, row):
