@@ -531,6 +531,7 @@ async def test_nothing_fails_the_dashboard_answers_as_before(get):
     assert health == {
         **{name: health[name] for name in components},  # whether those modules import: not this change
         "status": health["status"],
+        "in_use": False,
         "last_measurement_run": None,
         "last_learning_cycle": None,
         "last_bandit_update": None,
@@ -545,6 +546,24 @@ async def test_nothing_fails_the_dashboard_answers_as_before(get):
     assert dashboard["top_categories"] == EXPECTED_TOP_CATEGORIES  # cat-c: under 5 recommendations
     assert dashboard["active_drift_alerts"] == []
     assert dashboard["recent_calibration"] == EXPECTED_CALIBRATION
+
+
+@pytest.mark.asyncio
+async def test_the_answer_says_whether_the_engine_recommends_the_merchants_prices(intelligence, get, monkeypatch):
+    """The page called it operational for everyone, whether it was used or not (BUG-1159)."""
+    health = "/api/v1/intelligence/health"
+
+    async def in_use():
+        return the_dashboard(await get(DASHBOARD))["health"]["in_use"], (await get(health)).json()["in_use"]
+
+    flags = importlib.import_module("services.scoring.ie_flags")
+    monkeypatch.setattr(flags, "IE_ENABLED_MERCHANTS", frozenset({str(OTHER_USER)}))
+    assert await in_use() == (False, False)
+    monkeypatch.setattr(flags, "IE_ENABLED_MERCHANTS", frozenset({str(USER)}))
+    assert await in_use() == (True, True)
+
+    monkeypatch.setattr(intelligence, "_build_health_status", AsyncMock(side_effect=RuntimeError))
+    assert {"status": "unhealthy", "in_use": True}.items() <= (await get(health)).json().items()
 
 
 # ---------------------------------------------------------------------------

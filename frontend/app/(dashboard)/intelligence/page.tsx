@@ -38,6 +38,9 @@ export default function IntelligencePage() {
     min_recommendations: 5,
   });
 
+  // The engine's own cards are for whom it recommends prices: today nobody (BUG-1159).
+  const isInUse = dashboard?.health.in_use ?? false;
+
   // The dashboard's answer holds a short list of them: it is there when their own request is late or fails.
   const shownCategories = categories ?? dashboard?.top_categories;
 
@@ -56,7 +59,7 @@ export default function IntelligencePage() {
       {/* Page Header */}
       <SectionHeader
         title="Intelligence Environment"
-        description="How the pricing engine learns, experiments, and improves"
+        description="How applied prices turned out, and how far to trust the confidence scores"
         action={
           <div className="flex items-center gap-3">
             {/* Time Range Selector */}
@@ -98,6 +101,7 @@ export default function IntelligencePage() {
         <IEHealthBanner
           health={{
             status: 'healthy',
+            in_use: false,
             scoring_engine_healthy: true,
             experiment_manager_healthy: true,
             calibrator_healthy: true,
@@ -117,17 +121,21 @@ export default function IntelligencePage() {
       )}
 
       {/* Drift Alerts — top placement for critical alerts */}
-      <DriftAlertsList
-        alerts={driftAlerts ?? dashboard?.active_drift_alerts ?? []}
-        isLoading={driftLoading && dashboardLoading}
-      />
+      {isInUse && (
+        <DriftAlertsList
+          alerts={driftAlerts ?? dashboard?.active_drift_alerts ?? []}
+          isLoading={driftLoading && dashboardLoading}
+        />
+      )}
 
       {/* Two-column: Experiments + Calibration */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <ExperimentStatusCard
-          experiments={experiments ?? []}
-          isLoading={experimentsLoading}
-        />
+      <div className={isInUse ? 'grid grid-cols-1 lg:grid-cols-2 gap-6' : undefined}>
+        {isInUse && (
+          <ExperimentStatusCard
+            experiments={experiments ?? []}
+            isLoading={experimentsLoading}
+          />
+        )}
         {/* No fallback to dashboard.recent_calibration: that report covers every date. */}
         <CalibrationChart reports={calibration ?? []} isLoading={calibrationLoading} />
       </div>
@@ -144,10 +152,7 @@ export default function IntelligencePage() {
       {/* Footer hint */}
       <div className="flex items-center justify-center gap-2 py-4 text-xs text-gray-400">
         <Brain className="w-3.5 h-3.5" />
-        <span>
-          The Intelligence Environment improves automatically as outcomes are measured.
-          Target: Pearson r &gt; 0.7 by Month 12.
-        </span>
+        <span>Results are measured 7, 14 and 30 days after a price is applied.</span>
       </div>
     </div>
   );

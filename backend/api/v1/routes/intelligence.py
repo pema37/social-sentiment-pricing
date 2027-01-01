@@ -49,6 +49,7 @@ from pydantic import BaseModel, Field
 from core.deps import get_current_user
 from db.session import get_session
 from services.pricing.outcome_benchmarks import DEFAULT_K_ANONYMITY
+from services.scoring.ie_flags import ie_enabled_for
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -162,7 +163,8 @@ class CategoryPerformance(BaseModel):
 class IEHealthStatus(BaseModel):
     """Overall health of the Intelligence Environment pipeline."""
 
-    status: str = Field(description="healthy | degraded | unhealthy")
+    status: str = Field(description="healthy | degraded | unhealthy: whether its parts can be loaded")
+    in_use: bool = Field(description="Whether it recommends this merchant's prices (services/scoring/ie_flags.py)")
     scoring_engine_healthy: bool
     experiment_manager_healthy: bool
     calibrator_healthy: bool
@@ -220,6 +222,7 @@ async def get_ie_health(
         logger.error("IE health check failed: %s", type(exc).__name__)
         return IEHealthStatus(
             status="unhealthy",
+            in_use=ie_enabled_for(current_user.id),
             scoring_engine_healthy=False,
             experiment_manager_healthy=False,
             calibrator_healthy=False,
@@ -739,6 +742,7 @@ async def _build_health_status(db: AsyncSession, user: Any) -> IEHealthStatus:
 
     return IEHealthStatus(
         status=status,
+        in_use=ie_enabled_for(user.id),
         scoring_engine_healthy=scoring_healthy,
         experiment_manager_healthy=experiment_healthy,
         calibrator_healthy=calibrator_healthy,

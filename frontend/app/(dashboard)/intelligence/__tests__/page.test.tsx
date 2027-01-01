@@ -38,7 +38,7 @@ vi.mock('lucide-react', () => ({
 vi.mock('@/lib/hooks/use-intelligence', () => ({
   useIEDashboard: vi.fn().mockReturnValue({
     data: {
-      health: { status: 'healthy', scoring_engine_healthy: true, experiment_manager_healthy: true, calibrator_healthy: true, context_injector_healthy: true, active_experiments: 3, converged_categories: 1, total_categories: 5, drift_alerts_active: 2, pipeline_version: 'ie-v1.0' },
+      health: { status: 'healthy', in_use: true, scoring_engine_healthy: true, experiment_manager_healthy: true, calibrator_healthy: true, context_injector_healthy: true, active_experiments: 3, converged_categories: 1, total_categories: 5, drift_alerts_active: 2, pipeline_version: 'ie-v1.0' },
       top_categories: [{ category_id: 'cat-1', category_name: 'Electronics' }],
       active_drift_alerts: [{ alert_id: 'drift-1', severity: 'critical' }],
       recent_calibration: null,
@@ -82,6 +82,18 @@ describe('Intelligence Dashboard Page', () => {
     expect(screen.getByTestId('drift-alerts-list')).not.toBeNull();
     expect(screen.getByTestId('category-performance-table')).not.toBeNull();
     expect(screen.getByTestId('outcome-dashboard')).not.toBeNull();
+  });
+
+  // BUG-1159: "No active drift alerts. The pricing models are performing within expected bounds.", of models nobody uses.
+  it('shows no card of the engine while it does not recommend the prices', () => {
+    const answer = { data: { health: { status: 'healthy', in_use: false } }, isLoading: false, isFetching: false };
+    (useIEDashboard as ReturnType<typeof vi.fn>).mockReturnValueOnce(answer);
+    render(<IntelligencePage />, { wrapper: createWrapper() });
+    expect(screen.queryByTestId('drift-alerts-list')).toBeNull();
+    expect(screen.queryByTestId('experiment-status-card')).toBeNull();
+    for (const shown of ['ie-health-banner', 'calibration-chart', 'category-performance-table', 'outcome-dashboard']) {
+      expect(screen.getByTestId(shown)).not.toBeNull();
+    }
   });
 
   it('renders page title', () => {

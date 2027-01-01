@@ -7730,9 +7730,14 @@ export interface components {
         IEHealthStatus: {
             /**
              * Status
-             * @description healthy | degraded | unhealthy
+             * @description healthy | degraded | unhealthy: whether its parts can be loaded
              */
             status: string;
+            /**
+             * In Use
+             * @description Whether it recommends this merchant's prices (services/scoring/ie_flags.py)
+             */
+            in_use: boolean;
             /** Scoring Engine Healthy */
             scoring_engine_healthy: boolean;
             /** Experiment Manager Healthy */

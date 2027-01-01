@@ -136,7 +136,7 @@ export function DriftAlertsList({ alerts, isLoading }: DriftAlertsListProps) {
       {sorted.length === 0 ? (
         <div className="text-center py-8 text-sm text-gray-400">
           <CheckCircle className="w-8 h-8 mx-auto mb-2 text-green-300" />
-          No active drift alerts. The pricing models are performing within expected bounds.
+          No active drift alerts
         </div>
       ) : (
         <div className="space-y-2">

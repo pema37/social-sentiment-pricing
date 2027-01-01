@@ -7,6 +7,7 @@ import type { IEHealthStatus } from '@/types/intelligence';
 
 const healthy: IEHealthStatus = {
   status: 'healthy',
+  in_use: true,
   scoring_engine_healthy: true,
   experiment_manager_healthy: true,
   calibrator_healthy: true,
@@ -27,6 +28,14 @@ describe('IEHealthBanner', () => {
     render(<IEHealthBanner health={healthy} />);
     const text = (document.body.textContent ?? '').toLowerCase();
     expect(text).toContain('operational');
+  });
+
+  it('reports no health of an engine that does not recommend the prices (BUG-1159)', () => {
+    const { container } = render(<IEHealthBanner health={{ ...healthy, in_use: false }} />);
+    expect(container.textContent).toBe(
+      "Not in useYour recommendations come from your pricing rules, or from a competitor's price when no rule matches.",
+    );
+    expect(container.querySelectorAll('[class*="green"]')).toHaveLength(0);
   });
 
   it('renders degraded status', () => {

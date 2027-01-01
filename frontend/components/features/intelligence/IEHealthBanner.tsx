@@ -52,6 +52,21 @@ export function IEHealthBanner({ health, isLoading }: IEHealthBannerProps) {
     );
   }
 
+  // Healthy only says that its parts can be loaded (BUG-1159).
+  if (!health.in_use) {
+    return (
+      <Card>
+        <div className="flex flex-wrap items-center gap-3">
+          <Activity className="w-5 h-5 text-gray-400" />
+          <Badge>Not in use</Badge>
+          <p className="text-sm text-gray-600">
+            Your recommendations come from your pricing rules, or from a competitor&apos;s price when no rule matches.
+          </p>
+        </div>
+      </Card>
+    );
+  }
+
   const components = [
     { label: 'Scoring Engine', healthy: health.scoring_engine_healthy, icon: Brain },
     { label: 'Experiments', healthy: health.experiment_manager_healthy, icon: FlaskConical },
