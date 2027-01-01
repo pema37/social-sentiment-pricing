@@ -89,7 +89,8 @@ class PricingEngine:
         """
         current_price = product.current_price
         base_price = product.base_price
-        multiplier = product.sentiment_multiplier or self.default_multiplier
+        # 0 takes the sentiment out of the suggestion: it counted as the default (BUG-1160).
+        multiplier = self.default_multiplier if product.sentiment_multiplier is None else product.sentiment_multiplier
 
         # ============================================================
         # PHASE 1: Sentiment-based adjustment

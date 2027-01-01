@@ -983,6 +983,12 @@ class TestCalculateSuggestion:
         )
         assert result["factors"]["multiplier"] == Decimal("0.3")
 
+    def test_a_multiplier_of_zero_takes_the_sentiment_out(self):
+        """It counted as the default, 0.1: a suggestion followed the sentiment all the same (BUG-1160)."""
+        product = make_product(sentiment_multiplier=Decimal("0"))
+        result = self.engine.calculate_suggestion(product=product, sentiment_score=Decimal("0.5"), mention_volume=50)
+        assert (result["factors"]["multiplier"], result["change_percent"]) == (0, 0)
+
     def test_product_uses_default_multiplier_when_none(self):
         product = make_product(sentiment_multiplier=None)
         result = self.engine.calculate_suggestion(

@@ -40,6 +40,15 @@ function lastUpdated(): string | null {
   return screen.getByText('Last Updated').nextElementSibling?.textContent ?? null;
 }
 
+// BUG-1160: "Prices will automatically adjust based on sentiment analysis": they follow the recommendations.
+it('says what Auto-Pricing does, while it is on', () => {
+  const on = product('2026-12-10T12:00:00Z');
+  const { container, rerender } = render(<AutoPricingCard product={on} />);
+  expect(container.textContent).toContain('Price recommendations for this product can be applied without asking you');
+  rerender(<AutoPricingCard product={{ ...on, auto_pricing_enabled: false }} />);
+  expect(container.textContent).not.toContain('without asking you');
+});
+
 describe('AutoPricingCard "Last Updated"', () => {
   it('prints a valid timestamp exactly as before', () => {
     // Noon on Dec 10 in the runner's time zone, as the API sends it (UTC ISO 8601): its local day

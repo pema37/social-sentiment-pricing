@@ -139,7 +139,8 @@ export function AutoPricingCard({ product }: AutoPricingCardProps) {
 
       {product.auto_pricing_enabled && (
         <p className="mt-4 text-xs text-gray-500 bg-yellow-50 p-2 rounded">
-          Prices will automatically adjust based on sentiment analysis within your min/max bounds.
+          Price recommendations for this product can be applied without asking you, within your limits for automatic
+          approval (see Pricing Settings) and the min and max price of the pricing rule, or else of this product.
         </p>
       )}
     </Card>

@@ -332,9 +332,9 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
               </label>
               <Input name="sentiment_multiplier" type="number" step="0.01" min="0" max="1" value={formState.sentiment_multiplier} onChange={handleChange} placeholder="0.1" className={errors.sentiment_multiplier ? 'border-red-500' : ''} />
               {errors.sentiment_multiplier && <p className="text-red-500 text-sm mt-1">{errors.sentiment_multiplier}</p>}
-              <p className="text-xs text-gray-500 mt-1">How much sentiment affects pricing (0.0 - 1.0). Default: 0.1 = 10% max impact</p>
+              <p className="text-xs text-gray-500 mt-1">How much the average sentiment moves the price suggestion on the product&apos;s page: 0 = not at all, 0.1 = up to 10% of the base price. Pricing rules do not use it.</p>
             </div>
-            <ToggleSwitch enabled={formState.auto_pricing_enabled} onToggle={() => handleToggle('auto_pricing_enabled')} label="Auto-Pricing" description="Automatically adjust prices based on sentiment" />
+            <ToggleSwitch enabled={formState.auto_pricing_enabled} onToggle={() => handleToggle('auto_pricing_enabled')} label="Auto-Pricing" description="Apply price recommendations without asking you, within your limits for automatic approval (see Pricing Settings)" />
             <ToggleSwitch enabled={formState.is_active} onToggle={() => handleToggle('is_active')} label="Active" description="Product is visible and available" />
           </div>
         </Card>
