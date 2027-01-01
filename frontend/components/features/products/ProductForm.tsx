@@ -1,7 +1,7 @@
 'use client';
 
 // components/products/ProductForm.tsx
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useRef } from 'react';
 import { Package, DollarSign, Zap, Tag, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import { Input } from '@/components/ui/Input';
@@ -149,8 +149,10 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
   const updateProduct = useUpdateProduct();
   const { data: productsData, isLoading: isLoadingProducts } = useProducts('all');
   
-  const [formState, setFormState] = useState<FormState>(() => toFormState(product));
+  const [opened] = useState<FormState>(() => toFormState(product)); // an edit sends what differs from it
+  const [formState, setFormState] = useState<FormState>(opened);
   const [errors, setErrors] = useState<ProductFormErrors>({});
+  const sentBefore = useRef<string[]>([]); // for validateAndUpdate
   const [showGenerateModal, setShowGenerateModal] = useState(false);
 
   const categories = useMemo(() => {
@@ -164,8 +166,9 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
   const handleChange = useCallback((e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     const { name, value } = e.target;
     setFormState(prev => ({ ...prev, [name]: value }));
-    if (errors[name as keyof ProductFormErrors]) {
-      setErrors(prev => ({ ...prev, [name]: undefined }));
+    const field = (name === 'keywords_string' ? 'keywords' : name) as keyof ProductFormErrors;
+    if (errors[field]) {
+      setErrors(prev => ({ ...prev, [field]: undefined }));
     }
   }, [errors]);
 
@@ -185,9 +188,11 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
   }) => {
     if (fields.description) {
       setFormState(prev => ({ ...prev, description: fields.description! }));
+      setErrors(prev => ({ ...prev, description: undefined }));
     }
     if (fields.keywords) {
       setFormState(prev => ({ ...prev, keywords_string: fields.keywords!.join(', ') }));
+      setErrors(prev => ({ ...prev, keywords: undefined }));
     }
   }, []);
 
@@ -197,12 +202,13 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
     const formData = toFormData(formState);
     
     if (isEdit) {
-      const result = validateAndUpdate(formData);
+      const result = validateAndUpdate(formData, toFormData(opened), sentBefore.current);
       if (!result.success) {
         setErrors(result.errors);
         toast.error('Please fix the errors before saving');
         return;
       }
+      sentBefore.current = Object.keys(result.data);
       updateProduct.mutateAsync({ id: product!.id, data: result.data })
         .then(() => onSuccess?.())
         .catch(() => {});
@@ -284,13 +290,15 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
                 onChange={handleChange}
                 placeholder="Product description..."
                 rows={3}
-                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
+                className={`w-full px-3 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-blue-500 ${errors.description ? 'border-red-500' : 'border-gray-300'}`}
               />
+              {errors.description && <p className="text-red-500 text-sm mt-1">{errors.description}</p>}
             </div>
 
             <div className="md:col-span-2">
               <label className="block text-sm font-medium text-gray-700 mb-1">Image URL</label>
-              <Input name="image_url" value={formState.image_url} onChange={handleChange} placeholder="https://example.com/image.jpg" />
+              <Input name="image_url" value={formState.image_url} onChange={handleChange} placeholder="https://example.com/image.jpg" className={errors.image_url ? 'border-red-500' : ''} />
+              {errors.image_url && <p className="text-red-500 text-sm mt-1">{errors.image_url}</p>}
             </div>
           </div>
         </Card>
@@ -337,7 +345,8 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
             <Tag className="w-4 h-4" />
             Social Monitoring Keywords
           </h3>
-          <Input name="keywords_string" value={formState.keywords_string} onChange={handleChange} placeholder="keyword1, keyword2, keyword3" />
+          <Input name="keywords_string" value={formState.keywords_string} onChange={handleChange} placeholder="keyword1, keyword2, keyword3" className={errors.keywords ? 'border-red-500' : ''} />
+          {errors.keywords && <p className="text-red-500 text-sm mt-1">{errors.keywords}</p>}
           <p className="text-xs text-gray-500 mt-1">Comma-separated keywords to track on social media for this product</p>
         </Card>
 

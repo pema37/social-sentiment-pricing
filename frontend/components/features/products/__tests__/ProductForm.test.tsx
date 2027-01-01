@@ -2,8 +2,8 @@
 
 /**
  * What the product form refuses before it sends anything (BUG-1122): an emptied sentiment
- * multiplier and a name of blanks went out as null, which the API refuses. The hooks are the real
- * ones; only the API is faked (msw).
+ * multiplier and a name of blanks went out as null, which the API refuses. And what an edit sends:
+ * only what was changed (BUG-675). The hooks are the real ones; only the API is faked (msw).
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -44,7 +44,7 @@ function showForm(product?: Product) {
 }
 
 function type(field: string, value: string) {
-  fireEvent.change(document.querySelector(`input[name="${field}"]`) as HTMLInputElement, { target: { value } });
+  fireEvent.change(document.querySelector(`[name="${field}"]`) as HTMLInputElement, { target: { value } });
 }
 
 /** Not a click on the button: happy-dom takes a price of 20 for no multiple of 0.01, and submits nothing. */
@@ -88,7 +88,7 @@ describe('ProductForm', () => {
     save();
 
     await waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toMatchObject({ name: 'Blue Mug', sentiment_multiplier: '0.3' });
+    expect(sent[0]).toEqual({ sentiment_multiplier: '0.3' });
   });
 
   it('asks for it for a new product too: the API would take 0.2, not the 0.1 that the form names', async () => {
@@ -109,5 +109,71 @@ describe('ProductForm', () => {
 
     expect(await screen.findByText('Product name is required')).toBeTruthy();
     expect(sent).toEqual([]);
+  });
+
+  // The API refused them with a text that did not say which field it meant (BUG-675).
+  it.each([
+    ['description', 'x'.repeat(100_001), /^The description can have at most 100,000 characters\./, 'Blue', { description: 'Blue' }],
+    [
+      'image_url',
+      `data:image/png;base64,${'A'.repeat(8_000)}`,
+      /^The image URL can have at most 8,000 characters\. Use a link/,
+      'https://shop.example/a.jpg',
+      { image_url: 'https://shop.example/a.jpg' },
+    ],
+    [
+      'keywords_string',
+      'blue mug; '.repeat(30), // one keyword, without commas
+      /^A keyword can have at most 255 characters\. Separate keywords with commas\.$/,
+      'blue mug, red mug',
+      { keywords: ['blue mug', 'red mug'] },
+    ],
+  ])('says under the %s that it is too long, until something else is typed', async (field, long, message, short, change) => {
+    showForm(MUG);
+    type(field, long);
+    save();
+
+    const input = document.querySelector(`[name="${field}"]`) as HTMLElement;
+    expect((await screen.findByText(message)).compareDocumentPosition(input)).toBe(Node.DOCUMENT_POSITION_PRECEDING);
+    expect(sent).toEqual([]);
+
+    type(field, short);
+    expect(screen.queryByText(message)).toBeNull();
+    save();
+    await waitFor(() => expect(sent).toEqual([change]));
+  });
+
+  // Every save sent them, so such a product could not even get a new price (BUG-675).
+  it('leaves the texts alone that are stored and longer than the API takes today', async () => {
+    showForm({
+      ...MUG,
+      description: 'x'.repeat(100_001),
+      image_url: 'x'.repeat(8_001),
+      keywords: ['mug, blue', 'x'.repeat(256)], // shown as three
+    });
+    type('base_price', '25');
+    save();
+
+    await waitFor(() => expect(sent).toEqual([{ base_price: '25' }]));
+  });
+
+  // A save that failed can be stored all the same: the old name, typed again, would not be sent.
+  it('sends what a failed save had sent once more, also when it was put back', async () => {
+    server.use(
+      http.patch(`${API}/api/v1/products/p-1`, async ({ request }) => {
+        sent.push((await request.json()) as Record<string, unknown>);
+        return new HttpResponse(null, { status: 504 });
+      }, { once: true })
+    );
+    showForm(MUG);
+    type('name', 'Red Mug');
+    save();
+    await waitFor(() => expect(sent).toEqual([{ name: 'Red Mug' }]));
+    await waitFor(() => expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Save Changes' }).disabled).toBe(false));
+
+    type('name', 'Blue Mug');
+    save();
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toEqual({ name: 'Blue Mug' });
   });
 });

@@ -64,6 +64,7 @@ from services.products import ProductImportService, ProductService
 from services.products.import_service import ImportProductRow
 from services.products.product_service import (
     STORE_MANAGED_PRICE_MESSAGE,
+    PriceLimitsError,
     ProductOrder,
     ProductPlatform,
     StoreManagedPriceError,
@@ -287,11 +288,14 @@ async def update_product(
 
     409 when current_price would change on a product whose price comes from a connected
     store (audit-v-1): the store keeps its price, so the change belongs in the store.
+    422 when a new min_price or max_price would leave the min price at or above the max price.
     """
     try:
         product = await service.update(product_id, current_user.id, payload)
     except StoreManagedPriceError as e:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=STORE_MANAGED_PRICE_MESSAGE) from e
+    except PriceLimitsError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
 
     if not product:
         raise HTTPException(
@@ -486,10 +490,10 @@ async def get_price_suggestion(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-# What a stored product puts into the description prompt. The product's description (text)
-# and keywords (a JSON list) have no length limit when they are written through the API, and
-# one model call of the caller's budget should be a prompt of about a page, not of whatever
-# the product holds (2026-12-21). The name and category are bounded by their columns.
+# What a stored product puts into the description prompt. A product's description can have
+# 100,000 characters and its keywords 50,000 (schemas/product.py), and one model call of the
+# caller's budget should be a prompt of about a page, not of whatever the product holds
+# (2026-12-21). The name and category are bounded by their columns.
 PROMPT_DESCRIPTION_MAX_LENGTH = 4000
 PROMPT_KEYWORDS_MAX = 20
 PROMPT_KEYWORD_MAX_LENGTH = 100

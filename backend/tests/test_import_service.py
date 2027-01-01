@@ -237,12 +237,23 @@ class TestImportProductRow:
         with pytest.raises(Exception):
             ImportProductRow(name="X", base_price=Decimal("9.99"), stock_quantity=-1)
 
-    @pytest.mark.parametrize("field", ["description", "image_url"])
-    def test_a_text_too_long_for_the_product_list_is_rejected(self, field):
-        """As schemas/product.py (BUG-673). The import window leaves such a row out before it sends the others."""
-        assert getattr(_make_row(**{field: "x" * 100_000}), field) == "x" * 100_000
-        with pytest.raises(ValidationError):
-            _make_row(**{field: "x" * 100_001})
+    @pytest.mark.parametrize(
+        ("field", "most", "refusal"),
+        [
+            ("description", 100_000, "The description can have at most 100,000 characters"),
+            ("image_url", 8_000, "The image URL can have at most 8,000 characters"),
+        ],
+    )
+    @pytest.mark.parametrize(("character", "size"), [("x", 1), ("\U0001f600", 4)], ids=["x", "emoji"])
+    def test_a_text_too_long_for_the_product_list_is_rejected(self, field, most, refusal, character, size):
+        """
+        As in the product's own requests (BUG-673), in bytes of the answer (BUG-675). The import window leaves such a
+        row out before it sends the others.
+        """
+        text = character * (most // size)
+        assert getattr(_make_row(**{field: text}), field) == text
+        with pytest.raises(ValidationError, match=refusal):
+            _make_row(**{field: text + character})
 
 
 class TestImportResult:
@@ -692,6 +703,23 @@ class TestParseCsvRow:
         assert row.base_price == Decimal("49.99")
         assert row.sku == "WOO-001"
         assert row.category == "Electronics"
+
+    @pytest.mark.parametrize(
+        ("images", "first"),
+        [
+            ("https://shop.example/a.jpg, https://shop.example/b.jpg", "https://shop.example/a.jpg"),
+            (r"https://shop.example/w_9\,h_9/a.jpg, https://shop.example/b.jpg", "https://shop.example/w_9,h_9/a.jpg"),
+        ],
+        ids=["two", "a comma in the first"],
+    )
+    @pytest.mark.parametrize("column", ["images", "Images"])
+    def test_a_woocommerce_product_gets_the_first_of_its_pictures(self, column, images, first):
+        """All of them were stored as one address, and "Images", as WooCommerce writes it, was not found (BUG-675)."""
+        row = ProductImportService.parse_csv_row({"Name": "Mug", "price": "5", column: images})
+        assert row.image_url == first
+        # Shopify's column has one address, whatever is in it.
+        row = ProductImportService.parse_csv_row({"Title": "Mug", "Variant Price": "5", "Image Src": images})
+        assert row.image_url == images
 
     def test_missing_name_uses_empty(self):
         """Missing name fields fall through to empty string, which should fail validation."""

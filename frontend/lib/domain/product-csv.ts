@@ -10,6 +10,7 @@
 
 import type { ImportProductRow } from '@/lib/api/products';
 import { readPrice } from './price-text';
+import { MAX_DESCRIPTION, MAX_IMAGE_URL, ONE_LINK, takesMoreThan, tooLong } from './field-limits';
 
 /** What one import takes (POST /api/v1/products/import). */
 export const MAX_PRODUCTS = 1000;
@@ -17,7 +18,6 @@ export const MAX_PRODUCTS = 1000;
 const MAX_NAME_LENGTH = 255;
 const MAX_SKU_LENGTH = 100;
 const MAX_CATEGORY_LENGTH = 100;
-const MAX_TEXT_LENGTH = 100_000; // a description, or an image's address
 const MIN_PRICE = 0.01;
 const MAX_PRICE = 99_999_999.99;
 
@@ -111,6 +111,9 @@ function findColumns(names: string[], isWooCommerce: boolean): Record<Field, num
   };
 }
 
+/** The first entry of a list, as WooCommerce writes one: "first, second", with a comma in an entry as "\,". */
+const firstOf = (list: string) => (/^(?:[^\\,]+|\\,?)*/.exec(list)?.[0] ?? '').replaceAll('\\,', ',').trim();
+
 /** "1.299" is 1299 in a German list and 1.30 in an American one. */
 const CAN_BE_TWO_PRICES = /^\D*[1-9]\d{0,2}\.\d{3}\D*$/;
 
@@ -135,13 +138,13 @@ function readRow(
   let description = valueOf('description');
   let category = valueOf('category');
   if (isWooCommerce) {
-    // Its line breaks are written "\n", and its categories as a list, a comma in one as "\,".
+    // Its line breaks are written "\n".
     description = description.replaceAll('\\n', '\n');
-    category = (/^(?:\\,|[^,])*/.exec(category)?.[0] ?? '').replaceAll('\\,', ',').trim();
+    category = firstOf(category);
   }
-  if (description.length > MAX_TEXT_LENGTH) return { error: `The description of "${name}" is longer than ${MAX_TEXT_LENGTH} characters` };
-  const imageUrl = valueOf('image_url').split(',')[0].trim();
-  if (imageUrl.length > MAX_TEXT_LENGTH) return { error: `The image address of "${name}" is longer than ${MAX_TEXT_LENGTH} characters` };
+  if (takesMoreThan(MAX_DESCRIPTION, [description])) return { error: tooLong(`The description of "${name}"`, MAX_DESCRIPTION) };
+  const imageUrl = firstOf(valueOf('image_url'));
+  if (takesMoreThan(MAX_IMAGE_URL, [imageUrl])) return { error: tooLong(`The image address of "${name}"`, MAX_IMAGE_URL, ONE_LINK) };
   if (category.length > MAX_CATEGORY_LENGTH) {
     category = (category.split('>').at(-1) ?? '').trim().slice(0, MAX_CATEGORY_LENGTH); // of a path its last part
   }

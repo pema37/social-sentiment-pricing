@@ -19,6 +19,8 @@ the product already has is not a change; a product without such a link (no link,
 disconnected store) behaves as before (its price changes, with its MANUAL row and its
 price_update event).
 
+The second refusal of the route is here, too: a price limit that would cross the other one (BUG-675).
+
 The route module is loaded from its file on the real application modules (conftest.py), the
 database is SQLite, the price_update broadcast is a stand-in. Nothing is sent over the network.
 """
@@ -34,6 +36,8 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy import event
+from sqlalchemy.dialects import postgresql
 from sqlmodel import SQLModel, select
 
 # The class itself, kept before any test replaces httpx.AsyncClient (see conftest.network).
@@ -309,3 +313,98 @@ def test_the_refusal_reads_as_it_is_in_the_frontend():
         for word in ("already exists", "incorrect email or password", "deactivated", "expired", "could not validate")
     )
     assert not ("invalid" in lower and "token" in lower)
+
+
+# ---------------------------------------------------------------------------
+# The two price limits
+# ---------------------------------------------------------------------------
+
+
+async def limited(session_factory, tables, product_id, lowest, highest):
+    async with session_factory() as session:
+        product = await session.get(tables.Product, product_id)
+        product.min_price, product.max_price = Decimal(lowest), Decimal(highest)
+        await session.commit()
+
+
+@pytest.mark.parametrize(
+    ("change", "would_be"),
+    [
+        ({"max_price": "22"}, "25.00 and 22.00"),
+        ({"max_price": "25.004"}, "25.00 and 25.00"),
+        ({"min_price": "35", "name": "Toner 50 ml"}, "35.00 and 30.00"),
+        ({"min_price": "35", "max_price": "34"}, "35.00 and 34.00"),
+    ],
+    ids=["max", "the same", "min", "both"],
+)
+async def test_the_price_limits_do_not_cross(api, shop, session_factory, tables, change, would_be):
+    """The form sends the limit that was changed. The other one can be newer than what the form shows (BUG-675)."""
+    await limited(session_factory, tables, shop.unlinked, "25", "30")
+
+    response = await api.patch(f"/api/v1/products/{shop.unlinked}", json=change)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == (
+        f"Min price must be less than max price. With this change they would be {would_be}."
+    )
+    product = await stored(session_factory, tables, shop.unlinked)
+    assert (product.name, product.min_price, product.max_price) == ("Toner", Decimal("25.00"), Decimal("30.00"))
+
+
+@pytest.mark.parametrize(
+    ("change", "lowest", "highest"),
+    [
+        ({"max_price": "26"}, "25.00", "26.00"),
+        ({"min_price": "35", "max_price": "40"}, "35.00", "40.00"),
+        ({"min_price": None, "max_price": "22"}, None, "22.00"),
+    ],
+    ids=["one", "both", "one is taken away"],
+)
+async def test_other_price_limits_are_stored(api, shop, session_factory, tables, change, lowest, highest):
+    await limited(session_factory, tables, shop.unlinked, "25", "30")
+
+    response = await api.patch(f"/api/v1/products/{shop.unlinked}", json=change)
+
+    assert response.status_code == 200, response.text
+    assert (response.json()["min_price"], response.json()["max_price"]) == (lowest, highest)
+
+
+async def test_limits_that_are_stored_crossed_stop_no_other_edit(api, shop, session_factory, tables):
+    """An API client can send the whole product back. The limits are looked at when one of them changes."""
+    await limited(session_factory, tables, shop.unlinked, "30", "20")
+
+    renamed = await api.patch(
+        f"/api/v1/products/{shop.unlinked}", json={"name": "Toner 50 ml", "min_price": "30", "max_price": "20"}
+    )
+    raised = await api.patch(f"/api/v1/products/{shop.unlinked}", json={"max_price": "25"})
+
+    assert (renamed.status_code, renamed.json()["name"]) == (200, "Toner 50 ml")
+    assert raised.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("change", "lock"),
+    [
+        ({"max_price": "30"}, "FOR NO KEY UPDATE"),
+        ({"max_price": "30", "sku": "SKU-20"}, "FOR UPDATE"),
+        ({"name": "Toner 50 ml"}, None),
+    ],
+    ids=["a limit", "with a new SKU", "no limit"],
+)
+async def test_of_two_edits_at_once_the_second_sees_the_limit_of_the_first(api, shop, sqlite, change, lock):
+    """
+    SQLite has no row locks: the statements as PostgreSQL gets them. The lock is the one the UPDATE takes: a weaker
+    one first, and a sync that has linked the product and is about to change it would wait for the edit, and the
+    edit for the sync.
+    """
+    statements = []
+
+    @event.listens_for(sqlite.engine.sync_engine, "before_execute")
+    def _sent(_connection, statement, *_):
+        statements.append(" ".join(str(statement.compile(dialect=postgresql.dialect())).split()))
+
+    response = await api.patch(f"/api/v1/products/{shop.unlinked}", json=change)
+
+    assert response.status_code == 200, response.text
+    locks = [sql.partition(" FOR ")[2] for sql in statements if " FOR " in sql]
+    assert locks == ([lock.removeprefix("FOR ")] if lock else [])

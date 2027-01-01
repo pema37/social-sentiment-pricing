@@ -19,14 +19,25 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from core.text_limits import Description, ImageUrl, at_most_bytes, no_longer_than
+
 # The largest value products.base_price, current_price, min_price, max_price and cost hold
 # (NUMERIC(10,2)). The CSV import checks the same bound per row (services/products/import_service.py).
 MAX_PRICE = Decimal("99999999.99")
 
-# The most characters of a description or an image's address. A page of the product list has a hundred products with
-# all of their texts: with descriptions of 1 MB, a request of a few bytes was answered with 100 MB (BUG-673).
-MAX_TEXT = 100_000
-Keyword = Annotated[str, StringConstraints(max_length=255)]
+# A page of the product list has a hundred products with all of their texts: with descriptions of 1 MB, a request of a
+# few bytes was answered with 100 MB (BUG-673). With these limits and those of core/text_limits.py it is 16 MB.
+Keyword = Annotated[
+    str,
+    StringConstraints(max_length=255),
+    no_longer_than(255, "A keyword can have at most 255 characters. Separate keywords with commas."),
+]
+Keywords = Annotated[
+    list[Keyword],
+    Field(max_length=1_000, fail_fast=True),
+    at_most_bytes(50_000, "All keywords together"),
+    no_longer_than(1_000, "A product can have at most 1,000 keywords."),
+]
 
 # Kept without the blanks around it, as the CSV import keeps it: blanks alone are no name.
 ProductName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
@@ -37,26 +48,26 @@ ProductName = Annotated[str, StringConstraints(strip_whitespace=True, min_length
 class ProductCreate(BaseModel):
     name: ProductName
     sku: str | None = Field(default=None, max_length=100)
-    description: str | None = Field(default=None, max_length=MAX_TEXT)
+    description: Description | None = None
     base_price: Decimal = Field(..., gt=0, le=MAX_PRICE)
     category: str | None = Field(default=None, max_length=100)
-    image_url: str | None = Field(default=None, max_length=MAX_TEXT)
+    image_url: ImageUrl | None = None
     is_active: bool = True
     cost: Decimal | None = Field(default=None, ge=0, le=MAX_PRICE, description="Cost to acquire/produce")
     min_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
     max_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
     sentiment_multiplier: Decimal = Field(default=Decimal("0.2"), ge=0, le=1)
     auto_pricing_enabled: bool = False
-    keywords: list[Keyword] = Field(default=[], max_length=1_000, fail_fast=True)
+    keywords: Keywords = []
 
 
 class ProductUpdate(BaseModel):
     name: ProductName | None = None
     category: str | None = Field(default=None, max_length=100)
-    image_url: str | None = Field(default=None, max_length=MAX_TEXT)
+    image_url: ImageUrl | None = None
     is_active: bool | None = None
     sku: str | None = Field(default=None, max_length=100)
-    description: str | None = Field(default=None, max_length=MAX_TEXT)
+    description: Description | None = None
     base_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
     current_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
     cost: Decimal | None = Field(default=None, ge=0, le=MAX_PRICE)
@@ -64,7 +75,7 @@ class ProductUpdate(BaseModel):
     max_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
     sentiment_multiplier: Decimal | None = Field(default=None, ge=0, le=1)
     auto_pricing_enabled: bool | None = None
-    keywords: list[Keyword] | None = Field(default=None, max_length=1_000, fail_fast=True)
+    keywords: Keywords | None = None
 
     @field_validator(
         "name",

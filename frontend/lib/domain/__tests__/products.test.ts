@@ -7,6 +7,7 @@ import {
   formDataToUpdateRequest,
   validateProductForm,
   validateAndCreate,
+  validateAndUpdate,
   DEFAULT_PRODUCT_FORM,
   productsEmptyMessage,
 } from '../products';
@@ -156,6 +157,25 @@ describe('validateProductForm', () => {
     const form = { ...DEFAULT_PRODUCT_FORM, name: 'Test', base_price: '10', sentiment_multiplier: value };
 
     expect(validateProductForm(form)).toEqual({});
+  });
+
+  // As the API counts (backend/core/text_limits.py): the bytes of a text in its answer (BUG-675).
+  const SOME_COUNT_MORE =
+    'Accented letters, other alphabets, emoji, quotation marks and line breaks count as more than one.';
+  it.each<[string, 'description' | 'image_url' | 'keywords', string | string[], string | string[], string]>([
+    ['a description', 'description', 'x'.repeat(100_000), 'x', `The description can have at most 100,000 characters. ${SOME_COUNT_MORE}`],
+    ['a description of emoji', 'description', '\u{1F600}'.repeat(25_000), 'x', `The description can have at most 100,000 characters. ${SOME_COUNT_MORE}`],
+    ['a description of line breaks', 'description', `x${'\n'.repeat(49_999)}x`, 'x', `The description can have at most 100,000 characters. ${SOME_COUNT_MORE}`],
+    ['a picture address', 'image_url', 'x'.repeat(8_000), 'x', 'The image URL can have at most 8,000 characters. Use a link to one picture, not the picture itself.'],
+    ['a keyword', 'keywords', ['\u{1F600}'.repeat(255)], ['x'.repeat(256)], 'A keyword can have at most 255 characters. Separate keywords with commas.'],
+    ['keywords', 'keywords', Array(1_000).fill('serum'), ['serum'], 'A product can have at most 1,000 keywords.'],
+    ['all keywords together', 'keywords', Array(200).fill('x'.repeat(250)), ['x'], `All keywords together can have at most 50,000 characters. ${SOME_COUNT_MORE}`],
+  ])('refuses %s longer than the API takes', (_what, field, most, more, message) => {
+    const errorsWith = (value: string | string[]) =>
+      validateProductForm({ ...DEFAULT_PRODUCT_FORM, name: 'Test', base_price: '10', [field]: value });
+
+    expect(errorsWith(most)).toEqual({});
+    expect(errorsWith(typeof most === 'string' ? `${most}${more}` : [...most, ...more])).toEqual({ [field]: message });
   });
 
   it('passes with valid data', () => {
@@ -362,4 +382,47 @@ describe('validateAndCreate', () => {
   });
 });
 
+describe('validateAndUpdate', () => {
+  const opened = { ...DEFAULT_PRODUCT_FORM, name: 'Mug', base_price: '20.00', min_price: '15.00', keywords: ['mug', 'cup'] };
 
+  it('sends only what differs from the form as it was opened', () => {
+    expect(validateAndUpdate(opened, opened)).toEqual({ success: true, data: {} });
+    expect(validateAndUpdate({ ...opened, name: ' Cup ', base_price: '25', min_price: '', keywords: ['mug'] }, opened)).toEqual({
+      success: true,
+      data: { name: 'Cup', base_price: '25', min_price: null, keywords: ['mug'] },
+    });
+  });
+
+  // Stored before the API had limits for them. Every save sent them, and was refused (BUG-675).
+  it('neither sends nor refuses a text that is too long and was not touched', () => {
+    const long = { ...opened, description: 'x'.repeat(100_001), image_url: 'x'.repeat(8_001), keywords: ['x'.repeat(256)] };
+
+    expect(validateAndUpdate({ ...long, base_price: '25' }, long)).toEqual({ success: true, data: { base_price: '25' } });
+    expect(validateAndUpdate({ ...long, base_price: '10', cost: 'ten' }, long)).toEqual({
+      success: false,
+      errors: { base_price: 'Base price cannot be below min price', cost: 'Must be a positive number' },
+    });
+    expect(validateAndUpdate({ ...long, description: 'x'.repeat(100_002) }, long)).toEqual({
+      success: false,
+      errors: { description: expect.stringMatching(/^The description can have at most 100,000 characters\./) },
+    });
+  });
+
+  it.each<[string, Partial<typeof opened>, Partial<typeof opened>, object]>([
+    ['min price', { min_price: '30' }, {}, { base_price: 'Base price cannot be below min price' }],
+    ['max price', { max_price: '12' }, { base_price: '12' }, { min_price: 'Min price must be less than max price' }],
+  ])('checks a changed %s against the prices that stay', (_field, changed, stored, errors) => {
+    const before = { ...opened, ...stored };
+    expect(validateAndUpdate({ ...before, ...changed }, before)).toEqual({ success: false, errors });
+  });
+
+  it('does not check prices that were not touched against each other', () => {
+    const before = { ...opened, min_price: '30', max_price: '25' };
+    expect(validateAndUpdate({ ...before, name: 'Cup' }, before)).toEqual({ success: true, data: { name: 'Cup' } });
+  });
+
+  // A save that failed can be stored: its answer was lost.
+  it('sends what an earlier save sent once more, also when it was put back', () => {
+    expect(validateAndUpdate(opened, opened, ['name'])).toEqual({ success: true, data: { name: 'Mug' } });
+  });
+});

@@ -414,6 +414,25 @@ describe('what the form refuses', () => {
     expect(validateRuleForm(form(values))).toEqual({ [field]: text });
   });
 
+  // What the API takes (backend/schemas/pricing.py): it counts the bytes of all categories together, an emoji is four.
+  it.each<[string, Partial<PricingRule>, RegExp]>([
+    ['products', { applies_to_products: Array.from({ length: 3_001 }, (_, n) => `p-${n}`) }, /^A rule can have at most 3,000 products\. Choose fewer, /],
+    ['categories', { applies_to_categories: Array.from({ length: 1_001 }, (_, n) => `c-${n}`) }, /^A rule can have at most 1,000 categories\. Choose fewer, /],
+    ['emoji in its categories', { applies_to_categories: Array(126).fill('\u{1F600}'.repeat(100)) }, /^All categories together can have at most 50,000 characters\. /],
+  ])('too many %s, unless they are stored and were left alone', (_what, scope, message) => {
+    const [[field, all]] = Object.entries(scope) as [keyof RuleFormData, string[]][];
+    const scope_type = field === 'applies_to_products' ? 'multiple' : 'categories';
+    expect(validateRuleForm(form({ scope_type, [field]: all.slice(1) }))).toEqual({});
+    expect(validateRuleForm(form({ scope_type, [field]: all }))).toEqual({ [field]: expect.stringMatching(message) });
+
+    // Stored with more before there were limits, the rule can still be changed in everything else (BUG-675).
+    const stored = ruleToFormData({ ...STORED, applies_to_all_products: false, ...scope });
+    const renamed = change(stored, { name: 'New name' });
+    expect(validateRuleForm(renamed)).toEqual({});
+    expect(formDataToChanges(renamed)).toEqual({ name: 'New name' });
+    expect(validateRuleForm(change(stored, { [field]: [...all] }))).toHaveProperty(field);
+  });
+
   it('a priority that is no whole number from 0 to 100', () => {
     for (const priority of [-1, 101, 1.5]) {
       expect(validateRuleForm(form({ priority })), String(priority)).toEqual({ priority: 'Enter a whole number from 0 to 100' });

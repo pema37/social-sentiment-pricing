@@ -2,6 +2,7 @@
 
 // lib/hooks/use-products.ts
 
+import { useState } from 'react';
 import { keepPreviousData, useQueries, useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { productsApi } from '@/lib/api';
 import { allPages } from '@/lib/api/all-pages';
@@ -56,6 +57,35 @@ export function useProduct(id: string | null) {
     enabled: !!id,
     staleTime: 30 * 1000,
   });
+}
+
+/**
+ * A product, for the form that edits it.
+ *
+ * The form takes its values once, and a save sends what differs from them (BUG-675). So it opens with
+ * the product as it is now, never with the copy that another screen has left in the cache: that one can
+ * show auto-pricing off when it has been switched on in the list since, and a save would leave it on.
+ *
+ * Once it is open, a reload that fails leaves it so, and none starts by itself (staleTime): the form
+ * would not take it. Without a connection it opens when that is back (isOffline).
+ */
+export function useProductToEdit(id: string) {
+  const { data, dataUpdatedAt, error, fetchStatus, refetch } = useQuery({
+    queryKey: productKeys.detail(id),
+    queryFn: () => productsApi.getById(id),
+    refetchOnMount: 'always',
+    staleTime: Infinity,
+  });
+  const [copyFrom] = useState(dataUpdatedAt); // 0 when there is no copy
+  const product = dataUpdatedAt === copyFrom ? undefined : data;
+
+  return {
+    product,
+    isLoading: !product && fetchStatus !== 'idle',
+    isOffline: !product && fetchStatus === 'paused',
+    error,
+    refetch,
+  };
 }
 
 /** What a screen that only has a product's id shows for it. */

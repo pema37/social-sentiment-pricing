@@ -86,6 +86,25 @@ class StoreManagedPriceError(Exception):
         super().__init__(STORE_MANAGED_PRICE_MESSAGE)
 
 
+class PriceLimitsError(Exception):
+    """update() would leave the product with a min price that is not below its max price. Nothing was applied."""
+
+
+def _check_price_limits(product: Product, changes: dict[str, Any]) -> None:
+    """
+    The form compares the two limits it shows, and sends only the one that was changed: the other can be a newer
+    one by now (BUG-675). Limits that were stored that way stay, whatever else the update changes.
+    """
+    limits = [_to_the_cent(changes.get(name, getattr(product, name))) for name in ("min_price", "max_price")]
+    if None in limits or limits == [product.min_price, product.max_price]:
+        return
+    lowest, highest = limits
+    if lowest >= highest:
+        raise PriceLimitsError(
+            f"Min price must be less than max price. With this change they would be {lowest} and {highest}."
+        )
+
+
 def _to_the_cent(value: Any) -> Decimal | None:
     """A price as the NUMERIC(10, 2) column keeps it; None for no number."""
     if value is None or isinstance(value, bool):
@@ -288,16 +307,24 @@ class ProductService:
 
         Raises:
             StoreManagedPriceError: current_price would change, and the store owns the price.
+            PriceLimitsError: min_price or max_price would change, and the two would cross.
         """
         product = await self.get_by_id(product_id, user_id)
 
         if not product:
             return None
 
-        old_price = product.current_price
-
         # Only update provided fields
         update_data = data.model_dump(exclude_unset=True)
+        if "min_price" in update_data or "max_price" in update_data:
+            # Of two edits at once the second waits here, and sees the limit the first one set. The lock is the one
+            # the update takes itself: a new SKU is a key of the row.
+            locked = {"populate_existing": True, "with_for_update": {"key_share": "sku" not in update_data}}
+            if not await self.session.get(Product, product_id, **locked):
+                return None  # deleted meanwhile
+            _check_price_limits(product, update_data)
+
+        old_price = product.current_price
         if (
             "current_price" in update_data
             and _to_the_cent(update_data["current_price"]) != _to_the_cent(old_price)

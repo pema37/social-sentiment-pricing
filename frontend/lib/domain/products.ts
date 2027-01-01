@@ -9,6 +9,7 @@ import type {
   ProductPlatformFilter,
   UpdateProductRequest,
 } from '@/types/product';
+import { MAX_DESCRIPTION, MAX_IMAGE_URL, ONE_LINK, takesMoreThan, tooLong } from './field-limits';
 
 
 // ============================================
@@ -61,15 +62,34 @@ const optionalPriceLimit = optionalPositiveDecimal.refine((val) => parseFloat(va
   message: 'Must be more than 0, or left empty',
 });
 
+/** What the API takes of keywords (backend/schemas/product.py). */
+const MAX_KEYWORD_LENGTH = 255;
+const MAX_KEYWORDS = 1_000;
+const MAX_ALL_KEYWORDS = 50_000;
+
+const keywordList = z.array(z.string())
+  // Python counts an emoji as one character, .length as two.
+  .refine((keywords) => keywords.every((keyword) => Array.from(keyword).length <= MAX_KEYWORD_LENGTH), {
+    message: `A keyword can have at most ${MAX_KEYWORD_LENGTH} characters. Separate keywords with commas.`,
+  })
+  .refine((keywords) => keywords.length <= MAX_KEYWORDS, { message: 'A product can have at most 1,000 keywords.' })
+  .refine((keywords) => !takesMoreThan(MAX_ALL_KEYWORDS, keywords), {
+    message: tooLong('All keywords together', MAX_ALL_KEYWORDS),
+  });
+
 /**
  * Form data schema - validates the raw form input
  */
 export const productFormSchema = z.object({
   name: z.string().trim().min(1, 'Product name is required'),
   sku: z.string(),
-  description: z.string(),
+  description: z.string().refine((text) => !takesMoreThan(MAX_DESCRIPTION, [text.trim()]), {
+    message: tooLong('The description', MAX_DESCRIPTION),
+  }),
   category: z.string(),
-  image_url: z.string(),
+  image_url: z.string().refine((url) => !takesMoreThan(MAX_IMAGE_URL, [url.trim()]), {
+    message: tooLong('The image URL', MAX_IMAGE_URL, ONE_LINK),
+  }),
   is_active: z.boolean(),
   base_price: requiredPositiveDecimal,
   cost: optionalPositiveDecimal,
@@ -77,8 +97,11 @@ export const productFormSchema = z.object({
   max_price: optionalPriceLimit,
   sentiment_multiplier: requiredMultiplier,
   auto_pricing_enabled: z.boolean(),
-  keywords: z.array(z.string()),
+  keywords: keywordList,
 }).superRefine((data, ctx) => {
+  // Each path has both fields, first the one the message stands under: an edit that changes either is
+  // checked (validateProductForm).
+
   // Validate min_price < max_price if both provided
   if (data.min_price && data.max_price) {
     const min = parseFloat(data.min_price);
@@ -87,7 +110,7 @@ export const productFormSchema = z.object({
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: 'Min price must be less than max price',
-        path: ['min_price'],
+        path: ['min_price', 'max_price'],
       });
     }
   }
@@ -101,7 +124,7 @@ export const productFormSchema = z.object({
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: 'Base price cannot be below min price',
-          path: ['base_price'],
+          path: ['base_price', 'min_price'],
         });
       }
     }
@@ -111,7 +134,7 @@ export const productFormSchema = z.object({
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: 'Base price cannot exceed max price',
-          path: ['base_price'],
+          path: ['base_price', 'max_price'],
         });
       }
     }
@@ -267,9 +290,9 @@ export function formDataToUpdateRequest(form: ProductFormData): UpdateProductReq
 
 /**
  * Validate form data using Zod schema
- * Returns errors object compatible with form state
+ * Returns errors object compatible with form state. Of an edit only the errors of the `changed` fields.
  */
-export function validateProductForm(form: ProductFormData): ProductFormErrors {
+export function validateProductForm(form: ProductFormData, changed?: (keyof ProductFormData)[]): ProductFormErrors {
   const result = productFormSchema.safeParse(form);
   
   if (result.success) {
@@ -278,6 +301,7 @@ export function validateProductForm(form: ProductFormData): ProductFormErrors {
 
   const errors: ProductFormErrors = {};
   for (const issue of result.error.issues) {
+    if (changed && !issue.path.some((field) => changed.includes(field as keyof ProductFormData))) continue;
     const path = issue.path[0] as keyof ProductFormData;
     if (path && !errors[path]) {
       errors[path] = issue.message;
@@ -311,26 +335,28 @@ export function validateAndCreate(form: ProductFormData):
 }
 
 /**
- * Validate and transform for update - one step
+ * Validate and transform for update - one step. Only what differs from the form as the product filled it
+ * (`opened`) is checked and sent: a text stored before the API had a limit for it stays as it is, and does
+ * not keep the merchant from changing the price (BUG-675).
+ *
+ * sentBefore: the fields that earlier saves of the form sent. A save that failed can be stored (its answer
+ * was lost), so they are sent again, also where the merchant put back what was loaded.
  */
-export function validateAndUpdate(form: ProductFormData): 
+export function validateAndUpdate(form: ProductFormData, opened: ProductFormData, sentBefore: string[] = []):
   | { success: true; data: UpdateProductRequest }
   | { success: false; errors: ProductFormErrors } {
-  
-  const validation = productFormSchema.safeParse(form);
-  
-  if (!validation.success) {
-    const errors: ProductFormErrors = {};
-    for (const issue of validation.error.issues) {
-      const path = issue.path[0] as keyof ProductFormData;
-      if (path && !errors[path]) {
-        errors[path] = issue.message;
-      }
-    }
+
+  const changed = (Object.keys(form) as (keyof ProductFormData)[]).filter(
+    (field) => sentBefore.includes(field) || JSON.stringify(form[field]) !== JSON.stringify(opened[field])
+  );
+
+  const errors = validateProductForm(form, changed);
+  if (Object.keys(errors).length > 0) {
     return { success: false, errors };
   }
-  
-  return { success: true, data: formDataToUpdateRequest(form) };
+
+  const request = formDataToUpdateRequest(form);
+  return { success: true, data: Object.fromEntries(changed.map((field) => [field, request[field]])) as UpdateProductRequest };
 }
 
 // ============================================

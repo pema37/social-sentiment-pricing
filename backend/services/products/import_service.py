@@ -26,12 +26,14 @@ the exception's type, never its text.
 """
 
 import logging
+import re
 from decimal import Decimal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.text_limits import Description, ImageUrl
 from models.product import Product
 from services.price_text import price_alone
 
@@ -43,7 +45,6 @@ logger = logging.getLogger(__name__)
 MAX_PRICE = Decimal("99999999.99")
 MIN_PRICE = Decimal("0.01")
 _HALF_CENT = Decimal("0.005")
-MAX_TEXT = 100_000  # characters of a description or an image's address, as in schemas/product.py (BUG-673)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -61,9 +62,9 @@ class ImportProductRow(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     sku: str | None = Field(default=None, max_length=100)
     base_price: Decimal = Field(..., gt=0)
-    description: str | None = Field(default=None, max_length=MAX_TEXT)
+    description: Description | None = None
     category: str | None = Field(default=None, max_length=100)
-    image_url: str | None = Field(default=None, max_length=MAX_TEXT)
+    image_url: ImageUrl | None = None
     stock_quantity: int | None = Field(default=None, ge=0)
 
     @field_validator("base_price", mode="before")
@@ -338,7 +339,10 @@ class ProductImportService:
 
         category = row.get("category") or row.get("Category") or row.get("Type") or row.get("Product Type") or None
 
-        image_url = row.get("image_url") or row.get("Image Src") or row.get("images") or None
+        # WooCommerce's "Images" has all pictures of a product, "first, second", with a comma in an address as "\,".
+        images = row.get("images") or row.get("Images") or ""
+        first_image = re.split(r"(?<!\\),", images, maxsplit=1)[0].replace("\\,", ",").strip()
+        image_url = row.get("image_url") or row.get("Image Src") or first_image or None
 
         return ImportProductRow(
             name=name,

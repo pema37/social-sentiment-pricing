@@ -10,6 +10,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from core.text_limits import at_most_bytes, no_longer_than
 from models.price_recommendation import RecommendationStatus
 from models.pricing_rule import RuleAction, RuleType
 from models.recommendation_outcome import OutcomeLabel
@@ -38,6 +39,23 @@ _HOUR = r"^([01][0-9]|2[0-3]):[0-5][0-9]$"
 RuleName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 Category = Annotated[str, StringConstraints(min_length=1, max_length=100)]
 
+# The products and categories a rule names. The rules are read again for each product that is priced: a rule with 250,000
+# categories made that slow (BUG-673). And a page of them has a hundred rules with all they name: with 10,000 products
+# and 1,000 categories in each it was an answer of 47 MB and more (BUG-675).
+RuleProducts = Annotated[
+    list[str],  # UUID strings
+    Field(max_length=3_000, fail_fast=True),
+    no_longer_than(
+        3_000, "A rule can have at most 3,000 products. Choose fewer, or apply it by category or to all products."
+    ),
+]
+RuleCategories = Annotated[
+    list[Category],
+    Field(max_length=1_000, fail_fast=True),
+    at_most_bytes(50_000, "All categories together"),
+    no_longer_than(1_000, "A rule can have at most 1,000 categories. Choose fewer, or apply it to all products."),
+]
+
 
 class _RuleValues(BaseModel):
     """
@@ -47,11 +65,10 @@ class _RuleValues(BaseModel):
     several values: services/pricing/rule_checks.py.
     """
 
-    # Which products: one, chosen ones, categories, or all (applies_to_all_products). The rules are read again for
-    # each product that is priced: a rule with 250,000 categories made that slow (BUG-673).
+    # Which products: one, chosen ones, categories, or all (applies_to_all_products).
     product_id: UUID | None = None
-    applies_to_products: list[str] | None = Field(default=None, max_length=10_000, fail_fast=True)  # UUID strings
-    applies_to_categories: list[Category] | None = Field(default=None, max_length=1000, fail_fast=True)
+    applies_to_products: RuleProducts | None = None
+    applies_to_categories: RuleCategories | None = None
 
     description: str | None = Field(default=None, max_length=500)
 

@@ -6,6 +6,7 @@ Place this file at: backend/tests/test_product_schemas.py
 Run with: pytest backend/tests/test_product_schemas.py -v
 """
 
+import json
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -115,22 +116,62 @@ class TestProductCreate:
             ProductCreate(name="Test", base_price=Decimal("10"), category="x" * 101)
 
     @pytest.mark.parametrize(
-        ("field", "most", "too_much"),
+        ("field", "most", "too_much", "refusal"),
         [
-            ("description", "x" * 100_000, "x" * 100_001),
-            ("image_url", "x" * 100_000, "x" * 100_001),
-            ("keywords", ["serum"] * 1_000, ["serum"] * 1_001),
-            ("keywords", ["x" * 255], ["x" * 256]),
+            ("description", "x" * 100_000, "x" * 100_001, "The description can have at most 100,000 characters. "),
+            ("image_url", "x" * 8_000, "x" * 8_001, "The image URL can have at most 8,000 characters. "),
+            ("keywords", ["serum"] * 1_000, ["serum"] * 1_001, "A product can have at most 1,000 keywords."),
+            (
+                "keywords",
+                ["x" * 250] * 200,
+                ["x" * 250] * 200 + ["x"],
+                "All keywords together can have at most 50,000 characters. ",
+            ),
+            ("keywords", ["x" * 255], ["x" * 256], "A keyword can have at most 255 characters. "),
         ],
-        ids=["description", "image_url", "keywords", "a keyword"],
+        ids=["description", "image_url", "keywords", "all keywords", "a keyword"],
     )
     @pytest.mark.parametrize("schema", [ProductCreate, ProductUpdate])
-    def test_what_a_page_of_the_list_can_hold(self, schema, field, most, too_much):
+    def test_what_a_page_of_the_list_can_hold(self, schema, field, most, too_much, refusal):
         """A hundred products with all of their texts are one page: with 1 MB in each, 100 MB (BUG-673)."""
         product = {"name": "Test", "base_price": Decimal("10")}
         assert getattr(schema(**product, **{field: most}), field) == most
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as exc:
             schema(**product, **{field: too_much})
+        (error,) = exc.value.errors()
+        assert (error["loc"][0], error["msg"][: len(refusal)]) == (field, refusal)
+
+    @pytest.mark.parametrize(
+        ("character", "size"),
+        [("x", 1), ("\u00e9", 2), ('"', 2), ("\n", 2), ("\u20ac", 3), ("\U0001f600", 4), ("\x01", 6)],
+        ids=["x", "e with an accent", "quotation mark", "line break", "euro sign", "emoji", "control character"],
+    )
+    @pytest.mark.parametrize("schema", [ProductCreate, ProductUpdate])
+    def test_a_text_counts_the_bytes_it_takes_in_the_answer(self, schema, character, size):
+        """By characters, a page of a hundred products could have 174 MB (BUG-675)."""
+        product = {"name": "Test", "base_price": Decimal("10")}
+        most = {
+            "description": character * (100_000 // size),
+            "image_url": character * (8_000 // size),
+            "keywords": [character * 200] * (50_000 // (200 * size)),
+        }
+
+        kept = schema(**product, **most)
+
+        assert {field: getattr(kept, field) for field in most} == most
+        assert 100 * len(json.dumps(most, ensure_ascii=False).encode()) < 16_000_000
+        for field, value in most.items():
+            with pytest.raises(ValidationError) as exc:
+                schema(**product, **{field: value + value[:1]})
+            assert [error["loc"] for error in exc.value.errors()] == [(field,)]
+
+    def test_a_text_far_over_its_limit_is_refused_by_its_length(self, monkeypatch):
+        """It is not written as JSON first: a request can have 1 MB, an import 5."""
+        monkeypatch.setattr("core.text_limits.json", None)
+        for field, value in (("description", "x" * 1_000_000), ("keywords", ["x" * 1_000_000])):
+            with pytest.raises(ValidationError) as exc:
+                ProductCreate(name="Test", base_price=Decimal("10"), **{field: value})
+            assert [error["loc"] for error in exc.value.errors()] == [(field,)]
 
     def test_cost_must_be_non_negative(self):
         with pytest.raises(ValidationError):

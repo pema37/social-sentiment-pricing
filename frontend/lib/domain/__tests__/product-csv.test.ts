@@ -101,6 +101,12 @@ describe('a WooCommerce export', () => {
     expect(only(csv(HEADER, '1,simple,,,Rake,1,,,1,,,10,"Home\\, Garden, Tools",')).category).toBe('Home, Garden');
   });
 
+  // It was cut at the comma: "https://shop.example/w_9\" (BUG-675).
+  it('keeps a comma inside the address of a picture', () => {
+    const images = 'https://shop.example/w_9\\,h_9/a.jpg, https://shop.example/b.jpg';
+    expect(only(csv(HEADER, `1,simple,,,Rake,1,,,1,,,10,,"${images}"`)).image_url).toBe('https://shop.example/w_9,h_9/a.jpg');
+  });
+
   it('names a variable product, whose price is in its variations', () => {
     const file = readProductFile(
       csv(HEADER, '1,variable,,,Hoodie,1,,,1,,,,Clothing,', '2,variation,H-B,,"Hoodie - Blue",1,,,1,,,"45",Clothing,')
@@ -167,15 +173,20 @@ describe("a merchant's own list", () => {
     ]);
   });
 
-  it('leaves out a row whose description or image address is too long to store', () => {
-    const most = 'x'.repeat(100_000);
+  // Counted as the server counts, in bytes of its answer: an emoji is four (BUG-675).
+  it.each([
+    ['letters', 'x', 1],
+    ['emoji', '\u{1F600}', 4],
+  ])('leaves out a row whose description or image address is too long to store, in %s', (_what, character, size) => {
+    const description = character.repeat(100_000 / size);
+    const address = character.repeat(8_000 / size);
     const file = readProductFile(
-      csv('name,price,description,image_url', `Sofa,5,${most},${most}`, `Lamp,5,${most}x,`, `Rug,5,,${most}x`)
+      csv('name,price,description,image_url', `Sofa,5,${description},${address}`, `Lamp,5,${description}x,`, `Rug,5,,${address}x`)
     );
-    expect(file.products.map((product) => product.name)).toEqual(['Sofa']);
+    expect(file.products).toMatchObject([{ name: 'Sofa', description, image_url: address }]);
     expect(file.errors).toEqual([
-      'Row 3: The description of "Lamp" is longer than 100000 characters',
-      'Row 4: The image address of "Rug" is longer than 100000 characters',
+      'Row 3: The description of "Lamp" can have at most 100,000 characters. Accented letters, other alphabets, emoji, quotation marks and line breaks count as more than one.',
+      'Row 4: The image address of "Rug" can have at most 8,000 characters. Use a link to one picture, not the picture itself.',
     ]);
   });
 

@@ -15,6 +15,7 @@ import type {
   UpdatePricingSettingsRequest,
 } from '@/types';
 import { confidenceLevel, confidenceValue, type ConfidenceLevel } from './confidence';
+import { takesMoreThan, tooLong } from './field-limits';
 
 // Import centralized error handling for API responses
 export { parseApiError, getErrorMessage, isAuthError } from '@/lib/api/errors';
@@ -56,6 +57,10 @@ const MAX_PRICE = 99_999_999.99;
 const MAX_HOURS = 8760;
 /** The largest whole number the backend stores. */
 const MAX_WHOLE_NUMBER = 2_147_483_647;
+/** What a rule can name, and the length of all its categories together. */
+const MAX_RULE_PRODUCTS = 3_000;
+const MAX_RULE_CATEGORIES = 1_000;
+const MAX_ALL_CATEGORIES = 50_000;
 
 interface NumberField {
   min: number;
@@ -146,6 +151,19 @@ export const ruleFormSchema = z.object({
   }
   if (data.scope_type === 'categories' && data.applies_to_categories.length === 0) {
     refuse('applies_to_categories', 'Select at least one category');
+  }
+  // A rule stored with more, before there were these limits, keeps it: an edit sends the scope only when it was
+  // changed. A copy always sends it, and gets these words from the API.
+  if (!keepsStoredScopes(data)) {
+    if (data.scope_type === 'multiple' && data.applies_to_products.length > MAX_RULE_PRODUCTS) {
+      refuse('applies_to_products', 'A rule can have at most 3,000 products. Choose fewer, or apply it by category or to all products.');
+    }
+    if (data.scope_type === 'categories' && data.applies_to_categories.length > MAX_RULE_CATEGORIES) {
+      refuse('applies_to_categories', 'A rule can have at most 1,000 categories. Choose fewer, or apply it to all products.');
+    }
+    if (data.scope_type === 'categories' && takesMoreThan(MAX_ALL_CATEGORIES, data.applies_to_categories)) {
+      refuse('applies_to_categories', tooLong('All categories together', MAX_ALL_CATEGORIES));
+    }
   }
 
   switch (data.rule_type) {

@@ -570,6 +570,22 @@ class TestARefusedValue:
         assert response.status_code == 422
         assert "SECRET" not in response.text
 
+    @pytest.mark.parametrize(
+        ("path", "field", "value", "text"),
+        [
+            (PRODUCTS, "image_url", "x" * 8_001, "The image URL can have at most 8,000 characters. "),
+            ("/api/v1/pricing/rules", "applies_to_products", ["x"] * 3_001, "A rule can have at most 3,000 products. "),
+        ],
+        ids=["product", "rule"],
+    )
+    async def test_says_in_words_what_is_too_long(self, signed_in, path, field, value, text):
+        """A page shows the merchant the text alone: "List should have at most ..." named no field (BUG-675)."""
+        response = await signed_in.post(path, json={field: value})
+
+        assert response.status_code == 422
+        (error,) = [error for error in response.json()["detail"] if error["loc"] == ["body", field]]
+        assert error["msg"].startswith(text)
+
     async def test_is_one_of_25_at_most(self, signed_in):
         response = await signed_in.post("/api/v1/products/import", json={"products": [{}] * 1000})
 

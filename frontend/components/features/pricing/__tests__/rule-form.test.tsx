@@ -292,6 +292,26 @@ describe('an edit of a rule', () => {
     expect(screen.queryByText(/^This rule also applies to/)).toBeNull();
   });
 
+  // Stored before there was a limit (BUG-675). An emoji counts four: with 130 of these categories it is 50,330 of 50,000.
+  it('leaves categories alone that are too long together, and says so under them when they are changed', async () => {
+    const categories = Array.from({ length: 131 }, (_, n) => `${n} ${'\u{1F600}'.repeat(96)}`);
+    const takeOut = (n: number) => fireEvent.click(screen.getByText(categories[n])); // by its role it takes seconds
+    edit({ applies_to_all_products: false, applies_to_categories: categories });
+    type('Describe what this rule does...', 'New words');
+    save();
+    await waitFor(() => expect(sent).toEqual([{ description: 'New words' }]));
+
+    takeOut(130);
+    save();
+    expect(screen.getByText(/^All categories together can have at most 50,000 characters\./)).toBeTruthy();
+    expect(sent).toHaveLength(1);
+
+    takeOut(129);
+    save();
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toMatchObject({ applies_to_categories: categories.slice(0, 129) });
+  });
+
   it('names a product without a name in what else the rule applies to', async () => {
     server.use(http.get(`${API}/api/v1/products`, page([{ id: 'p-1', name: '', category: 'Kitchen' }])));
     edit({ applies_to_all_products: false, product_id: 'p-1', applies_to_categories: ['Kitchen'] });

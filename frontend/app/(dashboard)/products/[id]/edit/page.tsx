@@ -5,7 +5,7 @@ import { useEffect } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { ArrowLeft, AlertCircle, RefreshCw } from 'lucide-react';
-import { useProduct } from '@/lib/hooks/use-products';
+import { useProductToEdit } from '@/lib/hooks/use-products';
 import { ProductForm } from '@/components/features/products';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -58,12 +58,7 @@ export default function EditProductPage() {
   const router = useRouter();
   const productId = params.id as string;
 
-  const {
-    data: product,
-    isLoading,
-    error,
-    refetch,
-  } = useProduct(productId);
+  const { product, isLoading, isOffline, error, refetch } = useProductToEdit(productId);
 
   // Scroll to top on page load
   useEffect(() => {
@@ -89,7 +84,13 @@ export default function EditProductPage() {
   if (isLoading) {
     return (
       <div className="max-w-3xl mx-auto">
-        <PageSkeleton />
+        {isOffline ? (
+          <p role="status" className="text-gray-600">
+            You are offline. The form opens as soon as this product can be loaded.
+          </p>
+        ) : (
+          <PageSkeleton />
+        )}
       </div>
     );
   }

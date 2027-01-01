@@ -216,18 +216,37 @@ class TestPricingRuleCreate:
 
 
 @pytest.mark.parametrize(
-    ("field", "values"),
+    ("field", "values", "refusal"),
     [
-        ("applies_to_products", [str(uuid.UUID(int=n)) for n in range(10_001)]),
-        ("applies_to_categories", [f"Serums {n}" for n in range(1001)]),
+        (
+            "applies_to_products",
+            [str(uuid.UUID(int=n)) for n in range(3_001)],
+            "A rule can have at most 3,000 products. Choose fewer, or apply it by category or to all products.",
+        ),
+        (
+            "applies_to_categories",
+            [f"Serums {n}" for n in range(1_001)],
+            "A rule can have at most 1,000 categories. Choose fewer, or apply it to all products.",
+        ),
+        # An emoji takes four bytes: 125 of these categories are 50,000.
+        (
+            "applies_to_categories",
+            ["\U0001f600" * 100] * 126,
+            "All categories together can have at most 50,000 characters. ",
+        ),
     ],
-    ids=["products", "categories"],
+    ids=["products", "categories", "all categories"],
 )
-def test_a_rule_names_so_many_products_or_categories_at_most(field, values):
-    """The rules are read again for each product that is priced (BUG-673). The form offers every product."""
+def test_a_rule_names_so_many_products_or_categories_at_most(field, values, refusal):
+    """
+    The rules are read again for each product that is priced (BUG-673), and a page of a hundred rules has all they
+    name: it could be 75 MB (BUG-675). The form offers every product.
+    """
     assert getattr(PricingRuleUpdate(**{field: values[:-1]}), field) == values[:-1]
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as exc:
         PricingRuleUpdate(**{field: values})
+    (error,) = exc.value.errors()
+    assert (error["loc"], error["msg"][: len(refusal)]) == ((field,), refusal)
 
 
 class TestPricingRuleUpdate:
