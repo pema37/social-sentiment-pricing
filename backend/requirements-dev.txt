@@ -13,10 +13,7 @@ pytest-cov==7.1.0
 # pyproject.toml passes --timeout=60 to every run; without this plugin pytest
 # exits with a usage error (exit code 4) before collecting a single test.
 pytest-timeout==2.4.0
-# Makes the `env = [...]` block in pyproject.toml take effect. 1.5.1 is the newest
-# release that accepts requirements.txt's python-dotenv==1.2.1 (1.6+ need a newer
-# python-dotenv and make `pip install -r requirements.txt -r requirements-dev.txt`
-# fail with ResolutionImpossible).
+# Makes the `env = [...]` block in pyproject.toml take effect.
 pytest-env==1.5.1
 # Async SQLite driver for tests/integration/test_price_apply_idempotency.py.
 aiosqlite==0.22.1

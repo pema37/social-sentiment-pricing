@@ -429,6 +429,12 @@ class TestAForm:
         "the boundary with something behind it": (FORM, PART + b"\r\n\r\n" + b"\r\n--xy" * 1000 + b"\r\n--x--\r\n"),
     }
 
+    # What comes in pieces is parsed as it comes, and these the parser refuses before their 4 KiB are full: it takes
+    # eight headers for a part.
+    BY_THE_PARSER = dict.fromkeys(
+        ["short headers", "headers that do not end"], (400, "There was an error parsing the body")
+    )
+
     @pytest.mark.parametrize("path", [LOGIN_FORM, WITH_IMAGE])
     @pytest.mark.parametrize("made_of", MADE_OF)
     async def test_of_more_than_that_is_refused(self, api, path, made_of):
@@ -441,7 +447,8 @@ class TestAForm:
         whole, pieces = [await api.post(path, content=content, headers=headers) for content in (body, in_pieces())]
 
         assert (whole.status_code, whole.json()["detail"]) == (413, FORM_TOO_LARGE)
-        assert (pieces.status_code, pieces.json()["detail"]) == (413, FORM_TOO_LARGE)
+        in_pieces_it_is = self.BY_THE_PARSER.get(made_of, (413, FORM_TOO_LARGE))
+        assert (pieces.status_code, pieces.json()["detail"]) == in_pieces_it_is
 
     @pytest.mark.parametrize(
         "content_types",
