@@ -21,16 +21,11 @@ export function NotificationBell() {
 
   // Real-time alerts: the one connection of the tab, from AlertsRealtimeProvider, which
   // shows the toast and refreshes these queries when an alert arrives.
-  const {
-    isConnected,
-    latestAlert,
-    alertCount: newAlertCount,
-    clearAlertCount
-  } = useAlertsRealtime();
+  const { isConnected, latestAlert } = useAlertsRealtime();
 
-  // Calculate total unread (API count + new real-time alerts)
-  const baseUnreadCount = unreadData?.unread_count ?? 0;
-  const totalUnread = baseUnreadCount + newAlertCount;
+  // The server's number alone: it is asked for again with every live alert, and counts it
+  // (BUG-1154: adding the live alerts to it counted each of them twice).
+  const totalUnread = unreadData?.unread_count ?? 0;
 
   // Close dropdown when clicking outside
   useEffect(() => {
@@ -42,13 +37,6 @@ export function NotificationBell() {
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
-
-  // Clear new alert count when dropdown is opened
-  useEffect(() => {
-    if (isOpen && newAlertCount > 0) {
-      clearAlertCount();
-    }
-  }, [isOpen, newAlertCount, clearAlertCount]);
 
   return (
     <div className="relative" ref={dropdownRef}>

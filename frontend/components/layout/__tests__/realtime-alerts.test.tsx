@@ -109,6 +109,7 @@ const alertsSocket = (socket: FakeWebSocket) => new URL(socket.url).pathname ===
 describe('DashboardShell real-time alerts', () => {
   let listRequests: URLSearchParams[];
   let ticketRequests: number;
+  let unreadOnTheServer: number;
 
   beforeEach(() => {
     FakeWebSocket.instances = [];
@@ -117,7 +118,11 @@ describe('DashboardShell real-time alerts', () => {
     useToastStore.getState().clearToasts();
     listRequests = [];
     ticketRequests = 0;
+    unreadOnTheServer = 0;
     server.use(
+      http.get('http://localhost:8000/api/v1/alerts/unread/count', () =>
+        HttpResponse.json({ unread_count: unreadOnTheServer })
+      ),
       http.get('http://localhost:8000/api/v1/alerts/', ({ request }) => {
         listRequests.push(new URL(request.url).searchParams);
         return HttpResponse.json({ items: [], total: 0, page: 1, page_size: 5, total_pages: 0 });
@@ -153,7 +158,7 @@ describe('DashboardShell real-time alerts', () => {
     expect(socket.sent.map((data) => JSON.parse(data))).toEqual([{ type: 'subscribe' }]);
   });
 
-  it('shows one toast per new alert, and both bells count it', async () => {
+  it('shows one toast per new alert, and both bells count it once (BUG-1154)', async () => {
     renderShell();
     // The socket is opened once its ticket has arrived.
     await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), { timeout: 4000 });
@@ -161,6 +166,9 @@ describe('DashboardShell real-time alerts', () => {
     act(() => sockets.forEach((socket) => socket.open()));
     useToastStore.getState().clearToasts();
 
+    // The alert is stored before it is sent, so the server's number holds it already; and one
+    // that came before the page was connected (a bell that counted on its own showed 1, then 3).
+    unreadOnTheServer = 2;
     act(() => sockets.forEach((socket) => socket.receive(NEW_ALERT)));
 
     expect(useToastStore.getState().toasts).toEqual([
@@ -170,7 +178,9 @@ describe('DashboardShell real-time alerts', () => {
         message: 'LampCo now sells Desk Lamp for $49.00',
       }),
     ]);
-    expect(screen.getAllByRole('button', { name: 'Notifications (1 unread)' })).toHaveLength(2);
+    await waitFor(() =>
+      expect(screen.getAllByRole('button', { name: 'Notifications (2 unread)' })).toHaveLength(2)
+    );
   });
 
   it('asks the alerts list for 5 alerts, with page_size (the API ignores limit)', async () => {

@@ -134,8 +134,6 @@ interface UseRealtimeAlertsOptions extends UseWebSocketOptions {
 
 interface UseRealtimeAlertsResult extends UseWebSocketResult {
   latestAlert: AlertMessage['data'] | null;
-  alertCount: number;
-  clearAlertCount: () => void;
 }
 
 export function useRealtimeAlerts(
@@ -149,7 +147,6 @@ export function useRealtimeAlerts(
   
   const [isConnected, setIsConnected] = useState(false);
   const [latestAlert, setLatestAlert] = useState<AlertMessage['data'] | null>(null);
-  const [alertCount, setAlertCount] = useState(0);
 
   // Create the client, register the handlers and connect, in one effect that only
   // `enabled` re-runs. The cleanup closes the socket.
@@ -181,7 +178,6 @@ export function useRealtimeAlerts(
       const alertData = (data as AlertMessage).data;
       
       setLatestAlert(alertData);
-      setAlertCount((prev) => prev + 1);
       
       // Invalidate alerts query to refresh the list
       queryClient.invalidateQueries({ queryKey: alertKeys.all });
@@ -210,17 +206,11 @@ export function useRealtimeAlerts(
     clientRef.current?.disconnect();
   }, []);
 
-  const clearAlertCount = useCallback(() => {
-    setAlertCount(0);
-  }, []);
-
   return {
     isConnected,
     connect,
     disconnect,
     latestAlert,
-    alertCount,
-    clearAlertCount,
   };
 }
 

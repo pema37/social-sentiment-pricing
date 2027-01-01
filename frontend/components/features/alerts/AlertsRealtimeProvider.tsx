@@ -28,8 +28,6 @@ const OFFLINE: AlertsRealtimeState = {
   connect: noop,
   disconnect: noop,
   latestAlert: null,
-  alertCount: 0,
-  clearAlertCount: noop,
 };
 
 const AlertsRealtimeContext = createContext<AlertsRealtimeState>(OFFLINE);
@@ -43,12 +41,13 @@ function showNewAlertToast(alert: NewAlert) {
 
 export function AlertsRealtimeProvider({ children }: { children: ReactNode }) {
   // useRealtimeAlerts also refreshes the alert queries (unread count, lists) on each new alert.
-  const { isConnected, connect, disconnect, latestAlert, alertCount, clearAlertCount } =
-    useRealtimeAlerts({ onNewAlert: showNewAlertToast });
+  const { isConnected, connect, disconnect, latestAlert } = useRealtimeAlerts({
+    onNewAlert: showNewAlertToast,
+  });
 
   const value = useMemo<AlertsRealtimeState>(
-    () => ({ isConnected, connect, disconnect, latestAlert, alertCount, clearAlertCount }),
-    [isConnected, connect, disconnect, latestAlert, alertCount, clearAlertCount]
+    () => ({ isConnected, connect, disconnect, latestAlert }),
+    [isConnected, connect, disconnect, latestAlert]
   );
 
   return <AlertsRealtimeContext.Provider value={value}>{children}</AlertsRealtimeContext.Provider>;
