@@ -404,8 +404,8 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
     for a product linked to two stores (or to two variants) the price could be pushed to
     the store that matched and never to the one that did not.
 
-    A product whose stores (or variants) do not share one price is skipped, as every other push
-    skips it (VARIANT_PRICES_DIFFER): its one price would overwrite those of the others (BUG-556).
+    A product whose stores (or variants) do not share one price is skipped, as an applied price
+    is refused (VARIANT_PRICES_DIFFER): its one price would overwrite those of the others (BUG-556).
     A store whose token cannot be had is asked for nothing; each of its products counts as failed and
     has a detail with the reason (TOKEN_REFRESH_UNAVAILABLE or CREDENTIALS_INVALID).
 

@@ -21,8 +21,8 @@ PATCHED (2026-12-11):
   (reason MANUAL, services/pricing/price_audit.py)
 - pricing-r3-2 / audit-r2-1: push_all_pending_prices pushed the product's one price to every
   variant link whose store price differed, overwriting variants that have another price. A
-  product whose active links do not share one store price is now pushed to none of them
-  (VARIANT_PRICES_DIFFER), as EcommercePushService.push_price does.
+  product whose items in the store do not share one price is now pushed to none of them
+  (VARIANT_PRICES_DIFFER).
 - push_all_pending_prices no longer returns an exception's text; a decrypt failure logs only
   the exception's type.
 - A store that did not take the price is answered with a fixed text per error_code
@@ -446,9 +446,10 @@ class PricePushService:
         FIX: Now iterates over variant-level links, so each variant gets
         pushed individually with the correct external_variant_id.
 
-        pricing-r3-2 (2026-12-11): a product whose active links do not share one store
+        pricing-r3-2 (2026-12-11): a product whose items in this store do not share one
         price is pushed to none of them: its links that need a push are counted as failed,
-        with error_code VARIANT_PRICES_DIFFER.
+        with error_code VARIANT_PRICES_DIFFER. Its price in another store does not count
+        (BUG-837): this push does not go there.
 
         What is read at the start only says which products to look at: each is read again, locked,
         when it comes to it (_push_pending_links).
@@ -580,32 +581,27 @@ class PricePushService:
         self, integration_id: UUID, only_product: UUID | None = None
     ) -> set[UUID]:
         """
-        pricing-r3-2 / audit-r2-1: the products linked to this integration (by a sync-enabled
-        link: those push_all_pending_prices pushes) whose active links (sync enabled, on an active
-        integration of any store: the links EcommercePushService.push_price pushes to) do not
-        share one store price, or have one that is unknown. One price pushed to all of them would
-        overwrite the variants that have another.
+        pricing-r3-2 / audit-r2-1: the products whose items in this store (the links with the sync
+        on: those push_all_pending_prices pushes) do not share one store price, or have one that is
+        unknown. One price pushed to all of them would overwrite the variants that have another.
 
-        The products are chosen by a subquery, not listed: one bind parameter per product broke a
-        store with more than about 32,766 linked products (asyncpg takes at most 32767).
+        Only this store's items: the push goes to no other. With those of the product's other stores
+        counted, the store that got a new price first kept it from the next (BUG-837). An applied
+        price goes to all of them at once, so EcommercePushService.push_price does compare them.
+
+        No bind parameter per product: a store with more than about 32,766 linked products broke
+        on them (asyncpg takes at most 32767).
         """
         # Deferred import: importing this module stays free of services.pricing.
         from services.pricing.ecommerce_push_service import variant_prices_differ
 
-        products_of_this_store = (
-            select(ProductIntegrationLink.product_id)
+        stmt = (
+            select(ProductIntegrationLink.product_id, ProductIntegrationLink.external_price)
             .where(ProductIntegrationLink.integration_id == integration_id)
             .where(ProductIntegrationLink.sync_enabled)
         )
         if only_product is not None:
-            products_of_this_store = products_of_this_store.where(ProductIntegrationLink.product_id == only_product)
-        stmt = (
-            select(ProductIntegrationLink.product_id, ProductIntegrationLink.external_price)
-            .join(Integration, ProductIntegrationLink.integration_id == Integration.id)
-            .where(ProductIntegrationLink.product_id.in_(products_of_this_store))
-            .where(ProductIntegrationLink.sync_enabled)
-            .where(Integration.status == IntegrationStatus.ACTIVE)
-        )
+            stmt = stmt.where(ProductIntegrationLink.product_id == only_product)
         result = await self.db.execute(stmt)
         store_prices: dict[UUID, list] = {}
         for product_id, external_price in result.all():

@@ -10,8 +10,8 @@ Pushing a product's price to a product with several store links (fixed 2026-12-1
   (audit-r2-1)   variant with another price was overwritten (1 kg at 10.00 and 5 kg at 40.00
                  both became 11.00). When a product has more than one active, sync-enabled link
                  and their store prices differ by more than 0.01, or one of them is unknown,
-                 nothing is pushed: VARIANT_PRICES_DIFFER. The same rule holds per product in
-                 PricePushService.push_all_pending_prices.
+                 nothing is pushed: VARIANT_PRICES_DIFFER. The same rule holds in
+                 PricePushService.push_all_pending_prices, for the product's links in that store.
   pricing-r3-10  A store token that cannot be decrypted (Bug 313.01) was reported as
                  ALL_PLATFORMS_FAILED (HTTP 400). It is a credentials failure now: the per-link
                  code INVALID_CREDENTIALS (BUG-323), so CREDENTIALS_INVALID_RECONNECT_REQUIRED for
@@ -667,14 +667,15 @@ class TestPushAllPendingPrices:
         assert (summary["pushed"], summary["failed"], summary["skipped"]) == (0, 1, 1)
         assert [error["error_code"] for error in summary["errors"]] == ["VARIANT_PRICES_DIFFER"]
 
-    async def test_another_stores_price_counts_as_a_variant_price(self, sessions, push_pending):
-        """As for an applied recommendation: the product's links in every active store decide."""
+    async def test_another_stores_price_does_not_count(self, sessions, push_pending):
+        """The push goes to one store. The other keeps its price: an applied one goes to both, and is refused."""
         seeded = await seed(sessions, [Variant("shopify", 10.0), Variant("woocommerce", 14.0)], current_price="12.00")
 
         summary = await push_pending.call(sessions, seeded, "shopify")
 
-        assert push_pending.sent == []
-        assert summary["failed"] == 1
+        assert push_pending.sent == [("variant-0", 12.0)]
+        assert (summary["pushed"], summary["failed"], summary["skipped"]) == (1, 0, 0)
+        assert await link_prices(sessions, seeded) == [12.0, 14.0]
 
     async def test_an_unexpected_error_is_reported_without_its_text(self, sessions, push_pending):
         """And it is that variant's alone: the others are pushed and counted. The links keep the old price until

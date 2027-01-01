@@ -581,9 +581,9 @@ async def another_product_sold_as(shop: Shop, *items: str):
     return product_id
 
 
-async def push_all(price_push, shop: Shop):
-    """A bulk push to the shop's store: ((pushed, failed, skipped), the error codes)."""
-    integration_id = await the_store(shop)
+async def push_all(price_push, shop: Shop, integration_id=None):
+    """A bulk push to a store, by default the shop's only one: ((pushed, failed, skipped), the error codes)."""
+    integration_id = integration_id or await the_store(shop)
     async with shop.sessions() as db:
         answer = await price_push(db).push_all_pending_prices(integration_id, shop.user_id)
         assert not db.in_transaction()
@@ -717,6 +717,26 @@ async def test_each_item_of_a_product_is_pushed_and_counted_by_itself(sessions, 
     stores.refuses.clear()
     assert await push_all(price_push, shop) == ((3, 0, 1), [])
     assert await links_of(sessions) == dict.fromkeys((FIRST, SECOND, THIRD, FOURTH), taken)
+
+
+async def test_two_stores_get_a_new_price_one_after_the_other(app, sessions, stores, price_push):
+    """The first store had the new price, the second still the old one: the push to the second was refused
+    (VARIANT_PRICES_DIFFER), and so was every apply, until the merchant set the price there (BUG-837)."""
+    shop = await a_shop_with_two_stores(sessions)
+    async with sessions() as db:
+        (await db.get(Product, shop.product_id)).current_price = Decimal("45.00")
+        links = (await db.execute(select(ProductIntegrationLink))).scalars().all()
+        store_of = {link.external_product_id: link.integration_id for link in links}
+        await db.commit()
+
+    assert await push_all(price_push, shop, store_of[FIRST]) == ((1, 0, 0), [])
+    assert await links_of(sessions) == {FIRST: (45.0, True), SECOND: (40.0, False)}
+    assert await push_all(price_push, shop, store_of[SECOND]) == ((1, 0, 0), [])
+    assert stores.sent == [(FIRST, 45.0), (SECOND, 45.0)]
+
+    recommendation_id = await shop.recommendation()
+    assert await press(app, sessions, shop, APPROVE, recommendation_id) is None
+    assert await links_of(sessions) == {FIRST: (39.2, True), SECOND: (39.2, True)}
 
 
 async def test_a_price_one_cent_from_the_stores_is_pushed(sessions, stores, price_push):
