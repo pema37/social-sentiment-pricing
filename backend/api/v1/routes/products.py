@@ -37,6 +37,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -331,7 +332,8 @@ async def delete_product(
 
         return None
 
-    except HTTPException:
+    except (HTTPException, SQLAlchemyError):
+        # core/exception_handlers.py answers for the database: 409 when it lost against another request.
         raise
     except Exception as e:
         logger.exception("Failed to delete product %s", product_id)

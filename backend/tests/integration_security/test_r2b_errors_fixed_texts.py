@@ -49,6 +49,8 @@ from uuid import uuid4
 import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.orm.exc import StaleDataError
 
 # The class itself, kept before any test replaces httpx.AsyncClient (see conftest.network).
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -236,6 +238,31 @@ async def test_a_failed_product_delete(routes, app_for, logged):
 
     assert_fixed_answer(response, 500, "Failed to delete the product.")
     assert_logged_once(logger)
+
+
+@pytest.mark.parametrize(
+    "lost",
+    [
+        DBAPIError("DELETE", {}, SimpleNamespace(sqlstate="40P01")),
+        DBAPIError("DELETE", {}, SimpleNamespace(sqlstate="23503")),
+        StaleDataError(),
+    ],
+    ids=["a deadlock", "something new names it", "the row is gone"],
+)
+async def test_a_product_deletion_that_lost_against_another_request(routes, app_for, logged, lost):
+    """Twice (services/pricing/row_locks.py, tried_twice): the merchant reads what to do (BUG-1059)."""
+    logger = logged(routes.products)
+    service = SimpleNamespace(delete=AsyncMock(side_effect=lost))
+    client = app_for(routes.products, overrides={routes.products.get_product_service: lambda: service})
+
+    response = await client.delete(f"/api/v1/products/{uuid4()}")
+
+    assert_fixed_answer(
+        response,
+        409,
+        "Something this needs was changed or deleted at the same moment. Reload the page and try again.",
+    )
+    assert logger.exception.call_count == 0
 
 
 async def test_a_failed_product_import(routes, app_for, logged):
