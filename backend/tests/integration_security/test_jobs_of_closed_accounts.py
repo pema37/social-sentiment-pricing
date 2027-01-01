@@ -21,6 +21,8 @@ import pytest
 import pytest_asyncio
 from sqlmodel import SQLModel, select
 
+from tests.hourly_run import run_hourly
+
 from .conftest import SQLITE_TYPES
 
 pytestmark = pytest.mark.timeout(300)
@@ -194,7 +196,7 @@ def recommend(db, merchants):
 
 class TestThePricingJobs:
     async def test_the_hourly_run_makes_no_recommendation(self, pricing, merchants, stores, rows):
-        result = await pricing._generate_all_recommendations()
+        result = await run_hourly(pricing)
 
         assert (result["products_checked"], result["recommendations_created"], result["errors"]) == (1, 1, 0)
         assert {row.user_id for row in await rows(table("price_recommendation.PriceRecommendation"))} == {
@@ -202,16 +204,16 @@ class TestThePricingJobs:
         }
         assert set(stores.asked) == {merchants.open.product}
 
-    @pytest.mark.parametrize("job", ["_generate_all_recommendations", "_apply_stuck_recommendations"])
+    @pytest.mark.parametrize("job", ["the hourly run", "_apply_stuck_recommendations"])
     async def test_no_price_is_changed_automatically(
         self, pricing, merchants, stores, recommend, rows, tables, monkeypatch, job
     ):
         """Nor do a closed account's recommendations, the oldest here, take the place of the others in a run."""
         monkeypatch.setattr(pricing, "_STUCK_BATCH_LIMIT", 1)
-        hourly = job == "_generate_all_recommendations"
+        hourly = job == "the hourly run"
         await recommend("pending" if hourly else "auto_approved")
 
-        await getattr(pricing, job)()
+        await (run_hourly(pricing) if hourly else getattr(pricing, job)())
 
         assert stores.pushed == [merchants.open.product]
         prices = {row.id: row.current_price for row in await rows(tables.Product)}

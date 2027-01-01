@@ -203,6 +203,30 @@ export interface RejectRecommendationRequest {
   reason?: string | null;
 }
 
+interface GenerationCounts {
+  message: string;
+  products_checked: number;
+  recommendations_created: number;
+  /** Of those, how many an automatic rule applied at once. */
+  recommendations_applied?: number;
+  results: Array<{
+    product_id: string;
+    product_name: string;
+    success: boolean;
+    recommendation_id?: string | null;
+    message?: string;
+    error?: string;
+  }>;
+}
+
+/**
+ * The answer to "Generate Recommendations" (POST /pricing/recommendations/generate-all). Too many
+ * products for one request are queued: they are worked on in the background, and the counts are 0.
+ */
+export type GenerationResult =
+  | (GenerationCounts & { queued?: undefined })
+  | (GenerationCounts & { queued: true; products_queued: number });
+
 // ============================================
 // PRICING SETTINGS TYPES
 // Matches: components["schemas"]["PricingSettingsResponse"]

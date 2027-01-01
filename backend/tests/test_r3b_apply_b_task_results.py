@@ -7,8 +7,8 @@ generate_recommendation_for_product, queued by check_competitor_prices) returned
 {"error": str(e)} as its Celery task result, which a task-status answer can show, and logged
 the error's text. An exception's text can carry SQL and its parameters, a store's answer or a
 token. The result is now a fixed text and the error's type, and the log line carries the type
-only. _generate_all_recommendations logged the text of the same errors (a product's
-generation, a merchant's automatic applies): the type only now too. The module's other
+only. The hourly generation logged the text of the same errors (a product's generation, a
+merchant's automatic applies): the type only now too. The module's other
 results carry counts, error codes and exception types only (checked in
 tests/test_pricing_tasks_failed_apply.py and tests/test_r2b_apply_stuck_task.py).
 
@@ -37,16 +37,19 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel
 
 import models  # noqa: F401  -- every table, so SQLAlchemy can configure the mappers
+from models.price_recommendation import PriceRecommendation
 from models.pricing_rule import PricingRule, RuleAction, RuleType
+from models.pricing_settings import PricingSettings
 from models.product import Product
 from models.user import User
+from tests.hourly_run import run_hourly
 
 pytest.importorskip(
     "aiosqlite",
     reason="needs the async SQLite driver aiosqlite (pip install -r requirements-dev.txt)",
 )
 
-TABLES = (User, Product, PricingRule)
+TABLES = (User, Product, PricingRule, PricingSettings, PriceRecommendation)
 
 # What no task result and no log line may carry: the text of the exceptions raised below.
 SECRET = "postgresql://app:s3cret@db.internal/ssp [parameters: {'access_token': 'shpua_123'}]"
@@ -130,7 +133,7 @@ class FailingRecommendationService:
     def __init__(self, db):
         self.db = db
 
-    async def generate_recommendation(self, product, user_id):
+    async def generate_recommendation(self, product, user_id, requested_by_merchant=False):
         raise RuntimeError(SECRET)
 
     async def expire_old_recommendations(self):
@@ -143,7 +146,7 @@ class FailingApprovalService:
     def __init__(self, db):
         self.db = db
 
-    async def process_auto_approvals(self, user_id):
+    async def process_auto_approvals(self, user_id, keep_going, begin_at):
         raise RuntimeError(SECRET)
 
 
@@ -202,6 +205,22 @@ async def test_a_failed_generation_returns_a_fixed_text_and_the_errors_type(
     assert "s3cret" not in caplog.text and "shpua_123" not in caplog.text
 
 
+async def test_a_product_that_gets_no_recommendation_is_no_failure(pricing_tasks, sessions, monkeypatch):
+    """The text covers a rule that matched and gave no price as well."""
+
+    class NothingToRecommend(FailingRecommendationService):
+        async def generate_recommendation(self, product, user_id, requested_by_merchant=False):
+            return None
+
+    owner_id, product_id = await a_product_with_a_rule(sessions)
+    monkeypatch.setattr(pricing_tasks, "RecommendationService", NothingToRecommend)
+
+    result = await pricing_tasks._generate_recommendation_for_product(str(product_id), str(owner_id))
+
+    message = "No rule gave a price or no price change needed"
+    assert result == {"success": True, "recommendation_id": None, "message": message}
+
+
 async def test_a_product_that_is_gone_is_reported_with_a_fixed_text(pricing_tasks, sessions):
     result = await pricing_tasks._generate_recommendation_for_product(str(uuid4()), str(uuid4()))
 
@@ -215,7 +234,7 @@ async def test_the_hourly_generation_logs_a_failure_by_its_type_only(pricing_tas
     monkeypatch.setattr(pricing_tasks, "ApprovalService", FailingApprovalService)
 
     with caplog.at_level(logging.INFO, logger="tests.apply_b.pricing_tasks"):
-        result = await pricing_tasks._generate_all_recommendations()
+        result = await run_hourly(pricing_tasks)
 
     assert (result["products_checked"], result["recommendations_created"], result["errors"]) == (1, 0, 1)
     assert caplog.text.count("RuntimeError") == 2

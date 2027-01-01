@@ -8,7 +8,7 @@ instance outside the session's own calls raises (MissingGreenlet):
 
   * _apply_stuck_recommendations read rec.id in its except branch: the first failed push
     raised there and ended the batch; no later recommendation was tried.
-  * _generate_all_recommendations read the product and the returned recommendation after
+  * the hourly generation read the product and the returned recommendation after
     generate_recommendation, then product.id in its except branch: the same.
   * _generate_recommendation_for_product read them too, and reported the error instead
     of the recommendation it had just stored.
@@ -60,6 +60,7 @@ from models.pricing_settings import PricingSettings
 from models.product import Product
 from models.recommendation_outcome import RecommendationOutcome
 from models.user import User
+from tests.hourly_run import run_hourly
 
 pytest.importorskip(
     "aiosqlite",
@@ -177,9 +178,7 @@ async def an_owner(sessions):
                 auto_approve_max_increase=Decimal("25.00"),
                 auto_approve_max_decrease=Decimal("10.00"),
                 max_auto_changes_per_day=0,
-                # No blackout hours: 0-0 is an empty window (start <= hour < end never holds). None does
-                # not do: the ORM leaves a None out of the INSERT, so the column defaults (0-6 UTC) apply
-                # and every automatic apply between 00:00 and 06:00 UTC is refused.
+                # No blackout hours: 0-0 is an empty window (start <= hour < end never holds).
                 blackout_hours_start=0,
                 blackout_hours_end=0,
                 require_approval_above_price=None,
@@ -191,7 +190,7 @@ async def an_owner(sessions):
 
 async def test_the_owners_settings_hold_no_automatic_change_back_at_any_hour(sessions):
     """Seeded with blackout hours None, the settings were stored with the column defaults
-    (0-6 UTC): the ORM leaves a None out of the INSERT. The automatic apply of the real-service
+    (0-6 UTC): the ORM left a None out of the INSERT. The automatic apply of the real-service
     test below was then refused between 00:00 and 06:00 UTC, and it failed (round 2b fix pass)."""
     settings_module = importlib.import_module("services.pricing.settings_service")
     owner_id = await an_owner(sessions)
@@ -365,7 +364,7 @@ class TestApplyStuckRecommendations:
 
 
 # =====================================================================
-# _generate_all_recommendations / _generate_recommendation_for_product
+# The hourly run / _generate_recommendation_for_product
 # =====================================================================
 
 
@@ -383,7 +382,7 @@ class GeneratingRecommendationService:
     def __init__(self, db):
         self.db = db
 
-    async def generate_recommendation(self, product, user_id):
+    async def generate_recommendation(self, product, user_id, requested_by_merchant=False):
         self.seen.append((product.name, user_id))  # reads the product: it must be loaded
         recommendation = PriceRecommendation(
             id=uuid4(),
@@ -416,7 +415,7 @@ class NoAutoApprovals:
     def __init__(self, db):
         self.db = db
 
-    async def process_auto_approvals(self, user_id):
+    async def process_auto_approvals(self, user_id, keep_going, begin_at):
         return []
 
 
@@ -455,7 +454,7 @@ class TestGenerateRecommendations:
         first, _second = await products(sessions, owner, "Serum 30ml", "Serum 50ml")
         generating.failing_products = {first}
 
-        result = await pricing_tasks._generate_all_recommendations()
+        result = await run_hourly(pricing_tasks)
 
         assert result["products_checked"] == 2
         assert result["recommendations_created"] == 2
@@ -485,7 +484,7 @@ class TestGenerateRecommendations:
             )
             await db.commit()
 
-        result = await pricing_tasks._generate_all_recommendations()
+        result = await run_hourly(pricing_tasks)
 
         assert result["products_checked"] == 3
         assert set(generating.seen) == {

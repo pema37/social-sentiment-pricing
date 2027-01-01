@@ -321,9 +321,7 @@ async def seed(session_factory, *, failing_push_first: bool = True, recommendati
         auto_approve_max_increase=Decimal("5.00"),
         auto_approve_max_decrease=Decimal("10.00"),
         max_auto_changes_per_day=0,  # no daily limit
-        # No blackout hours: 0-0 is an empty window (start <= hour < end never holds). None does
-        # not do: the ORM leaves a None out of the INSERT, so the column defaults (0-6 UTC) apply
-        # and every automatic apply between 00:00 and 06:00 UTC is refused.
+        # No blackout hours: 0-0 is an empty window (start <= hour < end never holds).
         blackout_hours_start=0,
         blackout_hours_end=0,
     )

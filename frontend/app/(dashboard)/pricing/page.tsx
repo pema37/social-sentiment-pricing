@@ -5,9 +5,7 @@
 
 import { useState, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
-import { useQueryClient } from '@tanstack/react-query';
 import { DollarSign, Settings, RefreshCw, Sparkles } from 'lucide-react';
-import { toast } from 'sonner';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { AIBadge } from '@/components/ui/ai-badge';
@@ -21,8 +19,8 @@ import {
   useRejectRecommendation,
   usePricingRecommendationStats,
 } from '@/lib/hooks/use-pricing';
-import { productKeys, useProducts } from '@/lib/hooks/use-products';
-import { api } from '@/lib/api/client';
+import { useGenerateRecommendations } from '@/lib/hooks/use-generate-recommendations';
+import { useProducts } from '@/lib/hooks/use-products';
 import type { RecommendationStatus } from '@/types';
 
 // ============================================
@@ -53,10 +51,8 @@ function StatCard({ label, value, highlight }: StatCardProps) {
 
 export default function PricingPage() {
   const router = useRouter();
-  const queryClient = useQueryClient();
   const [filterStatus, setFilterStatus] = useState<RecommendationStatus | 'all'>('pending');
   const [actionLoadingId, setActionLoadingId] = useState<string | undefined>();
-  const [isGenerating, setIsGenerating] = useState(false);
   const [rejectModalId, setRejectModalId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [rejectError, setRejectError] = useState('');
@@ -68,76 +64,28 @@ export default function PricingPage() {
   });
 
   // Fetch stats
-  const { data: stats, refetch: refetchStats } = usePricingRecommendationStats();
+  const { data: stats } = usePricingRecommendationStats();
 
   // Fetch products for names. One page: the list asks for the names it does not find among them.
   const { data: productsData, isLoading: isLoadingProducts } = useProducts({ page_size: 100 });
 
   // Mutations
+  const { generate, isGenerating } = useGenerateRecommendations();
   const approveMutation = useApproveRecommendation();
   const rejectMutation = useRejectRecommendation();
 
-  // Build product name/sku maps
+  // What the list shows of each product
   const productNames: Record<string, string> = {};
   const productSkus: Record<string, string | null> = {};
+  const productAutoPricing: Record<string, boolean> = {};
 
   if (productsData?.items) {
     productsData.items.forEach((product) => {
       productNames[product.id] = product.name;
       productSkus[product.id] = product.sku ?? null;
+      productAutoPricing[product.id] = product.auto_pricing_enabled;
     });
   }
-
-  // Handle generate recommendations
-  const handleGenerateRecommendations = useCallback(async () => {
-    setIsGenerating(true);
-    try {
-      const result = await api.post<{
-        message: string;
-        products_checked: number;
-        recommendations_created: number;
-        /** Of those, how many an automatic rule applied at once. */
-        recommendations_applied?: number;
-        results: Array<{
-          product_id: string;
-          product_name: string;
-          success: boolean;
-          recommendation_id?: string;
-          message?: string;
-          error?: string;
-        }>;
-      }>('/api/v1/pricing/recommendations/generate-all', {});
-
-      if (result.recommendations_created > 0) {
-        const applied = result.recommendations_applied ?? 0;
-        toast.success(
-          `Generated ${result.recommendations_created} recommendation${result.recommendations_created > 1 ? 's' : ''} from ${result.products_checked} products`,
-          applied > 0
-            ? { description: `${applied} ${applied > 1 ? 'prices were' : 'price was'} changed automatically.` }
-            : undefined
-        );
-      } else {
-        toast.info(
-          `Checked ${result.products_checked} products. No new recommendations needed.`,
-          {
-            description: 'Products may already be optimally priced or no rules matched.',
-          }
-        );
-      }
-
-      // Refresh data. The products' price suggestions come from the same run.
-      refetchRecommendations();
-      refetchStats();
-      void queryClient.invalidateQueries({ queryKey: productKeys.all });
-    } catch (error) {
-      console.error('Generate error:', error);
-      toast.error('Failed to generate recommendations', {
-        description: error instanceof Error ? error.message : 'Please try again',
-      });
-    } finally {
-      setIsGenerating(false);
-    }
-  }, [refetchRecommendations, refetchStats, queryClient]);
 
   // Handle approve
   const handleApprove = useCallback(
@@ -227,7 +175,7 @@ export default function PricingPage() {
           <Button
             variant="primary"
             size="sm"
-            onClick={handleGenerateRecommendations}
+            onClick={generate}
             disabled={isGenerating}
           >
             <Sparkles className={`h-4 w-4 mr-1.5 ${isGenerating ? 'animate-pulse' : ''}`} />
@@ -281,7 +229,7 @@ export default function PricingPage() {
           <Button
             variant="primary"
             size="sm"
-            onClick={handleGenerateRecommendations}
+            onClick={generate}
             disabled={isGenerating}
           >
             <Sparkles className="h-4 w-4 mr-2" />
@@ -297,6 +245,7 @@ export default function PricingPage() {
         <RecommendationsList
           productNames={productNames}
           productSkus={productSkus}
+          productAutoPricing={productAutoPricing}
           filterStatus={filterStatus}
           onFilterChange={handleFilterChange}
           onApprove={handleApprove}

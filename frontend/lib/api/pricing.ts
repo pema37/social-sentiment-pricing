@@ -18,6 +18,7 @@ import type {
   UpdatePricingSettingsRequest,
   PricingRecommendationStats,
   ApprovalErrorDetail,
+  GenerationResult,
 } from '@/types';
 
 // ============================================
@@ -220,6 +221,11 @@ async function applyRecommendation(id: string): Promise<PriceRecommendation> {
   }
 }
 
+/** Ask for recommendations for every product a rule or a competitor's price covers. */
+async function generateRecommendations(): Promise<GenerationResult> {
+  return api.post<GenerationResult>('/api/v1/pricing/recommendations/generate-all', {});
+}
+
 async function getRecommendationStats(): Promise<PricingRecommendationStats> {
   return api.get<PricingRecommendationStats>('/api/v1/pricing/recommendations/stats');
 }
@@ -254,6 +260,7 @@ export const pricingApi = {
   approveRecommendation,
   rejectRecommendation,
   applyRecommendation,
+  generateRecommendations,
   getRecommendationStats,
 
   // Settings

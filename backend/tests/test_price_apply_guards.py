@@ -280,9 +280,7 @@ async def seed(
         auto_approve_max_increase=Decimal("5.00"),
         auto_approve_max_decrease=Decimal("10.00"),
         max_auto_changes_per_day=0,  # no daily limit
-        # No blackout hours: 0-0 is an empty window (start <= hour < end never holds). None does
-        # not do: the ORM leaves a None out of the INSERT, so the column defaults (0-6 UTC) apply
-        # and every automatic apply between 00:00 and 06:00 UTC is refused.
+        # No blackout hours: 0-0 is an empty window (start <= hour < end never holds).
         blackout_hours_start=0,
         blackout_hours_end=0,
         require_approval_above_price=None,
@@ -580,6 +578,21 @@ async def test_process_auto_approvals_records_why_a_price_outside_the_bounds_was
     after = await stored(session_factory, seeded)
     assert after.status == RecommendationStatus.PENDING
     assert after.rejection_reason.startswith("Auto-approval failed: ")
+
+
+async def test_every_automatic_path_notes_the_same_why_a_price_was_not_applied(session_factory, store):
+    """Until 2026-12-31 the two that apply right after a generation noted nothing: the merchant saw a
+    pending recommendation without a reason, until the scheduled batch tried it again."""
+    notes = []
+    for path in AUTOMATIC_PATHS:
+        seeded = await seed(session_factory, product_bounds=("45.00", None))
+        await apply_automatically(path, session_factory, seeded)
+        after = await stored(session_factory, seeded)
+        assert after.status == RecommendationStatus.PENDING
+        notes.append(after.rejection_reason)
+
+    assert notes[0].startswith("Auto-approval failed: ")
+    assert notes == [notes[0]] * 3
 
 
 # ---------------------------------------------------------------------------

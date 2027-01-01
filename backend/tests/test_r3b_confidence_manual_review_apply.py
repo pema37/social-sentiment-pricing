@@ -283,7 +283,7 @@ async def seed(
         auto_approve_max_increase=Decimal("5.00"),
         auto_approve_max_decrease=Decimal("10.00"),
         max_auto_changes_per_day=0,
-        # 0-0 is an empty window. None would be stored as the column defaults (0-6 UTC).
+        # No blackout hours: 0-0 is an empty window (start <= hour < end never holds).
         blackout_hours_start=0,
         blackout_hours_end=0,
         require_approval_above_price=None,

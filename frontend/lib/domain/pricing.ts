@@ -678,6 +678,7 @@ export interface PricingSettingsForm {
   auto_approve_max_increase: string;
   auto_approve_max_decrease: string;
   auto_approve_min_confidence: string;
+  min_margin_percent: string;
   global_cooldown_hours: string;
 }
 
@@ -687,6 +688,7 @@ const SETTINGS_NUMBERS: Record<Exclude<keyof PricingSettingsForm, 'auto_approve_
   auto_approve_max_increase: { min: 0, max: 100, message: 'Enter a percentage from 0 to 100' },
   auto_approve_max_decrease: { min: 0, max: 100, message: 'Enter a percentage from 0 to 100' },
   auto_approve_min_confidence: { min: 0, max: 1, message: 'Enter a number from 0 to 1' },
+  min_margin_percent: { min: 0, max: 100, message: 'Enter a percentage from 0 to 100' },
   global_cooldown_hours: COOLDOWN,
 };
 

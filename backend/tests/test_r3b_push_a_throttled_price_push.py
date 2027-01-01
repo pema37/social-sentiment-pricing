@@ -789,7 +789,10 @@ async def test_what_shopify_says_of_a_price_it_does_not_take_is_in_no_log_line(
     assert_nothing_secret_logged(caplog)
     pushed, applied, by_hand = [m for m in caplog.messages if m.startswith("Price push")]
     assert str(shop.integration_id) in pushed and reason in pushed
-    assert applied == f"Price push failed for recommendation {recommendation_id}: [{raised.value.error_code}]"
+    at_the_store = "INVALID_CREDENTIALS" if "RECONNECT" in raised.value.error_code else "API_ERROR"
+    assert applied == (
+        f"Price push failed for recommendation {recommendation_id}: [{raised.value.error_code}] shopify: {at_the_store}"
+    )
     assert str(shop.product_id) in by_hand and reason in by_hand
 
 

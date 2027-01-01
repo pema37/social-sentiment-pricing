@@ -65,6 +65,7 @@ from models.recommendation_outcome import RecommendationOutcome
 from models.user import User
 from services.pricing import approval_service as approval_module
 from services.pricing.approval_service import ApprovalError, ApprovalService
+from tests.hourly_run import run_hourly
 
 pytest.importorskip(
     "aiosqlite",
@@ -458,6 +459,8 @@ async def test_an_apply_stores_whether_the_merchant_made_it(sessions, store):
     assert merchants[2].reviewed_at.replace(tzinfo=None) == an_hour_ago.replace(tzinfo=None)
     after = await stored(sessions, automatic)
     assert (after.reviewed_by, after.reviewed_at) == (None, None)
+    async with sessions() as db:  # GET /pricing/stats goes by the same: one of four
+        assert (await ApprovalService(db).get_approval_stats(owner.user_id))["auto_approval_ratio"] == 0.25
 
 
 @pytest.mark.parametrize(
@@ -542,7 +545,7 @@ class NothingToGenerate:
     def __init__(self, db):
         self.db = db
 
-    async def generate_recommendation(self, product, user_id):
+    async def generate_recommendation(self, product, user_id, requested_by_merchant=False):
         return None
 
     async def expire_old_recommendations(self):
@@ -578,27 +581,30 @@ async def save_max_increase(sessions, owner: Owner, percent: str) -> None:
 
 async def test_the_hourly_job_applies_what_the_saved_settings_let_through(sessions, store, pricing_tasks, monkeypatch):
     """Two merchants, each with a PENDING +10 % recommendation that a 5 % limit holds back, then
-    raise the limit to 25 %. The next hourly run applies the one of the merchant with an active
-    pricing rule. No job checks the other again: it waits for its merchant, or expires (the save
-    applied it until 2026-12-16; open in BUGS.md)."""
+    raise the limit to 25 %. The next hourly run applies both, also the one of the merchant without an
+    active pricing rule (BUG-931: from 2026-12-16 to 2026-12-29 no job looked at that one again)."""
     monkeypatch.setattr(pricing_tasks, "RecommendationService", NothingToGenerate)
     with_a_rule, without_a_rule = await an_owner(sessions), await an_owner(sessions)
     await an_active_rule(sessions, with_a_rule)
-    [checked_again] = await recommendations(sessions, with_a_rule, 1)
-    [left] = await recommendations(sessions, without_a_rule, 1)
+    waiting = [
+        recommendation
+        for owner in (with_a_rule, without_a_rule)
+        for recommendation in await recommendations(sessions, owner, 1)
+    ]
 
     for owner in (with_a_rule, without_a_rule):
         await save_max_increase(sessions, owner, "5.00")
-    held_back = await pricing_tasks._generate_all_recommendations()
+    held_back = await run_hourly(pricing_tasks)
     for owner in (with_a_rule, without_a_rule):
         await save_max_increase(sessions, owner, "25.00")
-    hourly = await pricing_tasks._generate_all_recommendations()
+    hourly = await run_hourly(pricing_tasks)
     every_15_minutes = await pricing_tasks._apply_stuck_recommendations()
 
-    assert (held_back["auto_applied"], hourly["auto_applied"], every_15_minutes["found"]) == (0, 1, 0)
-    assert (await stored(sessions, checked_again)).status == APPLIED
-    assert (await stored(sessions, left)).status == PENDING
-    assert store.pushed == [(await stored_product_id(sessions, checked_again), Decimal("54.99"))]
+    assert (held_back["auto_applied"], hourly["auto_applied"], every_15_minutes["found"]) == (0, 2, 0)
+    assert [(await stored(sessions, recommendation)).status for recommendation in waiting] == [APPLIED, APPLIED]
+    assert sorted(store.pushed) == sorted(
+        [(await stored_product_id(sessions, recommendation), Decimal("54.99")) for recommendation in waiting]
+    )
 
 
 # ---------------------------------------------------------------------------

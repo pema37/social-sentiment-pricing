@@ -10,8 +10,7 @@ immediately evaluated against the new settings instead of staying stuck.
 CHANGED (2026-12-16, apply-b, review F-M2): saving the settings changes the settings and
 nothing else. The 2026-01-24 re-processing applied, and pushed to the store, every pending
 recommendation the new thresholds let through while the page said "Settings saved". The
-hourly job checks pending recommendations again only for the merchants with an active pricing
-rule (see update_settings).
+hourly job checks the pending recommendations again (see update_settings).
 
 FIX (2026-12-16, apply-b): a first save stores the nulls it is sent (the blackout hours the
 merchant cleared were stored as 0-6 UTC), and a null for a setting that cannot be empty is
@@ -77,23 +76,23 @@ async def update_settings(
 
     No price is applied here (review F-M2). What the scheduled jobs (workers/celery_app.py) apply
     later, under the settings as saved:
-      * workers.tasks.pricing_tasks.generate_all_recommendations (hourly, at minute 0), for the
-        merchants with an active pricing rule only: their PENDING recommendations that qualify
-        now (ApprovalService.process_auto_approvals), and those it generates that qualify;
+      * workers.tasks.pricing_tasks.generate_all_recommendations (hourly, at minute 0): the
+        PENDING recommendations that qualify now (ApprovalService.process_auto_approvals; until
+        2026-12-29 only those of merchants with an active pricing rule, BUG-931), and those it
+        generates that qualify;
       * workers.tasks.pricing_tasks.check_competitor_prices (at minutes 15 and 45): the
         recommendations it has generated (generate_recommendation_for_product) that qualify. A
         product with a PENDING recommendation gets no new one until the merchant decides or it
         expires (recommendation_valid_hours, 48 by default);
       * workers.tasks.pricing_tasks.apply_stuck_recommendations (every 15 minutes): only
         recommendations already AUTO_APPROVED.
-    So for a merchant without an active pricing rule, no job checks a PENDING recommendation
-    again: one the saved settings now let through waits for the merchant, or expires.
 
     A first save writes the new row before the posted values, so they go out as an UPDATE, which
     stores a null as NULL. In an INSERT the ORM leaves out a None whose column has a default:
     blackout hours cleared on a first save were stored as 0-6 UTC, and automatic applies were
     held back every night. (blackout_hours_start and blackout_hours_end are the only settings
-    that may be empty and default to a value.) A null for a setting that cannot be empty is
+    that may be empty and default to a value; since 2026-12-30 the model keeps their None in an
+    INSERT too.) A null for a setting that cannot be empty is
     refused (422) before anything is written: a first save stored the default in its place, and
     a later save failed the commit (503, "A database error occurred").
     """
@@ -130,6 +129,9 @@ async def get_pricing_stats(
     db: AsyncSession = Depends(get_session),
     current_user: User = Depends(get_current_user),
 ):
-    """Get pricing statistics."""
+    """
+    Counts of the recommendations of the last `days`. auto_approval_ratio is the share of the decided ones
+    (approved, applied or rejected) that were approved without the merchant, 0.0 to 1.0.
+    """
     service = ApprovalService(db)
     return await service.get_approval_stats(current_user.id, days)

@@ -3,7 +3,7 @@
 Pricing Tasks - Celery tasks for generating price recommendations.
 
 These tasks run on a schedule to:
-1. Generate recommendations for all products with active rules
+1. Generate recommendations for the products an active rule applies to, one job per merchant
 2. Expire old recommendations
 3. Check competitor prices and trigger alerts
 4. Apply stuck recommendations that failed to push
@@ -48,6 +48,14 @@ FIXED (2026-12-24): the tasks worked on for a closed or deactivated account: a r
 every hour, and its automatic applies. What belongs to one is left out in the queries (the other
 half of BUG-812, which disconnects its stores).
 
+FIXED (2026-12-29): the hourly job queues one job per merchant (generate_recommendations_for_merchant).
+- BUG-1004: it did every merchant's products itself, always in the same order, until Celery's time
+  limit ended it: the products after that were never looked at, no automatic apply came after them,
+  and one merchant's slow store held up all the others.
+- BUG-931: the pending recommendations of a merchant without an active rule were not looked at again
+  after the merchant had switched automatic approval on.
+- BUG-1041: a merchant's own Generate for a long catalogue runs here too, not in the request.
+
 Structure:
 - Helpers: Session management and async utilities
 - Async Implementations: Core business logic (prefixed with _)
@@ -59,19 +67,27 @@ Structure:
 # ==============================================================================
 
 import asyncio
-from collections import defaultdict
-from uuid import UUID
+import contextlib
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, timedelta
+from time import monotonic
+from uuid import UUID, uuid4
 
+from sqlalchemy import and_, exists, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from core.config import settings
 from core.logging import get_logger
 from models.competitor_product import CompetitorProduct
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.pricing_rule import PricingRule
+from models.pricing_settings import PricingSettings
 from models.product import Product
 from models.user import User
 from services.integration.store_currency import comparable_prices
+from services.pricing import generation_runs
 from services.pricing.approval_service import ApprovalError, ApprovalService
 from services.pricing.recommendation_service import RecommendationService
 from workers.celery_app import celery_app
@@ -96,6 +112,30 @@ _LEFT_ALONE = ("REQUIRES_REVIEW", "DAILY_LIMIT_REACHED", "APPLY_IN_PROGRESS", "I
 # The result of generate_recommendation_for_product when the generation raised: a fixed text,
 # with the exception's type beside it (apply-b, 2026-12-16).
 _GENERATION_FAILED = "Could not generate a recommendation for this product."
+
+# The time one job has for a merchant, in seconds: a quarter of Celery's soft time limit. The product
+# or the automatic apply it is at then has the rest, since a store may be slow to answer; and with a
+# merchant in each of the worker's processes, a job of another kind soon finds one free.
+MERCHANT_RUN_SECONDS = settings.CELERY_TASK_SOFT_TIME_LIMIT / 4
+
+# The hourly run ends this long before the next one, which else finds a merchant's last product at work.
+_BEFORE_THE_NEXT_RUN = timedelta(minutes=2)
+
+# An hourly run may not get to the end of its lists. So that it is not always the same ones that are
+# left out, each hour begins this part of the list's length further on than the hour before: within a
+# few hours every part has been at the front. One number for the list of merchants (the golden ratio)
+# and another for the lists of one merchant (the square root of 2): with the same one, a merchant who
+# gets a turn only every few hours would find the same products at the front each time.
+_MERCHANTS_STEP = 0.618033988749895
+_OWN_LISTS_STEP = 0.414213562373095
+
+# The hourly jobs, one per merchant, wait behind every other job: Redis gives those with the lowest
+# number first, and a job without one has 0.
+_HOURLY_PRIORITY = 6
+
+# A run the merchant asked for that finds another job at work on their products comes back after this
+# many seconds.
+_COMES_BACK_AFTER = 30
 
 
 # ==============================================================================
@@ -123,117 +163,263 @@ async def _reset_session(db: AsyncSession) -> None:
 
 async def _generate_all_recommendations():
     """
-    Generate recommendations for all products with active rules.
+    The hourly run: one job for each merchant there is work for (_merchants_with_work), which end
+    before the next hourly run, then the recommendations whose time is over are expired.
 
-    Flow:
-    1. Get all active pricing rules of open accounts
-    2. Get products for users with rules
-    3. Generate recommendations for matching products
-    4. Auto-apply eligible recommendations (push to e-commerce)
-    5. Expire old recommendations
+    A slow worker may not get to all of them within the hour, so each run begins with another one.
     """
+    until = _end_of_hourly_run()
     session_maker = get_task_session_maker()
 
     async with session_maker() as db:
-        # Step 1: Get all active pricing rules, of open accounts: the steps below go by their owners
-        rules_stmt = (
-            select(PricingRule)
-            .join(User, User.id == PricingRule.user_id)
-            .where(PricingRule.is_active, User.is_active.is_(True))
-        )
-        rules_result = await db.execute(rules_stmt)
-        active_rules = list(rules_result.scalars().all())
+        merchants = await _merchants_with_work(db)
+        await db.commit()  # nothing is read while the queue answers
 
-        if not active_rules:
-            logger.info("No active pricing rules found")
-            return {
-                "products_checked": 0,
-                "recommendations_created": 0,
-                "recommendations_expired": 0,
-                "auto_applied": 0,
-                "errors": 0,
-            }
-
-        # Step 2: Get all active products for users who have rules
-        user_ids = list(set(rule.user_id for rule in active_rules))
-        products_stmt = select(Product).where(Product.user_id.in_(user_ids)).where(Product.is_active)
-        products_result = await db.execute(products_stmt)
-        all_products = list(products_result.scalars().all())
-
-        logger.info(f"Found {len(active_rules)} active rules, {len(all_products)} products")
-
-        # Step 3: Filter products that match at least one of their owner's rules
-        rules_of = defaultdict(list)
-        for rule in active_rules:
-            rules_of[rule.user_id].append(rule)
-        products_to_check = [
-            product
-            for product in all_products
-            if any(rule.applies_to_product(product.id, product.category) for rule in rules_of[product.user_id])
-        ]
-
-        logger.info(f"Checking {len(products_to_check)} products with matching rules")
-
-        # Step 4: Generate recommendations
-        recommendations_created = 0
+        queued = 0
         errors = 0
-
-        # Plain values, read now: generate_recommendation may auto-apply, and a failed push
-        # rolls the session back, which expires every instance loaded above (the products,
-        # the rules, the recommendation it returns). Each product is loaded again by id
-        # (session.get reloads an expired instance), and nothing read afterwards comes from
-        # an instance: the prices are in RecommendationService's own log line.
-        candidates = [(product.id, product.user_id, product.name) for product in products_to_check]
-        # And no rule read above stays in the session: it would keep the values it has now, so a rule
-        # the merchant changes during the run would set its old price for the products still to come.
-        db.expunge_all()
-
-        for product_id, owner_id, product_name in candidates:
-            try:
-                product = await db.get(Product, product_id)
-                if product is None:  # deleted since it was read
-                    continue
-                service = RecommendationService(db)
-                recommendation = await service.generate_recommendation(product=product, user_id=owner_id)
-
-                if recommendation:
-                    recommendations_created += 1
-                    logger.info(f"Created recommendation for {product_name} ({product_id})")
-            except Exception as e:
+        for merchant in _rotated(merchants, until, _MERCHANTS_STEP):
+            if not _queue_merchant_job(merchant, until, _Place()):
                 errors += 1
-                logger.error(f"Error generating recommendation for product {product_id}: {type(e).__name__}")
-                await _reset_session(db)
+                break  # the queue does not answer: not for the next merchant either
+            queued += 1
+            await asyncio.sleep(0)  # as in _check_competitor_prices
 
-        # Step 5: Process auto-approvals (push prices to e-commerce platforms)
-        auto_applied = 0
-        for user_id in user_ids:
-            try:
-                approval_service = ApprovalService(db)
-                applied = await approval_service.process_auto_approvals(user_id)
-                if applied:
-                    auto_applied += len(applied)
-                    logger.info(f"Auto-applied {len(applied)} recommendations for user {user_id}")
-            except Exception as e:
-                logger.error(f"Error processing auto-approvals for user {user_id}: {type(e).__name__}")
-                await _reset_session(db)
+        expired_count = await RecommendationService(db).expire_old_recommendations()
 
-        # Step 6: Expire old recommendations
-        service = RecommendationService(db)
-        expired_count = await service.expire_old_recommendations()
+    logger.info(f"Hourly run: {queued} of {len(merchants)} merchants queued, {expired_count} recommendations expired")
+    return {"merchants_queued": queued, "recommendations_expired": expired_count, "errors": errors}
 
-        logger.info(
-            f"Recommendation generation complete: "
-            f"{recommendations_created} created, {auto_applied} auto-applied, "
-            f"{expired_count} expired, {errors} errors"
+
+async def _merchants_with_work(db: AsyncSession) -> list[UUID]:
+    """
+    The open accounts with an active pricing rule, and those with automatic approval switched on and
+    a pending recommendation: a setting changed, or a cooldown over, may let it through by now.
+    """
+    has_a_rule = exists().where(PricingRule.user_id == User.id, PricingRule.is_active)
+    approves_automatically = exists().where(PricingSettings.user_id == User.id, PricingSettings.auto_approve_enabled)
+    has_a_pending_one = exists().where(
+        PriceRecommendation.user_id == User.id,
+        PriceRecommendation.status == RecommendationStatus.PENDING,
+        PriceRecommendation.valid_until >= datetime.now(UTC),
+    )
+    result = await db.execute(
+        select(User.id).where(
+            User.is_active.is_(True), or_(has_a_rule, and_(approves_automatically, has_a_pending_one))
         )
+    )
+    return list(result.scalars().all())
 
-        return {
-            "products_checked": len(products_to_check),
-            "recommendations_created": recommendations_created,
-            "recommendations_expired": expired_count,
-            "auto_applied": auto_applied,
-            "errors": errors,
-        }
+
+def _end_of_hourly_run() -> datetime:
+    """Shortly before the next full hour. In the last minutes of an hour, that of the coming run."""
+    hour = (datetime.now(UTC) + timedelta(minutes=3)).replace(minute=0, second=0, microsecond=0)
+    return hour + timedelta(hours=1) - _BEFORE_THE_NEXT_RUN
+
+
+def _begins_at(until: datetime, step: float) -> float:
+    """Where in a list the run that ends at `until` begins, as a part of the list's length."""
+    return until.timestamp() // 3600 * step % 1
+
+
+def _rotated(ids: list[UUID], until: datetime, step: float) -> list[UUID]:
+    """The ids in their order, from where this hour begins on and round to it."""
+    ids = sorted(ids)
+    start = int(len(ids) * _begins_at(until, step))
+    return ids[start:] + ids[:start]
+
+
+@dataclass
+class _Place:
+    """How far a run over a merchant's products has come. It goes from job to job, as arguments."""
+
+    pending: bool = True  # the pending recommendations are still to be looked at
+    first: str | None = None  # the product the run began with
+    after: str | None = None  # the last one it has begun
+
+    def still_to_do(self, products: list[UUID], until: datetime) -> list[UUID]:
+        """
+        Those of `products` the run has not begun yet, in its order: by their ids, from `first` on and
+        round to it. It goes by the ids alone, because every job reads the products anew.
+        """
+        if self.first is None:
+            products = _rotated(products, until, _OWN_LISTS_STEP)
+            self.first = str(products[0]) if products else None
+            return products
+        first = UUID(self.first)
+        in_order = sorted(products, key=lambda product: (product < first, product))
+        if self.after is None:
+            return in_order
+        after = UUID(self.after)
+        return [product for product in in_order if (product < first, product) > (after < first, after)]
+
+
+def _queue_merchant_job(
+    merchant: UUID, until: datetime, place: _Place, *, own_run: str | None = None, countdown: int | None = None
+) -> bool:
+    """
+    Queue a job of the merchant's run: of the hourly one, or of the one they asked for (its id). It
+    expires with the run. False when the run's time is over, or the queue does not take the job.
+    """
+    seconds_left = int((until - datetime.now(UTC)).total_seconds())
+    if seconds_left <= 0:
+        return False
+    options = {"countdown": countdown} if own_run else {"priority": _HOURLY_PRIORITY}
+    try:
+        generate_recommendations_for_merchant.apply_async(
+            args=[str(merchant)],
+            kwargs={
+                "until": until.isoformat(),
+                "requested_by_merchant": own_run is not None,
+                "run_id": own_run,
+                **asdict(place),
+            },
+            expires=min(seconds_left, generation_runs.QUEUED_SECONDS),
+            ignore_result=True,
+            **options,
+        )
+    except Exception as e:
+        logger.error(f"The next job for merchant {merchant} could not be queued: {type(e).__name__}")
+        return False
+    return True
+
+
+async def _generate_recommendations_for_merchant(
+    user_id: str, job_id: str, until: str | None, requested_by_merchant: bool, run_id: str | None, place: _Place
+):
+    """
+    One job of a run over a merchant's products.
+
+    The hourly run looks at the pending recommendations first and then at the products an active rule
+    applies to (_work_through). A run the merchant asked for looks at products only, also those with
+    just a competitor's price, as generate-all does for a short catalogue.
+
+    A job works for MERCHANT_RUN_SECONDS, gives the merchant free and queues the run's next job for
+    what is left. The run ends when nothing is, or at `until`. Every product comes once in a run: one
+    that Celery's time limit cuts off is not tried again.
+
+    Only one job at a time works on a merchant's products (generation_runs.AT_WORK). A job of the
+    hourly run that finds the merchant busy, or that they have asked for a run, ends quietly: the
+    next hourly run comes. The run the merchant asked for waits until the other job is done. The mark
+    names the Celery job, so a job that is delivered again after its worker has died takes it at once.
+    """
+    merchant = UUID(user_id)
+    ends = datetime.fromisoformat(until) if until else _end_of_hourly_run()
+    own_run = (run_id or job_id) if requested_by_merchant else None
+    stop_at = monotonic() + MERCHANT_RUN_SECONDS
+
+    try:
+        if own_run is None:
+            if await generation_runs.is_taken(generation_runs.ASKED, merchant):
+                return {"skipped": "the merchant has asked for a run"}
+        elif not await generation_runs.take(generation_runs.ASKED, merchant, own_run, generation_runs.AT_WORK_SECONDS):
+            return {"skipped": "the merchant has asked for another run"}
+        free = await generation_runs.take(generation_runs.AT_WORK, merchant, job_id, generation_runs.AT_WORK_SECONDS)
+    except generation_runs.MarksUnavailableError:
+        free = False
+    if not free:
+        if own_run:
+            await _queue_next_job(merchant, ends, place, own_run, countdown=_COMES_BACK_AFTER)
+        return {"skipped": "another job is at work for the merchant"}
+
+    counts = {"products_checked": 0, "recommendations_created": 0, "auto_applied": 0, "errors": 0}
+    began_at = replace(place)
+    finished = False
+    try:
+        async with get_task_session_maker()() as db:
+            finished = await _work_through(
+                db, merchant, place, ends, counts, lambda: monotonic() < stop_at and datetime.now(UTC) < ends, own_run
+            )
+    finally:
+        await generation_runs.give_back(generation_runs.AT_WORK, merchant, job_id)
+        # Not after a job that came no further: whatever stopped it would stop the next one too
+        if not finished and place != began_at:
+            await _queue_next_job(merchant, ends, place, own_run)
+        elif own_run:
+            await generation_runs.give_back(generation_runs.ASKED, merchant, own_run)
+
+    logger.info(
+        f"Merchant {merchant}: {counts['products_checked']} products checked, "
+        f"{counts['recommendations_created']} recommendations created, {counts['auto_applied']} auto-applied, "
+        f"{counts['errors']} errors{'' if finished else ', more to do'}"
+    )
+    return counts
+
+
+async def _queue_next_job(
+    merchant: UUID, until: datetime, place: _Place, own_run: str | None, countdown: int | None = None
+) -> None:
+    """Queue the run's next job. The mark of a run the merchant asked for waits with it, or goes."""
+    if own_run:
+        with contextlib.suppress(generation_runs.MarksUnavailableError):
+            await generation_runs.take(generation_runs.ASKED, merchant, own_run, generation_runs.WAITING_SECONDS)
+    queued = _queue_merchant_job(merchant, until, place, own_run=own_run, countdown=countdown)
+    if own_run and not queued:
+        await generation_runs.give_back(generation_runs.ASKED, merchant, own_run)
+
+
+async def _work_through(
+    db: AsyncSession,
+    merchant: UUID,
+    place: _Place,
+    until: datetime,
+    counts: dict[str, int],
+    keep_going: Callable[[], bool],
+    own_run: str | None,
+) -> bool:
+    """
+    Do what is left of the run, from `place` on, while `keep_going` says so. True when nothing is left.
+
+    `place` moves on before each step begins, not after it: a step that is cut off is not repeated.
+    """
+    is_open = await db.execute(select(User.is_active).where(User.id == merchant))
+    if not is_open.scalars().first():
+        return True
+
+    if place.pending:
+        place.pending = False
+        # What the run's first job has no time for waits for the next hourly run
+        if own_run is None:
+            try:
+                applied = await ApprovalService(db).process_auto_approvals(
+                    merchant, keep_going=keep_going, begin_at=_begins_at(until, _OWN_LISTS_STEP)
+                )
+                counts["auto_applied"] += len(applied)
+            except Exception as e:
+                logger.error(f"Error processing auto-approvals for user {merchant}: {type(e).__name__}")
+                await _reset_session(db)
+
+    products = await generation_runs.products_covered(db, merchant, with_competitor_prices=own_run is not None)
+    for product_id in place.still_to_do(products, until):
+        if not keep_going():
+            return False
+        place.after = str(product_id)
+        counts["products_checked"] += 1
+        try:
+            # Nothing stays in the session from one product to the next: a rule would keep the values
+            # it had, and one the merchant changes during the run would set its old price for the rest.
+            db.expunge_all()
+            result = await db.execute(
+                select(Product)
+                .join(User, User.id == Product.user_id)
+                .where(Product.id == product_id, Product.is_active, User.is_active.is_(True))
+            )
+            product = result.scalars().first()
+            if product is None:  # deleted or switched off, or the account closed, since the list was read
+                continue
+            # Read now: generate_recommendation may auto-apply, and a failed push rolls the session
+            # back, which expires every instance in it.
+            name = product.name
+            recommendation = await RecommendationService(db).generate_recommendation(
+                product=product, user_id=merchant, requested_by_merchant=own_run is not None
+            )
+            if recommendation:
+                counts["recommendations_created"] += 1
+                logger.info(f"Created recommendation for {name} ({product_id})")
+        except Exception as e:
+            counts["errors"] += 1
+            logger.error(f"Error generating recommendation for product {product_id}: {type(e).__name__}")
+            await _reset_session(db)
+    return True
 
 
 async def _generate_recommendation_for_product(product_id: str, user_id: str):
@@ -286,7 +472,7 @@ async def _generate_recommendation_for_product(product_id: str, user_id: str):
                 return {
                     "success": True,
                     "recommendation_id": None,
-                    "message": "No rule matched or no price change needed",
+                    "message": "No rule gave a price or no price change needed",
                 }
 
         except Exception as e:
@@ -473,11 +659,38 @@ async def _apply_stuck_recommendations():
 @celery_app.task(name="workers.tasks.pricing_tasks.generate_all_recommendations")
 def generate_all_recommendations():
     """
-    Generate pricing recommendations for all products with active rules.
+    Queue generate_recommendations_for_merchant for every merchant there is work for, and expire old
+    recommendations.
 
     Scheduled: Runs hourly
     """
     return run_async(_generate_all_recommendations())
+
+
+@celery_app.task(bind=True, name="workers.tasks.pricing_tasks.generate_recommendations_for_merchant")
+def generate_recommendations_for_merchant(
+    self,
+    user_id: str,
+    until: str | None = None,
+    requested_by_merchant: bool = False,
+    run_id: str | None = None,
+    pending: bool = True,
+    first: str | None = None,
+    after: str | None = None,
+):
+    """
+    Look at a merchant's pending recommendations and products, for a few minutes, then queue itself
+    for the rest (_generate_recommendations_for_merchant).
+
+    Triggered by: the hourly run, and a merchant's own Generate for a long catalogue
+    (requested_by_merchant, generation_runs.start_own_run). `until` (ISO 8601) is when the run ends,
+    by default the current hourly run's end; the arguments after it are for the runs alone.
+    """
+    place = _Place(pending, first, after)
+    job_id = self.request.id or uuid4().hex
+    return run_async(
+        _generate_recommendations_for_merchant(user_id, job_id, until, requested_by_merchant, run_id, place)
+    )
 
 
 @celery_app.task(name="workers.tasks.pricing_tasks.generate_recommendation_for_product")
@@ -508,7 +721,7 @@ def expire_recommendations():
     """
     Expire old pending recommendations.
 
-    Scheduled: Runs daily
+    Scheduled: Runs every 6 hours
     """
     return run_async(_expire_recommendations())
 
