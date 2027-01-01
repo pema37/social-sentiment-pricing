@@ -25,15 +25,12 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 from uuid import uuid4
 
 # === Import isolation ===
-for mod in [
-    "db.session",
-    "models.product",
-    "models.pricing_rule",
-    "models.price_recommendation",
-    "sqlalchemy.ext.asyncio",
-]:
-    if mod not in sys.modules:
-        sys.modules[mod] = MagicMock()
+# The real models, as in test_signal_processor.py: with stand-ins for them, the services these tests load first kept
+# those for the files after this one (until 2026-12-30: six failures in test_rule_evaluator.py, and one here).
+import models  # noqa: F401
+
+if "db.session" not in sys.modules:
+    sys.modules["db.session"] = MagicMock()
 
 import pytest
 
@@ -67,7 +64,10 @@ def make_mock_db():
     """Create a mock AsyncSession with common async methods."""
     db = AsyncMock()
     db.refresh = AsyncMock()
-    db.execute = AsyncMock()
+    # No rows: the total change (BUG-923) then counts from the product's current price.
+    no_rows = MagicMock()
+    no_rows.scalars.return_value.first.return_value = None
+    db.execute = AsyncMock(return_value=no_rows)
     db.add = MagicMock()
     db.commit = AsyncMock()
     # The confidence reads run in a SAVEPOINT (BUG-325)
@@ -89,6 +89,10 @@ def make_confidence_result(confidence=0.8, breakdown=None, manual_review=None, s
     return result
 
 
+# The merchant's minimum margin, which bounds every price (tests/test_min_margin.py).
+MARGIN = Decimal("10.00")
+
+
 def make_mock_product(
     id=None,
     current_price=Decimal("100.00"),
@@ -102,6 +106,7 @@ def make_mock_product(
     product.base_price = base_price
     product.min_price = min_price
     product.max_price = max_price
+    product.cost = None
     return product
 
 
@@ -135,6 +140,7 @@ def make_mock_settings(
     settings = MagicMock()
     settings.auto_approve_enabled = auto_approve_enabled
     settings.recommendation_valid_hours = recommendation_valid_hours
+    settings.min_margin_percent = MARGIN
     return settings
 
 
@@ -638,7 +644,7 @@ class TestCreateRuleBasedRecommendation:
         MockReason.generate.return_value = "Test reasoning"
 
         await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
-        MockBound.apply_boundaries.assert_called_once_with(Decimal("110.00"), product, rule)
+        MockBound.apply_boundaries.assert_called_once_with(Decimal("110.00"), product, rule, MARGIN)
 
     @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.ReasoningGenerator")
@@ -664,7 +670,8 @@ class TestCreateRuleBasedRecommendation:
             signals, {"impact": 0.1}, "sentiment", user_id=USER_ID, product_id=PRODUCT_ID
         )
         assert MockRec.call_args.kwargs["confidence_score"] == 0.85
-        assert (_db.savepoint.entered, _db.savepoint.exits) == (1, [None])
+        # The second one is for the limit on the total change (BUG-923).
+        assert (_db.savepoint.entered, _db.savepoint.exits) == (2, [None, None])
 
     @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.ReasoningGenerator")
@@ -1145,7 +1152,7 @@ class TestIntelligenceEnvironment:
         await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, signals)
 
         svc._try_ie_recommendation.assert_awaited_once_with(product, signals, rule)
-        MockBound.apply_boundaries.assert_called_once_with(Decimal("110.00"), product, rule)
+        MockBound.apply_boundaries.assert_called_once_with(Decimal("110.00"), product, rule, MARGIN)
         kwargs = MockRec.call_args.kwargs
         assert kwargs["recommended_price"] == Decimal("108.00")
         assert kwargs["change_percent"] == Decimal("8.0")
@@ -1168,7 +1175,7 @@ class TestIntelligenceEnvironment:
         MockCalc.calculate_new_price.return_value = Decimal("110.00")
         # Boundary enforcement answers per input price: rule price 110 → 110.00, IE price 120 → 118.00
         bounded = {Decimal("110.00"): Decimal("110.00"), Decimal("120.0"): Decimal("118.00")}
-        MockBound.apply_boundaries.side_effect = lambda price, _product, _rule: bounded[price]
+        MockBound.apply_boundaries.side_effect = lambda price, _product, _rule, _margin: bounded[price]
         MockBound.calculate_change_percent.side_effect = lambda current, new: (new - current) / current * 100
         MockReason.generate.return_value = "Test"
 
@@ -1176,8 +1183,8 @@ class TestIntelligenceEnvironment:
 
         # The IE price goes through the same boundary enforcement as the rule price
         assert MockBound.apply_boundaries.call_args_list == [
-            call(Decimal("110.00"), product, rule),
-            call(Decimal("120.0"), product, rule),
+            call(Decimal("110.00"), product, rule, MARGIN),
+            call(Decimal("120.0"), product, rule, MARGIN),
         ]
         kwargs = MockRec.call_args.kwargs
         assert kwargs["recommended_price"] == Decimal("118.00")

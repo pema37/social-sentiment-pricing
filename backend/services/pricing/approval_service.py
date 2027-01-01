@@ -104,10 +104,15 @@ FIX (2026-12-24, BUG-930, BUG-913):
     also when the commit fails (it left the claim, and the merchant read a generic error). A
     commit that went through although its answer was lost is an apply like any other.
   - The error of a push that some stores took names those stores (_push_failure_message).
+FIX (2026-12-29, BUG-923): the automatic checks refuse a change that ends too far from the price it
+  started from (services/pricing/total_change.py): each limit held for one change only, so daily
+  cuts added up without end.
+FIX (2026-12-29, BUG-520): and one that ends below the merchant's minimum margin, which nothing read.
 """
 
 import contextlib
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
@@ -116,6 +121,7 @@ from uuid import UUID
 from sqlalchemy import and_, or_, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.exc import StaleDataError
 from sqlmodel import func, select
 
 from models.price_history import ChangeReason, PriceHistory
@@ -127,7 +133,9 @@ from models.recommendation_outcome import MerchantDecision
 from services.integration.store_turns import store_turn
 from services.pricing.confidence_calculator import ConfidenceCalculator
 from services.pricing.price_events import emit_price_changed, price_change_percent
+from services.pricing.recommendation_helpers import margin_floor
 from services.pricing.settings_service import SettingsService
+from services.pricing.total_change import MAX_TOTAL_CHANGE_PERCENT, TOTAL_CHANGE_DAYS, total_change_review
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +201,17 @@ _MAX_COOLDOWN_HOURS = Decimal(24 * 366 * 100)
 # Why the automatic checks refuse a recommendation while another one of its product is being
 # applied (being_applied): a fixed text. A quiet refusal, like the cooldown's.
 BEING_APPLIED_REFUSAL = "Another recommendation for this product is being applied."
+
+# Why the automatic checks refuse a change that ends too far from the price it started from
+# (total_change_review, BUG-923): a fixed text. A quiet refusal, like the cooldown's.
+TOTAL_CHANGE_REFUSAL = (
+    f"Total change: this takes the price more than {MAX_TOTAL_CHANGE_PERCENT}% away from the price of "
+    f"{TOTAL_CHANGE_DAYS} days ago, or from the last one since then that you set or your store sent."
+)
+
+# Why the automatic checks refuse a price below the merchant's minimum margin (margin_floor,
+# BUG-520): a fixed text. A quiet refusal, like the cooldown's.
+MIN_MARGIN_REFUSAL = "Minimum margin: this price is below the product's cost plus your minimum margin."
 
 _APPROVED_STATUSES = (RecommendationStatus.APPROVED, RecommendationStatus.AUTO_APPROVED)
 
@@ -263,10 +282,16 @@ def _history_change_percent(old_price, new_price, recommendation_change_percent)
     return change.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
-async def reload_after_failed_apply(db: AsyncSession, recommendation_id: UUID, product_id: UUID) -> None:
+async def reload_after_failed_apply(
+    db: AsyncSession, recommendation_id: UUID, product_id: UUID, error: Exception | None = None
+) -> None:
     """
     After an auto-apply that failed or was refused: roll back what it left, then load the
     recommendation and its product again, so that the caller can go on reading its own objects.
+
+    error: what the apply right after a generation raised. A failure is noted on the recommendation,
+    as process_auto_approvals() notes it: until 2026-12-31 the merchant saw a pending recommendation
+    without a word of the failed push.
 
     A claim given back (after a failed push, or for a price that changed after the checks) rolls
     the session back, which expires every instance loaded in it, and reading an attribute of an
@@ -276,8 +301,14 @@ async def reload_after_failed_apply(db: AsyncSession, recommendation_id: UUID, p
     auto-apply it, so the rollback discards nothing of theirs. session.get() reloads an expired
     instance in place, so the caller's objects are current again. Never raises.
     """
+    from services.pricing.approval_messages import approval_error_message
+
     try:
         await db.rollback()
+        code, message = (error.error_code, error.message) if isinstance(error, ApprovalError) else (None, None)
+        if error is not None and code not in _SKIPPED_WITHOUT_NOTE:
+            text = approval_error_message(code or "UNEXPECTED_ERROR", message)
+            await ApprovalService(db)._note_auto_approval_failure(recommendation_id, f"Auto-approval failed: {text}")
         await db.get(PriceRecommendation, recommendation_id)
         await db.get(Product, product_id)
     except Exception as e:
@@ -406,19 +437,25 @@ class ApprovalService:
 
         if recommendation.valid_until < datetime.now(UTC):
             recommendation.status = RecommendationStatus.EXPIRED
-            self.db.add(recommendation)
-            await self.db.commit()
+            await self._save_decision(recommendation)
             raise ApprovalError("This recommendation has expired. Please generate a new one.", "RECOMMENDATION_EXPIRED")
 
         recommendation.status = RecommendationStatus.AUTO_APPROVED if auto else RecommendationStatus.APPROVED
         recommendation.reviewed_by = user_id
         recommendation.reviewed_at = datetime.now(UTC)
-
-        self.db.add(recommendation)
-        await self.db.commit()
+        await self._save_decision(recommendation)
         await self.db.refresh(recommendation)
 
         return recommendation
+
+    async def _save_decision(self, recommendation: PriceRecommendation) -> None:
+        """Commit the new status; NOT_FOUND when the recommendation was deleted meanwhile, with its product."""
+        self.db.add(recommendation)
+        try:
+            await self.db.commit()
+        except StaleDataError as e:
+            await self.db.rollback()
+            raise ApprovalError("Recommendation not found", "NOT_FOUND") from e
 
     async def reject(self, recommendation_id: UUID, user_id: UUID, reason: str | None = None) -> PriceRecommendation:
         """
@@ -682,9 +719,17 @@ class ApprovalService:
         )
         return recommendation
 
-    async def process_auto_approvals(self, user_id: UUID) -> list[PriceRecommendation]:
+    async def process_auto_approvals(
+        self, user_id: UUID, keep_going: Callable[[], bool] = lambda: True, begin_at: float = 0
+    ) -> list[PriceRecommendation]:
         """
-        Apply every PENDING recommendation of the user that may be applied without them.
+        Apply every PENDING recommendation of the user that may be applied without them, the
+        oldest first.
+
+        The hourly job has a minute for them (2026-12-29): it ends the round when `keep_going` says
+        no before the next one, and begins it `begin_at` (0 to 1) of the list further on, another
+        place each hour. From the oldest on every time, old ones that are refused each hour would
+        keep the newer ones from ever being looked at.
 
         Each one goes through the automatic checks (_automatic_apply_refusal) on its product
         and the settings as stored now; those they refuse are left PENDING, untouched, for
@@ -732,6 +777,7 @@ class ApprovalService:
             .where(PriceRecommendation.user_id == user_id)
             .where(PriceRecommendation.status == RecommendationStatus.PENDING)
             .where(PriceRecommendation.valid_until >= datetime.now(UTC))
+            .order_by(PriceRecommendation.created_at, PriceRecommendation.id)
         )
         result = await self.db.execute(stmt)
         pending = [(rec.id, rec.product_id) for rec in result.scalars().all()]
@@ -742,7 +788,10 @@ class ApprovalService:
 
         applied_ids: list[UUID] = []
 
-        for rec_id, product_id in pending:
+        begin = int(len(pending) * begin_at)
+        for rec_id, product_id in pending[begin:] + pending[:begin]:
+            if not keep_going():
+                break
             try:
                 if not await self._may_apply_automatically(rec_id):
                     continue
@@ -933,7 +982,14 @@ class ApprovalService:
           * (2026-12-23, cross) no other recommendation of the product is being applied
             (being_applied), whatever the cooldown: the price is about to change. Refused with
             BEING_APPLIED_REFUSAL. Checked first, and `product` is loaded again after it: an
-            apply that ended since it was loaded changed its price.
+            apply that ended since it was loaded changed its price;
+          * (2026-12-29, BUG-923) the new price stays within MAX_TOTAL_CHANGE_PERCENT of the price
+            it started from, or comes back towards it (total_change_review). Generation flags a
+            change past it; here for the recommendations of before that day, and for a start that
+            is another one by now;
+          * (2026-12-29, BUG-520) the new price keeps the merchant's minimum margin on the product's
+            cost (margin_floor), both as stored now, or does not lower a price that is below it
+            already. Refused with MIN_MARGIN_REFUSAL.
         """
         if product is None:
             return "Product not found"
@@ -959,11 +1015,16 @@ class ApprovalService:
         confidence = _finite_decimal(recommendation.confidence_score) or Decimal("0")
         if SettingsService(self.db).check_requires_approval(product, change, confidence, settings):
             return "This change needs the merchant's approval under the pricing settings"
+        floor = margin_floor(product, settings.min_margin_percent)
+        if floor is not None and recommendation.recommended_price < min(floor, product.current_price):
+            return MIN_MARGIN_REFUSAL
         cooldown_refused = await self._cooldown_refusal(product, settings)
         if cooldown_refused is not None:
             return cooldown_refused
         if await self._price_is_volatile(product):
             return HIGH_VOLATILITY_REFUSAL
+        if await total_change_review(self.db, product, recommendation.recommended_price) is not None:
+            return TOTAL_CHANGE_REFUSAL
         return None
 
     async def _cooldown_refusal(self, product: Product, settings: PricingSettings | None) -> str | None:
@@ -1331,8 +1392,15 @@ class ApprovalService:
 
             error_msg = platform_result.get("error") or "Unknown error pushing to platform"
             error_code = platform_result.get("error_code") or "PLATFORM_PUSH_FAILED"
-            # Its code only: the message can hold the store's text, and the push service logged why (BUG-711).
-            logger.error(f"Price push failed for recommendation {recommendation_id}: [{error_code}]")
+            # Codes only, our own words: the message can hold the store's text (BUG-711). No other line says it of
+            # a store paused, disconnected or deleted since its links were chosen, or of an unsupported platform.
+            at_the_stores = dict.fromkeys(
+                f"{detail['platform']}: {detail.get('error_code')}"
+                for detail in platform_result.get("details") or []
+                if not detail["success"]
+            )
+            why = " ".join((f"[{error_code}]", ", ".join(at_the_stores))).strip()
+            logger.error(f"Price push failed for recommendation {recommendation_id}: {why}")
             raise ApprovalError(_push_failure_message(error_code, error_msg, platform_result), error_code)
 
         return old_price, new_price, platform_result
@@ -1554,7 +1622,13 @@ class ApprovalService:
         return True, "OK"
 
     async def get_approval_stats(self, user_id: UUID, days: int = 30) -> dict:
-        """Get approval statistics for a user."""
+        """
+        Counts of the recommendations made for a user in the last `days`.
+
+        auto_approval_ratio: of those that are decided (approved, applied or rejected), the share
+        approved without the merchant, 0.0 to 1.0; 0.0 when none is decided. One that waits, or
+        expired, is not decided.
+        """
         since = datetime.now(UTC) - timedelta(days=days)
 
         # Total recommendations
@@ -1594,11 +1668,25 @@ class ApprovalService:
         avg_confidence = result.scalar()
         avg_confidence_applied: float | None = float(avg_confidence) if avg_confidence else None
 
-        # Auto vs manual ratio. FIX (2026-12-23): by_status has the statuses' values; it was
-        # asked for "AUTO_APPROVED" and "APPROVED", which it never has, and the ratio was 0.0.
-        auto = by_status.get(RecommendationStatus.AUTO_APPROVED.value, 0)
-        manual = by_status.get(RecommendationStatus.APPROVED.value, 0)
-        auto_approval_ratio = float(auto) / float(auto + manual) if (auto + manual) > 0 else 0.0
+        # An automatic apply stores no reviewer and no time (_mark_applied). One with a time alone is
+        # from before 2026-12-23, and nobody can tell who made it: it counts on neither side.
+        stmt_unnamed = (
+            select(func.count(PriceRecommendation.id))
+            .where(PriceRecommendation.user_id == user_id)
+            .where(PriceRecommendation.status == RecommendationStatus.APPLIED)
+            .where(PriceRecommendation.created_at >= since)
+            .where(PriceRecommendation.reviewed_by.is_(None))
+        )
+        unnamed = (await self.db.execute(stmt_unnamed)).scalar() or 0
+        applied_automatically = (
+            await self.db.execute(stmt_unnamed.where(PriceRecommendation.reviewed_at.is_(None)))
+        ).scalar() or 0
+
+        decided_statuses = (*_APPROVED_STATUSES, RecommendationStatus.APPLIED, RecommendationStatus.REJECTED)
+        decided = sum(by_status.get(status.value, 0) for status in decided_statuses)
+        decided -= unnamed - applied_automatically
+        automatic = by_status.get(RecommendationStatus.AUTO_APPROVED.value, 0) + applied_automatically
+        auto_approval_ratio = automatic / decided if decided > 0 else 0.0
 
         return {
             "total": total,

@@ -105,6 +105,7 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
   const failedCount = importProducts.data?.failed ?? 0;
   const hasRealSuccess = importDone && createdCount > 0;
   const hasZeroCreated = importDone && createdCount === 0;
+  const hasCosts = preview?.products.some((product) => product.cost !== undefined) ?? false;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">
@@ -248,7 +249,7 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
                   Supported columns:
                 </p>
                 <p className="text-xs text-gray-500">
-                  name, sku, price/regular_price, description, category, image_url
+                  name, sku, price/regular_price, cost, description, category, image_url
                 </p>
                 <p className="text-xs text-gray-500 mt-2">
                   Compatible with WooCommerce and Shopify CSV exports.
@@ -343,6 +344,7 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
                           <th className="px-3 py-2 text-left font-medium text-gray-700">Name</th>
                           <th className="px-3 py-2 text-left font-medium text-gray-700">SKU</th>
                           <th className="px-3 py-2 text-left font-medium text-gray-700">Price</th>
+                          {hasCosts && <th className="px-3 py-2 text-left font-medium text-gray-700">Cost</th>}
                           <th className="px-3 py-2 text-left font-medium text-gray-700">Category</th>
                         </tr>
                       </thead>
@@ -352,6 +354,11 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
                             <td className="px-3 py-2 text-gray-900">{product.name}</td>
                             <td className="px-3 py-2 text-gray-500">{product.sku || '-'}</td>
                             <td className="px-3 py-2 text-gray-900">${(Number(product.base_price ?? 0)).toFixed(2)}</td>
+                            {hasCosts && (
+                              <td className="px-3 py-2 text-gray-500">
+                                {product.cost === undefined ? '-' : `$${product.cost.toFixed(2)}`}
+                              </td>
+                            )}
                             <td className="px-3 py-2 text-gray-500">{product.category || '-'}</td>
                           </tr>
                         ))}

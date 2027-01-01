@@ -10,6 +10,7 @@ Covers all methods in AITrendAnalyzer:
 """
 
 import sys
+from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -43,6 +44,7 @@ def _make_analyzer():
     analyzer.collector.get_sentiment_drops = AsyncMock(return_value=[])
     analyzer.collector.get_recent_competitor_activities = AsyncMock(return_value=[])
     analyzer.collector.get_current_alerts = AsyncMock(return_value=[])
+    analyzer.collector.get_min_margin_percent = AsyncMock(return_value=Decimal("10.0"))
 
     # Mock formatter (all static/sync)
     analyzer.formatter = MagicMock()
@@ -308,7 +310,9 @@ class TestGetProductOpportunity:
             result = await analyzer.get_product_opportunity(user_id="user-1", product_id="prod-1")
 
         mock_ai.call.assert_awaited_once()
-        analyzer.parser.parse_opportunity_response.assert_called_once_with(product, {"recommendation": "increase"})
+        analyzer.parser.parse_opportunity_response.assert_called_once_with(
+            product, {"recommendation": "increase"}, Decimal("10.0")
+        )
         assert result is expected_opp
 
     @pytest.mark.asyncio

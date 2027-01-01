@@ -12,6 +12,7 @@ use_ai=true (round 3b, step gen-a; 2026-12-23).
            model wrote one.
   BUG-1040 The suggestion read is_promotion of CompetitorProduct, which has no such field: no
            competitor ever had a promotion. It reads the price history that the scraper stores.
+  BUG-520  The suggestion keeps the merchant's minimum margin, as a recommendation does (2026-12-30).
 
 The real route, ProductService and pricing engine on a real AsyncSession (in-memory SQLite through
 aiosqlite), on the real core.config, as in tests/test_r3b_gen_a_pricing_routes.py. The explanation
@@ -47,6 +48,7 @@ from models.competitor import Competitor
 from models.competitor_price_history import CompetitorPriceHistory
 from models.competitor_product import CompetitorProduct
 from models.integration import Integration, ProductIntegrationLink
+from models.pricing_settings import PricingSettings
 from models.product import Product
 from models.sentiment import Sentiment
 from models.user import User
@@ -73,6 +75,7 @@ _MODELS = (
     CompetitorPriceHistory,
     Integration,
     ProductIntegrationLink,
+    PricingSettings,
 )
 TABLES = [model.__table__ for model in _MODELS]
 
@@ -155,7 +158,8 @@ async def session_factory():
 async def shop(app, session_factory):
     """
     A merchant, signed in, with a product at 40.00: .suggestion() asks the route for its price,
-    .on_promotion() the service which of the competitors have a promotion.
+    .edit() saves the product form, .on_promotion() asks the service which of the competitors have a
+    promotion.
     """
 
     async def request_session():
@@ -195,6 +199,11 @@ async def shop(app, session_factory):
         assert response.status_code == 200, response.text
         return response.json()
 
+    async def edit(**fields) -> dict:
+        response = await client.patch(f"/api/v1/products/{product_id}", json=fields)
+        assert response.status_code == 200, response.text
+        return response.json()
+
     async def on_promotion() -> dict[str, bool]:
         async with session_factory() as db:
             found = await app.products.ProductService(db).get_price_suggestion(product_id, merchant_id)
@@ -223,7 +232,9 @@ async def shop(app, session_factory):
 
     transport = httpx.ASGITransport(app=application, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="https://api.actualprice.test") as client:
-        yield SimpleNamespace(suggestion=suggestion, on_promotion=on_promotion, add_competitor=add_competitor)
+        yield SimpleNamespace(
+            suggestion=suggestion, edit=edit, on_promotion=on_promotion, add_competitor=add_competitor
+        )
     app.rate_limit.limiter.reset()
 
 
@@ -362,6 +373,67 @@ async def test_the_product_page_gets_the_competitors_average_price(shop):
     body = await shop.suggestion()
 
     assert body["factors"]["competitor_avg_price"] == "32.50"  # 32.505
+
+
+# ---------------------------------------------------------------------------
+# The merchant's minimum margin (BUG-520)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("product", "margin", "suggested", "says"),
+    [
+        (
+            {"cost": "34.00"},
+            None,
+            "37.40",
+            "Nothing below 37.40, the lowest price that keeps your minimum margin of 10%",
+        ),
+        ({"cost": "30.00"}, None, "35.76", None),
+        (
+            {"cost": "30.00"},
+            "25",
+            "37.50",
+            "Nothing below 37.50, the lowest price that keeps your minimum margin of 25%",
+        ),
+        ({"cost": "34.00"}, "0", "35.76", None),
+        ({"cost": "40.00"}, None, "40.00", "Nothing below 44.00, "),
+        ({"cost": "34.00", "max_price": "36.00"}, None, "40.00", "The maximum price of 36.00 is below 37.40, "),
+    ],
+    ids=[
+        "10% without settings",
+        "above the margin anyway",
+        "the merchant's own margin",
+        "no margin asked for",
+        "cheaper than the margin allows already",
+        "the maximum price is too low for it",
+    ],
+)
+async def test_the_suggestion_keeps_the_minimum_margin(shop, session_factory, product, margin, suggested, says):
+    await shop.add_competitor("Rival", "30.00")  # 35.76 without a cost, as above
+    async with session_factory() as db:
+        stored = (await db.execute(select(Product))).scalar_one()
+        for field, value in product.items():
+            setattr(stored, field, Decimal(value))
+        if margin is not None:
+            db.add(PricingSettings(user_id=stored.user_id, min_margin_percent=Decimal(margin)))
+        await db.commit()
+
+    body = await shop.suggestion()
+
+    assert body["suggested_price"] == suggested
+    assert Decimal(body["change_percent"]) == (Decimal(suggested) / Decimal("0.4") - 100).quantize(Decimal("0.01"))
+    assert (says in body["reasoning"]) if says else ("minimum margin" not in body["reasoning"])
+
+
+async def test_a_cost_the_merchant_clears_counts_no_more(shop):
+    await shop.add_competitor("Rival", "30.00")
+
+    entered, held = await shop.edit(cost="34.00"), await shop.suggestion()
+    cleared, free = await shop.edit(cost=None), await shop.suggestion()
+
+    assert (entered["cost"], held["suggested_price"]) == ("34.00", "37.40")
+    assert (cleared["cost"], free["suggested_price"]) == (None, "35.76")
 
 
 # ---------------------------------------------------------------------------

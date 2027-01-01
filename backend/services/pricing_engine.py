@@ -74,6 +74,7 @@ class PricingEngine:
         sentiment_score: Decimal,
         mention_volume: int = 0,
         competitor_prices: list[CompetitorPriceData] | None = None,
+        min_margin_percent: Decimal | None = None,
     ) -> dict:
         """
         Calculate a price suggestion based on sentiment and competitor data.
@@ -83,6 +84,7 @@ class PricingEngine:
             sentiment_score: Compound sentiment (-1 to +1)
             mention_volume: Number of mentions analyzed
             competitor_prices: List of competitor price data (optional)
+            min_margin_percent: The merchant's minimum margin; it counts for a product with a cost (BUG-520)
 
         Returns:
             Complete suggestion with reasoning and factors
@@ -144,6 +146,8 @@ class PricingEngine:
         # Round to 2 decimal places
         suggested_price = suggested_price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
+        suggested_price, held_by_margin = self._keep_margin(suggested_price, product, min_margin_percent)
+
         # Recalculate actual change after boundaries
         if current_price > 0:
             actual_change_percent = ((suggested_price - current_price) / current_price) * 100
@@ -166,6 +170,8 @@ class PricingEngine:
             change_percent=actual_change_percent,
             competitor_analysis=competitor_analysis,
         )
+        if held_by_margin:
+            reasoning = f"{reasoning} {held_by_margin}"
 
         return {
             "product_id": str(product.id),
@@ -285,6 +291,33 @@ class PricingEngine:
         if max_price and price > max_price:
             return max_price
         return price
+
+    def _keep_margin(
+        self, price: Decimal, product: Product, min_margin_percent: Decimal | None
+    ) -> tuple[Decimal, str | None]:
+        """
+        The price that keeps the merchant's minimum margin, as a recommendation does
+        (BoundaryEnforcer.hold_inside), and what to tell the merchant when that is another price.
+        """
+        if min_margin_percent is None:
+            return price, None
+        # Deferred import: importing this module stays free of services.pricing.
+        from services.pricing.recommendation_helpers import (
+            BoundaryEnforcer,
+            margin_conflict,
+            margin_floor,
+            margin_floor_text,
+        )
+
+        if margin_floor(product, min_margin_percent) is None:
+            return price, None
+        kept = BoundaryEnforcer.hold_inside(price, product, product.min_price, product.max_price, min_margin_percent)
+        if kept == price:
+            return price, None
+        conflict = margin_conflict(product, product.max_price, min_margin_percent)
+        if conflict:
+            return kept, f"{conflict}."
+        return kept, f"Nothing below {margin_floor_text(product, min_margin_percent)}, is suggested."
 
     def _calculate_confidence(
         self,

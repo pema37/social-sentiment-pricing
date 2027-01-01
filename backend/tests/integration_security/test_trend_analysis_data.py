@@ -65,6 +65,7 @@ def models(tables):
         AlertStatus=alert.AlertStatus,
         PriceRecommendation=recommendation.PriceRecommendation,
         RecommendationStatus=recommendation.RecommendationStatus,
+        PricingSettings=importlib.import_module("models.pricing_settings").PricingSettings,
         others=[
             importlib.import_module("models.pricing_rule").PricingRule,
             alert.AlertConfiguration,
@@ -79,6 +80,7 @@ async def database(sqlite, models):
         models.CompetitorProduct,
         models.CompetitorPriceHistory,
         *models.others,
+        models.PricingSettings,
         models.PriceRecommendation,
         models.Alert,
     ]
@@ -432,6 +434,29 @@ async def test_an_opportunity_is_for_an_analysed_product_and_within_its_limits(s
         ("Untalked", "hold", Decimal("5"), Decimal("5")),
     ]
     assert response.json()["opportunities"][1]["product_id"] == str(shop.balm.id)
+
+
+@pytest.mark.parametrize(("margin", "lowest"), [(None, "33"), ("30", "39"), ("0", "30")])
+async def test_an_opportunity_keeps_the_merchants_minimum_margin(shop, client_of, model, db, models, margin, lowest):
+    """BUG-520: 10 % on the product's cost, until the merchant sets another one."""
+    shop.serum.cost = Decimal("30.00")
+    if margin is not None:
+        db.add(models.PricingSettings(user_id=shop.user.id, min_margin_percent=Decimal(margin)))
+    await db.commit()
+    model.answer = {
+        "opportunities": [
+            {"opportunity_type": "price_decrease", "suggested_price": 8, "product_name": name}
+            for name in ("Serum", "Balm")  # the balm has no cost
+        ]
+    }
+
+    response = await client_of(shop.user).post(f"{URL}/analyze", json={"days": 30})
+
+    assert response.status_code == 200, response.text
+    assert [Decimal(o["suggested_price"]) for o in response.json()["opportunities"]] == [Decimal(lowest), Decimal("8")]
+    model.answer = {"recommendation": "decrease", "suggested_price": 8}
+    opportunity = await client_of(shop.user).post(f"{URL}/opportunity/{shop.serum.id}")
+    assert Decimal(opportunity.json()["suggested_price"]) == Decimal(lowest)
 
 
 # ---------------------------------------------------------------------------

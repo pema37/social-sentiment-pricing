@@ -685,7 +685,7 @@ async def database():
             auto_approve_max_increase=Decimal("5.00"),
             auto_approve_max_decrease=Decimal("10.00"),
             max_auto_changes_per_day=0,
-            # 0-0 is an empty window. None would be stored as the column defaults (0-6 UTC).
+            # No blackout hours: 0-0 is an empty window (start <= hour < end never holds).
             blackout_hours_start=0,
             blackout_hours_end=0,
             require_approval_above_price=None,
@@ -871,14 +871,24 @@ async def test_the_shadow_record_holds_the_session_backed_components(app, databa
     }
 
 
+def savepoints(confidence: str, total_change: str) -> list[str]:
+    """The savepoint statements of one generation, and how each savepoint ended: the confidence's
+    reads, then those of the limit on the total change (BUG-923)."""
+    return [
+        statement
+        for number, end in ((1, confidence), (2, total_change))
+        for statement in (f"SAVEPOINT sa_savepoint_{number}", f"{end} SAVEPOINT sa_savepoint_{number}")
+    ]
+
+
 async def test_the_reads_run_once_in_a_savepoint_that_is_released(app, database, auto_applies):
     await database.rule(RuleType.TIME_BASED)
     await database.price_changes(*STEADY_PRICES)
 
     await generate_for_rule(app, database, signals_of(app, **RICH))
 
-    sent = database.pg.sent
-    assert database.pg.savepoint_statements() == ["SAVEPOINT sa_savepoint_1", "RELEASE SAVEPOINT sa_savepoint_1"]
+    assert database.pg.savepoint_statements() == savepoints("RELEASE", "RELEASE")
+    sent = database.pg.sent[: database.pg.sent.index("SAVEPOINT sa_savepoint_2")]
     opened, released = sent.index("SAVEPOINT sa_savepoint_1"), sent.index("RELEASE SAVEPOINT sa_savepoint_1")
     for table in ("price_history", "sentiments", "recommendation_outcomes"):
         reads = [number for number, statement in enumerate(sent) if f"FROM {table}" in statement]
@@ -1174,8 +1184,8 @@ async def test_in_shadow_mode_the_fallback_keeps_its_fixed_confidence_and_stores
     assert stored.factors["confidence_shadow"] == session_backed
 
     # Read once each, in one savepoint: the price history and the posts. No outcome: no rule type.
-    sent = database.pg.sent
-    assert database.pg.savepoint_statements() == ["SAVEPOINT sa_savepoint_1", "RELEASE SAVEPOINT sa_savepoint_1"]
+    assert database.pg.savepoint_statements() == savepoints("RELEASE", "RELEASE")
+    sent = database.pg.sent[: database.pg.sent.index("SAVEPOINT sa_savepoint_2")]
     opened, released = sent.index("SAVEPOINT sa_savepoint_1"), sent.index("RELEASE SAVEPOINT sa_savepoint_1")
     for table in ("price_history", "sentiments"):
         reads = [number for number, statement in enumerate(sent) if f"FROM {table}" in statement]
@@ -1241,7 +1251,7 @@ async def test_the_fallback_sends_a_volatile_market_to_the_merchant(app, databas
     assert stored.factors["manual_review_required"] == marker
     assert auto_applies == []
     assert recommendation.requires_approval is True
-    assert database.pg.savepoint_statements() == ["SAVEPOINT sa_savepoint_1", "RELEASE SAVEPOINT sa_savepoint_1"]
+    assert database.pg.savepoint_statements() == savepoints("RELEASE", "RELEASE")
 
 
 async def test_generate_recommendation_flags_the_fallback_of_a_volatile_product(app, database, auto_applies):
@@ -1305,8 +1315,10 @@ async def test_a_failed_read_costs_the_history_not_the_recommendation(
     assert "confidence_shadow" not in stored.factors
     assert auto_applies == [recommendation.id]
 
-    # The error left the block as an exception: SQLAlchemy rolled back to the savepoint.
-    assert database.pg.savepoint_statements() == ["SAVEPOINT sa_savepoint_1", "ROLLBACK TO SAVEPOINT sa_savepoint_1"]
+    # The error left the block as an exception: SQLAlchemy rolled back to the savepoint. The total
+    # change is read from the price history too.
+    total_change = "ROLLBACK TO" if failing_read == READS[0] else "RELEASE"
+    assert database.pg.savepoint_statements() == savepoints("ROLLBACK TO", total_change)
     assert database.pg.refused == []
     assert database.pg.aborted is False
 
@@ -1359,7 +1371,8 @@ async def test_a_failed_read_costs_the_fallback_its_flag_only(
     assert stored.factors["confidence_breakdown"] == FALLBACK_BREAKDOWN
     # The automatic apply measures the price history again (ApprovalService._price_is_volatile).
     assert auto_applies == [recommendation.id]
-    assert database.pg.savepoint_statements() == ["SAVEPOINT sa_savepoint_1", "ROLLBACK TO SAVEPOINT sa_savepoint_1"]
+    total_change = "ROLLBACK TO" if failing_read == READS[0] else "RELEASE"
+    assert database.pg.savepoint_statements() == savepoints("ROLLBACK TO", total_change)
     assert database.pg.refused == []
 
     (warning,) = [message for message in warnings_logged.texts() if "olatility" in message]

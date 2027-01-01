@@ -22,6 +22,7 @@ sends the change to the merchant, as on the rule path: requires_approval and
 factors["manual_review_required"].
 FIX (2026-12-23, cross): an automatic apply that the daily limit holds back is no failed one in
 the log, and an error met on the way is logged by its type only, as on the rule path.
+FIX (2026-12-29, BUG-520): the merchant's minimum margin bounds the price, as on the rule path.
 """
 
 import logging
@@ -37,8 +38,10 @@ from models.product import Product
 
 from .confidence_calculator import LIVE_MODE, ConfidenceCalculator, ConfidenceResult
 from .pipeline_adapter import PipelineAdapter
+from .recommendation_helpers import BoundaryEnforcer, add_manual_review_reason
 from .rule_evaluator import MarketSignals
 from .settings_service import SettingsService
+from .total_change import total_change_flag
 
 logger = logging.getLogger(__name__)
 
@@ -61,11 +64,17 @@ class CompetitorFallbackService:
         self.settings_service = SettingsService(db)
 
     async def generate(
-        self, product: Product, user_id: UUID, signals: MarketSignals, *, apply_automatically: bool = True
+        self,
+        product: Product,
+        user_id: UUID,
+        signals: MarketSignals,
+        *,
+        apply_automatically: bool = True,
+        preview: bool = False,
     ) -> PriceRecommendation | None:
         """
         Generate a recommendation based on competitor price alone. apply_automatically: False leaves
-        it pending, whatever the merchant's settings.
+        it pending, whatever the merchant's settings. preview: it is returned, not stored.
 
         Returns:
             PriceRecommendation with data_source='competitor_only', or None
@@ -88,16 +97,15 @@ class CompetitorFallbackService:
             return None
 
         # Apply constraints and validate
+        read_settings = self.settings_service.for_reading if preview else self.settings_service.get_or_create
+        settings = await read_settings(user_id)
         raw_price_before_constraints = new_price
-        new_price = self._apply_constraints(new_price, product)
+        new_price = self._apply_constraints(new_price, product, settings.min_margin_percent)
         change_percent = self._calculate_change_percent(product.current_price, new_price)
 
         if abs(change_percent) < MIN_CHANGE_THRESHOLD:
             logger.debug(f"Change too small ({change_percent}%), skipping")
             return None
-
-        # Get settings and create recommendation
-        settings = await self.settings_service.get_or_create(user_id)
 
         return await self._create_recommendation(
             product=product,
@@ -111,6 +119,22 @@ class CompetitorFallbackService:
             signals=signals,
             raw_price_before_constraints=raw_price_before_constraints,
             apply_automatically=apply_automatically,
+            preview=preview,
+        )
+
+    def why_nothing(self, product: Product, signals: MarketSignals) -> str:
+        """Why generate() recommends nothing for a product that has a price, for the diagnosis."""
+        competitor_price, _ = self._find_valid_competitor_price(signals.competitor_prices)
+        if not competitor_price:
+            return "there is no competitor price to go by"
+        if self._calculate_competitor_based_price(product, competitor_price)[0] is None:
+            return (
+                f"the competitor's price of {competitor_price:.2f} is near yours: without a rule, a price is changed "
+                f"when it is more than {ABOVE_COMPETITOR_THRESHOLD} % above or {-BELOW_COMPETITOR_THRESHOLD} % below it"
+            )
+        return (
+            f"the price limits leave no change of {MIN_CHANGE_THRESHOLD} % or more towards the competitor's price of "
+            f"{competitor_price:.2f}"
         )
 
     def _find_valid_competitor_price(self, competitor_prices: dict) -> tuple[Decimal | None, str | None]:
@@ -170,17 +194,11 @@ class CompetitorFallbackService:
             logger.info(f"Product {product.id} price is competitive ({diff_pct:.1f}% vs competitor)")
             return None, ""
 
-    def _apply_constraints(self, price: Decimal, product: Product) -> Decimal:
-        """Apply min/max product constraints."""
-        if product.min_price and price < product.min_price:
-            price = product.min_price
-            logger.debug(f"Adjusted to min_price: ${product.min_price}")
-
-        if product.max_price and price > product.max_price:
-            price = product.max_price
-            logger.debug(f"Adjusted to max_price: ${product.max_price}")
-
-        return price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    def _apply_constraints(
+        self, price: Decimal, product: Product, min_margin_percent: Decimal | None = None
+    ) -> Decimal:
+        """Apply the product's min/max and the merchant's minimum margin."""
+        return BoundaryEnforcer.hold_inside(price, product, product.min_price, product.max_price, min_margin_percent)
 
     def _calculate_change_percent(self, current: Decimal, new: Decimal) -> Decimal:
         """Calculate percentage change."""
@@ -200,8 +218,9 @@ class CompetitorFallbackService:
         raw_price_before_constraints: Decimal | None = None,
         *,
         apply_automatically: bool,
+        preview: bool,
     ) -> PriceRecommendation:
-        """Create and persist the recommendation."""
+        """Create the recommendation, and persist it unless it is a preview."""
         valid_until = datetime.now(UTC) + timedelta(hours=settings.recommendation_valid_hours)
 
         factors = self._build_factors(product.current_price, new_price, competitor_id, competitor_price)
@@ -280,6 +299,12 @@ class CompetitorFallbackService:
             requires_approval = True
             factors["manual_review_required"] = manual_review
 
+        # BUG-923 (2026-12-29): the change ends too far from the price it started from, as on the rule path.
+        past_total_change = await total_change_flag(self.db, product, new_price)
+        if past_total_change is not None:
+            requires_approval = True
+            add_manual_review_reason(factors, past_total_change)
+
         # Shadow mode: the session-backed confidence, beside the one in force, for comparison only
         confidence_shadow = evaluation.shadow()
         if confidence_shadow is not None:
@@ -299,6 +324,9 @@ class CompetitorFallbackService:
             requires_approval=requires_approval,
             valid_until=valid_until,
         )
+
+        if preview:
+            return recommendation
 
         self.db.add(recommendation)
         await self.db.commit()
@@ -405,7 +433,7 @@ class CompetitorFallbackService:
                 logger.warning(
                     f"Auto-apply failed for competitor fallback {recommendation_id}: [{e.error_code}] {e.message}"
                 )
-            await reload_after_failed_apply(self.db, recommendation_id, product_id)
+            await reload_after_failed_apply(self.db, recommendation_id, product_id, e)
         except Exception as e:
             logger.warning(f"Auto-apply failed for competitor fallback {recommendation_id}: {type(e).__name__}")
-            await reload_after_failed_apply(self.db, recommendation_id, product_id)
+            await reload_after_failed_apply(self.db, recommendation_id, product_id, e)

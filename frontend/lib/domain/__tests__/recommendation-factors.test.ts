@@ -211,6 +211,15 @@ describe('why it needs the merchant', () => {
     ).toEqual([["Your minimum price takes the change past the rule's limit", '+0.8% (limit 0.5%)']]);
   });
 
+  it('shows a total change past the limit, and the price it is counted from', () => {
+    const past = { source: 'total_change_exceeded', change_percent: -21.6, max_change_percent: 20, days: 30 };
+
+    expect(reasons({ ...past, reference_price: 50 })).toEqual([
+      ['Total change in 30 days', '-21.6% from $50.00 (limit 20.0%)'],
+    ]);
+    expect(reasons({ ...past, days: undefined })).toEqual([['Total change', 'for manual review']]);
+  });
+
   it('shows every reason', () => {
     expect(
       reasons({

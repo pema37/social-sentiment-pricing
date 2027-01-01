@@ -165,6 +165,13 @@ function reviewRow(reason: Fields): FactorRow {
         label: `Your ${reason.bound === 'min_price' ? 'minimum' : 'maximum'} price takes the change past the rule's limit`,
         value: against(signedPercent(reason.change_percent), 'limit', percent(reason.max_change_percent)),
       };
+    case 'total_change_exceeded': {
+      const [days, change, start] = [count(reason.days), signedPercent(reason.change_percent), money(reason.reference_price)];
+      return {
+        label: days === null ? 'Total change' : `Total change in ${days} days`,
+        value: against(change && start && `${change} from ${start}`, 'limit', percent(reason.max_change_percent)),
+      };
+    }
     default:
       return { label: 'Flagged', value: 'for manual review' };
   }

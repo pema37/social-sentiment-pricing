@@ -47,7 +47,7 @@ from services.ai_trend_analysis.schemas import (
 # ============================================================
 
 
-def make_product(name="Widget Pro", price=Decimal("29.99"), product_id=None, min_price=None, max_price=None):
+def make_product(name="Widget Pro", price=Decimal("29.99"), product_id=None, min_price=None, max_price=None, cost=None):
     return SimpleNamespace(
         id=product_id or uuid4(),
         name=name,
@@ -55,6 +55,7 @@ def make_product(name="Widget Pro", price=Decimal("29.99"), product_id=None, min
         current_price=price,
         min_price=min_price,
         max_price=max_price,
+        cost=cost,
     )
 
 
@@ -327,6 +328,25 @@ class TestParseOpportunityResponse:
             product, {"recommendation": "increase", "suggested_price": 90}
         )
         assert (result.opportunity_type, result.suggested_price) == (OpportunityType.PRICE_INCREASE, Decimal("33.00"))
+
+    @pytest.mark.parametrize(
+        ("cost", "max_price", "kind", "suggested"),
+        [
+            ("20.00", None, OpportunityType.PRICE_DECREASE, "22.00"),
+            ("28.00", None, OpportunityType.HOLD, "30.00"),  # 30.80: it may not be lowered at all
+            ("20.00", "21.00", OpportunityType.HOLD, "30.00"),  # no price keeps both
+            (None, None, OpportunityType.PRICE_DECREASE, "5.00"),
+        ],
+    )
+    def test_the_suggested_price_keeps_the_minimum_margin(self, cost, max_price, kind, suggested):
+        """BUG-520: as a recommendation does."""
+        product = make_product(
+            price=Decimal("30.00"), max_price=max_price and Decimal(max_price), cost=cost and Decimal(cost)
+        )
+        result = ResponseParser.parse_opportunity_response(
+            product, {"recommendation": "decrease", "suggested_price": 5}, min_margin_percent=Decimal("10")
+        )
+        assert (result.opportunity_type, result.suggested_price) == (kind, Decimal(suggested))
 
     def test_an_increase_at_the_maximum_price_is_a_hold(self):
         product = make_product(price=Decimal("33.00"), max_price=Decimal("33.00"))

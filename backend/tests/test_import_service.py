@@ -612,6 +612,16 @@ class TestUpdateProductFromRow:
         assert product.image_url == "https://img.com/new.jpg"
         assert product.sku == "SKU-001"
 
+    def test_a_cost_replaces_the_stored_one_and_none_keeps_it(self):
+        svc = _make_service()
+        product = _make_existing_product()
+        product.cost = Decimal("7.00")
+
+        svc._update_product_from_row(product, _make_row(name="X", sku="SKU-001"))
+        assert product.cost == Decimal("7.00")
+        svc._update_product_from_row(product, _make_row(name="X", sku="SKU-001", cost="8.00"))
+        assert product.cost == Decimal("8.00")
+
     def test_missing_optional_fields_keep_stored_values(self):
         """Columns absent from the import row must not blank out stored data."""
         svc = _make_service()
@@ -653,6 +663,12 @@ class TestCreateProductFromRow:
         assert product.auto_pricing_enabled is False
         assert product.keywords == []
 
+    @pytest.mark.parametrize(("given", "stored"), [("12,50 €", Decimal("12.50")), (0, Decimal("0")), (None, None)])
+    def test_the_cost(self, given, stored):
+        """The minimum margin counts on it (BUG-520)."""
+        product = _make_service()._create_product_from_row(uuid4(), _make_row(name="X", cost=given))
+        assert product.cost == stored
+
     def test_none_optional_fields(self):
         svc = _make_service()
         row = _make_row(name="X", sku=None, description=None, category=None, image_url=None)
@@ -681,8 +697,10 @@ class TestParseCsvRow:
             "Body (HTML)": "<p>Description</p>",
             "Product Type": "Clothing",
             "Image Src": "https://img.com/sp.jpg",
+            "Cost per item": "12.50",
         }
         row = ProductImportService.parse_csv_row(row_dict)
+        assert row.cost == Decimal("12.50")
         assert row.name == "Shopify Product"
         assert row.base_price == Decimal("29.99")
         assert row.sku == "SP-001"
@@ -770,17 +788,19 @@ class TestRowsTheDatabaseWouldRefuse:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("price", "problem"),
+        ("field", "price", "problem"),
         [
-            (Decimal("100000000"), "the price is larger than 99,999,999.99"),
-            (Decimal("99999999.995"), "the price is larger than 99,999,999.99"),  # rounds to 100,000,000.00
-            (Decimal("1E+40"), "the price is larger than 99,999,999.99"),  # too long to round to cents
-            (Decimal("0.004"), "the price is less than 0.01"),  # rounds to 0.00
+            ("base_price", Decimal("100000000"), "the price is larger than 99,999,999.99"),
+            # rounds to 100,000,000.00
+            ("base_price", Decimal("99999999.995"), "the price is larger than 99,999,999.99"),
+            ("base_price", Decimal("1E+40"), "the price is larger than 99,999,999.99"),  # too long to round to cents
+            ("base_price", Decimal("0.004"), "the price is less than 0.01"),  # rounds to 0.00
+            ("cost", Decimal("99999999.995"), "the cost is larger than 99,999,999.99"),
         ],
     )
-    async def test_a_price_the_column_cannot_hold_fails_its_row_only(self, price, problem):
+    async def test_a_price_the_column_cannot_hold_fails_its_row_only(self, field, price, problem):
         svc = self._service()
-        rows = [_make_row(name="A"), _make_row(name="Too much", base_price=price), _make_row(name="C")]
+        rows = [_make_row(name="A"), _make_row(name="Too much", **{field: price}), _make_row(name="C")]
 
         result = await svc.import_products(user_id=uuid4(), products=rows)
 

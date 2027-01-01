@@ -23,6 +23,7 @@ export interface ImportProductRow {
   category?: string;
   image_url?: string;
   stock_quantity?: number;
+  cost?: number;
 }
 
 export interface ImportProductsRequest {

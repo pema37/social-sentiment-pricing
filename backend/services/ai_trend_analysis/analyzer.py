@@ -153,6 +153,8 @@ class AITrendAnalyzer:
                 mentions_count=0,
             )
 
+        min_margin_percent = await self.collector.get_min_margin_percent(user_id)
+
         # 2. Calculate metrics
         avg_sentiment = self.calculator.calculate_avg_sentiment(sentiment_data)
         sentiment_trend = self.calculator.calculate_sentiment_trend(sentiment_data)
@@ -202,6 +204,7 @@ class AITrendAnalyzer:
             model_used=model_used,
             days=days,
             mentions_count=len(mentions_data),
+            min_margin_percent=min_margin_percent,
         )
 
         logger.info(
@@ -243,6 +246,7 @@ class AITrendAnalyzer:
         signals = self.calculator.product_signals(await self.collector.get_product_scores(product_id, days=30), 30)
         mentions = await self.collector.get_product_mentions(product_id, days=30)
         competitors = await self.collector.get_competitor_data(user_id, [product_id])
+        min_margin_percent = await self.collector.get_min_margin_percent(user_id)
         number = self.formatter.number
 
         # Build prompt
@@ -270,7 +274,7 @@ class AITrendAnalyzer:
             raise AnalysisUnavailableError("the opportunity analysis got no answer from the model", ai_response)
 
         # Parse response
-        return self.parser.parse_opportunity_response(product, ai_response)
+        return self.parser.parse_opportunity_response(product, ai_response, min_margin_percent)
 
     async def detect_risks(
         self,

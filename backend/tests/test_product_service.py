@@ -265,6 +265,7 @@ def _make_product(**overrides):
         "sku": "WDG-001",
         "base_price": Decimal("19.99"),
         "current_price": Decimal("19.99"),
+        "cost": None,
         "is_active": True,
         "category": "Gadgets",
     }

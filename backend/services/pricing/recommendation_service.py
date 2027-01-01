@@ -79,11 +79,13 @@ from .recommendation_helpers import (
     BoundaryEnforcer,
     PriceCalculator,
     ReasoningGenerator,
+    add_manual_review_reason,
     is_new_price,
 )
 from .rule_evaluator import RuleEvaluator
 from .settings_service import SettingsService
 from .signal_processor import SignalProcessor
+from .total_change import total_change_flag
 
 logger = logging.getLogger(__name__)
 
@@ -136,25 +138,6 @@ def _bound_past_max_change(product: Product, rule: PricingRule, new_price: Any) 
         "change_percent": float(change),
         "max_change_percent": float(cap),
     }
-
-
-def _add_manual_review_reason(factors: dict, reason: dict) -> None:
-    """
-    Put `reason` in factors["manual_review_required"], keeping a reason already there.
-
-    The flag is one object, {"source": ..., ...} (the shape of the volatility flag,
-    ConfidenceResult.manual_review). The first reason stays that object; a later one is added to
-    its "also" list. ApprovalService refuses every automatic apply of a recommendation that
-    carries the key, whatever it holds.
-    """
-    existing = factors.get("manual_review_required")
-    if existing is None or existing is False:
-        factors["manual_review_required"] = reason
-    elif isinstance(existing, dict):
-        also = existing.get("also")
-        factors["manual_review_required"] = {**existing, "also": [*(also if isinstance(also, list) else []), reason]}
-    else:
-        factors["manual_review_required"] = {**reason, "also": [existing]}
 
 
 class RecommendationService:
@@ -229,6 +212,23 @@ class RecommendationService:
                 logger.info(f"No recommendation for product {product.id}: {held_back}")
                 return None
 
+        return await self._recommend(product, user_id, apply_automatically=apply_automatically)
+
+    async def preview_recommendation(self, product: Product, user_id: UUID) -> PriceRecommendation | None:
+        """
+        What a generation the merchant asks for would recommend now, by the same steps, for the
+        diagnosis. Nothing is stored (BUG-1039): a pending recommendation is one that the next hourly
+        run may apply, and it starts its rule's cooldown. One that is pending already stops a
+        generation, and not the preview. product: PriceSyncService.as_in_the_store.
+        """
+        return await self._recommend(product, user_id, preview=True)
+
+    async def _recommend(
+        self, product: Product, user_id: UUID, *, apply_automatically: bool = True, preview: bool = False
+    ) -> PriceRecommendation | None:
+        """The steps of a generation from the signals on. preview: what they give is not stored."""
+        how = {"preview": True} if preview else {"apply_automatically": apply_automatically}
+
         # Step 4: Gather market signals (degrade gracefully on upstream failure)
         try:
             signals = await self.signal_processor.gather_signals(product)
@@ -248,16 +248,12 @@ class RecommendationService:
         # Step 6: No rule matched and gave a price - try competitor fallback
         if not result or result[0] is None:
             logger.info(f"No rule gave a price for product {product.id}, trying competitor fallback")
-            return await self.competitor_fallback.generate(
-                product, user_id, signals, apply_automatically=apply_automatically
-            )
+            return await self.competitor_fallback.generate(product, user_id, signals, **how)
 
         rule, match_details = result
 
         # Step 7: Generate rule-based recommendation
-        return await self._create_rule_based_recommendation(
-            product, user_id, rule, match_details, signals, apply_automatically=apply_automatically
-        )
+        return await self._create_rule_based_recommendation(product, user_id, rule, match_details, signals, **how)
 
     async def _has_pending_recommendation(self, product_id: UUID, user_id: UUID) -> bool:
         """Check if pending recommendation already exists."""
@@ -302,8 +298,7 @@ class RecommendationService:
 
         if await being_applied(self.db, product_id, user_id):
             return "a recommendation for it is being applied"
-        settings = await self.settings_service.get_or_create(user_id)
-        cooldown = global_cooldown(settings)
+        cooldown = global_cooldown(await self.settings_service.for_reading(user_id))
         if cooldown is None:
             return None
         since = datetime.now(UTC) - cooldown
@@ -459,8 +454,9 @@ class RecommendationService:
         signals,
         *,
         apply_automatically: bool = True,
+        preview: bool = False,
     ) -> PriceRecommendation | None:
-        """Create recommendation based on a matched pricing rule."""
+        """Create recommendation based on a matched pricing rule. preview: it is returned, not stored."""
         # Calculate new price. A product without a price has none to change (a change in percent of 0).
         new_price = (
             PriceCalculator.calculate_new_price(product, rule, signals, match_details)
@@ -478,8 +474,10 @@ class RecommendationService:
         # ── Capture raw price before boundary enforcement ──
         raw_price_before_boundaries = new_price
 
-        # Apply boundaries
-        new_price = BoundaryEnforcer.apply_boundaries(new_price, product, rule)
+        # Apply boundaries, the merchant's minimum margin among them (BUG-520)
+        read_settings = self.settings_service.for_reading if preview else self.settings_service.get_or_create
+        settings = await read_settings(user_id)
+        new_price = BoundaryEnforcer.apply_boundaries(new_price, product, rule, settings.min_margin_percent)
         change_percent = BoundaryEnforcer.calculate_change_percent(product.current_price, new_price)
 
         # At a bound already: a recommendation of 0 % would wait for the merchant every cooldown
@@ -512,7 +510,9 @@ class RecommendationService:
             ie_suggested_price = Decimal(str(ie_result.suggested_price))
 
             # Still enforce boundaries for safety (merchant guardrails)
-            new_price = BoundaryEnforcer.apply_boundaries(ie_suggested_price, product, rule)
+            new_price = BoundaryEnforcer.apply_boundaries(
+                ie_suggested_price, product, rule, settings.min_margin_percent
+            )
             change_percent = BoundaryEnforcer.calculate_change_percent(product.current_price, new_price)
 
             # Override confidence with IE's calibrated confidence
@@ -625,8 +625,6 @@ class RecommendationService:
         # END INTELLIGENCE ENVIRONMENT
         # ══════════════════════════════════════════════════════════════
 
-        # Get settings (Priority 2 fix ensures defaults exist)
-        settings = await self.settings_service.get_or_create(user_id)
         valid_until = datetime.now(UTC) + timedelta(hours=settings.recommendation_valid_hours)
 
         # Check approval requirement
@@ -644,7 +642,13 @@ class RecommendationService:
         bound_past_cap = _bound_past_max_change(product, rule, new_price)
         if bound_past_cap is not None:
             requires_approval = True
-            _add_manual_review_reason(factors, bound_past_cap)
+            add_manual_review_reason(factors, bound_past_cap)
+
+        # BUG-923 (2026-12-29): the change ends too far from the price it started from.
+        past_total_change = await total_change_flag(self.db, product, new_price)
+        if past_total_change is not None:
+            requires_approval = True
+            add_manual_review_reason(factors, past_total_change)
 
         # Shadow mode: the session-backed confidence, beside the one in force, for comparison only
         confidence_shadow = confidence_result.shadow()
@@ -667,9 +671,14 @@ class RecommendationService:
             valid_until=valid_until,
         )
 
-        # Update rule's last_triggered_at
+        if preview:
+            return recommendation
+
+        # Update rule's last_triggered_at. Written first: the recommendation would lock the product before the
+        # rule, and a deletion takes them the other way round (services/pricing/row_locks.py).
         rule.last_triggered_at = datetime.now(UTC)
         self.db.add(rule)
+        await self.db.flush()
 
         self.db.add(recommendation)
         await self.db.commit()
@@ -723,10 +732,10 @@ class RecommendationService:
                 logger.warning(
                     f"Auto-apply failed for recommendation {recommendation_id}: [{e.error_code}] {e.message}"
                 )
-            await reload_after_failed_apply(self.db, recommendation_id, product_id)
+            await reload_after_failed_apply(self.db, recommendation_id, product_id, e)
         except Exception as e:
             logger.warning(f"Auto-apply failed for recommendation {recommendation_id}: {type(e).__name__}")
-            await reload_after_failed_apply(self.db, recommendation_id, product_id)
+            await reload_after_failed_apply(self.db, recommendation_id, product_id, e)
 
     # =========================================================================
     # Query Methods

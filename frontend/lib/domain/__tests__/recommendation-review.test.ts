@@ -180,10 +180,39 @@ describe('why a pending recommendation waits for the merchant (BUG-906, BUG-907)
     expect(reasonsForReview(flagged, undefined)).toEqual([volatile]);
   });
 
+  it('says that automatic changes took the price as far as they may, whatever the settings', () => {
+    const flag = {
+      source: 'total_change_exceeded',
+      change_percent: 23.53,
+      max_change_percent: 20,
+      reference_price: 34,
+      days: 30,
+    };
+    const flagged = waiting({ factors: { manual_review_required: flag } });
+
+    expect(reasonsForReview(flagged, settings())).toEqual(['Total change in 30 days: +23.5% from $34.00 (limit 20.0%)']);
+  });
+
   it.each(['approved', 'applied', 'rejected', 'expired'] as const)('gives no reason for one that is %s', (status) => {
     const decided = waiting({ status, confidence_score: '0.1', factors: { manual_review_required: true } });
 
     expect(reasonsForReview(decided, settings())).toEqual([]);
+  });
+
+  it('says first that Auto-Pricing is off for the product, while automatic approval is on', () => {
+    const off = 'Auto-Pricing is off for this product';
+    const waits = waiting({ confidence_score: '0.69' });
+
+    expect(reasonsForReview(waiting(), settings(), false)).toEqual([off]);
+    expect(reasonsForReview(waits, settings(), false)).toEqual([
+      off,
+      'Confidence below your minimum for automatic changes (70%)',
+    ]);
+    expect(reasonsForReview(waiting(), settings({ auto_approve_enabled: false }), false)).toEqual([]);
+    expect(reasonsForReview(waiting(), undefined, false)).toEqual([]);
+    expect(reasonsForReview(waiting(), settings(), true)).toEqual([]);
+    expect(reasonsForReview(waiting(), settings(), undefined)).toEqual([]); // the product is not loaded
+    expect(reasonsForReview(waiting({ status: 'applied' }), settings(), false)).toEqual([]);
   });
 
   it('gives no limit it cannot read', () => {

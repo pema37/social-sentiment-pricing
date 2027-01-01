@@ -2,7 +2,7 @@
 
 // Pricing hooks
 import { useCallback, useEffect, useState } from 'react';
-import { hashKey, useQuery, useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { hashKey, useQuery, useMutation, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { pricingApi } from '@/lib/api';
 import { allPages } from '@/lib/api/all-pages';
 import { ApprovalError } from '@/lib/api/pricing';
@@ -85,12 +85,28 @@ export function useCreatePricingRule() {
 }
 
 /**
+ * What the server answered to a change of `saved`, in every loaded query under `queryKey` that has
+ * it, alone or in a list. For the time until they are loaded again, which can fail: a page then went
+ * on showing Approve and Reject beside "The new price has been applied to your store".
+ */
+function showSaved<Item extends { id: string }>(queryClient: QueryClient, queryKey: QueryKey, saved: Item | undefined) {
+  if (!saved?.id) return;
+  const isIt = (item: unknown) => (item as Item | null)?.id === saved.id;
+  queryClient.setQueriesData({ queryKey }, (loaded: unknown) => {
+    if (isIt(loaded)) return saved;
+    const items = (loaded as { items?: unknown } | null | undefined)?.items;
+    if (!Array.isArray(items) || !items.some(isIt)) return loaded;
+    return { ...(loaded as object), items: items.map((item) => (isIt(item) ? saved : item)) };
+  });
+}
+
+/**
  * After a change of a rule: a page that has it loaded gets the saved one, and what is loaded of the
  * rules is loaded again. Not setQueryData: with no such page it would leave a copy behind, from which
  * the next visit would start (usePricingRule).
  */
-function ruleSaved(queryClient: QueryClient, id: string, rule: PricingRule) {
-  queryClient.setQueriesData({ queryKey: pricingKeys.ruleDetail(id) }, rule);
+function ruleSaved(queryClient: QueryClient, rule: PricingRule) {
+  showSaved(queryClient, pricingKeys.rules(), rule);
   queryClient.invalidateQueries({ queryKey: pricingKeys.rules() });
 }
 
@@ -101,8 +117,8 @@ export function useUpdatePricingRule() {
   return useMutation({
     mutationFn: ({ id, data }: { id: string; data: UpdatePricingRuleRequest }) =>
       pricingApi.updateRule(id, data),
-    onSuccess: (rule, variables) => {
-      ruleSaved(queryClient, variables.id, rule);
+    onSuccess: (rule) => {
+      ruleSaved(queryClient, rule);
       toast.success({ title: 'Rule updated', message: 'Pricing rule has been updated successfully' });
     },
     onError: (error: Error) => {
@@ -138,7 +154,7 @@ export function useTogglePricingRule() {
     mutationFn: ({ id, isActive }: { id: string; isActive: boolean }) =>
       pricingApi.updateRule(id, { is_active: isActive }),
     onSuccess: (rule, variables) => {
-      ruleSaved(queryClient, variables.id, rule);
+      ruleSaved(queryClient, rule);
       toast.success({ 
         title: variables.isActive ? 'Rule activated' : 'Rule deactivated',
         message: `Pricing rule has been ${variables.isActive ? 'activated' : 'deactivated'}`,
@@ -293,6 +309,7 @@ export function useApproveRecommendation() {
     mutationFn: ({ id, data }: { id: string; data?: ApproveRecommendationRequest }) =>
       pricingApi.approveRecommendation(id, data),
     onSuccess: (response, variables) => {
+      showSaved(queryClient, pricingKeys.recommendations(), response);
       // Invalidate recommendation queries
       queryClient.invalidateQueries({ queryKey: pricingKeys.recommendationDetail(variables.id) });
       queryClient.invalidateQueries({ queryKey: pricingKeys.recommendations() });
@@ -333,7 +350,8 @@ export function useRejectRecommendation() {
   return useMutation({
     mutationFn: ({ id, data }: { id: string; data: RejectRecommendationRequest }) =>
       pricingApi.rejectRecommendation(id, data),
-    onSuccess: (_, variables) => {
+    onSuccess: (response, variables) => {
+      showSaved(queryClient, pricingKeys.recommendations(), response);
       queryClient.invalidateQueries({ queryKey: pricingKeys.recommendationDetail(variables.id) });
       queryClient.invalidateQueries({ queryKey: pricingKeys.recommendations() });
       queryClient.invalidateQueries({ queryKey: pricingKeys.recommendationStats() });
@@ -358,6 +376,7 @@ export function useApplyRecommendation() {
   return useMutation({
     mutationFn: (id: string) => pricingApi.applyRecommendation(id),
     onSuccess: (response, id) => {
+      showSaved(queryClient, pricingKeys.recommendations(), response);
       queryClient.invalidateQueries({ queryKey: pricingKeys.recommendationDetail(id) });
       queryClient.invalidateQueries({ queryKey: pricingKeys.recommendations() });
       queryClient.invalidateQueries({ queryKey: pricingKeys.recommendationStats() });
@@ -399,8 +418,12 @@ export function useUpdatePricingSettings() {
 
   return useMutation({
     mutationFn: (data: UpdatePricingSettingsRequest) => pricingApi.updateSettings(data),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: pricingKeys.settings() });
+    onSuccess: async (saved) => {
+      // At once, and nothing that was read before it later: the page sends what differs from these. Compared
+      // with older ones, a setting that was changed back was not sent, and the page said "Settings saved".
+      await queryClient.cancelQueries({ queryKey: pricingKeys.settings() });
+      queryClient.setQueryData(pricingKeys.settings(), saved);
+      queryClient.invalidateQueries({ queryKey: productKeys.all }); // price suggestions keep the minimum margin
       toast.success({ title: 'Settings saved', message: 'Your pricing settings have been updated' });
     },
     onError: (error: Error) => {

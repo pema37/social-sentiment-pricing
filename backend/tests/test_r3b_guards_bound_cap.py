@@ -259,7 +259,7 @@ async def a_shop(
         auto_approve_max_increase=Decimal("100.00"),
         auto_approve_max_decrease=Decimal("100.00"),
         max_auto_changes_per_day=0,
-        # 0-0 is an empty window. None would be stored as the column defaults (0-6 UTC).
+        # No blackout hours: 0-0 is an empty window (start <= hour < end never holds).
         blackout_hours_start=0,
         blackout_hours_end=0,
         require_approval_above_price=None,
@@ -299,6 +299,13 @@ def past_the_cap(bound: str, change: float, cap: float = 10.0) -> dict:
     return {"source": "max_change_exceeded", "bound": bound, "change_percent": change, "max_change_percent": cap}
 
 
+def first_reason(recommendation: PriceRecommendation) -> dict:
+    """The flag without the reasons added to it: changes of 25 % and 50 % also pass the limit on the
+    total change (tests/test_total_change_limit.py)."""
+    flag = recommendation.factors["manual_review_required"]
+    return {key: value for key, value in flag.items() if key != "also"}
+
+
 # ---------------------------------------------------------------------------
 # A bound past the cap
 # ---------------------------------------------------------------------------
@@ -315,7 +322,7 @@ async def test_a_minimum_past_the_cap_sends_the_change_to_the_merchant(app, sess
     (stored,) = await shop.recommendations()
     assert (stored.recommended_price, stored.change_percent) == (Decimal("15.00"), Decimal("50.00"))
     assert stored.requires_approval is True
-    assert stored.factors["manual_review_required"] == past_the_cap("min_price", 50.0)
+    assert first_reason(stored) == past_the_cap("min_price", 50.0)
     assert auto_applies == []
 
 
@@ -329,7 +336,7 @@ async def test_a_maximum_past_the_cap_sends_the_change_to_the_merchant(app, sess
     (stored,) = await shop.recommendations()
     assert (stored.recommended_price, stored.change_percent) == (Decimal("15.00"), Decimal("-25.00"))
     assert stored.requires_approval is True
-    assert stored.factors["manual_review_required"] == past_the_cap("max_price", -25.0)
+    assert first_reason(stored) == past_the_cap("max_price", -25.0)
     assert auto_applies == []
 
 
@@ -349,7 +356,7 @@ async def test_the_products_own_bound_counts_too(app, sessions, auto_applies):
     (stored,) = await shop.recommendations()
     assert stored.recommended_price == Decimal("15.00")
     assert stored.requires_approval is True
-    assert stored.factors["manual_review_required"] == past_the_cap("min_price", 50.0, cap=15.0)
+    assert first_reason(stored) == past_the_cap("min_price", 50.0, cap=15.0)
 
 
 async def test_the_flagged_recommendation_is_refused_by_the_automatic_checks(app, sessions, auto_applies):
@@ -432,7 +439,7 @@ async def test_the_volatility_flag_is_kept_and_the_bound_added_to_it(app, sessio
     (stored,) = await shop.recommendations()
     flag = stored.factors["manual_review_required"]
     assert {key: flag[key] for key in ("source", "threshold")} == {"source": "market_volatility", "threshold": 0.15}
-    assert flag["also"] == [past_the_cap("min_price", 50.0)]
+    assert flag["also"][0] == past_the_cap("min_price", 50.0)
     assert stored.requires_approval is True
     assert auto_applies == []
 
@@ -461,5 +468,5 @@ async def test_a_bound_past_the_cap_on_the_intelligence_environments_price(app, 
     assert stored.factors["ie_status"] == "success"
     assert stored.recommended_price == Decimal("15.00")
     assert stored.requires_approval is True
-    assert stored.factors["manual_review_required"] == past_the_cap("min_price", 50.0)
+    assert first_reason(stored) == past_the_cap("min_price", 50.0)
     assert auto_applies == []

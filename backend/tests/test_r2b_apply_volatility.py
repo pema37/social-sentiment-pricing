@@ -237,9 +237,7 @@ async def seed(sessions, *, history=(), status=RecommendationStatus.PENDING) -> 
         auto_approve_max_increase=Decimal("5.00"),
         auto_approve_max_decrease=Decimal("10.00"),
         max_auto_changes_per_day=0,
-        # No blackout hours: 0-0 is an empty window (start <= hour < end never holds). None does
-        # not do: the ORM leaves a None out of the INSERT, so the column defaults (0-6 UTC) apply
-        # and every automatic apply between 00:00 and 06:00 UTC is refused.
+        # No blackout hours: 0-0 is an empty window (start <= hour < end never holds).
         blackout_hours_start=0,
         blackout_hours_end=0,
         require_approval_above_price=None,
@@ -361,11 +359,12 @@ async def test_the_merchants_approval_is_not_held_back_by_volatility(sessions, s
 @pytest.mark.parametrize(
     "history",
     [
+        # Prices the merchant set: the total change is counted from the last one (BUG-923).
         pytest.param((), id="no change"),
         pytest.param((("39.00", 6), ("40.00", 4), ("41.00", 2)), id="steady: 2.0 %"),
         pytest.param((("34.00", 6), ("40.00", 4), ("46.00", 2)), id="just below the threshold: 12.2 %"),
-        pytest.param((("30.00", 25), ("50.00", 20), ("70.00", 15)), id="swinging, but more than 14 days ago"),
-        pytest.param((("30.00", 6), ("70.00", 2)), id="two changes only"),
+        pytest.param((("30.00", 25), ("70.00", 20), ("40.00", 15)), id="swinging, but more than 14 days ago"),
+        pytest.param((("70.00", 6), ("40.00", 2)), id="two changes only"),
     ],
 )
 @pytest.mark.parametrize("path", AUTOMATIC_PATHS)
@@ -398,7 +397,7 @@ def blackout_hours(stored_settings: PricingSettings) -> list[int]:
 
 async def test_the_seeded_settings_hold_no_automatic_change_back_at_any_hour(sessions):
     """Seeded with blackout hours None, the settings were stored with the column defaults
-    (0-6 UTC): the ORM leaves a None out of the INSERT. Every automatic apply here was then
+    (0-6 UTC): the ORM left a None out of the INSERT. Every automatic apply here was then
     refused between 00:00 and 06:00 UTC: the volatile cases passed without testing volatility
     and the others failed (round 2b fix pass)."""
     seeded = await seed(sessions)

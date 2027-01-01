@@ -82,6 +82,7 @@ def make_product(
     p.current_price = current_price
     p.min_price = min_price
     p.max_price = max_price
+    p.cost = None  # with one: tests/test_min_margin.py
     return p
 
 
@@ -92,6 +93,7 @@ def make_settings(
     s = MagicMock()
     s.auto_approve_enabled = auto_approve_enabled
     s.recommendation_valid_hours = recommendation_valid_hours
+    s.min_margin_percent = Decimal("10.00")
     return s
 
 
@@ -195,6 +197,7 @@ class TestGenerate:
         svc._calculate_competitor_based_price = MagicMock(return_value=(Decimal("100.50"), "test"))
         svc._apply_constraints = MagicMock(return_value=Decimal("100.50"))
         svc._calculate_change_percent = MagicMock(return_value=Decimal("0.50"))
+        svc.settings_service.get_or_create = AsyncMock(return_value=make_settings())
 
         result = await svc.generate(make_product(), USER_ID, make_signals())
         assert result is None

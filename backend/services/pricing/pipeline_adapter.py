@@ -394,7 +394,7 @@ class PipelineAdapter:
                         passed=False,
                         original_value=str(raw_price_before_boundaries),
                         clamped_value=str(recommended_price),
-                        reason="Price clamped by min/max boundaries or max_change_percent",
+                        reason="Price clamped by min/max boundaries, the minimum margin or max_change_percent",
                     )
                 )
             else:

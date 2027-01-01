@@ -13,6 +13,7 @@ page write it); a SocialMention row is the collected post, without a score.
 """
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy import func
@@ -28,6 +29,7 @@ from models.sentiment import Sentiment
 from models.social_mention import SocialMention
 from services.integration.store_currency import product_currencies
 from services.price_text import can_be_compared
+from services.pricing.settings_service import SettingsService
 
 # A mention with this compound score or a lower one is a negative one.
 NEGATIVE_SCORE = -0.3
@@ -85,6 +87,10 @@ class DataCollector:
         query = select(Product).where(Product.user_id == as_uuid(user_id)).order_by(Product.name, Product.id)
         result = await self.db.execute(self._of_products(query, product_ids))
         return list(result.scalars().all())
+
+    async def get_min_margin_percent(self, user_id: str) -> Decimal:
+        """The merchant's minimum margin, below which no price is suggested (BUG-520)."""
+        return await SettingsService(self.db).min_margin_percent(as_uuid(user_id))
 
     # ==========================================
     # Sentiment Data

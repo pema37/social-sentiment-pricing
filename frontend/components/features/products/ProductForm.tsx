@@ -1,7 +1,7 @@
 'use client';
 
 // components/products/ProductForm.tsx
-import { useState, useMemo, useCallback, useRef } from 'react';
+import { useId, useState, useMemo, useCallback, useRef } from 'react';
 import { Package, DollarSign, Zap, Tag, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import { Input } from '@/components/ui/Input';
@@ -112,17 +112,20 @@ interface PriceInputProps {
   onChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
   error?: string;
   required?: boolean;
+  hint?: string;
 }
 
-function PriceInput({ name, label, value, onChange, error, required }: PriceInputProps) {
+function PriceInput({ name, label, value, onChange, error, required, hint }: PriceInputProps) {
+  const id = useId();
   return (
     <div>
-      <label className="block text-sm font-medium text-gray-700 mb-1">
+      <label htmlFor={id} className="block text-sm font-medium text-gray-700 mb-1">
         {label} {required && <span className="text-red-500">*</span>}
       </label>
       <div className="relative">
         <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">$</span>
         <Input
+          id={id}
           name={name}
           type="number"
           step="0.01"
@@ -134,6 +137,7 @@ function PriceInput({ name, label, value, onChange, error, required }: PriceInpu
         />
       </div>
       {error && <p className="text-red-500 text-sm mt-1">{error}</p>}
+      {hint && <p className="text-xs text-gray-500 mt-1">{hint}</p>}
     </div>
   );
 }
@@ -312,7 +316,14 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
           
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <PriceInput name="base_price" label="Base Price" value={formState.base_price} onChange={handleChange} error={errors.base_price} required />
-            <div />
+            <PriceInput
+              name="cost"
+              label="Cost"
+              value={formState.cost}
+              onChange={handleChange}
+              error={errors.cost}
+              hint="Optional: what one costs you. It is never sent to your store. ActualPrice does not recommend lowering the price below this cost plus your minimum margin (see Pricing Settings)."
+            />
             <PriceInput name="min_price" label="Min Price" value={formState.min_price} onChange={handleChange} error={errors.min_price} />
             <PriceInput name="max_price" label="Max Price" value={formState.max_price} onChange={handleChange} error={errors.max_price} />
           </div>

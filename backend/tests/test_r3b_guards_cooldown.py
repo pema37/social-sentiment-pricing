@@ -65,6 +65,7 @@ from models.recommendation_outcome import RecommendationOutcome
 from models.sentiment import Sentiment
 from models.social_mention import SocialMention
 from models.user import User
+from tests.hourly_run import run_hourly
 
 pytest.importorskip(
     "aiosqlite",
@@ -455,7 +456,7 @@ async def a_shop(sessions, **settings_values) -> Shop:
             "auto_approve_max_increase": Decimal("5.00"),
             "auto_approve_max_decrease": Decimal("10.00"),
             "max_auto_changes_per_day": 0,
-            # 0-0 is an empty window. None would be stored as the column defaults (0-6 UTC).
+            # No blackout hours: 0-0 is an empty window (start <= hour < end never holds).
             "blackout_hours_start": 0,
             "blackout_hours_end": 0,
             "require_approval_above_price": None,
@@ -969,7 +970,7 @@ async def test_another_products_rejection_holds_nothing_back(app, sessions, auto
 async def run_scheduled(pricing_tasks, task: str, shop: Shop) -> int:
     """One run of a scheduled generation for the product: how many recommendations it says it created."""
     if task == "the hourly generation":
-        result = await pricing_tasks._generate_all_recommendations()
+        result = await run_hourly(pricing_tasks)
         assert (result["products_checked"], result["errors"]) == (1, 0)
         return result["recommendations_created"]
     # What check_competitor_prices queues for a product priced far from a competitor's price.

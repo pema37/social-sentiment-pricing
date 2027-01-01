@@ -7,7 +7,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/lib/testing';
 
+const { saved } = vi.hoisted(() => ({ saved: vi.fn() }));
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn(), back: vi.fn() }) }));
+vi.mock('@/lib/hooks/use-toast', () => ({ toast: { success: saved, error: vi.fn() } }));
 
 import PricingSettingsPage from '@/app/(dashboard)/pricing/settings/page';
 
@@ -19,6 +21,7 @@ const STORED = {
   auto_approve_max_increase: '5.00',
   auto_approve_max_decrease: '10.00',
   auto_approve_min_confidence: '0.70',
+  min_margin_percent: '12.50',
   global_cooldown_hours: 24,
 };
 const PERCENTAGE_WANTED = 'Enter a percentage from 0 to 100';
@@ -27,33 +30,107 @@ configure({ asyncUtilTimeout: 10_000 });
 vi.setConfig({ testTimeout: 30_000 });
 
 let sent: unknown[];
+let answers: { reads: () => Promise<unknown>; saves: () => Promise<unknown> };
 
 beforeEach(async () => {
   vi.stubEnv('NEXT_PUBLIC_API_URL', 'http://localhost:8000');
   sent = [];
+  saved.mockClear();
+  answers = { reads: async () => {}, saves: async () => {} };
   let settings = STORED;
   const keep = async ({ request }: { request: Request }) => {
     const change = await request.json();
     sent.push(change);
     settings = { ...settings, ...change };
+    await answers.saves();
     return HttpResponse.json(settings);
   };
-  server.use(http.get(URL, () => HttpResponse.json(settings)), http.patch(URL, keep), http.put(URL, keep));
+  const read = async () => {
+    const now = settings;
+    await answers.reads();
+    return HttpResponse.json(now);
+  };
+  server.use(http.get(URL, read), http.patch(URL, keep), http.put(URL, keep));
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <PricingSettingsPage />
     </QueryClientProvider>
   );
-  await screen.findByDisplayValue('24');
+  await screen.findByDisplayValue('12.50'); // a stored value, not one of the defaults shown before it
 });
 
 afterEach(() => vi.unstubAllEnvs());
 
 const type = (shown: string, value: string) =>
   fireEvent.change(screen.getByDisplayValue(shown), { target: { value } });
-const save = () => fireEvent.click(screen.getByRole('button', { name: /save/i }));
+const saveButton = () => screen.getByRole<HTMLButtonElement>('button', { name: /save/i });
+const save = () => fireEvent.click(saveButton());
+const autoApprove = () =>
+  within(screen.getByText('Enable Auto-Approve').parentElement!.parentElement!).getByRole('button');
 
 describe('the pricing settings page', () => {
+  it('sends a setting that is changed back right after it was saved', async () => {
+    answers.reads = () => new Promise(() => {}); // the settings are not read again in the meantime
+
+    fireEvent.click(autoApprove());
+    save();
+    await waitFor(() => expect(sent).toEqual([{ auto_approve_enabled: false }]));
+    await waitFor(() => expect(autoApprove().className).toContain('bg-gray-200'));
+    await waitFor(() => expect(saveButton().disabled).toBe(true));
+    await waitFor(() => expect(autoApprove().matches(':disabled')).toBe(false));
+
+    fireEvent.click(autoApprove());
+    save();
+    await waitFor(() => expect(sent).toEqual([{ auto_approve_enabled: false }, { auto_approve_enabled: true }]));
+  });
+
+  it('sends nothing, and says nothing of a save, when everything is as it was', () => {
+    fireEvent.click(autoApprove());
+    fireEvent.click(autoApprove());
+    expect(saveButton().disabled).toBe(false);
+
+    save();
+
+    expect(saveButton().disabled).toBe(true);
+    expect(sent).toEqual([]);
+    expect(saved).not.toHaveBeenCalled();
+  });
+
+  it('takes no change while a save is on its way, and shows what was saved', async () => {
+    let answer = () => {};
+    answers.saves = () => new Promise<void>((resolve) => { answer = resolve; });
+
+    type('24', '48');
+    save();
+    await waitFor(() => expect(sent).toHaveLength(1));
+    const fields = screen.getByDisplayValue('48').closest('fieldset'); // happy-dom does not pass it on to the fields
+    expect(fields?.disabled).toBe(true);
+    expect(fields?.contains(autoApprove())).toBe(true);
+
+    answer();
+    await waitFor(() => expect(screen.getByDisplayValue('48').closest('fieldset')?.disabled).toBe(false));
+    expect(saved).toHaveBeenCalledTimes(1);
+  });
+
+  it('says how far automatic changes go in total', () => {
+    expect(screen.getByText(/automatic changes move a price by at most 20% within 30 days/)).toBeTruthy();
+  });
+
+  it('says what the minimum margin is counted on, and lets it be changed or turned off', async () => {
+    const margin = screen.getByLabelText<HTMLInputElement>('Minimum margin (%)');
+    expect(margin.value).toBe('12.50');
+    expect(screen.getByText(/at 10%, a product that costs 20.00 is not lowered below 22.00/)).toBeTruthy();
+
+    fireEvent.change(margin, { target: { value: '101' } });
+    save();
+    expect(screen.getByText(PERCENTAGE_WANTED)).toBeTruthy();
+    expect(sent).toEqual([]);
+
+    fireEvent.change(margin, { target: { value: '0' } });
+    save();
+    await waitFor(() => expect(sent).toEqual([{ min_margin_percent: 0 }]));
+  });
+
   it('sends only what was changed, and lets the cooldown be turned off', async () => {
     type('24', '0');
     save();
@@ -94,8 +171,7 @@ describe('the pricing settings page', () => {
     save();
     expect(screen.getAllByText(PERCENTAGE_WANTED)).toHaveLength(2);
 
-    const row = screen.getByText('Enable Auto-Approve').parentElement!.parentElement!;
-    fireEvent.click(within(row).getByRole('button'));
+    fireEvent.click(autoApprove());
     expect(percentage.disabled).toBe(true);
     expect(screen.queryByText(PERCENTAGE_WANTED)).toBeNull();
 

@@ -227,6 +227,41 @@ describe("a merchant's own list", () => {
   });
 });
 
+describe('the cost of a product', () => {
+  const costs = (text: string) => readProductFile(text).products.map((product) => product.cost);
+
+  it.each(['cost', 'Cost per item', 'Cost price', 'Unit cost', 'Cost of goods'])('is read from the column "%s"', (header) => {
+    const file = readProductFile(csv(`Name;Price;${header}`, 'Chair;49,99;"12,50 €"', 'Lamp;19,99;'));
+    expect(file.products.map((product) => product.cost)).toEqual([12.5, undefined]);
+    expect([file.errors, file.notes, file.ignoredColumns]).toEqual([[], [], []]);
+  });
+
+  it('is that of the first variant, as the price is', () => {
+    expect(costs(csv('Handle,Title,Variant Price,Cost per item', 'tee,Tee,29.99,11.00', 'tee,,31.99,12.00'))).toEqual([11]);
+  });
+
+  it('can be 0, which is none', () => {
+    expect(costs(csv('name,price,cost', 'Chair,49.99,0.00'))).toEqual([0]);
+  });
+
+  it.each(['n/a', '-5.00', '1.299', '100000000'])('of "%s" is left out and named, not the product', (cost) => {
+    const file = readProductFile(csv('name,price,cost', 'Chair,49.99,20.00', `Lamp,19.99,${cost}`));
+    expect(file.products).toMatchObject([{ name: 'Chair', cost: 20 }, { name: 'Lamp', base_price: 19.99 }]);
+    expect(file.products[1].cost).toBeUndefined();
+    expect(file.errors).toEqual([]);
+    expect(file.notes).toEqual([
+      'The cost in row 3 cannot be read. The product is imported without a cost: you can enter it afterwards.',
+    ]);
+  });
+
+  it('names the first rows of many that cannot be read', () => {
+    const rows = Array.from({ length: 7 }, (_, index) => `Product ${index},9.99,?`);
+    expect(readProductFile(csv('name,price,cost', ...rows)).notes).toEqual([
+      'The cost in rows 2, 3, 4, 5, 6 and 2 more cannot be read. The products are imported without a cost: you can enter it afterwards.',
+    ]);
+  });
+});
+
 describe('parseCsv', () => {
   it('reads a line break inside quotes as part of the cell', () => {
     expect(parseCsv('a,b\n"one\ntwo",2').records).toEqual([

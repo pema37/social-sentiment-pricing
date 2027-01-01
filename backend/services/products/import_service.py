@@ -23,6 +23,8 @@ a price above the NUMERIC(10,2) column, or a NUL character, failed the import's 
 row of the import was lost (a 500). A blank SKU is stored as none: stored as "", it made the next blank
 SKU a duplicate, and a second "" broke the (user_id, sku) key. A row's error and the import's log name
 the exception's type, never its text.
+
+FIX (2026-12-29, BUG-520): a row can bring the product's cost, which the minimum margin counts on.
 """
 
 import logging
@@ -66,8 +68,9 @@ class ImportProductRow(BaseModel):
     category: str | None = Field(default=None, max_length=100)
     image_url: ImageUrl | None = None
     stock_quantity: int | None = Field(default=None, ge=0)
+    cost: Decimal | None = Field(default=None, ge=0)
 
-    @field_validator("base_price", mode="before")
+    @field_validator("base_price", "cost", mode="before")
     @classmethod
     def parse_price(cls, v):
         """Parse price from various formats: $19.99, 19,99, 1.299,00 € (services/price_text.py)"""
@@ -95,6 +98,8 @@ def row_problem(row: "ImportProductRow") -> str | None:
         return "the price is larger than 99,999,999.99"
     if row.base_price < MIN_PRICE - _HALF_CENT:
         return "the price is less than 0.01"
+    if row.cost is not None and row.cost >= MAX_PRICE + _HALF_CENT:
+        return "the cost is larger than 99,999,999.99"
     if not row.name.strip():
         return "the name is empty"
     if any(text and "\x00" in text for text in (row.name, row.sku, row.description, row.category, row.image_url)):
@@ -292,6 +297,8 @@ class ProductImportService:
             product.category = row.category.strip()
         if row.image_url is not None:
             product.image_url = row.image_url.strip()
+        if row.cost is not None:
+            product.cost = row.cost
 
     def _create_product_from_row(
         self,
@@ -308,6 +315,7 @@ class ProductImportService:
             image_url=row.image_url.strip() if row.image_url else None,
             base_price=row.base_price,
             current_price=row.base_price,
+            cost=row.cost,
             is_active=True,
             auto_pricing_enabled=False,
             keywords=[],
@@ -344,6 +352,8 @@ class ProductImportService:
         first_image = re.split(r"(?<!\\),", images, maxsplit=1)[0].replace("\\,", ",").strip()
         image_url = row.get("image_url") or row.get("Image Src") or first_image or None
 
+        cost = row.get("cost") or row.get("Cost") or row.get("Cost per item") or None
+
         return ImportProductRow(
             name=name,
             base_price=price,
@@ -351,4 +361,5 @@ class ProductImportService:
             description=description,
             category=category,
             image_url=image_url,
+            cost=cost,
         )

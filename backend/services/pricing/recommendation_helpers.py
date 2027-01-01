@@ -22,6 +22,35 @@ def _whole_cents(bound, rounding: str) -> Decimal:
     return value.quantize(_CENT, rounding=rounding)
 
 
+def margin_floor(product: Product, min_margin_percent: Decimal | None) -> Decimal | None:
+    """
+    The lowest price that keeps the merchant's minimum margin (PricingSettings.min_margin_percent),
+    rounded up to the cent; None without a cost or a margin (BUG-520).
+
+    The margin is counted on the cost, as GuardrailEnforcer counts it (services/scoring/guardrails.py):
+    10 % on a cost of 20.00 is 22.00. The pricing settings page and the product form say so.
+    """
+    if (min_margin_percent or 0) <= 0 or (product.cost or 0) <= 0:
+        return None
+    return _whole_cents(product.cost * (1 + min_margin_percent / 100), ROUND_CEILING)
+
+
+def margin_floor_text(product: Product, min_margin_percent: Decimal) -> str:
+    """margin_floor for the merchant: "22.00, the lowest price that keeps your minimum margin of ..."."""
+    return (
+        f"{margin_floor(product, min_margin_percent)}, the lowest price that keeps your minimum margin of "
+        f"{float(min_margin_percent):g}% on the cost of {product.cost}"
+    )
+
+
+def margin_conflict(product: Product, max_price: Decimal | None, min_margin_percent: Decimal | None) -> str | None:
+    """Why no price keeps both the maximum price and the minimum margin, for the merchant; None when one does."""
+    floor = margin_floor(product, min_margin_percent)
+    if floor is None or not max_price or floor <= _whole_cents(max_price, ROUND_FLOOR):
+        return None
+    return f"The maximum price of {max_price} is below {margin_floor_text(product, min_margin_percent)}"
+
+
 def is_new_price(price: Decimal, product: Product) -> bool:
     """Whether a price inside the bounds is one to recommend: above 0, and not the product's own."""
     return price > 0 and price != product.current_price
@@ -41,6 +70,25 @@ def gives_no_price(product: Product, rule: PricingRule, signals: MarketSignals, 
         return price is None or BoundaryEnforcer.apply_boundaries(price, product, rule) <= 0
     except ArithmeticError:  # Decimal refuses a stored 1e30: the API took any number until 2026-12-24
         return True
+
+
+def add_manual_review_reason(factors: dict, reason: dict) -> None:
+    """
+    Put `reason` in factors["manual_review_required"], keeping a reason already there.
+
+    The flag is one object, {"source": ..., ...} (the shape of the volatility flag,
+    ConfidenceResult.manual_review). The first reason stays that object; a later one is added to
+    its "also" list. ApprovalService refuses every automatic apply of a recommendation that
+    carries the key, whatever it holds.
+    """
+    existing = factors.get("manual_review_required")
+    if existing is None or existing is False:
+        factors["manual_review_required"] = reason
+    elif isinstance(existing, dict):
+        also = existing.get("also")
+        factors["manual_review_required"] = {**existing, "also": [*(also if isinstance(also, list) else []), reason]}
+    else:
+        factors["manual_review_required"] = {**reason, "also": [existing]}
 
 
 class PriceCalculator:
@@ -112,9 +160,12 @@ class BoundaryEnforcer:
     """Enforces price boundaries and constraints."""
 
     @staticmethod
-    def apply_boundaries(price: Decimal, product: Product, rule: PricingRule) -> Decimal:
+    def apply_boundaries(
+        price: Decimal, product: Product, rule: PricingRule, min_margin_percent: Decimal | None = None
+    ) -> Decimal:
         """
-        Apply the max change limit, then the min/max boundaries.
+        Apply the max change limit, then the min/max boundaries and the merchant's minimum margin
+        (hold_inside).
 
         FIXED (2026-12-11, pricing-r3-6): the cap was applied after the min/max clamp and could
         move the price back out of the bounds (30.00 with a new minimum of 40.00 and a 10 % cap
@@ -135,8 +186,30 @@ class BoundaryEnforcer:
         # Apply max change percent
         price = BoundaryEnforcer._apply_max_change(price, product, rule)
 
+        return BoundaryEnforcer.hold_inside(price, product, min_price, max_price, min_margin_percent)
+
+    @staticmethod
+    def hold_inside(
+        price: Decimal,
+        product: Product,
+        min_price: Decimal | None,
+        max_price: Decimal | None,
+        min_margin_percent: Decimal | None,
+    ) -> Decimal:
+        """
+        The price to the cent, not below the merchant's minimum margin (margin_floor) and between the
+        bounds. A product that is cheaper than the margin allows may be raised, also part of the way,
+        but not lowered. When the maximum is too low for the margin, neither is broken: this is the
+        product's own price, which is nothing to recommend (is_new_price).
+        """
         # Round to 2 decimal places
         price = price.quantize(_CENT, rounding=ROUND_HALF_UP)
+
+        floor = margin_floor(product, min_margin_percent)
+        if floor is not None:
+            if margin_conflict(product, max_price, min_margin_percent):
+                return product.current_price
+            price = max(price, min(floor, product.current_price))
 
         # Apply min/max, each to the cent inside it. When no cent lies between them (or they
         # cross), the maximum wins, as before.

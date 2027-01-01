@@ -21,7 +21,10 @@ const MAX_CATEGORY_LENGTH = 100;
 const MIN_PRICE = 0.01;
 const MAX_PRICE = 99_999_999.99;
 
-type Field = 'name' | 'sku' | 'base_price' | 'description' | 'category' | 'image_url';
+/** How many rows whose cost cannot be read are named. */
+const NAMED_ROWS = 5;
+
+type Field = 'name' | 'sku' | 'base_price' | 'cost' | 'description' | 'category' | 'image_url';
 
 /**
  * The columns a field is read from, the first with a value in it: the names of our own list, of
@@ -31,6 +34,7 @@ const COLUMNS: Record<Field, readonly string[]> = {
   name: ['name', 'product name', 'title', 'product title'],
   sku: ['sku', 'product sku', 'variant sku', 'item number', 'item_number'],
   base_price: ['price', 'base_price', 'base price', 'regular_price', 'regular price', 'variant price'],
+  cost: ['cost', 'cost per item', 'cost_price', 'cost price', 'unit cost', 'cost of goods'],
   description: ['description', 'product description', 'body (html)', 'short_description', 'short description'],
   category: ['category', 'categories', 'type', 'product category'],
   image_url: ['image', 'image_url', 'image url', 'images', 'image src', 'product image url', 'featured_image'],
@@ -72,6 +76,7 @@ export function readProductFile(text: string): ProductFile {
   }
 
   let furtherRows = 0;
+  const withoutCost: number[] = [];
   rows.forEach((row, index) => {
     const valueOf = (field: Field) => columns[field].map((column) => row[column]).find(Boolean) ?? '';
     if (!row.some(Boolean)) return;
@@ -80,17 +85,30 @@ export function readProductFile(text: string): ProductFile {
       return;
     }
     const result = readRow(valueOf, isWooCommerce);
-    if ('error' in result) errors.push(`Row ${index + 2}: ${result.error}`);
-    else products.push(result.product);
+    if ('error' in result) {
+      errors.push(`Row ${index + 2}: ${result.error}`);
+      return;
+    }
+    products.push(result.product);
+    if (valueOf('cost') && result.product.cost === undefined) withoutCost.push(index + 2);
   });
 
   if (furtherRows) {
     notes.push(`${furtherRows} ${furtherRows === 1 ? 'row holds' : 'rows hold'} further variants or images. A product is imported once, with the price and SKU of its first variant.`);
   }
+  if (withoutCost.length) notes.push(withoutCostNote(withoutCost));
   if (products.length > MAX_PRODUCTS) {
     notes.push(`An import takes ${MAX_PRODUCTS} products at most. The last ${products.length - MAX_PRODUCTS} of this file are left out: import them from a second file.`);
   }
   return { products: products.slice(0, MAX_PRODUCTS), errors, notes, ignoredColumns };
+}
+
+/** The rows whose cost cannot be read: their products are imported without one. */
+function withoutCostNote(rows: number[]): string {
+  const named = rows.slice(0, NAMED_ROWS).join(', ');
+  const more = rows.length > NAMED_ROWS ? ` and ${rows.length - NAMED_ROWS} more` : '';
+  const [where, what] = rows.length === 1 ? ['row', 'product is'] : ['rows', 'products are'];
+  return `The cost in ${where} ${named}${more} cannot be read. The ${what} imported without a cost: you can enter it afterwards.`;
 }
 
 /** Where the file has the columns of each field, the best first. */
@@ -105,6 +123,7 @@ function findColumns(names: string[], isWooCommerce: boolean): Record<Field, num
     name: find('name'),
     sku: find('sku'),
     base_price: find('base_price'),
+    cost: find('cost'),
     description: find('description'),
     category: find('category'),
     image_url: find('image_url'),
@@ -116,6 +135,12 @@ const firstOf = (list: string) => (/^(?:[^\\,]+|\\,?)*/.exec(list)?.[0] ?? '').r
 
 /** "1.299" is 1299 in a German list and 1.30 in an American one. */
 const CAN_BE_TWO_PRICES = /^\D*[1-9]\d{0,2}\.\d{3}\D*$/;
+
+/** What the merchant pays for one, or undefined: none in the row, or none that can be read. */
+function readCost(text: string): number | undefined {
+  const cost = CAN_BE_TWO_PRICES.test(text) ? null : readPrice(text);
+  return cost === null || cost > MAX_PRICE ? undefined : cost;
+}
 
 function readRow(
   valueOf: (field: Field) => string,
@@ -152,6 +177,7 @@ function readRow(
     product: {
       name,
       base_price: price,
+      cost: readCost(valueOf('cost')),
       sku: sku || undefined,
       description: description || undefined,
       category: category || undefined,

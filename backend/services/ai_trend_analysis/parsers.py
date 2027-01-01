@@ -5,6 +5,7 @@ Converts AI JSON responses into structured data models.
 BUG-659 (2026-12-23): an opportunity is for one of the products that were analysed, with that
 product's current price (it was the base price, or whatever the model wrote), and its suggested
 price is held between the product's minimum and maximum (CLAUDE.md, Guardrails).
+BUG-520 (2026-12-30): and not below the merchant's minimum margin.
 """
 
 import uuid
@@ -14,6 +15,7 @@ from decimal import Decimal
 from core.logging import get_logger
 from models.product import Product
 from services.price_text import price_alone
+from services.pricing.recommendation_helpers import BoundaryEnforcer
 
 from .schemas import (
     AIInsight,
@@ -31,17 +33,12 @@ from .schemas import (
 logger = get_logger(__name__)
 
 
-def _suggested_price(value: object, product: Product) -> Decimal | None:
-    """The model's price for the product, held between its minimum and maximum; None when it is no price."""
+def _suggested_price(value: object, product: Product, min_margin_percent: Decimal | None) -> Decimal | None:
+    """The model's price for the product, held inside its limits as a recommendation is; None when it is no price."""
     price = None if value is None else price_alone(str(value))
     if price is None or price <= 0:
         return None
-    price = price.quantize(Decimal("0.01"))
-    if product.min_price:
-        price = max(price, product.min_price)
-    if product.max_price:
-        price = min(price, product.max_price)
-    return price
+    return BoundaryEnforcer.hold_inside(price, product, product.min_price, product.max_price, min_margin_percent)
 
 
 def _contradicts(kind: OpportunityType, suggested: Decimal, current: Decimal) -> bool:
@@ -66,6 +63,7 @@ class ResponseParser:
         model_used: str,
         days: int,
         mentions_count: int,
+        min_margin_percent: Decimal | None = None,
     ) -> TrendAnalysisResult:
         """Parse AI response into TrendAnalysisResult."""
         now = datetime.now(UTC)
@@ -82,7 +80,9 @@ class ResponseParser:
         predictions = ResponseParser._parse_predictions(ai_response.get("predictions", []))
 
         # Parse opportunities
-        opportunities = ResponseParser._parse_opportunities(ai_response.get("opportunities", []), products, now)
+        opportunities = ResponseParser._parse_opportunities(
+            ai_response.get("opportunities", []), products, now, min_margin_percent
+        )
 
         # Parse risks
         risks = ResponseParser._parse_risks(ai_response.get("risks", []), now)
@@ -171,7 +171,7 @@ class ResponseParser:
 
     @staticmethod
     def _parse_opportunities(
-        opportunities_data: list, products: list[Product], now: datetime
+        opportunities_data: list, products: list[Product], now: datetime, min_margin_percent: Decimal | None = None
     ) -> list[PricingOpportunity]:
         """Parse opportunities from AI response."""
         opportunities = []
@@ -200,7 +200,9 @@ class ResponseParser:
                     confidence = ConfidenceLevel.MEDIUM
 
                 current_price = product.current_price
-                suggested_price = _suggested_price(o.get("suggested_price"), product) or current_price
+                suggested_price = (
+                    _suggested_price(o.get("suggested_price"), product, min_margin_percent) or current_price
+                )
                 if _contradicts(opportunity_type, suggested_price, current_price):
                     logger.warning("Left out a %s whose price does not do that", opportunity_type.value)
                     continue
@@ -275,6 +277,7 @@ class ResponseParser:
     def parse_opportunity_response(
         product: Product,
         ai_response: dict,
+        min_margin_percent: Decimal | None = None,
     ) -> PricingOpportunity:
         """Parse AI response into single PricingOpportunity."""
         recommendation = ai_response.get("recommendation", "hold")
@@ -286,7 +289,9 @@ class ResponseParser:
             "hold": OpportunityType.HOLD,
         }
         opportunity_type = type_map.get(recommendation, OpportunityType.HOLD)
-        suggested_price = _suggested_price(ai_response.get("suggested_price"), product) or product.current_price
+        suggested_price = (
+            _suggested_price(ai_response.get("suggested_price"), product, min_margin_percent) or product.current_price
+        )
         if _contradicts(opportunity_type, suggested_price, product.current_price):
             opportunity_type, suggested_price = OpportunityType.HOLD, product.current_price
 

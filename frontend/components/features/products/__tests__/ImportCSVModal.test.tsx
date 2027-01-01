@@ -92,6 +92,28 @@ describe('ImportCSVModal', () => {
     expect(screen.getByText('$1299.00')).toBeTruthy();
   });
 
+  it('shows and sends the cost of a product', async () => {
+    renderModal();
+    choose('list.csv', 'name,price,cost\nChair,49.99,20.5\nLamp,19.99,');
+
+    expect(await screen.findByRole('columnheader', { name: 'Cost' })).toBeTruthy();
+    expect(screen.getByText('$20.50')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Import 2 Products' }));
+
+    await waitFor(() => expect(mockApi.post).toHaveBeenCalled());
+    const [, { products }] = mockApi.post.mock.calls[0];
+    expect(products.map((product: { cost?: number }) => product.cost)).toEqual([20.5, undefined]);
+  });
+
+  it('shows no column for a cost that the file does not have', async () => {
+    renderModal();
+    expect(screen.getByText(/^name, sku, price\/regular_price, cost,/)).toBeTruthy();
+    choose('list.csv', 'name,price\nChair,49.99');
+
+    expect(await screen.findByRole('columnheader', { name: 'Price' })).toBeTruthy();
+    expect(screen.queryByRole('columnheader', { name: 'Cost' })).toBeNull();
+  });
+
   it('says which column is missing instead of skipping every row', async () => {
     renderModal();
     choose('export.csv', 'Artikelnummer;Name;Regulärer Preis\nS-1;Sofa;29,99');

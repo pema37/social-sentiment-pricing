@@ -3,7 +3,9 @@
 /**
  * What the product form refuses before it sends anything (BUG-1122): an emptied sentiment
  * multiplier and a name of blanks went out as null, which the API refuses. And what an edit sends:
- * only what was changed (BUG-675). The hooks are the real ones; only the API is faked (msw).
+ * only what was changed (BUG-675). And the product's cost (BUG-520): the API stored one, but no
+ * screen asked for it, so the minimum margin had nothing to count on. The hooks are the real ones;
+ * only the API is faked (msw).
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -175,5 +177,42 @@ describe('ProductForm', () => {
     save();
     await waitFor(() => expect(sent).toHaveLength(2));
     expect(sent[1]).toEqual({ name: 'Blue Mug' });
+  });
+
+  it('takes a cost, says what it is for, and does without one', async () => {
+    showForm();
+    expect(screen.getByLabelText<HTMLInputElement>('Cost').name).toBe('cost');
+    expect(screen.getByText(/never sent to your store.*your minimum margin/)).toBeTruthy();
+
+    type('name', 'Red Mug');
+    type('base_price', '40');
+    save();
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).not.toHaveProperty('cost');
+
+    type('cost', '12.50');
+    save();
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toMatchObject({ base_price: '40', cost: '12.50' });
+  });
+
+  it('shows the stored cost, and clears it when the field is emptied', async () => {
+    showForm({ ...MUG, cost: 12.5 });
+    expect(screen.getByLabelText<HTMLInputElement>('Cost').value).toBe('12.5');
+
+    type('cost', '');
+    save();
+
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({ cost: null });
+  });
+
+  it('refuses a cost below 0', async () => {
+    showForm(MUG);
+    type('cost', '-1');
+    save();
+
+    expect(await screen.findByText('Must be a positive number')).toBeTruthy();
+    expect(sent).toEqual([]);
   });
 });

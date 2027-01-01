@@ -78,6 +78,17 @@ class SettingsService:
         result = await self.db.execute(stmt)
         return result.scalars().first()
 
+    async def for_reading(self, user_id: UUID) -> PricingSettings:
+        """The user's settings, for a request that stores nothing: without a row the defaults, in no session."""
+        stored = await self.db.execute(select(PricingSettings).where(PricingSettings.user_id == user_id))
+        return stored.scalars().first() or PricingSettings(user_id=user_id, **DEFAULT_SETTINGS)
+
+    async def min_margin_percent(self, user_id: UUID) -> Decimal:
+        """The user's minimum margin, for a request that stores nothing: without settings the default."""
+        stmt = select(PricingSettings.min_margin_percent).where(PricingSettings.user_id == user_id)
+        stored = (await self.db.execute(stmt)).scalars().first()
+        return DEFAULT_SETTINGS["min_margin_percent"] if stored is None else stored
+
     async def _create_default_settings(self, user_id: UUID) -> PricingSettings:
         """Create default settings for a new user."""
         logger.info(f"Creating default PricingSettings for user {user_id}")

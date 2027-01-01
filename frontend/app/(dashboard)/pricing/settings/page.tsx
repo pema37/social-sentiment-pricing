@@ -34,6 +34,7 @@ export default function PricingSettingsPage() {
     auto_approve_max_increase: (settings?.auto_approve_max_increase ?? 5).toString(),
     auto_approve_max_decrease: (settings?.auto_approve_max_decrease ?? 10).toString(),
     auto_approve_min_confidence: (settings?.auto_approve_min_confidence ?? 0.7).toString(),
+    min_margin_percent: (settings?.min_margin_percent ?? 10).toString(),
     global_cooldown_hours: (settings?.global_cooldown_hours ?? 24).toString(),
   }), [settings]);
 
@@ -64,6 +65,10 @@ export default function PricingSettingsPage() {
     const changes = readPricingSettings(formData, initialFormData);
     if (!changes.success) {
       setErrors(changes.errors);
+      return;
+    }
+    if (Object.keys(changes.data).length === 0) {
+      setHasChanges(false); // everything is as it was saved
       return;
     }
     try {
@@ -175,7 +180,8 @@ export default function PricingSettingsPage() {
         </Button>
       </div>
 
-      <div className="space-y-6">
+      {/* Not while a save is on its way: its answer fills the form again. */}
+      <fieldset disabled={updateMutation.isPending} className="space-y-6">
         {/* Auto-Approve Settings */}
         <Card padding="md">
           <h2 className="text-lg font-semibold text-gray-900 mb-4">
@@ -188,7 +194,8 @@ export default function PricingSettingsPage() {
               <div>
                 <p className="font-medium text-gray-900">Enable Auto-Approve</p>
                 <p className="text-sm text-gray-500">
-                  Automatically approve low-risk price recommendations
+                  Automatically approve low-risk price recommendations. Only for products with Auto-Pricing on: the
+                  switch is on each product&apos;s page, and off for a new product.
                 </p>
               </div>
               <button
@@ -259,6 +266,13 @@ export default function PricingSettingsPage() {
               />
               {formData.auto_approve_enabled && errorText('auto_approve_max_decrease')}
             </div>
+
+            {/* The numbers of backend/services/pricing/total_change.py */}
+            <p className="text-sm text-gray-500">
+              In total, automatic changes move a price by at most 20% within 30 days, up or down, counted from the last
+              price in that time that you set or approved, or that your store sent. A change that would go further waits
+              for your approval.
+            </p>
           </div>
         </Card>
 
@@ -286,6 +300,35 @@ export default function PricingSettingsPage() {
               className="w-full max-w-xs px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
             />
             {errorText('auto_approve_min_confidence')}
+          </div>
+        </Card>
+
+        {/* Minimum margin: counted as in backend/services/pricing/recommendation_helpers.py (margin_floor) */}
+        <Card padding="md">
+          <h2 className="text-lg font-semibold text-gray-900 mb-4">
+            Minimum Margin
+          </h2>
+
+          <div>
+            <label htmlFor="min_margin_percent" className="block text-sm font-medium text-gray-700 mb-1">
+              Minimum margin (%)
+            </label>
+            <p className="text-sm text-gray-500 mb-2">
+              Recommendations and automatic changes do not lower a price below the product&apos;s cost plus this
+              percentage of the cost: at 10%, a product that costs 20.00 is not lowered below 22.00. It counts for
+              products with a cost, which you can enter when you edit a product. 0 turns it off.
+            </p>
+            <input
+              id="min_margin_percent"
+              type="number"
+              value={formData.min_margin_percent}
+              onChange={(e) => handleChange('min_margin_percent', e.target.value)}
+              min="0"
+              max="100"
+              step="0.5"
+              className="w-full max-w-xs px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+            />
+            {errorText('min_margin_percent')}
           </div>
         </Card>
 
@@ -317,7 +360,7 @@ export default function PricingSettingsPage() {
             {errorText('global_cooldown_hours')}
           </div>
         </Card>
-      </div>
+      </fieldset>
     </div>
   );
 }

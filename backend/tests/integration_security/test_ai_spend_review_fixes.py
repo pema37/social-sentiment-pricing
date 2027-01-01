@@ -238,6 +238,9 @@ def _collector_class(products: list, lookups: list) -> type:
                 if str(product.user_id) == str(user_id) and (not product_ids or str(product.id) in product_ids)
             ]
 
+        async def get_min_margin_percent(self, user_id):
+            return Decimal("10.0")
+
         async def get_sentiment_history(self, user_id, days, product_ids=None):
             return []
 
@@ -697,21 +700,22 @@ class _Session:
 CRISIS_JSON = json.dumps({"summary": "Reports of breakage.", "actions": ["Reply to reviews", "Check the batch"]})
 
 RECENT_SCORE = Decimal("-0.2")  # a negative mention (below -0.1), and no crisis on its own (not below -0.3)
+MENTIONS = 10  # in each of the two periods: with fewer the scan gives no verdict
 
 
 def _scan_session(drops: list[float]):
     """
-    One product per drop, "Product 1" first: one recent mention at RECENT_SCORE, with a text, and
-    one mention of the period before, higher by the drop. A drop of 0.4 or more is critical, of
+    One product per drop, "Product 1" first: MENTIONS recent ones at RECENT_SCORE, with a text, and
+    as many of the period before, higher by the drop. A drop of 0.4 or more is critical, of
     0.25 or more a warning, of 0.2 or more a watch (the scan's threshold in these tests).
     """
     products = [SimpleNamespace(id=uuid4(), name=f"Product {number}") for number in range(1, len(drops) + 1)]
     recent, previous = [], []
     for number, (product, drop) in enumerate(zip(products, drops, strict=True), start=1):
         text = f"Complaint about product {number}"
-        recent.append(SimpleNamespace(product_id=product.id, compound_score=RECENT_SCORE, raw_text=text))
+        recent += [SimpleNamespace(product_id=product.id, compound_score=RECENT_SCORE, raw_text=text)] * MENTIONS
         before = RECENT_SCORE + Decimal(str(drop))
-        previous.append(SimpleNamespace(product_id=product.id, compound_score=before, raw_text="Fine"))
+        previous += [SimpleNamespace(product_id=product.id, compound_score=before, raw_text="Fine")] * MENTIONS
     return _Session(products, recent, previous)
 
 
