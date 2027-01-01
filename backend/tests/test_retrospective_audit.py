@@ -13,8 +13,13 @@ Covers:
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
+from schemas.retrospective_audit import AuditRequest
+from services.audit_persistence_service import AuditPersistenceService
 from services.retrospective_audit_service import (
     RetrospectiveAuditService,
 )
@@ -140,33 +145,69 @@ class TestBuildSummary:
         assert summary.top_loss_products == ["Widget A"]
 
 
-class TestElasticityMath:
-    """Verify the per-day lost revenue calculation logic."""
+class TestTheSalesAnAuditAssumes:
+    """BUG-738: an audit does not look at the product's sales, and every amount in it named none."""
 
-    def test_overpriced_lost_revenue(self):
-        """
-        If a $50 product is 10% overpriced with 5 daily units:
-        lost_units = 5 × 0.015 × 10 = 0.75
-        lost_revenue = 0.75 × 50 = 37.50
-        """
-        daily_units = 5
-        gap_percent = Decimal("10")
-        merchant_price = Decimal("50.00")
-        elasticity = Decimal("0.015")
+    @staticmethod
+    async def _audit(products: int, **asked):
+        service = RetrospectiveAuditService(MagicMock(), str(uuid.uuid4()))
+        service._get_auditable_products = AsyncMock(return_value=[_make_product() for _ in range(products)])
+        service._audit_single_product = AsyncMock(return_value=None)
+        audit = await service.generate_audit(AuditRequest(**asked))
+        return audit, [call.kwargs["estimated_daily_units"] for call in service._audit_single_product.await_args_list]
 
-        lost_units = Decimal(str(daily_units)) * elasticity * gap_percent
-        lost_revenue = lost_units * merchant_price
+    @pytest.mark.parametrize(("asked", "assumed"), [({}, 5), ({"estimated_daily_units": 2}, 2)])
+    async def test_are_the_ones_its_summary_names(self, asked, assumed):
+        audit, used = await self._audit(2, **asked)
 
-        assert lost_units == Decimal("0.750")
-        assert lost_revenue == Decimal("37.500")
+        assert used == [assumed, assumed]
+        assert audit.summary.assumed_daily_units == assumed
+        assert "does not use your real sales" in audit.methodology
 
-    def test_underpriced_missed_margin(self):
-        """
-        If a $40 product is $5 below optimal with 5 daily units:
-        missed_margin = 5 × 5 = 25
-        """
-        daily_units = 5
-        gap_amount = Decimal("5.00")
+    async def test_are_named_without_a_product_too(self):
+        audit, _used = await self._audit(0)
 
-        missed_margin = Decimal(str(daily_units)) * gap_amount
-        assert missed_margin == Decimal("25.00")
+        assert audit.summary.assumed_daily_units == 5
+
+    @pytest.mark.parametrize(("stored", "assumed"), [({}, 5), ({"assumed_daily_units": 2}, 2)])
+    async def test_are_named_for_an_audit_stored_before_it_said_so(self, stored, assumed):
+        audit, _used = await self._audit(0)
+        summary = audit.summary.model_dump(mode="json")
+        del summary["assumed_daily_units"]
+        record = SimpleNamespace(
+            id=audit.id,
+            user_id=audit.user_id,
+            created_at=audit.created_at,
+            summary_json={**summary, **stored},
+            sku_results_json=[],
+            methodology="",
+        )
+
+        assert AuditPersistenceService._record_to_response(record).summary.assumed_daily_units == assumed
+
+
+class TestTheAmountsOfADay:
+    """One day at `price`, while the competitors' average is 100.00 and the audit assumes 5 sales a day."""
+
+    @pytest.mark.parametrize(
+        ("price", "lost", "missed"),
+        [
+            ("102.00", "0", "0"),  # up to 2% counts as none
+            ("110.00", "82.50", "0"),  # 10% above: 15% of 5 sales at 110.00
+            ("300.00", "1500.00", "0"),  # 200% above: all 5 sales, and not 15 of them (BUG-740)
+            ("80.00", "0", "100.00"),  # 5 sales, each 20.00 below the average
+        ],
+    )
+    async def test_come_from_the_assumed_sales_and_never_from_more(self, monkeypatch, price, lost, missed):
+        product = _make_product(current_price=Decimal(price))
+        rival = _make_comp_product(product.id, uuid.uuid4(), current_price=Decimal("100.00"))
+        names = MagicMock()
+        names.all.return_value = [SimpleNamespace(id=rival.competitor_id, name="Rival")]
+        service = RetrospectiveAuditService(MagicMock(execute=AsyncMock(side_effect=[MagicMock(), names])), "")
+        service._get_daily_competitor_prices = AsyncMock(return_value={"2026-12-01": Decimal("100.00")})
+        service._get_merchant_daily_prices = AsyncMock(return_value={"2026-12-01": Decimal(price)})
+        monkeypatch.setattr("services.retrospective_audit_service.comparable_prices", AsyncMock(return_value=[rival]))
+
+        audit = await service._audit_single_product(product, datetime.now(UTC), datetime.now(UTC), 5)
+
+        assert (audit.estimated_lost_revenue, audit.estimated_missed_margin) == (Decimal(lost), Decimal(missed))

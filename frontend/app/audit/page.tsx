@@ -32,6 +32,7 @@ interface AuditTeaser {
   total_products_found: number;
   products_with_market_data: number;
   estimated_monthly_impact: string;
+  assumed_daily_units: number;
   products_overpriced: number;
   products_underpriced: number;
   avg_gap_percent: string | null;
@@ -502,6 +503,9 @@ export default function FreeAuditPage() {
             <p className="text-5xl font-black text-red-700 mt-2">
               {fmtCurrency(teaser.estimated_monthly_impact)}
               <span className="text-xl font-normal text-red-500">/mo</span>
+            </p>
+            <p className="text-sm text-gray-500 mt-2">
+              Assumes {teaser.assumed_daily_units} sales a day of each product
             </p>
             <p className="text-gray-600 mt-3">
               {teaser.total_products_found} products analyzed ·{' '}

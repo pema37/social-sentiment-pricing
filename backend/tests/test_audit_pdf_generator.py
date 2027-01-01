@@ -108,6 +108,7 @@ def _audit(
             lookback_days=30,
             analysis_period_start=now,
             analysis_period_end=now,
+            assumed_daily_units=4,
             total_estimated_impact=total,
             total_lost_revenue=sum((s.estimated_lost_revenue for s in skus), Decimal("0")),
             total_missed_margin=sum((s.estimated_missed_margin for s in skus), Decimal("0")),
@@ -153,6 +154,7 @@ class TestGenerateAuditPdf:
         assert "Blue Widget" in shown  # table row
         assert "1. Blue Widget" in shown  # highest-impact list
         assert "$750" in shown  # headline impact
+        assert "Estimated pricing gap over 30 days, assuming 4 sales a day of each product" in shown
         assert "Avg overpriced: +25.0%" in shown
         assert footer_pages(shown) == [(1, 1)]  # the {nb} placeholder was replaced by the real total
         assert not any("{nb}" in line for line in shown)

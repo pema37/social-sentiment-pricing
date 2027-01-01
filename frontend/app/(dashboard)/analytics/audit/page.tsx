@@ -191,6 +191,7 @@ function HeadlineCard({
   annualLoss,
   productsAnalyzed,
   lookbackDays,
+  assumedDailyUnits,
 }: {
   totalImpact: string;
   lostRevenue: string;
@@ -199,6 +200,7 @@ function HeadlineCard({
   annualLoss: string;
   productsAnalyzed: number;
   lookbackDays: number;
+  assumedDailyUnits: number;
 }) {
   return (
     <Card className="bg-linear-to-br from-red-50 to-orange-50 border-red-200">
@@ -211,6 +213,9 @@ function HeadlineCard({
         </p>
         <p className="text-sm text-gray-600 mt-1">
           Over the last {lookbackDays} days across {productsAnalyzed} products
+        </p>
+        <p className="text-sm text-gray-600">
+          Assumes {assumedDailyUnits} sales a day of each product, not your real sales
         </p>
 
         <div className="grid grid-cols-2 gap-4 mt-6">
@@ -482,6 +487,7 @@ export default function RetrospectiveAuditPage() {
         annualLoss={summary.annual_projected_loss}
         productsAnalyzed={summary.total_products_analyzed}
         lookbackDays={summary.lookback_days}
+        assumedDailyUnits={summary.assumed_daily_units}
       />
 
       {/* Top loss products callout */}

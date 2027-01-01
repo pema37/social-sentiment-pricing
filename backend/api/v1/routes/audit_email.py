@@ -132,6 +132,7 @@ async def email_audit_pdf(
     result = await email_service.send_audit_pdf(
         to_email=payload.to_email,
         pdf_bytes=pdf_bytes,
+        assumed_daily_units=audit.summary.assumed_daily_units,
         store_name=payload.store_name,
         headline_impact=headline,
         lookback_days=payload.lookback_days,

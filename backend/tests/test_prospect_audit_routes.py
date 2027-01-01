@@ -40,6 +40,7 @@ from fastapi.testclient import TestClient
 from slowapi.errors import RateLimitExceeded
 
 import core.safe_fetch as safe_fetch
+from tests.test_audit_pdf_generator import drawn_text
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 ROUTES_FILE = BACKEND_DIR / "api" / "v1" / "routes" / "prospect_audit.py"
@@ -174,6 +175,7 @@ class TestAuditTeaser:
         assert response.status_code == 200, response.text
         body = response.json()
         assert body["total_products_found"] == 3
+        assert body["assumed_daily_units"] == 3
         assert len(body["top_products"]) == 3
 
     def test_body_is_the_bare_model_not_wrapped_in_a_key(self, client):
@@ -256,9 +258,19 @@ class TestAuditPdf:
         assert response.status_code == 200, response.text
         assert response.headers["content-type"] == "application/pdf"
         assert response.content.startswith(b"%PDF-")
+        said = "Estimated pricing gap over 30 days, assuming 3 sales a day of each product"
+        assert said in drawn_text(response.content)
         assert response.headers["content-disposition"] == 'attachment; filename="pricing-audit-acme-co.pdf"'
         client.capture_lead.assert_awaited_once()
         assert client.capture_lead.await_args.kwargs["email"] == "lead@example.com"
+
+    def test_counts_at_most_all_assumed_sales_as_lost(self, client):
+        """BUG-740: at ten times the usual price of the shop, 37 sales a day were lost out of 3."""
+        rows = [{"name": "Gold ring", "price": 1000}, *({"name": f"Ring {n}", "price": 10} for n in "abcdefghi")]
+        response = client.post("/api/v1/prospect/audit/pdf", json={**PDF_BODY, "products": rows})
+
+        assert response.status_code == 200, response.text
+        assert "Lost Revenue: $90,000" in drawn_text(response.content)  # 3 x 1,000 x 30 days
 
     @pytest.mark.parametrize(
         "company_name",

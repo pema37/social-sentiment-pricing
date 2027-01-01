@@ -314,7 +314,7 @@ def outside(engine, network, settings, monkeypatch):
     monkeypatch.setattr(settings, "SENDGRID_FROM_EMAIL", "audit@actualprice.example")
     # An audit with something in it, which takes a longer history than the merchant below has.
     audit = importlib.import_module("api.v1.routes.audit_email")
-    summary = SimpleNamespace(total_products_analyzed=1, total_estimated_impact=Decimal(100))
+    summary = SimpleNamespace(total_products_analyzed=1, total_estimated_impact=Decimal(100), assumed_daily_units=5)
     generate = AsyncMock(return_value=SimpleNamespace(summary=summary))
     monkeypatch.setattr(audit.RetrospectiveAuditService, "generate_audit", generate)
     monkeypatch.setattr(audit, "generate_audit_pdf", lambda _audit: b"%PDF-1.7")

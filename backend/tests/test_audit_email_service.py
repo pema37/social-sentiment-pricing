@@ -29,6 +29,7 @@ def _html(**overrides) -> str:
     values = {
         "store_name": "Cool Store",
         "headline_impact": "$12,400",
+        "assumed_daily_units": 5,
         "lookback_days": 90,
         "sender_name": "Dana",
         "personal_note": "Happy to walk you through it.",
@@ -90,6 +91,7 @@ def test_plain_text_part_keeps_the_text_as_typed():
     plain = AuditEmailService()._build_plain(
         store_name="Müller & Söhne",
         headline_impact="$12,400",
+        assumed_daily_units=5,
         lookback_days=90,
         sender_name="Zoë O'Neil",
         personal_note="Prices < competitors",

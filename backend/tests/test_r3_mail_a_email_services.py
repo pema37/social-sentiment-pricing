@@ -100,6 +100,7 @@ async def _audit(**changes) -> AuditEmailResult:
         "pdf_bytes": PDF,
         "store_name": "Cool Store",
         "headline_impact": "$12,400",
+        "assumed_daily_units": 4,
         "lookback_days": 30,
         "sender_name": "Pat Merchant",
         "personal_note": NOTE,
@@ -218,7 +219,7 @@ async def test_audit_email_is_sent_with_the_pdf_attached(provider):
     assert result == AuditEmailResult(success=True, message_id="msg-1")
     payload = provider.payload()
     assert payload["personalizations"] == [{"to": [{"email": PROSPECT}]}]
-    assert payload["subject"] == "Your Free Pricing Audit — $12,400 left on the table"
+    assert payload["subject"] == "Your Free Pricing Audit: an estimated $12,400 left on the table"
     [attachment] = payload["attachments"]
     assert base64.b64decode(attachment["content"]) == PDF
     assert (attachment["filename"], attachment["type"], attachment["disposition"]) == (
@@ -230,6 +231,7 @@ async def test_audit_email_is_sent_with_the_pdf_attached(provider):
     assert (plain["type"], html["type"]) == ("text/plain", "text/html")
     for part in (plain, html):
         assert "Cool Store" in part["value"]
+        assert "assuming 4 sales a day of each product" in part["value"]  # what the amount rests on
         assert NOTE in part["value"]
         assert "Pat Merchant" in part["value"]  # the sign-off
     assert payload["categories"] == ["audit"]

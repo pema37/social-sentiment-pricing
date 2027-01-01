@@ -31,10 +31,11 @@ logger = get_logger(__name__)
 
 # ── Constants ─────────────────────────────────────────────────
 ZERO = Decimal("0")
+ONE = Decimal("1")
 HUNDRED = Decimal("100")
 ALIGNMENT_THRESHOLD = Decimal("0.02")  # ±2%
 ELASTICITY_FACTOR = Decimal("0.015")
-DEFAULT_DAILY_UNITS = 3  # Conservative for unknown stores
+DEFAULT_DAILY_UNITS = 3  # Assumed: nobody tells the sales of an unknown store
 SHOPIFY_PRODUCTS_LIMIT = 250  # Max per page from Shopify
 MAX_STORE_REDIRECTS = 3  # e.g. http -> https -> www, or myshopify.com -> custom domain
 # Decoded bytes. Three large public Shopify stores answered 0.6 to 1.7 MB for 250
@@ -80,6 +81,18 @@ def _short_integer(value: object) -> bool:
     return type(value) is int and -_LARGEST_NUMBER_TAKEN < value < _LARGEST_NUMBER_TAKEN
 
 
+def lost_revenue_a_month(result: ProspectProductResult) -> Decimal:
+    """
+    What a price above the average is taken to lose in 30 days: 1.5% of the assumed sales for every 1%, at most all
+    of them (BUG-740: there was no end, and at three times the average price 9 sales a day were lost out of 3).
+    0 for any other product.
+    """
+    if result.gap_type != "overpriced" or result.gap_percent is None:
+        return ZERO
+    lost_daily = Decimal(str(DEFAULT_DAILY_UNITS)) * min(ELASTICITY_FACTOR * abs(result.gap_percent), ONE)
+    return lost_daily * result.your_price * Decimal("30")
+
+
 class ProspectAuditService:
     """
     Generates a lightweight pricing audit for unauthenticated prospects.
@@ -105,6 +118,7 @@ class ProspectAuditService:
                 total_products_found=0,
                 products_with_market_data=0,
                 estimated_monthly_impact=ZERO,
+                assumed_daily_units=DEFAULT_DAILY_UNITS,
                 products_overpriced=0,
                 products_underpriced=0,
                 top_products=[],
@@ -140,6 +154,7 @@ class ProspectAuditService:
             total_products_found=len(products),
             products_with_market_data=len(results_with_data),
             estimated_monthly_impact=monthly_impact.quantize(Decimal("0.01")),
+            assumed_daily_units=DEFAULT_DAILY_UNITS,
             products_overpriced=len(overpriced),
             products_underpriced=len(underpriced),
             avg_gap_percent=avg_gap,
@@ -416,15 +431,4 @@ class ProspectAuditService:
         Estimate monthly revenue impact from pricing gaps.
         Conservative: only counts overpriced products.
         """
-        total = ZERO
-
-        for r in results:
-            if r.gap_type != "overpriced" or r.gap_percent is None:
-                continue
-
-            # lost_units_per_day = daily_units × elasticity × gap%
-            lost_daily = Decimal(str(DEFAULT_DAILY_UNITS)) * ELASTICITY_FACTOR * abs(r.gap_percent)
-            daily_impact = lost_daily * r.your_price
-            total += daily_impact * Decimal("30")  # monthly
-
-        return total
+        return sum((lost_revenue_a_month(r) for r in results), ZERO)

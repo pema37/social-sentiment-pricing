@@ -215,7 +215,10 @@ def audits(routes, monkeypatch):
     """The audit service and the PDF renderer of both routes, replaced. Records every use."""
     audit = SimpleNamespace(
         summary=SimpleNamespace(
-            total_products_analyzed=3, total_estimated_impact=Decimal("12400.40"), lookback_days=90
+            total_products_analyzed=3,
+            total_estimated_impact=Decimal("12400.40"),
+            lookback_days=90,
+            assumed_daily_units=4,
         ),
         created_at=datetime(2026, 11, 30, 12, 0, tzinfo=UTC),
     )
@@ -288,6 +291,7 @@ def test_same_json_is_accepted_and_the_audit_is_mailed(client, audits, sent, use
     plain, html = _bodies(sent[0])
     for body in (plain, html):
         assert "Cool Store" in body
+        assert "assuming 4 sales a day of each product" in body  # the audit's own number
         assert "Thought you would like to see this." in body
         assert "Pat Merchant" in body  # the sender signs off
     assert sent[0]["attachments"][0]["content"] == base64.b64encode(PDF_BYTES).decode()

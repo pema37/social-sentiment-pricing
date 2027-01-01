@@ -66,6 +66,9 @@ export interface AuditSummary {
   analysis_period_start: string;
   analysis_period_end: string;
 
+  /** Sales a day of every product that the amounts assume; not its real sales. */
+  assumed_daily_units: number;
+
   total_estimated_impact: string;
   total_lost_revenue: string;
   total_missed_margin: string;

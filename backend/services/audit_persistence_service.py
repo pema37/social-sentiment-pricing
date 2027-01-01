@@ -123,7 +123,8 @@ class AuditPersistenceService:
     @staticmethod
     def _record_to_response(record: RetrospectiveAudit) -> RetrospectiveAuditResponse:
         """Convert a DB record back to the API response schema."""
-        summary = AuditSummary(**record.summary_json)
+        # Audits stored until 2026-12-31 do not say it. The web app's all assumed 5.
+        summary = AuditSummary(**{"assumed_daily_units": 5, **record.summary_json})
         sku_results = [SKUAuditResult(**s) for s in record.sku_results_json]
 
         return RetrospectiveAuditResponse(

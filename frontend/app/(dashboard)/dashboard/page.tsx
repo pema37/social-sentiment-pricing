@@ -71,6 +71,9 @@ function PricingAuditTeaser() {
               <p className="text-sm text-gray-600">
                 {summary.total_products_analyzed} products · Projected {fmtCurrency(monthlyLoss)}/mo at current patterns
               </p>
+              <p className="text-xs text-gray-500">
+                An estimate: assumes {summary.assumed_daily_units} sales a day of each product
+              </p>
             </div>
           </div>
           <div className="flex items-center gap-2 text-red-600">

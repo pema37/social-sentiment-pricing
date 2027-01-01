@@ -10,14 +10,15 @@ Core engine that:
 The math per SKU per day:
   - gap = your_price - optimal_price
   - If overpriced (gap > 2%):
-      lost_units = estimated_daily_units × elasticity_factor × gap_percent
+      lost_units = estimated_daily_units × elasticity_factor × gap_percent, at most estimated_daily_units
       lost_revenue = lost_units × your_price
   - If underpriced (gap < -2%):
       missed_margin = estimated_daily_units × abs(gap)
 
-Conservative defaults:
+Assumptions, the same for every product (its real sales are not looked at, so every place that shows
+an amount names the assumed sales, BUG-738):
   - elasticity_factor = 0.015 (1.5% unit loss per 1% overpricing)
-  - estimated_daily_units = 5 (if no order data)
+  - estimated_daily_units = 5
   - alignment_threshold = 2% (within ±2% = "aligned")
 """
 
@@ -48,6 +49,7 @@ ALIGNMENT_THRESHOLD = Decimal("0.02")  # ±2% = aligned
 DEFAULT_DAILY_UNITS = 5
 ELASTICITY_FACTOR = Decimal("0.015")  # 1.5% unit loss per 1% overpricing
 TWO = Decimal("2")
+ONE = Decimal("1")
 ZERO = Decimal("0")
 HUNDRED = Decimal("100")
 
@@ -80,13 +82,14 @@ class RetrospectiveAuditService:
             return self._empty_audit(now, period_start, request.lookback_days)
 
         # 2. For each product, compute the SKU-level audit
+        daily_units = request.estimated_daily_units or DEFAULT_DAILY_UNITS
         sku_results: list[SKUAuditResult] = []
         for product in products:
             result = await self._audit_single_product(
                 product=product,
                 period_start=period_start,
                 period_end=now,
-                estimated_daily_units=request.estimated_daily_units or DEFAULT_DAILY_UNITS,
+                estimated_daily_units=daily_units,
             )
             if result is not None:
                 sku_results.append(result)
@@ -97,6 +100,7 @@ class RetrospectiveAuditService:
             lookback_days=request.lookback_days,
             period_start=period_start,
             period_end=now,
+            assumed_daily_units=daily_units,
         )
 
         audit_id = uuid_lib.uuid4()
@@ -227,8 +231,9 @@ class RetrospectiveAuditService:
                 overpriced_gap_percents.append(gap_percent)
 
                 # Lost revenue: overpricing drives away customers
-                # lost_units = daily_units × elasticity × gap%
-                lost_units = Decimal(str(estimated_daily_units)) * ELASTICITY_FACTOR * abs(gap_percent)
+                # lost_units = daily_units × elasticity × gap%, but not more than are assumed (BUG-740)
+                lost_share = min(ELASTICITY_FACTOR * abs(gap_percent), ONE)
+                lost_units = Decimal(str(estimated_daily_units)) * lost_share
                 day_lost_revenue = (lost_units * merchant_price).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 total_lost_revenue += day_lost_revenue
             else:
@@ -449,6 +454,7 @@ class RetrospectiveAuditService:
         lookback_days: int,
         period_start: datetime,
         period_end: datetime,
+        assumed_daily_units: int = DEFAULT_DAILY_UNITS,
     ) -> AuditSummary:
         """Aggregate SKU results into headline numbers."""
         if not sku_results:
@@ -457,6 +463,7 @@ class RetrospectiveAuditService:
                 lookback_days=lookback_days,
                 analysis_period_start=period_start,
                 analysis_period_end=period_end,
+                assumed_daily_units=assumed_daily_units,
                 total_estimated_impact=ZERO,
                 total_lost_revenue=ZERO,
                 total_missed_margin=ZERO,
@@ -502,6 +509,7 @@ class RetrospectiveAuditService:
             lookback_days=lookback_days,
             analysis_period_start=period_start,
             analysis_period_end=period_end,
+            assumed_daily_units=assumed_daily_units,
             total_estimated_impact=total_impact.quantize(Decimal("0.01")),
             total_lost_revenue=total_lost.quantize(Decimal("0.01")),
             total_missed_margin=total_missed.quantize(Decimal("0.01")),
@@ -529,6 +537,7 @@ class RetrospectiveAuditService:
                 lookback_days=lookback_days,
                 analysis_period_start=period_start,
                 analysis_period_end=now,
+                assumed_daily_units=DEFAULT_DAILY_UNITS,
                 total_estimated_impact=ZERO,
                 total_lost_revenue=ZERO,
                 total_missed_margin=ZERO,

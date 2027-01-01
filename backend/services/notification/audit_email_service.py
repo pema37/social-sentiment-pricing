@@ -55,6 +55,7 @@ class AuditEmailService:
         self,
         to_email: str,
         pdf_bytes: bytes,
+        assumed_daily_units: int,
         store_name: str | None = None,
         headline_impact: str = "$0",
         lookback_days: int = 90,
@@ -68,6 +69,7 @@ class AuditEmailService:
             to_email: Recipient email
             pdf_bytes: Raw PDF file bytes
             store_name: Prospect's store name (for subject line)
+            assumed_daily_units: Sales a day of each product that the big number assumes
             headline_impact: The big number, e.g. "$12,400"
             lookback_days: Audit period
             sender_name: Your name for the sign-off (the From header's display name is always FROM_NAME)
@@ -81,11 +83,12 @@ class AuditEmailService:
 
         try:
             store_label = store_name or "your store"
-            subject = f"Your Free Pricing Audit — {headline_impact} left on the table"
+            subject = f"Your Free Pricing Audit: an estimated {headline_impact} left on the table"
 
             html_content = self._build_html(
                 store_name=store_label,
                 headline_impact=headline_impact,
+                assumed_daily_units=assumed_daily_units,
                 lookback_days=lookback_days,
                 sender_name=sender_name,
                 personal_note=personal_note,
@@ -94,6 +97,7 @@ class AuditEmailService:
             plain_content = self._build_plain(
                 store_name=store_label,
                 headline_impact=headline_impact,
+                assumed_daily_units=assumed_daily_units,
                 lookback_days=lookback_days,
                 sender_name=sender_name,
                 personal_note=personal_note,
@@ -131,6 +135,7 @@ class AuditEmailService:
         self,
         store_name: str,
         headline_impact: str,
+        assumed_daily_units: int,
         lookback_days: int,
         sender_name: str | None,
         personal_note: str | None,
@@ -195,7 +200,7 @@ class AuditEmailService:
                     {headline_impact}
                 </p>
                 <p style="color: #6b7280; font-size: 14px; margin: 8px 0 0 0;">
-                    Over the last {lookback_days} days
+                    Over the last {lookback_days} days, assuming {assumed_daily_units} sales a day of each product
                 </p>
             </div>
 
@@ -241,6 +246,7 @@ class AuditEmailService:
         self,
         store_name: str,
         headline_impact: str,
+        assumed_daily_units: int,
         lookback_days: int,
         sender_name: str | None,
         personal_note: str | None,
@@ -251,6 +257,7 @@ class AuditEmailService:
             f"I ran a free pricing analysis on {store_name} covering the last {lookback_days} days.",
             "",
             f"Estimated money left on the table: {headline_impact}",
+            f"(assuming {assumed_daily_units} sales a day of each product)",
             "",
             "The full breakdown is attached as a PDF — it shows every product,",
             "how many days each was over or underpriced, and the estimated revenue impact.",

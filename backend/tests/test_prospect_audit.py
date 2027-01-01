@@ -41,6 +41,7 @@ import core.url_validation as url_validation
 import services.prospect_audit_service as prospect_service
 from schemas.prospect_audit import (
     ProspectAuditRequest,
+    ProspectProductResult,
     ProspectProductRow,
 )
 from services.prospect_audit_service import ProspectAuditService
@@ -180,12 +181,20 @@ class TestImpactEstimation:
         # The $200 widget should be heavily overpriced vs the ~$25 avg
         assert impact > 0
 
-    def test_impact_math_formula(self):
-        """Verify: lost_daily = daily_units × elasticity × gap% × price × 30."""
-        # Manual calc: 3 units × 0.015 × 10% gap × $50 price × 30 days
-        expected_daily = Decimal("3") * Decimal("0.015") * Decimal("10") * Decimal("50")
-        expected_monthly = expected_daily * Decimal("30")
-        assert expected_monthly == Decimal("675.0")
+    @pytest.mark.parametrize(
+        ("gap_type", "gap", "impact"),
+        [
+            ("overpriced", "10", "675"),  # 3 sales a day x 15% x $50 x 30 days
+            ("overpriced", "200", "4500"),  # all 3 sales, and not 9 of them (BUG-740)
+            ("underpriced", "-50", "0"),
+            ("aligned", "2", "0"),
+        ],
+    )
+    def test_at_most_all_assumed_sales_are_lost(self, gap_type, gap, impact):
+        result = ProspectProductResult(
+            name="Widget", your_price=Decimal("50"), gap_percent=Decimal(gap), gap_type=gap_type
+        )
+        assert ProspectAuditService()._estimate_monthly_impact([result, result]) == 2 * Decimal(impact)
 
 
 # ── Teaser Generation Tests ───────────────────────────────────
@@ -210,6 +219,7 @@ class TestGenerateTeaser:
         teaser = await service.generate_teaser(request)
 
         assert teaser.total_products_found == 7
+        assert teaser.assumed_daily_units == 3  # what the amount rests on (BUG-738)
         assert len(teaser.top_products) <= 5
         assert teaser.remaining_products_count >= 0
 

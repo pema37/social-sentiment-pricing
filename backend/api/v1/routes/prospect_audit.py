@@ -35,7 +35,7 @@ from schemas.retrospective_audit import (
     SKUAuditResult,
 )
 from services.audit_pdf_generator import generate_audit_pdf
-from services.prospect_audit_service import ProspectAuditService
+from services.prospect_audit_service import DEFAULT_DAILY_UNITS, ProspectAuditService, lost_revenue_a_month
 from services.prospect_lead_capture import capture_lead
 
 logger = get_logger(__name__)
@@ -133,14 +133,11 @@ async def generate_prospect_pdf(payload: ProspectPDFRequest, request: Request):
 
     sku_results = []
     for r in all_results:
-        gap_pct = float(r.gap_percent or 0)
-        lost_rev = (
-            Decimal(str(abs(gap_pct) * 0.015 * 3 * float(r.your_price) * 30)).quantize(Decimal("0.01"))
-            if r.gap_type == "overpriced"
-            else Decimal("0")
-        )
+        lost_rev = lost_revenue_a_month(r).quantize(Decimal("0.01"))
         missed_margin = (
-            Decimal(str(abs(float(r.your_price) - float(r.market_avg_price or 0)) * 3 * 30)).quantize(Decimal("0.01"))
+            Decimal(str(abs(float(r.your_price) - float(r.market_avg_price or 0)) * DEFAULT_DAILY_UNITS * 30)).quantize(
+                Decimal("0.01")
+            )
             if r.gap_type == "underpriced" and r.market_avg_price
             else Decimal("0")
         )
@@ -180,6 +177,7 @@ async def generate_prospect_pdf(payload: ProspectPDFRequest, request: Request):
             lookback_days=30,
             analysis_period_start=now,
             analysis_period_end=now,
+            assumed_daily_units=DEFAULT_DAILY_UNITS,
             total_estimated_impact=total_impact.quantize(Decimal("0.01")),
             total_lost_revenue=sum((s.estimated_lost_revenue for s in sku_results), Decimal("0")).quantize(
                 Decimal("0.01")
@@ -197,8 +195,11 @@ async def generate_prospect_pdf(payload: ProspectPDFRequest, request: Request):
         sku_results=sku_results,
         methodology=(
             "This audit compares your product prices against catalog-wide averages "
-            "by product category. Estimates use conservative price elasticity assumptions "
-            "(1.5% unit loss per 1% overpricing, 3 units/day baseline). "
+            "by product category. It does not know the store's sales: every amount assumes "
+            f"{DEFAULT_DAILY_UNITS} sales a day of each product. 'Lost revenue' assumes 1.5% fewer for every 1% "
+            "that a price is above the average, at most all of them. 'Missed margin' is how much more each sale "
+            "would bring at the average price, for a price below it; the big number leaves it out. A difference "
+            "of up to 2% counts as none. "
             "For a more detailed analysis using real competitor data, sign up for ActualPrice."
         ),
     )

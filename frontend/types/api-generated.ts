@@ -6027,7 +6027,7 @@ export interface components {
             product_ids?: string[] | null;
             /**
              * Estimated Daily Units
-             * @description Override daily unit estimate. If None, derived from order data or defaults to 5.
+             * @description Sales a day to assume for every product; 5 if None. The product's real sales are not looked at.
              */
             estimated_daily_units?: number | null;
             /**
@@ -6056,6 +6056,11 @@ export interface components {
              * Format: date-time
              */
             analysis_period_end: string;
+            /**
+             * Assumed Daily Units
+             * @description Sales a day assumed for every product; not its real sales
+             */
+            assumed_daily_units: number;
             /** Total Estimated Impact */
             total_estimated_impact: string;
             /** Total Lost Revenue */
@@ -9735,6 +9740,11 @@ export interface components {
              * @description Projected monthly loss from pricing gaps
              */
             estimated_monthly_impact: string;
+            /**
+             * Assumed Daily Units
+             * @description Sales a day of every product that the estimate assumes
+             */
+            assumed_daily_units: number;
             /** Products Overpriced */
             products_overpriced: number;
             /** Products Underpriced */
@@ -10035,7 +10045,7 @@ export interface components {
             sku_results: components["schemas"]["SKUAuditResult"][];
             /**
              * Methodology
-             * @default This audit compares your historical prices against competitor average prices over the analysis period. 'Lost revenue' estimates sales volume reduction from overpricing using price elasticity modeling. 'Missed margin' calculates additional profit available from underpriced items. Estimates use conservative assumptions and actual results may vary.
+             * @default This audit compares your prices with the average price of your competitors, day by day. It does not use your real sales: every amount assumes the same number of sales a day for each product, named next to the total. 'Lost revenue' assumes 1.5% fewer sales for every 1% that a price was above the average, at most all of them. 'Missed margin' is how much more each assumed sale would have brought at the average price, on days when the price was below it. A difference of up to 2% counts as none. Your actual results depend on your sales.
              */
             methodology: string;
         };

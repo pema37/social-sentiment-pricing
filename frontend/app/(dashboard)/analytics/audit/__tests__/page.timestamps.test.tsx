@@ -71,6 +71,7 @@ function summary(periodStart: unknown, periodEnd: unknown): AuditSummary {
     lookback_days: 90,
     analysis_period_start: periodStart,
     analysis_period_end: periodEnd,
+    assumed_daily_units: 5,
     total_estimated_impact: '1234.56',
     total_lost_revenue: '1000.00',
     total_missed_margin: '234.56',

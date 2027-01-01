@@ -302,7 +302,8 @@ def generate_audit_pdf(audit: RetrospectiveAuditResponse) -> bytes:
     pdf.cell(0, 18, _fmt_currency(summary.total_estimated_impact), ln=True)
     pdf.set_font("Helvetica", "", 11)
     pdf.set_text_color(107, 114, 128)
-    pdf.cell(0, 6, f"Estimated pricing gap over {summary.lookback_days} days", ln=True)
+    assumed = f"assuming {summary.assumed_daily_units} sales a day of each product"
+    pdf.cell(0, 6, f"Estimated pricing gap over {summary.lookback_days} days, {assumed}", ln=True)
     pdf.ln(6)
 
     # Breakdown row

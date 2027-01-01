@@ -57,6 +57,7 @@ const AUDIT: RetrospectiveAuditResponse = {
     lookback_days: 90,
     analysis_period_start: '2026-09-11T12:00:00Z',
     analysis_period_end: '2026-12-10T12:00:00Z',
+    assumed_daily_units: 5,
     total_estimated_impact: '1234.56',
     total_lost_revenue: '1000.00',
     total_missed_margin: '234.56',
@@ -192,6 +193,7 @@ describe('Retrospective audit page', () => {
     expect(hooks.useLatestAudit).toHaveBeenLastCalledWith(90);
     expect(screen.getByText('Retrospective Pricing Audit')).not.toBeNull();
     expect(screen.getAllByText('$1,235').length).toBeGreaterThan(0);
+    expect(screen.getByText('Assumes 5 sales a day of each product, not your real sales')).not.toBeNull(); // BUG-738
     expect(screen.getByText('Blue Mug')).not.toBeNull();
   });
 

@@ -92,6 +92,7 @@ class ProspectAuditTeaser(BaseModel):
 
     # Headline numbers (the hook)
     estimated_monthly_impact: Decimal = Field(description="Projected monthly loss from pricing gaps")
+    assumed_daily_units: int = Field(description="Sales a day of every product that the estimate assumes")
     products_overpriced: int
     products_underpriced: int
     avg_gap_percent: Decimal | None = None

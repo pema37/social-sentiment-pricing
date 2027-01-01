@@ -189,6 +189,7 @@ def audits(routes, monkeypatch):
             lookback_days=90,
             analysis_period_start=datetime(2026, 9, 1, tzinfo=UTC),
             analysis_period_end=datetime(2026, 11, 30, tzinfo=UTC),
+            assumed_daily_units=5,
             total_estimated_impact=Decimal("12400.40"),
             total_lost_revenue=Decimal("10000"),
             total_missed_margin=Decimal("2400.40"),
