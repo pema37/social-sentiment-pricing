@@ -312,10 +312,26 @@ describe('an edit of a rule', () => {
     expect(sent[1]).toMatchObject({ applies_to_categories: categories.slice(0, 129) });
   });
 
-  it('names a product without a name in what else the rule applies to', async () => {
-    server.use(http.get(`${API}/api/v1/products`, page([{ id: 'p-1', name: '', category: 'Kitchen' }])));
+  it.each(['', '  '])('names a product without a name in what else the rule applies to: "%s"', async (name) => {
+    server.use(http.get(`${API}/api/v1/products`, page([{ id: 'p-1', name, category: 'Kitchen' }])));
     edit({ applies_to_all_products: false, product_id: 'p-1', applies_to_categories: ['Kitchen'] });
     expect(await screen.findByText(/^This rule also applies to a product without a name\./)).toBeTruthy();
+  });
+
+  // It named every one: with 200 products a wall of text, or 200 times "a chosen product" while they load.
+  it('names at most three products of what else the rule applies to, and counts the others', async () => {
+    const mugs = [1, 2, 3, 4, 5].map((n) => ({ id: `p-${n}`, name: `Mug ${n}`, category: 'Kitchen' }));
+    server.use(http.get(`${API}/api/v1/products`, page(mugs)));
+    const chosen = [...mugs.map((mug) => mug.id), 'gone-1', 'gone-2', 'gone-2'];
+    const rule = { applies_to_all_products: false, product_id: 'p-1', applies_to_products: chosen, applies_to_categories: ['Kitchen'] };
+    edit(rule);
+    expect(screen.getByText(/^This rule also applies to 7 chosen products\./)).toBeTruthy();
+    expect(await screen.findByText(/^This rule also applies to Mug 1, Mug 2, Mug 3, 2 more, 2 deleted products\./)).toBeTruthy();
+
+    cleanup();
+    holdListsBack();
+    edit({ ...rule, applies_to_products: ['p-1'] });
+    expect(screen.getByText(/^This rule also applies to a chosen product\./)).toBeTruthy();
   });
 
   it('says that its competitor was deleted, and takes any other instead', async () => {
@@ -400,6 +416,21 @@ describe('a copy of a rule', () => {
     expect(await screen.findByText('Select at least one product')).toBeTruthy();
     expect(screen.queryByText('1 selected')).toBeNull();
     expect(sent).toEqual([]);
+  });
+
+  // The API answered 404, and nothing beside the field said why (2026-12-31).
+  it('asks for another competitor when its own was deleted since', async () => {
+    copy({ rule_type: 'competitor_relative', competitor_id: 'c-gone' });
+    const deleted = await screen.findByRole<HTMLOptionElement>('option', { name: 'A deleted competitor' });
+    create();
+    expect(await screen.findByText('This competitor was deleted. Choose another one.')).toBeTruthy();
+    expect(sent).toEqual([]);
+
+    fireEvent.change(deleted.closest('select')!, { target: { value: 'c-1' } });
+    expect(screen.queryByText('This competitor was deleted. Choose another one.')).toBeNull();
+    create();
+    await waitFor(() => expect(saved).toHaveBeenCalled());
+    expect(sent[0]).toMatchObject({ rule_type: 'competitor_relative', competitor_id: 'c-1' });
   });
 
   it('keeps all of its products while nobody knows which were deleted', async () => {

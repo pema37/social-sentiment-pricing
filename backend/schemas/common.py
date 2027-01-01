@@ -1,11 +1,29 @@
 # backend/schemas/common.py
 
+from decimal import Decimal
 from typing import Generic, TypeVar
 
 from fastapi import Query
-from pydantic import BaseModel, BeforeValidator, ConfigDict
+from pydantic import BaseModel, BeforeValidator, ConfigDict, field_validator
 
 T = TypeVar("T")
+
+# The most decimal places a NUMERIC column holds; a number with more of them failed at the commit (503).
+MAX_DECIMAL_PLACES = 16_383
+
+
+class StoredNumbers(BaseModel):
+    """A request whose numbers go into NUMERIC columns: one with more decimal places than those hold is refused."""
+
+    @field_validator("*")
+    @classmethod
+    def _fits_its_column(cls, value: object) -> object:
+        """Not by Field(decimal_places=...), which does not count zeros at the end: the column does."""
+        if isinstance(value, Decimal):
+            exponent = value.as_tuple().exponent
+            if isinstance(exponent, int) and -exponent > MAX_DECIMAL_PLACES:
+                raise ValueError(f"Use at most {MAX_DECIMAL_PLACES} decimal places")
+        return value
 
 
 def at_most(count: int) -> BeforeValidator:

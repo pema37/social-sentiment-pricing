@@ -320,8 +320,10 @@ class RuleEvaluator:
         PATCHED: Now matches by competitor NAME when UUID doesn't match directly.
         This handles cases where duplicate competitor entries exist (e.g., multiple "Amazon" UUIDs).
         """
-        # A price of 0 is no price
-        prices = {competitor_id: price for competitor_id, price in signals.competitor_prices.items() if price > 0}
+        # A price of 0 is no price, nor is a made-up one that is 0 as a float (the match details hold floats)
+        prices = {
+            competitor_id: price for competitor_id, price in signals.competitor_prices.items() if float(price) > 0
+        }
         position = in_force(rule)["price_position"]
         # Only an undercut has a percentage: the one its price is calculated with.
         is_undercut = rule.action == RuleAction.UNDERCUT_COMPETITOR

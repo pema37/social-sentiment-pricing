@@ -6,6 +6,8 @@ finding F12; the last one 2026-12-30, BUG-1139).
     ApprovalService.get_approval_stats() counts the recommendations by the value of their
     status ("auto_approved", "approved") and looked the two counts up by the member's name
     ("AUTO_APPROVED", "APPROVED"), which is never a key of the counts.
+    2026-12-30: it stayed near 0, because a recommendation is one of the two only until its price
+    is applied. It is the share of the decided ones that were approved without the merchant now.
   * REQUIRES_REVIEW, an automatic apply that a check leaves for the merchant, had no status
     and no text of its own in the routes' answers: 400 "This recommendation could not be
     processed. Please try again.", as for a code nobody knows. It is a refusal like the
@@ -42,6 +44,7 @@ from tests.test_r3b_apply_b_settings_route import (  # noqa: F401  fixtures and 
 pytestmark = pytest.mark.timeout(300)
 
 PENDING, APPLIED = RecommendationStatus.PENDING, RecommendationStatus.APPLIED
+REJECTED, EXPIRED = RecommendationStatus.REJECTED, RecommendationStatus.EXPIRED
 APPROVED, AUTO_APPROVED = RecommendationStatus.APPROVED, RecommendationStatus.AUTO_APPROVED
 
 NEEDS_REVIEW = "This price change was not applied automatically. Review the recommendation, then approve or reject it."
@@ -53,7 +56,13 @@ NEEDS_REVIEW = "This price change was not applied automatically. Review the reco
 
 
 async def recommendations(
-    session_factory, user_id: UUID, *statuses: RecommendationStatus, days_ago: float = 1, price: str = "39.20"
+    session_factory,
+    user_id: UUID,
+    *statuses: RecommendationStatus,
+    days_ago: float = 1,
+    price: str = "39.20",
+    reviewed_by: UUID | None = None,
+    reviewed: bool = False,
 ) -> None:
     """One recommendation of the merchant for each of `statuses`, made `days_ago`."""
     made = datetime.now(UTC) - timedelta(days=days_ago)
@@ -70,6 +79,8 @@ async def recommendations(
                     confidence_score=Decimal("0.80"),
                     reasoning="Competitors lowered their prices.",
                     status=status,
+                    reviewed_by=reviewed_by,
+                    reviewed_at=made if reviewed or reviewed_by else None,
                     valid_until=made + timedelta(days=2),
                     created_at=made,
                 )
@@ -84,41 +95,54 @@ async def stats(api, user_id: UUID, **parameters) -> dict:
     return response.json()
 
 
-async def test_the_ratio_is_the_automatic_approvals_among_all_approvals(api, session_factory):
+async def test_the_ratio_is_what_was_approved_without_the_merchant_among_all_decided(api, session_factory):
     merchant, another = await a_merchant(session_factory), await a_merchant(session_factory)
-    await recommendations(
-        session_factory, merchant.user_id, AUTO_APPROVED, AUTO_APPROVED, AUTO_APPROVED, APPROVED, PENDING, APPLIED
-    )
+    own = {"reviewed_by": merchant.user_id}
+    await recommendations(session_factory, merchant.user_id, AUTO_APPROVED, *[APPLIED] * 3, PENDING, EXPIRED)
+    await recommendations(session_factory, merchant.user_id, APPROVED, APPLIED, REJECTED, **own)
     # neither counts: another merchant's, and one older than the 30 days asked for by default
-    await recommendations(session_factory, another.user_id, APPROVED, APPROVED)
-    await recommendations(session_factory, merchant.user_id, APPROVED, days_ago=40)
+    await recommendations(session_factory, another.user_id, APPROVED, APPLIED)
+    await recommendations(session_factory, merchant.user_id, APPLIED, days_ago=40)
 
     answer = await stats(api, merchant.user_id)
 
-    assert answer["auto_approval_ratio"] == 0.75
     # the keys and the shape of the answer are what they were
     assert answer == {
-        "total": 6,
-        "by_status": {"pending": 1, "auto_approved": 3, "approved": 1, "rejected": 0, "applied": 1, "expired": 0},
+        "total": 9,
+        "by_status": {"pending": 1, "auto_approved": 1, "approved": 1, "rejected": 1, "applied": 4, "expired": 1},
         "avg_confidence_applied": pytest.approx(0.8),
-        "auto_approval_ratio": 0.75,
+        "auto_approval_ratio": pytest.approx(4 / 7),
     }
 
 
 @pytest.mark.parametrize(
-    ("statuses", "ratio"),
+    ("status", "by_the_merchant", "ratio"),
     [
-        pytest.param([AUTO_APPROVED, AUTO_APPROVED], 1.0, id="only automatic approvals"),
-        pytest.param([APPROVED, APPROVED], 0.0, id="only the merchant's own"),
-        pytest.param([PENDING, APPLIED], 0.0, id="no approval"),
-        pytest.param([], 0.0, id="no recommendation"),
+        pytest.param(APPLIED, False, 1.0, id="applied automatically"),
+        pytest.param(AUTO_APPROVED, False, 1.0, id="approved automatically, the store is being asked"),
+        pytest.param(APPLIED, True, 0.0, id="applied by the merchant"),
+        pytest.param(APPROVED, True, 0.0, id="approved by the merchant"),
+        pytest.param(REJECTED, True, 0.0, id="rejected by the merchant"),
+        pytest.param(PENDING, False, 0.0, id="not decided"),
+        pytest.param(EXPIRED, False, 0.0, id="never decided"),
     ],
 )
-async def test_the_ratio_of_one_kind_of_approval_and_of_none(api, session_factory, statuses, ratio):
+async def test_the_ratio_of_each_kind_alone(api, session_factory, status, by_the_merchant, ratio):
     merchant = await a_merchant(session_factory)
-    await recommendations(session_factory, merchant.user_id, *statuses)
+    reviewer = merchant.user_id if by_the_merchant else None
+    await recommendations(session_factory, merchant.user_id, status, status, reviewed_by=reviewer)
 
     assert (await stats(api, merchant.user_id))["auto_approval_ratio"] == ratio
+
+
+async def test_an_older_apply_that_names_nobody_counts_on_neither_side(api, session_factory):
+    """Until 2026-12-23 an apply stored a time and no name, the merchant's own (until the 16th) included."""
+    merchant = await a_merchant(session_factory)
+    await recommendations(session_factory, merchant.user_id, APPLIED, APPLIED, reviewed=True)
+    assert (await stats(api, merchant.user_id))["auto_approval_ratio"] == 0.0
+
+    await recommendations(session_factory, merchant.user_id, APPLIED)
+    assert (await stats(api, merchant.user_id))["auto_approval_ratio"] == 1.0
 
 
 async def test_the_days_asked_for_decide_what_the_ratio_counts(api, session_factory):

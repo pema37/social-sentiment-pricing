@@ -37,6 +37,7 @@ import httpx
 import pytest
 import pytest_asyncio
 import structlog
+from pydantic import BaseModel, model_validator
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy.exc import IntegrityError, OperationalError
 
@@ -631,9 +632,15 @@ class TestTheDatabase:
 
     async def test_a_product_that_cannot_be_deleted(self, said, db, tables, user_id):
         """The database of these tests has no table for the outcomes, the first one a deletion clears.
-        It locks the product's recommendations before that (BUG-925)."""
-        recommendations = importlib.import_module("models.price_recommendation").PriceRecommendation.__table__
-        await (await db.connection()).run_sync(recommendations.create)
+        It locks the alerts, the rules and the recommendations of the product before that (BUG-925, BUG-1059)."""
+        for name in (
+            "alert.AlertConfiguration",
+            "pricing_rule.PricingRule",
+            "price_recommendation.PriceRecommendation",
+        ):
+            module, model = name.split(".")
+            table = getattr(importlib.import_module(f"models.{module}"), model).__table__
+            await (await db.connection()).run_sync(table.create)
         product = tables.Product(user_id=user_id, name="Mug", sku="M-1")
         db.add(product)
         await db.commit()
@@ -655,26 +662,18 @@ def _statement_refused() -> IntegrityError:
 
 class TestTheProductSearch:
     @pytest.mark.parametrize(
-        ("module", "provider", "keys", "error", "logged"),
+        ("module", "provider", "keys", "error"),
         [
-            ("serpapi", "SerpAPIProvider", {"api_key": "key"}, SECRET, "the answer holds an error"),
-            (
-                "serpapi",
-                "SerpAPIProvider",
-                {"api_key": "key"},
-                f"Google hasn't returned any results for this query. {SECRET}",
-                "no results",
-            ),
+            ("serpapi", "SerpAPIProvider", {"api_key": "key"}, SECRET),
             (
                 "google_custom",
                 "GoogleCustomSearchProvider",
                 {"api_key": "key", "search_engine_id": "id"},
                 {"message": SECRET},
-                "the answer holds an error",
             ),
         ],
     )
-    async def test_an_answer_with_an_error(self, monkeypatch, said, module, provider, keys, error, logged):
+    async def test_an_answer_with_an_error(self, monkeypatch, said, module, provider, keys, error):
         client = httpx.AsyncClient
         answer = httpx.MockTransport(lambda _request: httpx.Response(200, json={"error": error}))
         monkeypatch.setattr(httpx, "AsyncClient", lambda **options: client(transport=answer))
@@ -683,8 +682,8 @@ class TestTheProductSearch:
 
         result = await search.search(schemas.MatchSearchRequest(product_name="mug"))
 
-        assert not result.success
-        assert said() == [f"[{search.provider_name.value}] Search failed: {logged}"]
+        assert (result.success, result.error) == (False, "Search failed")  # what the merchant reads
+        assert said() == [f"[{search.provider_name.value}] Search failed: the answer holds an error"]
 
 
 class TestTheOtherServices:
@@ -723,6 +722,33 @@ class TestTheOtherServices:
             "AI API error: ValueError",
             "Failed to parse AI response: JSONDecodeError",
         ]
+
+
+class TestTheAgentContracts:
+    """schemas/agent_contracts/validation.py: nobody calls it yet, and its lines had the model's answer in them."""
+
+    def test_an_answer_that_breaks_its_contract(self, said):
+        contracts = importlib.import_module("schemas.agent_contracts")
+
+        result = contracts.AgentValidator.validate_scout_output({"product_id": SECRET})
+
+        assert SECRET in [error.value for error in result.errors]
+        [line] = said()
+        assert line == f"[Contract] scout validation failed: ValidationError with {len(result.errors)} errors"
+
+    def test_a_check_that_fails_itself(self, said):
+        contracts = importlib.import_module("schemas.agent_contracts")
+
+        class Output(BaseModel):
+            @model_validator(mode="before")
+            @classmethod
+            def _looks_something_up(cls, answer):
+                raise LookupError(f"no {SECRET} in {answer}")
+
+        result = contracts.AgentValidator._validate("scout", Output, {})
+
+        assert [error.constraint for error in result.errors] == ["Unexpected error: LookupError"]
+        assert said() == ["[Contract] Unexpected error validating scout: LookupError"]
 
 
 SHOP = "my-store.myshopify.com"

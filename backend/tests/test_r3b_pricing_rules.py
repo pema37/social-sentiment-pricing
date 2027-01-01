@@ -41,9 +41,11 @@ from sqlmodel import SQLModel
 from models.competitor import Competitor
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.pricing_rule import PricingRule, RuleAction, RuleType
+from models.pricing_settings import PricingSettings
 from models.product import Product
 from models.recommendation_outcome import RecommendationOutcome
 from models.user import User
+from tests.hourly_run import run_hourly
 
 pytest.importorskip("aiosqlite", reason="needs the async SQLite driver aiosqlite (requirements-dev.txt)")
 
@@ -54,7 +56,8 @@ PRICING_ROUTES = Path(__file__).resolve().parents[1] / "api" / "v1" / "routes" /
 # Loaded as this package, without api/v1/routes/__init__.py (which imports every router).
 ROUTES_PACKAGE = "r3b_pricing_rules_tests_pricing_routes"
 TABLES = [
-    model.__table__ for model in (User, Product, Competitor, PricingRule, PriceRecommendation, RecommendationOutcome)
+    model.__table__
+    for model in (User, Product, Competitor, PricingRule, PricingSettings, PriceRecommendation, RecommendationOutcome)
 ]
 
 
@@ -619,7 +622,7 @@ async def test_an_endless_cooldown_stored_before_the_bound_does_not_fail(app, ap
 
 
 async def test_a_rule_changed_during_the_hourly_run_counts_for_the_products_that_follow(app, api, session_factory):
-    """The job reads every rule at its start, and a session gives a row it holds as it first read it."""
+    """The merchant's job reads the rules at its start, and a session gives a row it holds as it first read it."""
     rule_id = await a_stored_rule(session_factory, api.user_id)
     read = []
 
@@ -627,7 +630,7 @@ async def test_a_rule_changed_during_the_hourly_run_counts_for_the_products_that
         def __init__(self, db):
             self.db = db
 
-        async def generate_recommendation(self, product, user_id):
+        async def generate_recommendation(self, product, user_id, requested_by_merchant=False):
             (rule,) = await app.evaluator.RuleEvaluator(self.db).get_active_rules(product.id, user_id)
             read.append(rule.action_value)
             async with session_factory() as merchants_session:
@@ -642,7 +645,7 @@ async def test_a_rule_changed_during_the_hourly_run_counts_for_the_products_that
         patch.object(app.pricing_tasks, "RecommendationService", Generation),
         patch.object(app.pricing_tasks.ApprovalService, "process_auto_approvals", AsyncMock(return_value=[])),
     ):
-        done = await app.pricing_tasks._generate_all_recommendations()
+        done = await run_hourly(app.pricing_tasks)
 
     assert (done["products_checked"], done["errors"], read) == (2, 0, [Decimal("5.00"), Decimal("9.00")])
 
@@ -992,6 +995,7 @@ async def test_no_recommendation_without_a_new_price(app, case):
     product = Product(id=uuid4(), user_id=uuid4(), name="Serum", current_price=Decimal(current))
     rule = a_rule(**values)
     service = object.__new__(app.service.RecommendationService)
+    service.settings_service = SimpleNamespace(get_or_create=AsyncMock(return_value=PricingSettings()))
     signals = app.evaluator.MarketSignals(competitor_prices={RIVAL: Decimal("0.40")})
 
     assert app.simulation._recommended_price(product, rule, signals, {}) == (None, None)

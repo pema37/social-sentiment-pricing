@@ -8,6 +8,9 @@ that RecommendationService does not have. They show what a generation would reco
 now (_recommended_price); nothing is stored, pushed to a store or recorded. The simulation also
 counts the rules for the product's category, and its best recommendation is the one of the first
 rule that matches and gives a price, as in a generation.
+
+FIX (2026-12-30): testing a rule without a product of its own (a rule for all products, a list or
+categories) answered 404. It is tested on the first product it applies to (_product_to_test).
 """
 
 import contextlib
@@ -16,6 +19,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 from core.deps import get_current_user
 from core.rate_limit import ANALYSIS_RATE_LIMIT, limiter
@@ -29,8 +33,15 @@ from schemas.pricing import (
     SimulationRequest,
     SimulationResponse,
 )
-from services.pricing.recommendation_helpers import BoundaryEnforcer, PriceCalculator, gives_no_price, is_new_price
+from services.pricing.recommendation_helpers import (
+    BoundaryEnforcer,
+    PriceCalculator,
+    gives_no_price,
+    is_new_price,
+    margin_conflict,
+)
 from services.pricing.rule_evaluator import MarketSignals, RuleEvaluator
+from services.pricing.settings_service import SettingsService
 from services.pricing.signal_processor import SignalProcessor
 
 router = APIRouter()
@@ -42,10 +53,21 @@ _PASSED_OVER = (
     "The rule matches, but its action gives no price: it is passed over; "
     "without another rule the lowest competitor price decides"
 )
+_NOTHING_TO_TEST_ON = "This rule applies to none of your products, so there is nothing to test it on"
+
+
+def _no_new_price(product: Product, rule: PricingRule, min_margin_percent: Decimal) -> str:
+    """The reason given then, with the maximum price that is too low for the merchant's margin."""
+    conflict = margin_conflict(product, rule.max_price or product.max_price, min_margin_percent)
+    return f"{_NO_NEW_PRICE}. {conflict}" if conflict else _NO_NEW_PRICE
 
 
 def _recommended_price(
-    product: Product, rule: PricingRule, signals: MarketSignals, match_details: dict
+    product: Product,
+    rule: PricingRule,
+    signals: MarketSignals,
+    match_details: dict,
+    min_margin_percent: Decimal | None = None,
 ) -> tuple[Decimal | None, Decimal | None]:
     """
     The price a generation would recommend for the product by `rule`, which matches, and its change
@@ -54,17 +76,35 @@ def _recommended_price(
     the bounds, or the product has no price to change.
 
     As RecommendationService._create_rule_based_recommendation computes it: the rule's price, then
-    its maximum change and the price bounds, which win (the rule's own, else the product's).
+    its maximum change and the price bounds, which win (the rule's own, else the product's), the
+    merchant's minimum margin among them.
     """
     if not product.current_price or gives_no_price(product, rule, signals, match_details):
         return None, None
     price = PriceCalculator.calculate_new_price(product, rule, signals, match_details)
     if price == product.current_price:
         return None, None
-    price = BoundaryEnforcer.apply_boundaries(price, product, rule)
+    price = BoundaryEnforcer.apply_boundaries(price, product, rule, min_margin_percent)
     if not is_new_price(price, product):
         return None, None
     return price, BoundaryEnforcer.calculate_change_percent(product.current_price, price)
+
+
+async def _product_to_test(db: AsyncSession, rule: PricingRule) -> Product | None:
+    """
+    The rule's own product, else the first one that the rule applies to: the active ones first (a run
+    generates for no others), by name, then by id.
+    """
+    product_id = rule.product_id
+    if not product_id:
+        products = await db.execute(
+            select(Product.id, Product.category)
+            .where(Product.user_id == rule.user_id)
+            .order_by(Product.is_active.desc(), Product.name, Product.id)
+        )
+        covered = (found for found, category in products.all() if rule.applies_to_product(found, category))
+        product_id = next(covered, None)
+    return await db.get(Product, product_id) if product_id else None
 
 
 def _build_signals_from_mock(mock) -> MarketSignals:
@@ -119,12 +159,17 @@ async def test_rule(
 
     Whether the rule matches the signals, and the price a generation would then recommend for the
     rule's product. The rule's cooldown is not looked at, nor whether the rule is active.
+
+    A rule without a product of its own is tested on the first product it applies to: the active ones
+    first, by name. The answer names the product. 404 when the rule applies to none.
     """
     rule = await db.get(PricingRule, rule_id)
     if not rule or rule.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Rule not found")
 
-    product = await db.get(Product, rule.product_id)
+    product = await _product_to_test(db, rule)
+    if not product and not rule.product_id:
+        raise HTTPException(status_code=404, detail=_NOTHING_TO_TEST_ON)
     if not product or product.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Product not found")
 
@@ -144,9 +189,10 @@ async def test_rule(
     change_percent = None
 
     if match_details:
-        calculated_price, change_percent = _recommended_price(product, rule, signals, match_details)
+        min_margin = await SettingsService(db).min_margin_percent(current_user.id)
+        calculated_price, change_percent = _recommended_price(product, rule, signals, match_details, min_margin)
         if calculated_price is None:
-            reason = _NO_NEW_PRICE
+            reason = _no_new_price(product, rule, min_margin)
         else:
             reason = (
                 f"Rule would change price from ${product.current_price} to ${calculated_price} ({change_percent:+.2f}%)"
@@ -157,6 +203,8 @@ async def test_rule(
     return RuleTestResponse(
         rule_id=rule.id,
         rule_name=rule.name,
+        product_id=product.id,
+        product_name=product.name,
         would_trigger=match_details is not None,
         match_details=match_details,
         signals_used=_signals_to_dict(signals),
@@ -197,6 +245,7 @@ async def simulate_pricing(
     rule_evaluator = RuleEvaluator(db)
     all_rules = await rule_evaluator.get_active_rules(product.id, current_user.id, product.category)
 
+    min_margin = await SettingsService(db).min_margin_percent(current_user.id)
     triggered_rules = []
     signals_dict = _signals_to_dict(signals)
 
@@ -207,13 +256,13 @@ async def simulate_pricing(
         change_percent = None
 
         if match_details:
-            calculated_price, change_percent = _recommended_price(product, rule, signals, match_details)
+            calculated_price, change_percent = _recommended_price(product, rule, signals, match_details, min_margin)
             if calculated_price is not None:
                 reason = f"Would change price to ${calculated_price} ({change_percent:+.2f}%)"
             elif gives_no_price(product, rule, signals, match_details):
                 reason = _PASSED_OVER
             else:
-                reason = _NO_NEW_PRICE
+                reason = _no_new_price(product, rule, min_margin)
         else:
             reason = "Conditions not met"
 
@@ -221,6 +270,8 @@ async def simulate_pricing(
             RuleTestResponse(
                 rule_id=rule.id,
                 rule_name=rule.name,
+                product_id=product.id,
+                product_name=product.name,
                 would_trigger=match_details is not None,
                 match_details=match_details,
                 signals_used=signals_dict,

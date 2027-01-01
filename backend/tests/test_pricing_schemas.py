@@ -609,6 +609,8 @@ class TestRuleTestResponse:
         r = RuleTestResponse(
             rule_id=uuid.uuid4(),
             rule_name="Test Rule",
+            product_id=uuid.uuid4(),
+            product_name="Serum",
             would_trigger=True,
             signals_used={"sentiment": -0.5},
             calculated_price=Decimal("85.00"),
@@ -621,6 +623,8 @@ class TestRuleTestResponse:
         r = RuleTestResponse(
             rule_id=uuid.uuid4(),
             rule_name="Test Rule",
+            product_id=uuid.uuid4(),
+            product_name="Serum",
             would_trigger=False,
             signals_used={"sentiment": 0.2},
         )

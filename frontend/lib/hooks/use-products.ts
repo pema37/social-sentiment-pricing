@@ -7,7 +7,7 @@ import { keepPreviousData, useQueries, useQuery, useMutation, useQueryClient } f
 import { productsApi } from '@/lib/api';
 import { allPages } from '@/lib/api/all-pages';
 import { toast } from '@/lib/hooks/use-toast';
-import { integrationKeys, pricingKeys, productKeys, trendAnalysisKeys } from '@/lib/api/query-keys';
+import { alertKeys, integrationKeys, pricingKeys, productKeys, trendAnalysisKeys } from '@/lib/api/query-keys';
 import type { 
   Product,
   CreateProductRequest, 
@@ -93,6 +93,8 @@ export interface ProductLabel {
   /** Undefined while it loads, and when it cannot be loaded. */
   name: string | undefined;
   sku: string | null | undefined;
+  /** Its Auto-Pricing switch. */
+  autoPricing: boolean | undefined;
   isLoading: boolean;
 }
 
@@ -110,7 +112,10 @@ export function useProductLabels(ids: readonly string[]): Record<string, Product
     })),
   });
   return Object.fromEntries(
-    products.map(({ data, isLoading }, index) => [unique[index], { name: data?.name, sku: data?.sku, isLoading }])
+    products.map(({ data, isLoading }, index) => [
+      unique[index],
+      { name: data?.name, sku: data?.sku, autoPricing: data?.auto_pricing_enabled, isLoading },
+    ])
   );
 }
 
@@ -222,6 +227,8 @@ export function useDeleteProduct() {
       // Gone with it: its links, its recommendations, and the rules that applied to nothing else.
       queryClient.invalidateQueries({ queryKey: integrationKeys.allLinkedProducts() });
       queryClient.invalidateQueries({ queryKey: pricingKeys.all });
+      // Alerts for chosen products lose it, and one for nothing else is switched off.
+      queryClient.invalidateQueries({ queryKey: alertKeys.configurations() });
       // The last trend analysis is kept and never read again (useLastTrendAnalysis): its price for the product goes.
       queryClient.setQueriesData<TrendAnalysisResponse>({ queryKey: trendAnalysisKeys.lastAnalyses() }, (kept) =>
         kept && { ...kept, opportunities: kept.opportunities.filter((found) => found.product_id !== deletedId) }

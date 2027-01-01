@@ -352,8 +352,7 @@ async def seed(session_factory, *, store_prices=(40.00,), automatic=False) -> Se
                 auto_approve_max_increase=Decimal("5.00"),
                 auto_approve_max_decrease=Decimal("10.00"),
                 max_auto_changes_per_day=0,
-                # No blackout hours: 0-0 is an empty window. A None is left out of the INSERT, and
-                # the column defaults (0-6 UTC) would refuse every automatic apply at those hours.
+                # No blackout hours: 0-0 is an empty window (start <= hour < end never holds).
                 blackout_hours_start=0,
                 blackout_hours_end=0,
                 require_approval_above_price=None,
@@ -557,7 +556,7 @@ async def test_diagnosing_a_product_does_not_return_the_text_of_an_error(app, ap
 
     with (
         patch.object(app.SignalProcessor, "gather_signals", failing),
-        patch.object(app.RecommendationService, "generate_recommendation", failing),
+        patch.object(app.RecommendationService, "preview_recommendation", failing),
     ):
         response = await api.client.get(f"/api/v1/pricing/recommendations/diagnose/{seeded.product_id}")
 
@@ -578,7 +577,7 @@ async def test_the_diagnosis_says_that_the_sentiment_is_exactly_0(app, api, sess
 
     with (
         patch.object(app.SignalProcessor, "gather_signals", AsyncMock(return_value=signals)),
-        patch.object(app.RecommendationService, "generate_recommendation", AsyncMock(return_value=None)),
+        patch.object(app.RecommendationService, "preview_recommendation", AsyncMock(return_value=None)),
     ):
         response = await api.client.get(f"/api/v1/pricing/recommendations/diagnose/{seeded.product_id}")
 

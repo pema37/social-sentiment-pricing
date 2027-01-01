@@ -17,7 +17,7 @@ from decimal import Decimal
 from enum import StrEnum
 from uuid import UUID, uuid4
 
-from sqlalchemy import Column, DateTime, ForeignKey
+from sqlalchemy import Column, DateTime, ForeignKey, Integer
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlmodel import Field, SQLModel
@@ -80,7 +80,11 @@ class PricingRule(SQLModel, table=True):
 
     # Volume surge conditions
     volume_threshold: int | None = Field(default=None)
-    volume_window_hours: int | None = Field(default=24)
+    volume_window_hours: int | None = Field(
+        default=24,
+        # evaluates_none: without it an INSERT puts the default in for a None
+        sa_column=Column(Integer().evaluates_none(), nullable=True, default=24),
+    )
 
     # Viral detection conditions
     viral_threshold_reach: int | None = Field(default=None)

@@ -41,6 +41,7 @@ interleavings of one connection's statements, not Postgres row locks.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import logging
 import sys
 from dataclasses import dataclass
@@ -52,7 +53,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import DateTime, update
+from sqlalchemy import DateTime, delete, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.dialects.sqlite import DATETIME as SQLITE_DATETIME
@@ -278,9 +279,7 @@ async def a_shop(sessions, *, store_prices=(49.99,)) -> Shop:
         auto_approve_max_increase=Decimal("25.00"),
         auto_approve_max_decrease=Decimal("10.00"),
         max_auto_changes_per_day=0,
-        # No blackout hours: 0-0 is an empty window (start <= hour < end never holds). None does
-        # not do: the ORM leaves a None out of the INSERT, so the column defaults (0-6 UTC) apply
-        # and every automatic apply between 00:00 and 06:00 UTC is refused.
+        # No blackout hours: 0-0 is an empty window (start <= hour < end never holds).
         blackout_hours_start=0,
         blackout_hours_end=0,
         require_approval_above_price=None,
@@ -739,7 +738,7 @@ async def test_the_platform_is_stored_within_its_column(sessions, caller):
 # ---------------------------------------------------------------------------
 
 # A store's own answer: never shown (the failure note, the failures list, the error), nor logged
-# here (BUG-711): the push services log what stands in for it.
+# (BUG-711): the push services log what stands in for it.
 STORE_TEXT = "HTTP 500 from test-store.myshopify.com (request id 7f3a)"
 
 
@@ -800,7 +799,85 @@ async def test_a_failed_push_is_reported_with_a_fixed_text_not_the_stores(sessio
     after = await stored(sessions, shop, recommendation_id)
     assert (after.status, after.applied_at, after.note) == (PENDING, None, f"Auto-approval failed: {text}")
     assert STORE_TEXT not in caplog.text
-    assert f"Price push failed for recommendation {recommendation_id}: [{code}]" in caplog.messages
+    line = f"Price push failed for recommendation {recommendation_id}: [{code}] shopify: {per_link_code}"
+    assert line in caplog.messages
+
+
+@pytest.mark.parametrize(
+    ("meanwhile", "why"),
+    [
+        pytest.param(IntegrationStatus.PAUSED, "shopify: INTEGRATION_INACTIVE", id="paused"),
+        pytest.param(IntegrationStatus.DISCONNECTED, "shopify: INTEGRATION_INACTIVE", id="disconnected"),
+        pytest.param("deleted", "unknown: INTEGRATION_NOT_FOUND", id="deleted"),
+        pytest.param(None, "shopify: UNSUPPORTED_PLATFORM", id="no client for its platform"),
+    ],
+)
+async def test_the_log_says_why_a_store_was_not_asked(sessions, caplog, meanwhile, why):
+    """The merchant pauses, disconnects or deletes the store once its links are chosen: no line said why the
+    push failed (2026-12-30). The product has two variants there: the reason stands once."""
+    shop = await a_shop(sessions, store_prices=(49.99, 49.99))
+    recommendation_id = await a_recommendation(sessions, shop, PENDING)
+    push_service = importlib.import_module("services.pricing.ecommerce_push_service").EcommercePushService
+    linked_stores = push_service._linked_stores
+
+    async def changed_first(self, links):
+        if meanwhile == "deleted":
+            await self.db.execute(delete(Integration))
+        elif meanwhile:
+            await self.db.execute(update(Integration).values(status=meanwhile))
+        return await linked_stores(self, links)
+
+    with (
+        patch.object(push_service, "_linked_stores", changed_first),
+        patch.object(push_service, "_get_service", side_effect=ValueError("no client for it")),
+        patch("services.pricing.ecommerce_push_service.decrypt_token", return_value="shpua_fake_token"),
+        caplog.at_level(logging.ERROR),
+    ):
+        async with sessions() as db:
+            with pytest.raises(ApprovalError):
+                await ApprovalService(db).auto_approve_and_apply(recommendation_id, shop.user_id, automatic=False)
+
+    assert [line for line in caplog.messages if line.startswith("Price push")] == [
+        f"Price push failed for recommendation {recommendation_id}: [ALL_PLATFORMS_FAILED] {why}"
+    ]
+
+
+async def test_the_log_names_the_stores_that_failed_and_no_other(sessions, caplog):
+    shop = await a_shop(sessions, store_prices=(49.99, 49.99, 49.99))
+    recommendation_id = await a_recommendation(sessions, shop, PENDING)
+    answers = [
+        {"platform": "shopify", "success": True},
+        {"platform": "woocommerce", "success": False, "error": STORE_TEXT, "error_code": "RATE_LIMITED"},
+        {"platform": "woocommerce", "success": False, "error": STORE_TEXT, "error_code": "API_ERROR"},
+    ]
+
+    with (
+        patch("services.pricing.ecommerce_push_service.EcommercePushService._push_to_platform", side_effect=answers),
+        patch("services.pricing.ecommerce_push_service.decrypt_token", return_value="shpua_fake_token"),
+        caplog.at_level(logging.ERROR),
+    ):
+        async with sessions() as db:
+            with pytest.raises(ApprovalError):
+                await ApprovalService(db).auto_approve_and_apply(recommendation_id, shop.user_id, automatic=False)
+
+    [line] = [said for said in caplog.messages if said.startswith("Price push")]
+    assert line.endswith("[ALL_PLATFORMS_FAILED] woocommerce: RATE_LIMITED, woocommerce: API_ERROR")
+
+
+async def test_a_failure_before_any_store_is_named_by_its_code_alone(sessions, caplog):
+    shop = await a_shop(sessions, store_prices=(49.99, 59.99))
+    recommendation_id = await a_recommendation(sessions, shop, PENDING)
+
+    with (
+        patch("services.pricing.ecommerce_push_service.decrypt_token", return_value="shpua_fake_token"),
+        caplog.at_level(logging.ERROR),
+    ):
+        async with sessions() as db:
+            with pytest.raises(ApprovalError):
+                await ApprovalService(db).auto_approve_and_apply(recommendation_id, shop.user_id, automatic=False)
+
+    line = f"Price push failed for recommendation {recommendation_id}: [VARIANT_PRICES_DIFFER]"
+    assert [said for said in caplog.messages if said.startswith("Price push")] == [line]
 
 
 # ---------------------------------------------------------------------------
@@ -823,7 +900,7 @@ def blackout_hours(stored_settings: PricingSettings) -> list[int]:
 
 async def test_the_shops_settings_hold_no_automatic_change_back_at_any_hour(sessions):
     """Seeded with blackout hours None, the settings were stored with the column defaults
-    (0-6 UTC): the ORM leaves a None out of the INSERT. Every automatic apply here was then
+    (0-6 UTC): the ORM left a None out of the INSERT. Every automatic apply here was then
     refused between 00:00 and 06:00 UTC, and those tests failed (round 2b fix pass)."""
     shop = await a_shop(sessions)
     async with sessions() as db:

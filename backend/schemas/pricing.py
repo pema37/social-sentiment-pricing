@@ -14,7 +14,7 @@ from core.text_limits import at_most_bytes, no_longer_than
 from models.price_recommendation import RecommendationStatus
 from models.pricing_rule import RuleAction, RuleType
 from models.recommendation_outcome import OutcomeLabel
-from schemas.common import at_most
+from schemas.common import StoredNumbers, at_most
 from schemas.product import MAX_PRICE
 
 # ═══════════════════════════════════════════════════════════════
@@ -24,8 +24,6 @@ from schemas.product import MAX_PRICE
 
 # The largest value an INTEGER column holds; a larger one used to fail at the commit (503).
 MAX_INTEGER = 2_147_483_647
-# The most decimal places a NUMERIC column holds; a number with more of them failed at the commit (503).
-MAX_DECIMAL_PLACES = 16_383
 # Far above a store's revenue in a week. The change in percent of 1e30, or from 1e-20, failed (500):
 # a revenue is bounded and in whole cents.
 MAX_REVENUE = Decimal("999999999999.99")
@@ -57,7 +55,7 @@ RuleCategories = Annotated[
 ]
 
 
-class _RuleValues(BaseModel):
+class _RuleValues(StoredNumbers):
     """
     What a new rule and an edit have in common: the products, the conditions and the price bounds.
 
@@ -131,23 +129,6 @@ class _RuleValues(BaseModel):
                 raise ValueError(f"'{part[:20]}' is not a day of the week. Use monday, tuesday, ... or mon, tue, ...")
             chosen.add(day)
         return ",".join(day for day in _DAYS if day in chosen) if 0 < len(chosen) < 7 else None
-
-    @field_validator(
-        "sentiment_threshold",
-        "competitor_margin_percent",
-        "viral_sentiment_min",
-        "min_price",
-        "max_price",
-        "action_value",
-        "max_change_percent",
-        check_fields=False,  # the last two are fields of the classes below
-    )
-    @classmethod
-    def _fits_its_column(cls, value: Decimal | None) -> Decimal | None:
-        """Not by Field(decimal_places=...), which does not count zeros at the end: the column does."""
-        if value is not None and -value.as_tuple().exponent > MAX_DECIMAL_PLACES:
-            raise ValueError(f"Use at most {MAX_DECIMAL_PLACES} decimal places")
-        return value
 
 
 class PricingRuleCreate(_RuleValues):
@@ -313,7 +294,7 @@ class RecommendationListParams(BaseModel):
 # ═══════════════════════════════════════════════════════════════
 
 
-class PricingSettingsUpdate(BaseModel):
+class PricingSettingsUpdate(StoredNumbers):
     """The settings to change. null empties one of the optional settings; for another the route answers 422."""
 
     auto_approve_enabled: bool | None = None
@@ -397,6 +378,9 @@ class RuleTestResponse(BaseModel):
 
     rule_id: UUID
     rule_name: str
+    # The product it was tested on
+    product_id: UUID
+    product_name: str
     would_trigger: bool
     match_details: dict | None = None
     signals_used: dict
@@ -434,7 +418,7 @@ class SimulationResponse(BaseModel):
 # ═══════════════════════════════════════════════════════════════
 
 
-class OutcomeRecordRequest(BaseModel):
+class OutcomeRecordRequest(StoredNumbers):
     """Request to record outcome metrics."""
 
     sales_count_before: int = Field(ge=0, le=MAX_INTEGER)

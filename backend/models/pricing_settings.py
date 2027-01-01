@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID, uuid4
 
-from sqlalchemy import Column, DateTime, ForeignKey
+from sqlalchemy import Column, DateTime, ForeignKey, Integer
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlmodel import Field, SQLModel
 
@@ -43,9 +43,18 @@ class PricingSettings(SQLModel, table=True):
     max_auto_changes_per_day: int = Field(default=3)
     global_cooldown_hours: int = Field(default=24)
 
-    # Blackout periods (no auto-changes)
-    blackout_hours_start: int | None = Field(default=0, description="Hour (0-23) when blackout starts")
-    blackout_hours_end: int | None = Field(default=6, description="Hour (0-23) when blackout ends")
+    # Blackout periods (no auto-changes). Both None: none. evaluates_none: without it an INSERT puts the
+    # column's default in for a None.
+    blackout_hours_start: int | None = Field(
+        default=0,
+        description="Hour (0-23) when blackout starts",
+        sa_column=Column(Integer().evaluates_none(), nullable=True, default=0),
+    )
+    blackout_hours_end: int | None = Field(
+        default=6,
+        description="Hour (0-23) when blackout ends",
+        sa_column=Column(Integer().evaluates_none(), nullable=True, default=6),
+    )
 
     # Products requiring manual approval regardless of thresholds
     require_approval_above_price: Decimal | None = Field(

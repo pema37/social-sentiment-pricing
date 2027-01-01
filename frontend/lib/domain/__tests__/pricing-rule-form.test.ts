@@ -534,6 +534,7 @@ describe('the numbers of the pricing settings page', () => {
     auto_approve_max_increase: '5',
     auto_approve_max_decrease: '250', // stored before the bounds
     auto_approve_min_confidence: '0.7',
+    min_margin_percent: '10',
     global_cooldown_hours: '24',
   };
 
@@ -565,6 +566,7 @@ describe('the numbers of the pricing settings page', () => {
     ['auto_approve_max_increase', ['', '-1', '101', 'x']],
     ['auto_approve_max_decrease', ['', '101']],
     ['auto_approve_min_confidence', ['', '70', '-0.1']],
+    ['min_margin_percent', ['', '-1', '100.5']],
     ['global_cooldown_hours', ['', '1.5', '-1', '8761']],
   ])('names the %s that is empty or out of range', (field, refused) => {
     for (const value of refused) {

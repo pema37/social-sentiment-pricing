@@ -213,12 +213,8 @@ class AgentValidator:
                     )
                 )
 
-            logger.warning(
-                "[Contract] %s output validation failed: %d errors. First: %s",
-                agent,
-                len(errors),
-                errors[0] if errors else "unknown",
-            )
+            # Not Pydantic's text, nor the first violation's: both repeat what the model answered.
+            logger.warning("[Contract] %s validation failed: %s with %d errors", agent, type(exc).__name__, len(errors))
 
             return ValidationResult(
                 status=ValidationStatus.INVALID,
@@ -229,12 +225,7 @@ class AgentValidator:
             )
         except Exception as exc:
             duration = (time.monotonic() - t0) * 1000
-            logger.error(
-                "[Contract] Unexpected error validating %s: %s",
-                agent,
-                exc,
-                exc_info=True,
-            )
+            logger.error("[Contract] Unexpected error validating %s: %s", agent, type(exc).__name__, exc_info=True)
             return ValidationResult(
                 status=ValidationStatus.INVALID,
                 agent=agent,
@@ -243,7 +234,7 @@ class AgentValidator:
                         agent=agent,
                         field="__root__",
                         value=None,
-                        constraint=f"Unexpected error: {exc}",
+                        constraint=f"Unexpected error: {type(exc).__name__}",
                         raw_output=raw,
                     )
                 ],

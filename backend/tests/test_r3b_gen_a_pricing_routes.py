@@ -41,7 +41,7 @@ import pytest
 import pytest_asyncio
 from fastapi import Depends, FastAPI
 from slowapi.errors import RateLimitExceeded
-from sqlalchemy import DateTime, delete, event, inspect
+from sqlalchemy import DateTime, event, inspect
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.dialects.sqlite import DATETIME as SQLITE_DATETIME
@@ -610,15 +610,18 @@ NO_SIGNALS = (
 )
 
 
+@pytest.mark.parametrize("available", [True, False], ids=["on sale", "sold out"])
 @pytest.mark.parametrize(
     "stored_at", [None, datetime(2026, 12, 20, 8, 30, tzinfo=UTC)], ids=["price not dated", "price dated"]
 )
 async def test_the_diagnosis_of_a_product_with_a_competitor_says_when_its_price_was_stored(
-    api, session_factory, stored_at
+    api, session_factory, stored_at, available
 ):
     user_id = await a_merchant(session_factory)
     product_id = await a_product(session_factory, user_id)
-    rival = await a_competitor(session_factory, user_id, product_id, last_price_update=stored_at)
+    rival = await a_competitor(
+        session_factory, user_id, product_id, last_price_update=stored_at, price_available=available
+    )
     api.user_id = user_id
 
     body = await diagnose(api, product_id)
@@ -629,6 +632,7 @@ async def test_the_diagnosis_of_a_product_with_a_competitor_says_when_its_price_
             "competitor_name": "Rival",
             "competitor_product_name": "Rival serum",
             "current_price": "38.00",
+            "price_available": available,
             "last_checked_at": stored_at and stored_at.isoformat(),
         }
     ]
@@ -641,7 +645,7 @@ async def test_the_diagnosis_names_a_cooldown_for_the_product_that_has_it(api, s
     first, second = [await a_product(session_factory, api.user_id, name) for name in ("First", "Second")]
     await a_rule(session_factory, api.user_id, "Everything", applies_to_all_products=True)
 
-    assert (await diagnose(api, first))["issues"] == [NO_COMPETITOR, NO_SIGNALS]  # it recommends a price
+    await ask(api, "POST", f"/recommendations/generate/{first}")
     again, other = await diagnose(api, first), await diagnose(api, second)
 
     (rule,) = again["rules"]
@@ -660,6 +664,43 @@ async def test_the_diagnosis_finds_no_fault_in_a_rule_for_any_competitor(api, se
     body = await diagnose(api, product_id)
 
     assert (body["issues"], [found["recommended_price"] for found in body["recommendations"]]) == ([], ["38.00"])
+
+
+@pytest.mark.parametrize("price", [Decimal("38.00"), None], ids=["priced", "without a price"])
+async def test_the_diagnosis_finds_a_rules_competitor_by_its_name_as_the_engine_does(api, session_factory, price):
+    """Entries of one name are one competitor. The rule names the entry of another product (2026-12-30)."""
+    api.user_id = await a_merchant(session_factory)
+    product_id, lamp = [await a_product(session_factory, api.user_id, name) for name in ("Serum", "Lamp")]
+    named = await a_competitor(session_factory, api.user_id, lamp, " RIVAL")
+    await a_competitor(session_factory, api.user_id, product_id, current_price=price)
+    match = {**COMPETITIVE, "competitor_id": named, "action": RuleAction.MATCH_COMPETITOR}
+    await a_rule(session_factory, api.user_id, product_id=product_id, **match)
+
+    body = await diagnose(api, product_id)
+
+    if price:
+        assert (body["issues"], [found["recommended_price"] for found in body["recommendations"]]) == ([], ["38.00"])
+    else:  # what is wrong is its price, not its link
+        assert [issue for issue in body["issues"] if issue.startswith("COMPETITOR_NOT_LINKED")] == []
+        assert "NO_COMPETITOR_PRICE: Competitor 'Rival' has no price set" in body["issues"]
+
+
+@pytest.mark.parametrize("linked", [True, False], ids=["another one is linked", "none is linked"])
+async def test_the_diagnosis_names_a_rules_competitor_that_is_not_linked(api, session_factory, linked):
+    api.user_id = await a_merchant(session_factory)
+    product_id, lamp = [await a_product(session_factory, api.user_id, name) for name in ("Serum", "Lamp")]
+    named = await a_competitor(session_factory, api.user_id, lamp, "Acme")
+    if linked:
+        await a_competitor(session_factory, api.user_id, product_id)
+    follows = {**COMPETITIVE, "competitor_id": named}
+    await a_rule(session_factory, api.user_id, "Follow Acme", product_id=product_id, **follows)
+
+    body = await diagnose(api, product_id)
+
+    assert [issue for issue in body["issues"] if issue.startswith("COMPETITOR_NOT_LINKED")] == [
+        f"COMPETITOR_NOT_LINKED: Rule 'Follow Acme' references competitor {named} but no CompetitorProduct links "
+        "that competitor to this product"
+    ]
 
 
 async def test_the_diagnosis_shows_the_percentage_an_undercut_of_the_old_form_goes_by(api, session_factory):
@@ -772,25 +813,24 @@ async def test_generate_all_says_which_recommendations_were_applied_at_once(app,
 
 @pytest.mark.parametrize("by_rule", [True, False], ids=["by a rule", "by a competitor's price"])
 async def test_the_diagnosis_changes_no_price(api, session_factory, store, by_rule):
-    """It is a GET: whatever the merchant's settings, what it finds is left pending (BUG-1039)."""
+    """It is a GET: whatever the merchant's settings, it stores no recommendation and applies none (BUG-1039)."""
     user_id = await a_merchant(session_factory, **AUTOMATIC | {"auto_approve_max_decrease": Decimal("50.00")})
     product_id = await a_product(session_factory, user_id, auto_pricing_enabled=True)
     await a_store_link(session_factory, user_id, product_id)
     if by_rule:
         await a_rule(session_factory, user_id, product_id=product_id)
     else:
-        await a_competitor(session_factory, user_id, product_id, current_price=Decimal("30.00"))
+        # 98 % of it is 16.7 % less: inside the 20 % that automatic changes move a price in total.
+        await a_competitor(session_factory, user_id, product_id, current_price=Decimal("34.00"))
     api.user_id = user_id
 
     [found] = (await diagnose(api, product_id))["recommendations"]
 
-    assert found["status"] == "pending"
+    assert found["status"] == "preview"
     assert store.pushed == []
     assert [product.current_price for product in await stored(session_factory, Product)] == [Decimal("40.00")]
-    # Generate Recommendations, without the one that waits: applied at once.
-    async with session_factory() as session:
-        await session.execute(delete(PriceRecommendation))
-        await session.commit()
+    assert await stored(session_factory, PriceRecommendation) == []
+    # Generate Recommendations applies it at once.
     assert (await generate_all(api))["recommendations_applied"] == 1
 
 
@@ -846,6 +886,77 @@ async def test_testing_a_rule_that_does_not_match_says_so(api, session_factory):
         assert body["reason"] == "Rule conditions not met"
 
 
+async def a_priced_shop(session_factory) -> tuple[UUID, dict[str, UUID]]:
+    """A merchant's products, stored in another order than by name; the first by name is no longer on sale."""
+    user_id = await a_merchant(session_factory)
+    prices = {"Serum": ("Skin", "40.00"), "Cream": ("Skin", "20.00"), "Lamp": ("Home", "60.00")}
+    products = {
+        name: await a_product(session_factory, user_id, name, category=category, current_price=Decimal(price))
+        for name, (category, price) in prices.items()
+    }
+    retired = {"category": "Skin", "is_active": False, "current_price": Decimal("10.00")}
+    products["An old cream"] = await a_product(session_factory, user_id, "An old cream", **retired)
+    await a_product(session_factory, await a_merchant(session_factory), "Another merchant's", category="Skin")
+    return user_id, products
+
+
+@pytest.mark.parametrize(
+    ("scope", "tested_on", "price"),
+    [
+        pytest.param({"applies_to_all_products": True}, "Cream", "21.00", id="all products"),
+        pytest.param({"applies_to_products": ["Serum", "Lamp", "An old cream"]}, "Lamp", "63.00", id="a list"),
+        pytest.param({"applies_to_categories": ["Hair", "Skin"]}, "Cream", "21.00", id="categories"),
+        pytest.param({"applies_to_products": ["An old cream"]}, "An old cream", "10.50", id="only one not on sale"),
+        pytest.param({"product_id": "Serum", "applies_to_all_products": True}, "Serum", "42.00", id="its own product"),
+    ],
+)
+async def test_a_rule_is_tested_on_its_own_product_or_the_first_it_applies_to(
+    api, session_factory, scope, tested_on, price
+):
+    """By name, those on sale first. The test answered 404 for a rule without a product of its own (2026-12-30)."""
+    api.user_id, products = await a_priced_shop(session_factory)
+    fields = dict(scope)
+    if "product_id" in fields:
+        fields["product_id"] = products[fields["product_id"]]
+    if "applies_to_products" in fields:
+        fields["applies_to_products"] = [str(products[name]) for name in fields["applies_to_products"]]
+    rule_id = await a_rule(session_factory, api.user_id, **fields)
+
+    body = await run_rule_test(api, rule_id)
+
+    assert (body["product_id"], body["product_name"]) == (str(products[tested_on]), tested_on)
+    assert body["calculated_price"] == price
+
+
+async def test_of_two_products_of_one_name_the_rule_is_tested_on_the_smaller_id(api, session_factory):
+    api.user_id = await a_merchant(session_factory)
+    for number in (2, 1, 3):
+        await a_product(session_factory, api.user_id, id=UUID(int=number))
+    rule_id = await a_rule(session_factory, api.user_id, applies_to_all_products=True)
+
+    assert (await run_rule_test(api, rule_id))["product_id"] == str(UUID(int=1))
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        pytest.param({"applies_to_categories": ["Hair"]}, id="a category without a product"),
+        pytest.param({"applies_to_products": [str(uuid4())]}, id="a product that is gone"),
+        pytest.param({}, id="nothing"),
+    ],
+)
+async def test_a_rule_that_applies_to_no_product_cannot_be_tested(api, session_factory, scope):
+    api.user_id, _ = await a_priced_shop(session_factory)
+    rule_id = await a_rule(session_factory, api.user_id, **scope)
+
+    answer = await api.client.post(f"/api/v1/pricing/rules/{rule_id}/test")
+
+    assert (answer.status_code, answer.json()) == (
+        404,
+        {"detail": "This rule applies to none of your products, so there is nothing to test it on"},
+    )
+
+
 async def test_a_simulation_shows_each_rule_and_the_one_that_decides(api, session_factory):
     """The rules for the product, by priority: one for its category counts; an inactive one, one
     for another product and another merchant's do not."""
@@ -874,6 +985,9 @@ async def test_a_simulation_shows_each_rule_and_the_one_that_decides(api, sessio
         ("By category", True, "42.00", "Would change price to $42.00 (+5.00%)"),
     ]
     assert (body["rules_evaluated"], body["rules_triggered"]) == (3, 2)
+    assert {(rule["product_id"], rule["product_name"]) for rule in body["triggered_rules"]} == {
+        (str(product_id), "Serum")
+    }
     assert body["best_recommendation"] == {
         "rule_id": body["triggered_rules"][1]["rule_id"],
         "rule_name": "Liked",
@@ -1292,14 +1406,13 @@ async def test_the_answers_do_not_say_that_a_rule_without_a_price_did_not_match(
 
     assert result["message"] == "No rule gave a price and no competitor fallback applicable, or price unchanged"
     assert (
-        "NO_RECOMMENDATION_GENERATED: RecommendationService returned None. This means no rule gave a price, "
-        "no competitor fallback was possible, or the calculated price equals current price."
+        "NO_RECOMMENDATION_GENERATED: No active rule gives a price now, and there is no competitor price to go by"
     ) in issues
 
 
 @pytest.mark.parametrize("by_rule", [True, False], ids=["the next rule decides", "a competitor's price decides"])
 async def test_the_diagnosis_names_the_rules_without_a_price(api, session_factory, store, by_rule):
-    """And it applies nothing, whatever decides instead of them (BUG-1039)."""
+    """And it stores and applies nothing, whatever decides instead of them (BUG-1039)."""
     api.user_id = await a_merchant(session_factory, **AUTOMATIC | {"auto_approve_max_decrease": Decimal("50.00")})
     product_id = await a_product(session_factory, api.user_id, auto_pricing_enabled=True)
     await a_store_link(session_factory, api.user_id, product_id)
@@ -1320,8 +1433,8 @@ async def test_the_diagnosis_names_the_rules_without_a_price(api, session_factor
     assert rules_without_price(body) == without_price(["Free", "Nothing left", "Too much"])
     assert list(body["signals"]["competitor_prices"].values()) == [30.0]
     (found,) = body["recommendations"]
-    assert (found["recommended_price"], found["status"]) == ("42.00" if by_rule else "29.40", "pending")
-    assert store.pushed == []
+    assert (found["recommended_price"], found["status"]) == ("42.00" if by_rule else "29.40", "preview")
+    assert (await stored(session_factory, PriceRecommendation), store.pushed) == ([], [])
 
 
 async def test_the_diagnosis_shows_the_signals_beside_a_rule_it_cannot_check(app, api, session_factory, caplog):
@@ -1452,3 +1565,15 @@ async def test_another_merchants_rule_or_product_is_not_found(api, session_facto
         "their product": (404, {"detail": "Product not found"}),
         "own rule for their product": (404, {"detail": "Product not found"}),
     }
+
+
+@pytest.mark.parametrize(("price", "matches"), [("1e-400", False), ("0.01", True)])
+async def test_a_made_up_price_too_small_to_count_is_no_competitors_price(api, session_factory, price, matches):
+    """1e-400 is above 0 and 0 as a float: the rule test divided by it and answered 500 (2026-12-31)."""
+    api.user_id = await a_merchant(session_factory)
+    product_id = await a_product(session_factory, api.user_id)
+    rule = await a_rule(session_factory, api.user_id, product_id=product_id, **COMPETITIVE, price_position="above")
+
+    body = await run_rule_test(api, rule, competitor_prices={str(uuid4()): price})
+
+    assert body["would_trigger"] is matches

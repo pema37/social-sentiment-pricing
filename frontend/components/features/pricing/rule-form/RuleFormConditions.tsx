@@ -110,6 +110,7 @@ export function RuleFormConditions({ data, errors, onChange }: RuleFormSectionPr
                   onChange={(value) => onChange('competitor_id', value)}
                   allowAny={true}
                 />
+                {errors.competitor_id && <p className="mt-1 text-sm text-red-600">{errors.competitor_id}</p>}
                 <p className="mt-1 text-xs text-gray-500">
                   Select a specific competitor or leave as &quot;Any&quot; to go by the lowest competitor price
                 </p>

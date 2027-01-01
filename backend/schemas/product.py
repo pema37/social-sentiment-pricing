@@ -9,7 +9,10 @@ FIX (2026-12-21, round 3b small-b): the price fields of the request schemas had 
 The columns are NUMERIC(10,2) (models/product.py): on PostgreSQL a larger price failed at the
 commit (numeric field overflow), and main.py's database handler answered 503 without naming the
 field and logged a CRITICAL database error. They take at most MAX_PRICE now: pydantic answers 422
-and names the field. There is no limit on decimal places ("19.990" is accepted as before).
+and names the field. "19.990" is accepted as before.
+
+FIX (2026-12-30): "1e-20000" failed at the commit in the same way: a number has at most as many
+decimal places as a column holds (StoredNumbers).
 """
 
 from datetime import datetime
@@ -20,6 +23,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 from core.text_limits import Description, ImageUrl, at_most_bytes, no_longer_than
+from schemas.common import StoredNumbers
 
 # The largest value products.base_price, current_price, min_price, max_price and cost hold
 # (NUMERIC(10,2)). The CSV import checks the same bound per row (services/products/import_service.py).
@@ -45,7 +49,7 @@ ProductName = Annotated[str, StringConstraints(strip_whitespace=True, min_length
 # ============== Request Schemas ==============
 
 
-class ProductCreate(BaseModel):
+class ProductCreate(StoredNumbers):
     name: ProductName
     sku: str | None = Field(default=None, max_length=100)
     description: Description | None = None
@@ -61,7 +65,7 @@ class ProductCreate(BaseModel):
     keywords: Keywords = []
 
 
-class ProductUpdate(BaseModel):
+class ProductUpdate(StoredNumbers):
     name: ProductName | None = None
     category: str | None = Field(default=None, max_length=100)
     image_url: ImageUrl | None = None

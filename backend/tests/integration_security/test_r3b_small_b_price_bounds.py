@@ -7,7 +7,7 @@ schemas/product.py (ProductCreate, ProductUpdate) only asked for more than 0 (co
 so POST /products or PATCH /products/{id} with a price of 123456789 failed at the commit, and
 main.py's database handler answered 503 without saying which field was wrong. Every price field
 of those schemas now takes at most 99,999,999.99: pydantic answers 422 and names the field, and
-the service is never called. There is still no limit on decimal places: "19.990" is 19.99.
+the service is never called. "19.990" is still 19.99 (what is too fine: test_numbers_too_fine.py).
 
 The CSV import (services/products/import_service.py) is the Docs session's: it checks the same
 bound per row (BUG-629).

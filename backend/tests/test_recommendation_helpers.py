@@ -11,24 +11,15 @@ Three static utility classes:
 Total: ~75 tests
 """
 
-import sys
 from decimal import Decimal
 from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
 
-# === Import isolation ===
-for mod in [
-    "db.session",
-    "models.product",
-    "models.pricing_rule",
-    "models.competitor",
-]:
-    if mod not in sys.modules:
-        sys.modules[mod] = MagicMock()
-
-
+# The real models: until 2026-12-30 this file put mocks in their place, and the evaluator, imported here on those,
+# stayed in sys.modules for the files after it (nine tests of test_rule_evaluator.py failed).
+from models.pricing_rule import RuleAction
 from services.pricing.recommendation_helpers import (
     BoundaryEnforcer,
     PriceCalculator,
@@ -36,32 +27,11 @@ from services.pricing.recommendation_helpers import (
 )
 from services.pricing.rule_evaluator import MarketSignals
 
-# Get RuleAction from models (may be mocked)
-try:
-    from models.pricing_rule import RuleAction as _RA
-
-    INCREASE_PERCENT = _RA.INCREASE_PERCENT
-    DECREASE_PERCENT = _RA.DECREASE_PERCENT
-    SET_ABSOLUTE = _RA.SET_ABSOLUTE
-    MATCH_COMPETITOR = _RA.MATCH_COMPETITOR
-    UNDERCUT_COMPETITOR = _RA.UNDERCUT_COMPETITOR
-except (ImportError, AttributeError):
-
-    class _Fake:
-        def __init__(self, v):
-            self.value = v
-
-        def __eq__(self, o):
-            return self.value == getattr(o, "value", o)
-
-        def __hash__(self):
-            return hash(self.value)
-
-    INCREASE_PERCENT = _Fake("increase_percent")
-    DECREASE_PERCENT = _Fake("decrease_percent")
-    SET_ABSOLUTE = _Fake("set_absolute")
-    MATCH_COMPETITOR = _Fake("match_competitor")
-    UNDERCUT_COMPETITOR = _Fake("undercut_competitor")
+INCREASE_PERCENT = RuleAction.INCREASE_PERCENT
+DECREASE_PERCENT = RuleAction.DECREASE_PERCENT
+SET_ABSOLUTE = RuleAction.SET_ABSOLUTE
+MATCH_COMPETITOR = RuleAction.MATCH_COMPETITOR
+UNDERCUT_COMPETITOR = RuleAction.UNDERCUT_COMPETITOR
 
 # ============================================================
 # Helpers

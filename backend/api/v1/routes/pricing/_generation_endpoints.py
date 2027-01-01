@@ -29,11 +29,26 @@ FIX (2026-12-24): diagnose names a rule's cooldown for this product (RuleEvaluat
 and the price position that holds a competitor rule back, and no longer calls a competitor rule
 without a competitor faulty: it goes by the lowest price. It names a rule that matches and is passed
 over, because its action gives no price, and one that it cannot check (2026-12-29).
+
+FIX (2026-12-29, BUG-1041): generate-all queues a long catalogue instead of working on it in the
+request.
+
+FIX (2026-12-29, BUG-520): diagnose says when the merchant's minimum margin leaves no price, or no
+lower one (_margin_issues).
+
+FIX (2026-12-30): diagnose called a rule's competitor not linked when the engine finds it by its name.
+
+FIX (2026-12-31, BUG-1039): diagnose stores nothing. The recommendation it made was pending, so the next
+hourly run could apply it, and it held back the next one. It shows what a generation would recommend now
+(RecommendationService.preview_recommendation), and names what stops one: a pending recommendation, and for
+the hourly run the cooldown of all rules and a product that is switched off.
 """
 
 import contextlib
 import logging
-from uuid import UUID
+from decimal import Decimal
+from time import monotonic
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -50,9 +65,17 @@ from models.product import Product
 from models.user import User
 from schemas.pricing import PriceRecommendationResponse
 from services.integration.store_currency import can_be_compared, product_currencies
-from services.pricing.recommendation_helpers import gives_no_price
+from services.pricing import generation_runs
+from services.pricing.price_sync_service import PriceSyncService
+from services.pricing.recommendation_helpers import (
+    gives_no_price,
+    margin_conflict,
+    margin_floor,
+    margin_floor_text,
+)
 from services.pricing.recommendation_service import RecommendationService
-from services.pricing.rule_evaluator import RuleEvaluator, in_force
+from services.pricing.rule_evaluator import MarketSignals, RuleEvaluator, in_force
+from services.pricing.settings_service import SettingsService
 from services.pricing.signal_processor import SignalProcessor
 
 router = APIRouter()
@@ -62,8 +85,61 @@ logger = logging.getLogger(__name__)
 _SIGNALS_FAILED = "Could not gather the market signals."
 _GENERATION_FAILED = "Could not generate a recommendation for this product."
 
+# generate-all works on this many products while the merchant waits. A longer catalogue is queued.
+_IN_THE_REQUEST = 25
+# It renews its marks (generation_runs) after this many seconds: a slow store must not outlast them.
+_MARKS_RENEWED_AFTER = 60
+
 # How the diagnosis puts a rule's price position.
 _POSITION_TEXT = {"below": "below", "match": "about the same as", "above": "above"}
+
+
+async def _waiting_issues(service: RecommendationService, product: Product) -> tuple[list[str], bool]:
+    """What stops a generation for the product, whatever its rules say, and whether it stops the merchant's too."""
+    issues = []
+    pending = await service.get_pending_recommendations(product.user_id, product.id, limit=1)
+    for waiting in pending:
+        issues.append(
+            f"PENDING_RECOMMENDATION: The recommendation of {waiting.recommended_price} from "
+            f"{waiting.created_at.isoformat()} ({waiting.id}) waits for a decision until "
+            f"{waiting.valid_until.isoformat()}. No other one is made until then"
+        )
+    if not product.is_active:
+        issues.append("PRODUCT_NOT_ACTIVE: This product is switched off, so no run looks at it")
+    elif held_back := await service._held_back_by_cooldown(product.id, product.user_id):
+        issues.append(f"HOURLY_RUN_WAITS: The hourly run recommends nothing for this product now, because {held_back}")
+    return issues, bool(pending)
+
+
+async def _why_nothing(service: RecommendationService, product: Product, signals: MarketSignals) -> str:
+    """Why a generation would recommend nothing, in the order in which it asks."""
+    if not product.current_price:
+        return "The product has no price to change"
+    rule, _ = await service.rule_evaluator.find_matching_rule(product, product.user_id, signals)
+    if rule is not None:
+        return f"Rule '{rule.name}' matches, and within the price limits it gives the price the product has already"
+    return f"No active rule gives a price now, and {service.competitor_fallback.why_nothing(product, signals)}"
+
+
+async def _margin_issues(db: AsyncSession, product: Product, active_rules: list[PricingRule]) -> list[str]:
+    """What the diagnosis says of the merchant's minimum margin: which maximum prices are too low for
+    it, or that the product's price can only go up."""
+    min_margin = await SettingsService(db).min_margin_percent(product.user_id)
+    floor = margin_floor(product, min_margin)
+    if floor is None:
+        return []
+    maxima = [(f"Rule '{rule.name}'", rule.max_price or product.max_price) for rule in active_rules]
+    conflicts = [
+        f"MARGIN_ABOVE_MAX_PRICE: {what} gives no recommendation. {conflict}"
+        for what, maximum in [*maxima, ("A competitor's price alone", product.max_price)]
+        if (conflict := margin_conflict(product, maximum, min_margin))
+    ]
+    if not conflicts and product.current_price and product.current_price <= floor:
+        return [
+            f"PRICE_AT_MARGIN_FLOOR: Your price of {product.current_price} is not above "
+            f"{margin_floor_text(product, min_margin)}, so only a higher price is recommended"
+        ]
+    return conflicts
 
 
 @router.get("/recommendations/diagnose/{product_id}")
@@ -74,7 +150,8 @@ async def diagnose_product_recommendations(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Diagnose why recommendations aren't being generated for a product.
+    Diagnose why recommendations aren't being generated for a product. Nothing is stored: "recommendations"
+    holds what a generation would recommend now, as a preview without an id.
 
     Returns detailed information about:
     - Product status
@@ -88,11 +165,14 @@ async def diagnose_product_recommendations(
     if not product or product.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Product not found")
 
+    stored_price = product.current_price
+    product = await PriceSyncService(db).as_in_the_store(product, current_user.id)
+
     diagnosis = {
         "product": {
             "id": str(product.id),
             "name": product.name,
-            "current_price": str(product.current_price),
+            "current_price": str(stored_price),
             "auto_pricing_enabled": product.auto_pricing_enabled,
             "min_price": str(product.min_price) if product.min_price else None,
             "max_price": str(product.max_price) if product.max_price else None,
@@ -103,6 +183,12 @@ async def diagnose_product_recommendations(
         "issues": [],
         "recommendations": [],
     }
+
+    if product.current_price != stored_price:
+        diagnosis["issues"].append(
+            f"STORE_PRICE_DIFFERS: Your store shows {product.current_price} and ActualPrice {stored_price}. The next "
+            "run takes over the store's price, and this diagnosis goes by it"
+        )
 
     # Check competitor products linked to this product
     stmt = (
@@ -118,6 +204,12 @@ async def diagnose_product_recommendations(
         diagnosis["issues"].append("NO_COMPETITOR_PRODUCTS: No competitor products linked to this product")
 
     own_currency = (await product_currencies(db, [product_id])).get(product_id)
+    # As the engine counts prices (SignalProcessor._get_competitor_prices): entries of one name are one competitor
+    on_sale = {
+        competitor.name.lower().strip()
+        for cp, competitor in competitor_products
+        if cp.current_price and cp.price_available and can_be_compared(cp.currency, own_currency)
+    }
     for cp, competitor in competitor_products:
         diagnosis["competitors"].append(
             {
@@ -125,6 +217,8 @@ async def diagnose_product_recommendations(
                 "competitor_name": competitor.name,
                 "competitor_product_name": cp.competitor_product_name,
                 "current_price": str(cp.current_price) if cp.current_price else None,
+                # False: its price counts only when the competitor has no available page with one
+                "price_available": cp.price_available,
                 "last_checked_at": cp.last_price_update.isoformat() if cp.last_price_update else None,
             }
         )
@@ -135,6 +229,11 @@ async def diagnose_product_recommendations(
             diagnosis["issues"].append(
                 f"COMPETITOR_PRICE_IN_ANOTHER_CURRENCY: Competitor '{competitor.name}' sells in {cp.currency} and your "
                 f"store in {own_currency}, so this price is not used"
+            )
+        elif not cp.price_available and competitor.name.lower().strip() in on_sale:
+            diagnosis["issues"].append(
+                f"COMPETITOR_PAGE_SOLD_OUT: '{cp.competitor_product_name}' was not available at '{competitor.name}' when "
+                "its page was last read. Its price is not used while another page of this competitor offers the product"
             )
 
     # Check pricing rules for this product: the merchant's rules, inactive ones too, that apply to it
@@ -181,14 +280,19 @@ async def diagnose_product_recommendations(
         if rule_type_value == "competitor_relative":
             rule_info["competitor_id"] = str(rule.competitor_id) if rule.competitor_id else None
             if rule.competitor_id:
-                competitor_ids = [str(cp.competitor_id) for cp, _ in competitor_products]
-                if str(rule.competitor_id) not in competitor_ids:
+                # As the engine finds it: by its id, else a linked entry of the same name (any price will do here).
+                linked = dict.fromkeys((cp.competitor_id for cp, _ in competitor_products), Decimal(1))
+                if rule.competitor_id not in linked and not await evaluator._match_competitor_by_name(
+                    rule.competitor_id, linked
+                ):
                     diagnosis["issues"].append(
                         f"COMPETITOR_NOT_LINKED: Rule '{rule.name}' references competitor "
                         f"{rule.competitor_id} but no CompetitorProduct links that competitor to this product"
                     )
 
         diagnosis["rules"].append(rule_info)
+
+    diagnosis["issues"] += await _margin_issues(db, product, active_rules)
 
     # Gather current signals
     signals = None
@@ -241,36 +345,31 @@ async def diagnose_product_recommendations(
             logger.error(f"Diagnose: rule {rule.id} could not be checked for product {product_id}: {type(e).__name__}")
             diagnosis["issues"].append(f"RULE_ERROR: Rule '{rule.name}' could not be checked")
 
-    # Try to generate recommendation and capture why it fails
+    service = RecommendationService(db)
+    waiting_issues, is_pending = await _waiting_issues(service, product)
+    diagnosis["issues"] += waiting_issues
+
+    # What a generation would recommend now, or why nothing
     try:
-        service = RecommendationService(db)
-        # A GET: it changes no price. What it stores is a pending recommendation like any other.
-        recommendation = await service.generate_recommendation(
-            product, current_user.id, requested_by_merchant=True, apply_automatically=False
-        )
+        recommendation = await service.preview_recommendation(product, current_user.id)
 
         if recommendation:
             diagnosis["recommendations"].append(
                 {
-                    "id": str(recommendation.id),
+                    "id": None,
                     "current_price": str(recommendation.current_price),
                     "recommended_price": str(recommendation.recommended_price),
                     "change_percent": str(recommendation.change_percent),
                     "confidence_score": str(recommendation.confidence_score),
-                    "status": recommendation.status.value
-                    if hasattr(recommendation.status, "value")
-                    else recommendation.status,
+                    "status": "preview",
                     "data_source": recommendation.factors.get("data_source", "rule_based")
                     if recommendation.factors
                     else "rule_based",
                 }
             )
         else:
-            diagnosis["issues"].append(
-                "NO_RECOMMENDATION_GENERATED: RecommendationService returned None. "
-                "This means no rule gave a price, no competitor fallback was possible, "
-                "or the calculated price equals current price."
-            )
+            why = await _why_nothing(service, product, signals or MarketSignals())
+            diagnosis["issues"].append(f"NO_RECOMMENDATION_GENERATED: {why}")
     except Exception:
         logger.exception(f"Diagnose: generating a recommendation for product {product_id} failed")
         diagnosis["issues"].append(f"GENERATION_ERROR: {_GENERATION_FAILED}")
@@ -281,7 +380,7 @@ async def diagnose_product_recommendations(
         "has_active_rules": len([r for r in diagnosis["rules"] if r.get("is_active")]) > 0,
         "has_competitor_prices": bool(diagnosis["signals"].get("competitor_prices")),
         "issue_count": len(diagnosis["issues"]),
-        "can_generate": len(diagnosis["issues"]) == 0 or len(diagnosis["recommendations"]) > 0,
+        "can_generate": bool(diagnosis["recommendations"]) and not is_pending,
     }
 
     return diagnosis
@@ -341,49 +440,22 @@ async def generate_all_recommendations(
     FIX (2026-12-23): each result with a recommendation has its "status" once an automatic apply
     is over: "applied" when the product's price was changed at once, "pending" when it waits for
     the merchant. "recommendations_applied" counts the applied ones.
+
+    FIX (2026-12-29, BUG-1041): the request went through the whole catalogue before it answered, with
+    a read from the store for each product. More than 25 products are queued now, as a run the merchant
+    asked for (services/pricing/generation_runs.py), and so are fewer while a job is at work on them.
+    The answer comes at once: "queued" is true, "products_queued" says how many, and the counts are 0.
+    While a run they asked for goes on, the same answer and no second one. 503 when nothing could be
+    queued.
     """
     user_id = current_user.id
 
-    # ═══════════════════════════════════════════════════════════════════════
-    # FIX (2026-01-27): Include products with EITHER active rules OR competitor products
-    # Previously: Only products with active rules (inner join excluded products without rules)
-    # Now: Products with rules OR products with competitor products are included
-    # ═══════════════════════════════════════════════════════════════════════
+    # As the hourly run chooses (workers/tasks/pricing_tasks.py), and also the products with only a
+    # competitor's price.
+    product_ids = await generation_runs.products_covered(db, user_id, with_competitor_prices=True)
+    await db.commit()  # no connection is kept while Redis answers
 
-    # The merchant's active rules, loaded once: which products a rule applies to is asked of the
-    # rule (applies_to_product), as the hourly task does.
-    rules_result = await db.execute(
-        select(PricingRule).where(PricingRule.user_id == user_id).where(PricingRule.is_active)
-    )
-    active_rules = rules_result.scalars().all()
-    # These only choose the products. Each generation below reads the rules again, and one still in
-    # the session would come back as it is now, whatever the merchant changes in the meantime.
-    for rule in active_rules:
-        db.expunge(rule)
-
-    # Subquery: products with active competitor products that have prices
-    has_competitor_products = (
-        select(CompetitorProduct.product_id)
-        .where(CompetitorProduct.is_active)
-        .where(CompetitorProduct.current_price.isnot(None))
-    )
-
-    # The merchant's active products, each with whether it has such a competitor product
-    stmt = (
-        select(Product, Product.id.in_(has_competitor_products))
-        .where(Product.user_id == user_id)
-        .where(Product.is_active)
-    )
-
-    # Keep the products that match EITHER condition
-    result = await db.execute(stmt)
-    products = [
-        (product, product.id, product.name)
-        for product, has_competitor_price in result.all()
-        if has_competitor_price or any(rule.applies_to_product(product.id, product.category) for rule in active_rules)
-    ]
-
-    if not products:
+    if not product_ids:
         return {
             "message": "No eligible products found. Products need either active pricing rules or linked competitor products with prices.",
             "products_checked": 0,
@@ -393,6 +465,36 @@ async def generate_all_recommendations(
             "results": [],
         }
 
+    run_id = uuid4().hex
+    if len(product_ids) > _IN_THE_REQUEST or not await generation_runs.begin_in_request(user_id, run_id):
+        try:
+            await generation_runs.start_own_run(user_id, run_id)
+        except generation_runs.RunNotQueuedError:
+            raise HTTPException(status_code=503, detail=generation_runs.RUN_NOT_QUEUED_MESSAGE) from None
+        return {
+            "message": f"Products worked on in the background: {len(product_ids)}. New recommendations appear on the pricing page.",
+            "products_checked": 0,
+            "recommendations_created": 0,
+            "recommendations_applied": 0,
+            "recommendations_by_source": {"rule_based": 0, "competitor_only": 0},
+            "results": [],
+            "queued": True,
+            "products_queued": len(product_ids),
+        }
+
+    try:
+        return await generate_recommendations_now(db, user_id, product_ids, run_id)
+    finally:
+        await generation_runs.give_back(generation_runs.AT_WORK, user_id, run_id)
+        await generation_runs.give_back(generation_runs.ASKED, user_id, run_id)
+
+
+async def generate_recommendations_now(db: AsyncSession, user_id: UUID, product_ids: list[UUID], run_id: str) -> dict:
+    """generate-all while the merchant waits: one product after the other, and what became of each."""
+    found = await db.execute(select(Product).where(Product.id.in_(product_ids)))
+    product_of = {product.id: product for product in found.scalars().all()}
+    products = [(product_of[id_], id_, product_of[id_].name) for id_ in product_ids if id_ in product_of]
+
     results = []
     recommendations_created = 0
     recommendations_applied = 0
@@ -400,8 +502,12 @@ async def generate_all_recommendations(
     competitor_only_count = 0
 
     service = RecommendationService(db)
+    marked_at = monotonic()
 
     for product, product_id, product_name in products:
+        if monotonic() - marked_at > _MARKS_RENEWED_AFTER:
+            await generation_runs.begin_in_request(user_id, run_id)
+            marked_at = monotonic()
         try:
             recommendation = await service.generate_recommendation(product, user_id, requested_by_merchant=True)
 

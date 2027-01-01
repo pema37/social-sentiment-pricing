@@ -19,25 +19,15 @@ Tests cover:
 Total: ~95 tests
 """
 
-import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
-# === Import isolation ===
-for mod in [
-    "db.session",
-    "models.product",
-    "models.pricing_rule",
-    "models.competitor",
-]:
-    if mod not in sys.modules:
-        sys.modules[mod] = MagicMock()
-
 import pytest
 
-# Import after isolation
+# The real models, as in the files beside this one: recommendation_helpers.py, once loaded on them, does not know
+# the rule actions of an evaluator that was loaded on stand-ins.
 from models.pricing_rule import RuleAction
 from services.pricing.rule_evaluator import (
     MarketSignals,

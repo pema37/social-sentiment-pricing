@@ -11,10 +11,10 @@ waits for the merchant inside the cooldown (tests/test_r3b_guards_cooldown.py, a
 and at the scheduled tasks).
 
 The routes the merchant calls (api/v1/routes/pricing/_generation_endpoints.py) pass it: POST
-./generate/{product_id}, POST ./generate-all (the pricing page's Generate buttons) and GET
-./diagnose/{product_id}, which generates too. Without it, inside the cooldown generate would
-answer null, generate-all would count 0, and the diagnosis would say that no rule matched, no
-fallback was possible or the price was the same, which would not be why.
+./generate/{product_id} and POST ./generate-all (the pricing page's Generate buttons). Without it,
+inside the cooldown generate would answer null and generate-all would count 0. GET
+./diagnose/{product_id} shows what they would recommend, stores nothing (BUG-1039), and says that
+the hourly run waits.
 
 The routes are loaded on the real core.config, as in tests/test_r2b_apply_routes.py (run with
 test values in the environment and without backend/.env, as CI does), on a real AsyncSession
@@ -93,7 +93,7 @@ TABLES = [
     )
 ]
 
-ROUTES = ["generate", "generate-all", "diagnose"]
+ROUTES = ["generate", "generate-all"]
 
 # What the rule recommends for the product at 40.00: 5 % more.
 RECOMMENDED = Decimal("42.00")
@@ -350,9 +350,7 @@ def created(route: str, body) -> int:
     """How many recommendations the route's answer says it created."""
     if route == "generate":
         return 0 if body is None else 1
-    if route == "generate-all":
-        return body["recommendations_created"]
-    return len(body["recommendations"])
+    return body["recommendations_created"]
 
 
 # ---------------------------------------------------------------------------
@@ -387,3 +385,25 @@ async def test_inside_the_cooldown_the_merchants_request_still_creates_the_recom
     assert created(route, body) == 1
     (recommendation,) = await pending(session_factory, shop)
     assert recommendation.recommended_price == RECOMMENDED
+
+
+HOURLY_RUN_WAITS = {
+    None: [],
+    "applied change": ["its price was changed through ActualPrice within the global cooldown"],
+    "rejection": ["the merchant rejected a recommendation for it within the global cooldown"],
+}
+
+
+@pytest.mark.parametrize("event", HOURLY_RUN_WAITS)
+async def test_the_diagnosis_shows_the_price_and_says_that_the_hourly_run_waits(api, session_factory, event):
+    shop = await a_shop(session_factory, event=event)
+    api.user_id = shop.user_id
+
+    body = await ask(api, "diagnose", shop)
+
+    assert [Decimal(found["recommended_price"]) for found in body["recommendations"]] == [RECOMMENDED]
+    assert [issue for issue in body["issues"] if issue.startswith("HOURLY_RUN_WAITS")] == [
+        f"HOURLY_RUN_WAITS: The hourly run recommends nothing for this product now, because {why}"
+        for why in HOURLY_RUN_WAITS[event]
+    ]
+    assert await pending(session_factory, shop) == []

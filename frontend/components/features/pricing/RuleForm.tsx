@@ -6,6 +6,7 @@ import { useState, useCallback, useMemo, useRef } from 'react';
 import { Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/Button';
+import { useCompetitors } from '@/lib/hooks/use-competitors';
 import { useCreatePricingRule, useUpdatePricingRule } from '@/lib/hooks/use-pricing';
 import { useProducts } from '@/lib/hooks/use-products';
 import type { PricingRule } from '@/types';
@@ -45,6 +46,7 @@ export function RuleForm({ initialData, ruleId, onSuccess, onCancel }: RuleFormP
   const createMutation = useCreatePricingRule();
   const updateMutation = useUpdatePricingRule();
   const { data: productsData, isLoading: isLoadingProducts } = useProducts('all');
+  const { data: competitorsData } = useCompetitors('all');
 
   const products = useMemo(() => productsData?.items ?? [], [productsData?.items]);
   const categories = useMemo(() => {
@@ -74,9 +76,19 @@ export function RuleForm({ initialData, ruleId, onSuccess, onCancel }: RuleFormP
     e.preventDefault();
     
     const result = validateAndTransform(form);
-    
-    if (!result.success) {
-      setErrors(result.errors);
+    // The API refuses a new rule for a competitor deleted since its original was made. An edit may keep it.
+    const isCompetitorGone =
+      !isEditing &&
+      form.rule_type === 'competitor_relative' &&
+      form.competitor_id !== '' &&
+      competitorsData !== undefined &&
+      !competitorsData.items.some(c => c.id === form.competitor_id);
+
+    if (!result.success || isCompetitorGone) {
+      setErrors({
+        ...(!result.success && result.errors),
+        ...(isCompetitorGone && { competitor_id: 'This competitor was deleted. Choose another one.' }),
+      });
       return toast.error('Please fix the errors before submitting');
     }
 

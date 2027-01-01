@@ -41,6 +41,8 @@ async def sqlite(sqlite):
         "competitor_price_history.CompetitorPriceHistory",
         "competitor_product.CompetitorProduct",
         "pricing_rule.PricingRule",
+        "pricing_settings.PricingSettings",
+        "price_recommendation.PriceRecommendation",
     )
     more = [getattr(importlib.import_module(f"models.{name.split('.')[0]}"), name.split(".")[1]) for name in names]
 
@@ -628,7 +630,7 @@ async def test_a_search_changes_the_currency_only_when_it_names_one(merchant, tr
 async def test_the_diagnosis_names_a_price_in_another_currency(
     make_app, generation, merchant, competitor_price, monkeypatch, own, said
 ):
-    # The diagnosis generates too, and that starts by reading the product's price from its store.
+    # The diagnosis starts as a generation does: it reads the product's price from its store.
     price_sync = importlib.import_module("services.pricing.price_sync_service").PriceSyncService
     monkeypatch.setattr(price_sync, "get_live_price", AsyncMock(return_value=None))
     product = await merchant.product(await merchant.store(own))

@@ -36,45 +36,14 @@ The database-backed behaviour is tested on SQLite rows in tests/test_r3b_confide
 Total: ~110 tests
 """
 
-import sys
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
 
-# === Import isolation ===
-for mod in [
-    "db.session",
-    "models.product",
-    "models.pricing_rule",
-    "models.price_history",
-    "models.sentiment",
-    "models.competitor",
-]:
-    if mod not in sys.modules:
-        sys.modules[mod] = MagicMock()
-
-# Fix: MagicMock.__ge__ returns NotImplemented by default,
-# causing TypeError when compared with datetime.
-# Configure model column mocks to support SQLAlchemy-style comparisons.
-_ph = sys.modules["models.price_history"]
-try:
-    _ph.PriceHistory.created_at.__ge__ = MagicMock(return_value=MagicMock())
-    _ph.PriceHistory.created_at.__le__ = MagicMock(return_value=MagicMock())
-    _ph.PriceHistory.product_id.__eq__ = MagicMock(return_value=MagicMock())
-except (AttributeError, TypeError):
-    pass  # Real SQLAlchemy model — operators already work
-
-_sent = sys.modules["models.sentiment"]
-try:
-    _sent.Sentiment.analyzed_at.__ge__ = MagicMock(return_value=MagicMock())
-    _sent.Sentiment.analyzed_at.__le__ = MagicMock(return_value=MagicMock())
-    _sent.Sentiment.product_id.__eq__ = MagicMock(return_value=MagicMock())
-except (AttributeError, TypeError):
-    pass  # Real SQLAlchemy model — operators already work
-
-
+# On the real models: until 2026-12-30 this file put mocks in their place, and the evaluator stayed bound to them
+# for the files after it (as with test_recommendation_helpers.py).
 from services.pricing import confidence_calculator as confidence_module
 from services.pricing.confidence_calculator import ConfidenceCalculator, ConfidenceScores, Volatility
 from services.pricing.rule_evaluator import MarketSignals

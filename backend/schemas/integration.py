@@ -17,6 +17,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from schemas.common import StoredNumbers
 from schemas.product import MAX_PRICE
 
 # The one rule for what a Shopify shop is. A pure module (no I/O, no settings); it lives
@@ -286,7 +287,7 @@ class ProductLinkListResponse(BaseModel):
 # ==================== Price Push Schemas ====================
 
 
-class PricePushRequest(BaseModel):
+class PricePushRequest(StoredNumbers):
     """Request to push a price update to the platform"""
 
     product_link_id: UUID

@@ -42,15 +42,41 @@ export default function PricingRulesPage() {
   } = usePricingRules();
 
   // Fetch competitors for name resolution
-  const { data: competitorsData, isError: isCompetitorsError, refetch: refetchCompetitors } = useCompetitors('all');
+  const {
+    data: competitorsData,
+    isError: isCompetitorsError,
+    isStale: areCompetitorsOld,
+    refetch: refetchCompetitors,
+  } = useCompetitors('all');
 
   // FIX BUG-008: Fetch products for name resolution
-  const { data: productsData, isError: isProductsError, refetch: refetchProducts } = useProducts('all');
+  const {
+    data: productsData,
+    isError: isProductsError,
+    isStale: areProductsOld,
+    refetch: refetchProducts,
+  } = useProducts('all');
 
-  const hasLookupErrors = isCompetitorsError || isProductsError;
+  // A load that failed. One that fails after a good one leaves the list and the names from before.
+  const missingNames = [
+    ...(isCompetitorsError && !competitorsData ? ['competitor'] : []),
+    ...(isProductsError && !productsData ? ['product'] : []),
+  ].join(' and ');
+  const isOutOfDate = isError || (isCompetitorsError && !!competitorsData) || (isProductsError && !!productsData);
+  const warnings = [
+    ...(missingNames ? [`Could not load ${missingNames} names. Rules may show truncated IDs instead of names.`] : []),
+    ...(isOutOfDate ? ['Could not load everything again. This list may be out of date.'] : []),
+  ];
 
   // The names too: the card of a rule for a product that is new would say "1 deleted product".
   const loadAgain = () => Promise.all([refetch(), refetchProducts(), refetchCompetitors()]);
+
+  // The same after a change of a rule, which loads the rules again. Only old names (staleTime): with many
+  // products they are many requests.
+  const loadOldNamesAgain = useCallback(() => {
+    if (areProductsOld) void refetchProducts({ cancelRefetch: false });
+    if (areCompetitorsOld) void refetchCompetitors({ cancelRefetch: false });
+  }, [areProductsOld, areCompetitorsOld, refetchProducts, refetchCompetitors]);
 
   // Build competitor ID → name map
   const competitorNames = useMemo(() => {
@@ -80,13 +106,14 @@ export default function PricingRulesPage() {
       setActionLoadingId(id);
       try {
         await toggleMutation.mutateAsync({ id, isActive });
+        loadOldNamesAgain();
       } catch (error) {
         console.error('Toggle error:', error);
       } finally {
         setActionLoadingId(undefined);
       }
     },
-    [toggleMutation]
+    [toggleMutation, loadOldNamesAgain]
   );
 
   // Handle edit
@@ -108,13 +135,14 @@ export default function PricingRulesPage() {
       setActionLoadingId(id);
       try {
         await deleteMutation.mutateAsync(id);
+        loadOldNamesAgain();
       } catch (error) {
         console.error('Delete error:', error);
       } finally {
         setActionLoadingId(undefined);
       }
     },
-    [deleteMutation]
+    [deleteMutation, loadOldNamesAgain]
   );
 
   // Handle duplicate
@@ -215,18 +243,15 @@ export default function PricingRulesPage() {
         </Card>
       </div>
 
-      {/* Lookup failure warning */}
-      {hasLookupErrors && (
-        <Card padding="sm" className="bg-yellow-50 border-yellow-200 mb-4">
+      {/* What could not be loaded */}
+      {warnings.map((warning) => (
+        <Card key={warning} padding="sm" className="bg-yellow-50 border-yellow-200 mb-4">
           <div className="flex items-center gap-2 text-yellow-800 text-sm">
             <AlertTriangle className="h-4 w-4 shrink-0" />
-            <span>
-              Could not load {isCompetitorsError && isProductsError ? 'competitor and product' : isCompetitorsError ? 'competitor' : 'product'} names.
-              Rules may show truncated IDs instead of names.
-            </span>
+            <span>{warning}</span>
           </div>
         </Card>
-      )}
+      ))}
 
       {/* Rules List */}
       {isLoading ? (

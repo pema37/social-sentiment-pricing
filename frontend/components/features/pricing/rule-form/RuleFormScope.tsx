@@ -28,8 +28,6 @@ export function RuleFormScope({ data, errors, onChange, products, categories, is
   // A rule keeps the products it was made for, also those deleted since.
   const isListed = (id: string) => products.some((p) => p.id === id);
   const missingName = areProductsKnown ? 'A deleted product' : 'A chosen product';
-  const nameOf = (id: string) =>
-    isListed(id) ? products.find((p) => p.id === id)?.name || 'a product without a name' : missingName.toLowerCase();
   const choices = [
     ...data.applies_to_products.filter((id) => !isListed(id)).map((id) => ({ id, name: missingName })),
     ...products,
@@ -37,14 +35,25 @@ export function RuleFormScope({ data, errors, onChange, products, categories, is
 
   // What else a rule with several scopes applies to, as long as nothing here was changed. No categories:
   // a rule that has any is shown with them (ruleToFormData).
-  const others = keepsStoredScopes(data)
-    ? [
-        ...(data.scope_type !== 'single' && data.product_id && !data.applies_to_products.includes(data.product_id)
-          ? [nameOf(data.product_id)]
-          : []),
-        ...(data.scope_type !== 'multiple' ? data.applies_to_products.map(nameOf) : []),
-      ]
-    : [];
+  const otherIds = new Set(
+    keepsStoredScopes(data)
+      ? [
+          ...(data.scope_type !== 'single' && data.product_id && !data.applies_to_products.includes(data.product_id)
+            ? [data.product_id]
+            : []),
+          ...(data.scope_type !== 'multiple' ? data.applies_to_products : []),
+        ]
+      : []
+  );
+  // As on the card (RuleCard): three names at most, and how many more.
+  const named = products.filter((p) => otherIds.has(p.id));
+  const missing = otherIds.size - named.length;
+  const others = [
+    ...named.slice(0, 3).map((p) => p.name.trim() || 'a product without a name'),
+    ...(named.length > 3 ? [`${named.length - 3} more`] : []),
+    ...(missing === 1 ? [missingName.toLowerCase()] : []),
+    ...(missing > 1 ? [`${missing} ${areProductsKnown ? 'deleted' : 'chosen'} products`] : []),
+  ];
 
   const toggleProduct = (id: string) => {
     const current = data.applies_to_products;
