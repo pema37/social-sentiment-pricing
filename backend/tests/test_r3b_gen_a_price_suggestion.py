@@ -242,7 +242,8 @@ def read(app):
         for days_ago, price, *more in visits:
             seen = datetime.now(UTC) - timedelta(days=days_ago)
             found = app.scraper.ScrapeResult(success=True, price=Decimal(price), scraped_at=seen, **dict(*more))
-            entry = app.scraper.competitor_scraper.create_price_history_record(listing, found)
+            last_entry = history[-1] if history else None
+            entry = app.scraper.competitor_scraper.create_price_history_record(listing, found, last_entry)
             if entry:
                 history.append(entry)
                 listing.current_price = found.price

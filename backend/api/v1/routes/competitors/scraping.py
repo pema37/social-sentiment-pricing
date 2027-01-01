@@ -13,6 +13,7 @@ from core.deps import get_current_user
 from core.rate_limit import BULK_RATE_LIMIT, limiter
 from db.session import get_session
 from models.competitor import Competitor
+from models.competitor_price_history import CompetitorPriceHistory
 from models.competitor_product import CompetitorProduct
 from models.product import Product
 from models.user import User
@@ -22,6 +23,17 @@ from schemas.competitor import (
 from services.competitor_scraper import competitor_scraper
 
 router = APIRouter()
+
+
+async def _last_entry(db: AsyncSession, listing: CompetitorProduct) -> CompetitorPriceHistory | None:
+    """The newest entry of the listing's price history: the price its page showed last."""
+    stmt = (
+        select(CompetitorPriceHistory)
+        .where(CompetitorPriceHistory.competitor_product_id == listing.id)
+        .order_by(CompetitorPriceHistory.observed_at.desc(), CompetitorPriceHistory.id.desc())
+        .limit(1)
+    )
+    return (await db.execute(stmt)).scalars().first()
 
 
 @router.post("/products/{competitor_product_id}/scrape", response_model=CompetitorPriceHistoryResponse)
@@ -49,8 +61,9 @@ async def scrape_competitor_price(
     comp_result = await db.execute(select(Competitor).where(Competitor.id == cp.competitor_id))
     competitor = comp_result.scalars().first()
 
+    last_entry = await _last_entry(db, cp)
     await db.commit()  # the connection goes back to the pool while the page is read (BUG-726)
-    scrape_result = await competitor_scraper.scrape_price(cp, competitor)
+    scrape_result = await competitor_scraper.scrape_price(cp, competitor, last_entry=last_entry)
 
     if not scrape_result.success:
         competitor.consecutive_failures += 1
@@ -63,7 +76,8 @@ async def scrape_competitor_price(
     competitor.last_error = None
     competitor.last_scraped_at = datetime.now(UTC)
 
-    history = competitor_scraper.create_price_history_record(cp, scrape_result)
+    last_entry = await _last_entry(db, cp)  # another read of the page can have ended meanwhile
+    history = competitor_scraper.create_price_history_record(cp, scrape_result, last_entry)
     was_available = cp.price_available
 
     # Also for an unchanged price: when it was read, and whether the product can be bought. Only a
@@ -71,6 +85,8 @@ async def scrape_competitor_price(
     if history:
         db.add(history)
         cp.current_price = scrape_result.price
+    elif last_entry:  # the page still has its price: one typed in, or found by a search, since then goes (BUG-836)
+        cp.current_price = last_entry.new_price
     cp.currency = scrape_result.currency or cp.currency
     cp.last_price_update = scrape_result.scraped_at
     cp.price_available = scrape_result.is_available

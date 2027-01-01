@@ -19,7 +19,8 @@ core.safe_fetch):
 Replaced: the database session (a stand-in that hands the route its two rows and
 records what it is given), who is signed in (no session cookie, so no Origin rule
 applies), name resolution (a table) and the wire under safe_fetch (a stand-in that fails
-the test on any request it was not prepared for). Nothing leaves the process.
+the test on any request it was not prepared for). Nothing leaves the process. What the
+price history holds after several reads: tests/test_competitor_page_price.py, on a real session.
 
 The route module is imported from the real settings, like tests/test_api_health.py
 does: run with test values in the environment and without backend/.env, as CI does.
@@ -179,9 +180,10 @@ def redirect(location: str) -> httpx.Response:
 
 class Rows:
     """
-    Stands in for the request's AsyncSession: the route's two SELECTs get the product link, then the
-    competitor. Of its two commits the first gives the connection back before the page is read
-    (BUG-726), the second saves what came of it.
+    Stands in for the request's AsyncSession: the route's four SELECTs get the product link, then the
+    competitor, then the newest entry of the price history, before the page is read and after it. Of its
+    two commits the first gives the connection back before the page is read (BUG-726), the second saves
+    what came of it.
     """
 
     def __init__(self, *rows):
@@ -227,7 +229,7 @@ async def scrape(route, stored):
 
     async def call(url: str):
         stored.link.competitor_product_url = url
-        rows = Rows(stored.link, stored.competitor)
+        rows = Rows(stored.link, stored.competitor, None, None)
         app = FastAPI()
         app.state.limiter = route.rate_limit.limiter
         app.add_exception_handler(RateLimitExceeded, route.rate_limit.rate_limit_exceeded_handler)

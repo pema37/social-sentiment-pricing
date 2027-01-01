@@ -1590,6 +1590,7 @@ class CompetitorScraperService:
         competitor_product: CompetitorProduct,
         competitor: Competitor,
         our_product_price: Decimal | None = None,  # NEW: Added parameter
+        last_entry: CompetitorPriceHistory | None = None,
     ) -> ScrapeResult:
         """
         Scrape the current price for a competitor product.
@@ -1598,6 +1599,7 @@ class CompetitorScraperService:
             competitor_product: The competitor product mapping
             competitor: The competitor entity (contains scraping config)
             our_product_price: Our product's current price (for validation)
+            last_entry: The newest entry of the listing's price history (for validation)
 
         Returns:
             ScrapeResult with price or error. `error` is one of this module's fixed
@@ -1624,14 +1626,19 @@ class CompetitorScraperService:
                 return ScrapeResult(success=False, error=NO_PRICE, raw_price_text=raw_text)
 
             # ========== NEW: Price anomaly detection ==========
-            # The last price is no measure for one in another currency (BUG-625).
-            comparable = can_be_compared(currency, competitor_product.currency)
-            validation_result = self._validate_price(
-                price=price,
-                last_price=competitor_product.current_price if comparable else None,
-                our_product_price=our_product_price,
-                url=url,
-            )
+            # The last price is no measure for one in another currency (BUG-625). Beside the price that is
+            # stored, the one the page showed last will do: either can be a mistake that the other sets
+            # right, the stored one typed in, the page's misread (BUG-836).
+            last_prices = []
+            if can_be_compared(currency, competitor_product.currency):
+                last_prices.append(competitor_product.current_price)
+            if last_entry is not None and self._can_follow(last_entry, competitor_product, currency):
+                last_prices.append(last_entry.new_price)
+            validations = [
+                self._validate_price(price=price, last_price=last_price, our_product_price=our_product_price, url=url)
+                for last_price in last_prices or [None]
+            ]
+            validation_result = next((result for result in validations if result["valid"]), validations[0])
 
             if not validation_result["valid"]:
                 logger.warning(
@@ -1999,27 +2006,44 @@ class CompetitorScraperService:
         page_text = soup.get_text().lower()
         return all(indicator not in page_text for indicator in out_of_stock_indicators)
 
+    @staticmethod
+    def _can_follow(entry: CompetitorPriceHistory, listing: CompetitorProduct, currency: str | None) -> bool:
+        """Whether a price the listing's page shows now, in this currency, can be measured against this entry."""
+        return entry.scraped_url == listing.competitor_product_url and can_be_compared(currency, entry.currency)
+
     def create_price_history_record(
         self,
         competitor_product: CompetitorProduct,
         scrape_result: ScrapeResult,
+        last_entry: CompetitorPriceHistory | None = None,
     ) -> CompetitorPriceHistory | None:
         """
         Create a price history record if price changed, or the product is back in stock.
 
-        Returns None if price hasn't changed. A price in another currency than the last one starts
-        the history afresh: the difference between the two amounts means nothing (BUG-625).
+        `last_entry` is the newest entry the listing has; None when it has none.
+
+        Returns None if price hasn't changed. A price in another currency than the last one, from another
+        page, or too far from it to be a change of the page's price (_validate_price) starts the history
+        afresh: the difference between the two amounts means nothing (BUG-625).
         """
         if not scrape_result.success or scrape_result.price is None:
             return None
 
-        old_price = competitor_product.current_price
         new_price = scrape_result.price
-        if not can_be_compared(scrape_result.currency, competitor_product.currency):
-            old_price = None
-        # Typed in, or found by a search: the page has not shown it. Its own first price begins the history (BUG-1040).
-        if competitor_product.last_price_update is None:
-            old_price = None
+        currency = scrape_result.currency or competitor_product.currency
+        # What the page showed last. The listing's own price can have been typed in, or found by a search,
+        # since then (BUG-836).
+        if last_entry is not None:
+            old_price = last_entry.new_price if self._can_follow(last_entry, competitor_product, currency) else None
+            if old_price and not self._validate_price(new_price, old_price)["valid"]:
+                old_price = None  # the last one was misread, and the merchant has entered the right one since
+        else:
+            old_price = competitor_product.current_price
+            # No page has shown that one: the page's own first price begins the history (BUG-1040).
+            if competitor_product.last_price_update is None:
+                old_price = None
+            if not can_be_compared(currency, competitor_product.currency):
+                old_price = None
         restocked = not competitor_product.price_available and scrape_result.is_available
 
         # Skip if price hasn't changed (within small tolerance)
@@ -2053,7 +2077,7 @@ class CompetitorScraperService:
             competitor_product_id=competitor_product.id,
             old_price=old_price,
             new_price=new_price,
-            currency=scrape_result.currency or competitor_product.currency,
+            currency=currency,
             change_amount=change_amount,
             change_percent=change_percent,
             change_type=change_type,

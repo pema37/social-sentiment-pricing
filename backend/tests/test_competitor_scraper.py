@@ -1020,6 +1020,26 @@ class TestCreatePriceHistoryRecord:
         record = self.svc.create_price_history_record(cp, ScrapeResult(success=True, price=Decimal("30.00")))
         assert (record.old_price, record.new_price, record.change_type) == (None, Decimal("30.00"), "initial")
 
+    @pytest.mark.parametrize(
+        ("last", "entry"),
+        [
+            ({}, None),  # the page still has its 30.00
+            ({"new_price": Decimal("45.00")}, (Decimal("45.00"), "promotion")),
+            ({"new_price": Decimal("20.00"), "currency": ""}, (Decimal("20.00"), "increase")),
+            ({"new_price": Decimal("20.00"), "currency": "EUR"}, (None, "initial")),
+            ({"new_price": Decimal("20.00"), "scraped_url": "https://example.com/old"}, (None, "initial")),
+        ],
+        ids=["the same", "more", "less", "in another currency", "another page"],
+    )
+    def test_what_the_page_showed_last_counts_not_the_stored_price(self, last, entry):
+        # 45.00 was typed in, or found by a search, after the page was read (BUG-836).
+        cp = make_competitor_product(current_price=Decimal("45.00"))
+        fields = {"new_price": Decimal("30.00"), "currency": "USD", "scraped_url": cp.competitor_product_url, **last}
+        record = self.svc.create_price_history_record(
+            cp, ScrapeResult(success=True, price=Decimal("30.00")), SimpleNamespace(**fields)
+        )
+        assert (record and (record.old_price, record.change_type)) == entry
+
     def test_restock_detected(self):
         cp = make_competitor_product(current_price=Decimal("39.99"), price_available=False)
         sr = ScrapeResult(success=True, price=Decimal("42.00"), is_available=True)
