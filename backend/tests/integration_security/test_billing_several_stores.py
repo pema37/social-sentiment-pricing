@@ -778,8 +778,18 @@ class TestTheOtherStoresAreAsked:
         assert pays.asked == []
 
     async def test_none_is_named_when_two_may_be_the_one(self, account):
-        await account.add(PAYS, "PAUSED", charges={PLAN_CHARGE: "ACTIVE"})
+        """Neither can be asked."""
+        await account.add(PAYS, "ERROR", charges={PLAN_CHARGE: "ACTIVE"})
         await account.add(THIRD, "DISCONNECTED")
         await account.add(OTHER)
 
         assert who_pays(await account.status(OTHER)) == ("another_store", None, "professional")
+
+    async def test_a_paused_one_that_knows_the_charge_is_named(self, account):
+        """It is asked as one in use is (BUG-1141): the other one, which cannot be asked, is out of the question then."""
+        pays = await account.add(PAYS, "PAUSED", charges={PLAN_CHARGE: "ACTIVE"})
+        await account.add(THIRD, "DISCONNECTED")
+        await account.add(OTHER)
+
+        assert who_pays(await account.status(OTHER)) == ("another_store", PAYS, "professional")
+        assert pays.asked == ["charge"]
