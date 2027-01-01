@@ -208,7 +208,7 @@ export default function PricingPage() {
             <AIBadge />
           </h1>
           <p className="text-sm sm:text-base text-gray-600 mt-1">
-            Review and approve AI-generated pricing suggestions
+            Review and approve price recommendations from your rules and your competitors&apos; prices
           </p>
         </div>
 

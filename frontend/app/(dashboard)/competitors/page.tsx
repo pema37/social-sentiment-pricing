@@ -108,8 +108,8 @@ export default function CompetitorsPage() {
                 Automatically discover competitors
               </h3>
               <p className="text-sm text-gray-600 mt-1">
-                Use our AI-powered search to find competitor products across Amazon, Walmart, 
-                Best Buy, and more. Just enter a product name and we&apos;ll find matching listings.
+                Search for competitor products across Amazon, Walmart, Best Buy, and more. Just enter
+                a product name and we&apos;ll find matching listings.
               </p>
               <Link
                 href="/competitors/match"

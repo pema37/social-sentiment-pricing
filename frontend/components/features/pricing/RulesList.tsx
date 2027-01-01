@@ -84,12 +84,12 @@ function EmptyState({
       return `No ${filterType.replace('_', ' ')} rules found.`;
     }
     if (filterActive === 'active') {
-      return 'No active rules. Enable a rule to start automatic pricing.';
+      return 'No active rules. Enable a rule to get price recommendations from it.';
     }
     if (filterActive === 'inactive') {
       return 'No inactive rules.';
     }
-    return 'No pricing rules yet. Create your first rule to enable automatic pricing.';
+    return 'No pricing rules yet. Create your first rule to get price recommendations from it.';
   };
 
   return (

@@ -39,8 +39,8 @@ Continuously monitors Reddit for product mentions, brand sentiment, and viral mo
 ### 📊 Competitor Tracking
 Track competitor prices automatically. When they move, you see it in your dashboard alongside the context—are they responding to the same trend you're seeing?
 
-### 🤖 AI Pricing Recommendations
-Our Gemini-powered engine synthesizes sentiment data, competitor movements, and your pricing rules to recommend optimal prices. Each recommendation includes a confidence score and plain-English reasoning.
+### 🤖 Pricing Recommendations
+Your own pricing rules react to sentiment, mentions and competitor prices and recommend new prices. When no rule matches, a competitor's price does. Each recommendation includes a confidence score and plain-English reasoning.
 
 ### ⚡ Auto-Reprice
 Connect your Shopify or WooCommerce store and let ActualPrice push price updates directly. Set guardrails (min/max price, maximum daily changes) and choose between auto-apply or approval-based workflows.

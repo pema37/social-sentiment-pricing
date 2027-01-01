@@ -77,8 +77,8 @@ const features = [
 const stats = [
   { value: '118+', label: 'API Endpoints' },
   { value: '4', label: 'AI Agents' },
-  { value: '15-25%', label: 'Revenue Impact' },
-  { value: '<2s', label: 'Analysis Time' },
+  { value: '2', label: 'Store Platforms' },
+  { value: '30 days', label: 'Outcome Tracking' },
 ];
 
 /* ------------------------------------------------------------------ */
@@ -299,7 +299,7 @@ export default function DemoIndexPage() {
               <div className="space-y-4 text-gray-400">
                 <div className="flex gap-4">
                   <div className="w-8 h-8 rounded-full bg-emerald-500/20 flex items-center justify-center text-emerald-400 font-bold text-sm shrink-0">1</div>
-                  <p><strong className="text-white">Connect your store</strong> — Shopify, WooCommerce, or any e-commerce platform</p>
+                  <p><strong className="text-white">Connect your store</strong> — Shopify or WooCommerce</p>
                 </div>
                 <div className="flex gap-4">
                   <div className="w-8 h-8 rounded-full bg-blue-500/20 flex items-center justify-center text-blue-400 font-bold text-sm shrink-0">2</div>
@@ -307,11 +307,11 @@ export default function DemoIndexPage() {
                 </div>
                 <div className="flex gap-4">
                   <div className="w-8 h-8 rounded-full bg-violet-500/20 flex items-center justify-center text-violet-400 font-bold text-sm shrink-0">3</div>
-                  <p><strong className="text-white">Get pricing recommendations</strong> — AI explains reasoning, you approve or auto-apply</p>
+                  <p><strong className="text-white">Get pricing recommendations</strong> — Each one gives its reason, you approve or auto-apply</p>
                 </div>
                 <div className="flex gap-4">
                   <div className="w-8 h-8 rounded-full bg-amber-500/20 flex items-center justify-center text-amber-400 font-bold text-sm shrink-0">4</div>
-                  <p><strong className="text-white">Maximize revenue</strong> — 15-25% revenue increase with real-time optimization</p>
+                  <p><strong className="text-white">See what changed</strong> — Revenue is compared 7, 14 and 30 days after each applied price</p>
                 </div>
               </div>
             </div>

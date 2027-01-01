@@ -79,7 +79,7 @@ describe('the platforms the integrations page offers', () => {
     renderPage();
 
     expect(
-      screen.getByText(`Connect your ${platforms} store to sync products and enable AI-powered pricing.`)
+      screen.getByText(`Connect your ${platforms} store to sync products and send approved prices to it.`)
     ).toBeTruthy();
   });
 });

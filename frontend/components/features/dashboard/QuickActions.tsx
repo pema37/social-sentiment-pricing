@@ -47,7 +47,7 @@ const actions: QuickAction[] = [
   },
   {
     label: 'Create Pricing Rule',
-    description: 'Set up automated price adjustments',
+    description: 'Get price recommendations from your rules',
     href: '/pricing/rules/new',
     icon: Sliders,
     iconBgColor: 'bg-amber-50',

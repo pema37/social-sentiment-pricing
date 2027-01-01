@@ -76,7 +76,7 @@ const SCREENS: ReadonlyArray<readonly [string, () => ReactElement, readonly stri
   [
     'AIFeaturesCard (badge and footer)',
     () => <AIFeaturesCard />,
-    ['Gemini', 'Powered by Google Gemini • All features work with or without AI'],
+    ['Gemini', 'Powered by Google Gemini'],
   ],
 ];
 

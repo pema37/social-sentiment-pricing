@@ -40,10 +40,10 @@ const aiFeatures: AIFeature[] = [
     bgColor: 'bg-blue-50',
   },
   {
-    name: 'AI Pricing',
-    description: 'Smart explanations',
+    name: 'Visual Pricing',
+    description: 'Prices from screenshots',
     icon: TrendingUp,
-    href: '/pricing',
+    href: '/pricing/visual',
     color: 'text-green-600',
     bgColor: 'bg-green-50',
   },
@@ -121,7 +121,7 @@ export function AIFeaturesCard() {
 
       <div className="mt-4 pt-4 border-t border-gray-100">
         <p className="text-xs text-gray-500 text-center">
-          Powered by Google Gemini • All features work with or without AI
+          Powered by Google Gemini
         </p>
       </div>
     </Card>

@@ -194,7 +194,7 @@ function IntegrationsContent() {
               {!hasIntegrations && (
                 <p className="mb-4 text-sm text-gray-500">
                   Connect your {availablePlatforms.map((platform) => PLATFORM_CONFIGS[platform].name).join(' or ')} store to
-                  sync products and enable AI-powered pricing.
+                  sync products and send approved prices to it.
                 </p>
               )}
               <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">

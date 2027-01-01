@@ -59,7 +59,7 @@ function NewPricingRuleContent() {
         <p className="text-gray-600 mt-1">
           {duplicateId
             ? 'Create a copy of an existing rule with modifications'
-            : 'Define conditions and actions for automatic pricing'}
+            : 'Define conditions and actions for automatic price recommendations'}
         </p>
       </div>
 
