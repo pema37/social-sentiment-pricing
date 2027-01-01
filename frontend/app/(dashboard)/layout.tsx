@@ -24,6 +24,7 @@
 
 import { Suspense, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
+import { listenToOtherTabs } from '@/lib/auth/other-tabs';
 import { useAuthStore } from '@/lib/stores/auth-store';
 import {
   ShopifyEmbeddedProvider,
@@ -87,6 +88,9 @@ function StandaloneAuthGate({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     checkAuth();
   }, [checkAuth]);
+
+  // A sign-in as somebody else, or a Sign Out, in another tab of this browser
+  useEffect(() => listenToOtherTabs(), []);
 
   // Standalone path: redirect to login if not authenticated, asking it to come back
   // here (with the query string: /integrations/claim needs its integration_id).

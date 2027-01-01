@@ -32,6 +32,7 @@ import {
   renewEmbeddedSession,
   type EmbeddedSessionLostReason,
 } from '@/lib/auth/embedded-session';
+import { isForAnotherAccount } from '@/lib/auth/other-tabs';
 import { ErrorCodes, structuredErrorOf, type ErrorCode } from '@/lib/api/errors';
 import { loginPathFor } from '@/lib/domain/redirects';
 
@@ -168,6 +169,9 @@ async function refreshAccessToken(): Promise<RefreshOutcome> {
     if (!response.ok) {
       return response.status === 401 || response.status === 403 ? 'refused' : 'unavailable';
     }
+
+    // Another tab has signed in as somebody else since: nothing is sent as that account here.
+    if (data.access_token && isForAnotherAccount(data.access_token)) return 'unavailable';
 
     // Backend sets new httpOnly cookies automatically.
     // Update the hint cookie so middleware stays in sync.

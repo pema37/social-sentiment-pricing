@@ -37,10 +37,14 @@
  * (leaveSession). It applied the answers to that session's requests to the new one: a late
  * refresh signed the new account out or gave its requests the old account's token, and a
  * request refused late was sent again as the new account.
+ *
+ * FIXED (2026-12-31): a tab went on showing its account after another tab had signed in as
+ * somebody else, whose session its requests then used. It starts again now (startAgainFor).
  */
 
 import { create } from 'zustand';
 import { isAuthenticated as hasAuth, setTokens, removeAllTokens } from '@/lib/auth/token';
+import { followSessionWith, tellOtherTabs } from '@/lib/auth/other-tabs';
 import { authApi, ApiError } from '@/lib/api';
 import { leaveSession } from '@/lib/api/client';
 import type { User } from '@/types';
@@ -147,6 +151,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       
       // Update state with user data
       set({ user, isAuthenticated: true, signedOut: false, sessionCheckFailed: false });
+      tellOtherTabs(user.id);
       
       return { success: true };
     } catch (error: unknown) {
@@ -172,6 +177,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     leaveSession();
     removeAllTokens();
     set({ user: null, isAuthenticated: false, signedOut: true, sessionCheckFailed: false });
+    tellOtherTabs(null);
     // The httpOnly session cookies only the backend can clear. The request is bounded
     // (authApi.logout times out), and nothing should wait for it.
     const request = (async () => {
@@ -207,6 +213,7 @@ export const useAuthStore = create<AuthState>((set) => ({
       if ('user' in answer) {
         const { user } = answer;
         set({ user, isAuthenticated: true, isLoading: false, signedOut: false, sessionCheckFailed: false });
+        tellOtherTabs(user.id);
         return;
       }
       if (refusesTheSession(answer.error)) {
@@ -232,6 +239,22 @@ export const useAuthStore = create<AuthState>((set) => ({
     return waiting.ended;
   },
 }));
+
+/**
+ * The browser's session is `userId`'s now (null: nobody's). When this tab shows another account it
+ * leaves that one's page at once and loads the app again, as whoever has the session, or at the
+ * login page. True when it does.
+ */
+function startAgainFor(userId: string | null): boolean {
+  const { user } = useAuthStore.getState();
+  if (!user || user.id === userId) return false;
+  checkNumber += 1; // a check still running would bring the account back
+  useAuthStore.setState({ user: null, isAuthenticated: false, isLoading: true });
+  window.location.href = '/dashboard';
+  return true;
+}
+
+followSessionWith(startAgainFor);
 
 /**
  * Call `listener` each time a user signs in who is not the user signed in last on this tab
