@@ -101,8 +101,8 @@ MAY_PAY = [
     ("DISCONNECTED", b"pending"),  # a new connection was started there, and not finished
     ("ERROR", b"revoked"),  # its token was replaced by a newer one (token_manager), not uninstalled
 ]
-# Only a store in use is asked whether the plan's charge is its own. The others may pay all the same.
-ASKED_IF_ACTIVE = {"ACTIVE": ["charge"], "ERROR": [], "PAUSED": [], "DISCONNECTED": []}
+# Only a store in use, or a paused one, is asked whether the plan's charge is its own. The others may pay all the same.
+ASKED = {"ACTIVE": ["charge"], "ERROR": [], "PAUSED": ["charge"], "DISCONNECTED": []}
 # The charges of a store that does not pay for the plan.
 OWN = [pytest.param({}, id="nothing-here"), pytest.param({OTHER_CHARGE: "ACTIVE"}, id="one-of-its-own")]
 # Answers to "do you know this charge?" that do not tell.
@@ -329,7 +329,7 @@ class TestFreeInTheStoreThatDoesNotPay:
         other = await account.add(OTHER)
 
         assert await account.ask(route, body, OTHER) == (400, PAID_BY_ANOTHER_STORE)
-        assert (pays.asked, other.asked) == (ASKED_IF_ACTIVE[paying_store], ["active", "charge"])
+        assert (pays.asked, other.asked) == (ASKED[paying_store], ["active", "charge"])
         assert await account.plan() == PROFESSIONAL
 
     @pytest.mark.parametrize(("route", "body"), TO_FREE)
@@ -372,6 +372,15 @@ class TestFreeOnceNoStorePays:
 
         assert await account.ask("change-plan", {"new_tier": "free"}, OTHER) == (200, PAID_BY_UNCONNECTED_STORE)
         assert other.asked == ["active", "charge"]
+        assert await account.plan() == FREE
+
+    async def test_two_paused_stores_do_not_name_each_other(self, account):
+        """The store that paid was deleted here. Neither of the two pays, and the plan can be changed (BUG-1141)."""
+        first = await account.add(PAYS, "PAUSED")
+        second = await account.add(OTHER, "PAUSED")
+
+        assert await account.ask("change-plan", {"new_tier": "free"}, OTHER) == (200, PAID_BY_UNCONNECTED_STORE)
+        assert (first.asked, second.asked) == (["charge"], ["active", "charge"])
         assert await account.plan() == FREE
 
     @pytest.mark.parametrize(("route", "body"), TO_FREE)
@@ -470,7 +479,7 @@ class TestAPaidPlan:
         other = await account.add(OTHER)
 
         assert await account.ask(route, body, OTHER) == (400, PAID_BY_ANOTHER_STORE)
-        assert (pays.asked, other.asked) == (ASKED_IF_ACTIVE[paying_store], ["charge"])
+        assert (pays.asked, other.asked) == (ASKED[paying_store], ["charge"])
         assert await account.plan() == PROFESSIONAL
 
     @pytest.mark.parametrize(("route", "body"), TO_PAID)

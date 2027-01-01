@@ -742,7 +742,7 @@ class TestAnActiveIntegrationIsStillUsed:
     """Positive controls: an integration in ERROR never stands in for, or in the way of, an ACTIVE one."""
 
     @staticmethod
-    async def add_in_error(world, tables, store_url: str) -> None:
+    async def add_in_error(world, tables, store_url: str, token: bytes = b"revoked") -> None:
         world.db.add(
             tables.Integration(
                 user_id=world.merchant,
@@ -750,7 +750,7 @@ class TestAnActiveIntegrationIsStillUsed:
                 store_url=store_url,
                 status=tables.IntegrationStatus.ERROR,
                 error_message=IN_ERROR["undecryptable"],
-                access_token_encrypted=b"revoked",
+                access_token_encrypted=token,
             )
         )
         await world.db.commit()
@@ -778,10 +778,39 @@ class TestAnActiveIntegrationIsStillUsed:
         assert (named.status_code, named.json()) == (400, {"detail": RECONNECT})
         assert world.shopify.operations == ["status"]
 
-    @pytest.mark.parametrize("status_name", ["PAUSED", "DISCONNECTED"])
-    async def test_a_paused_or_disconnected_integration_is_still_no_integration(self, world, tables, status_name):
-        """Only ERROR is the reconnect state: the merchant paused or disconnected these themselves."""
-        await store_token(world, status=getattr(tables.IntegrationStatus, status_name))
+    async def test_a_paused_store_still_shows_its_plan(self, world, tables):
+        """A pause does not end the charge, and the merchant's other pages send them to this store (BUG-1141)."""
+        await store_token(world, status=tables.IntegrationStatus.PAUSED)
+
+        response = await world.as_merchant.get(f"{BILLING}/status", params={"shop_domain": SHOP})
+
+        assert response.json()["shopify_subscription_id"] == SUBSCRIPTION
+        assert world.shopify.operations == ["status"]
+
+    @pytest.mark.parametrize(
+        ("shop", "token", "answer"),
+        [
+            pytest.param("merchant-outlet.myshopify.com", b"pending", "the plan", id="never-connected"),
+            pytest.param("merchant-outlet.myshopify.com", b"revoked", "reconnect", id="another-shop"),
+            pytest.param(SHOP, b"revoked", "the plan", id="the-same-shop-before"),
+        ],
+    )
+    async def test_a_paused_store_beside_a_connection_in_error(self, world, tables, shop, token, answer):
+        """Only another shop that held a token may be billed as well: its plan is not known until it is reconnected."""
+        await store_token(world, status=tables.IntegrationStatus.PAUSED)
+        await self.add_in_error(world, tables, shop, token)
+
+        response = await world.as_merchant.get(f"{BILLING}/status")
+
+        if answer == "the plan":
+            assert response.json()["shopify_subscription_id"] == SUBSCRIPTION
+        else:
+            assert response.status_code == 400
+            assert world.shopify.operations == []
+
+    async def test_a_disconnected_integration_is_still_no_integration(self, world, tables):
+        """Only ERROR is the reconnect state: the merchant disconnected this one themselves."""
+        await store_token(world, status=tables.IntegrationStatus.DISCONNECTED)
 
         response = await world.as_merchant.post(f"{BILLING}/subscribe", json={"tier": "starter"})
 

@@ -440,13 +440,25 @@ class TestServiceLookup:
         assert (own.id, named_own.id) == (world.mallory_integration.id, world.mallory_integration.id)
         assert named_other is None
 
-    @pytest.mark.parametrize("status_name", ["PAUSED", "DISCONNECTED"])
-    async def test_an_integration_that_is_not_active_is_not_returned(self, service, world, db, tables, status_name):
-        world.mallory_integration.status = getattr(tables.IntegrationStatus, status_name)
+    async def test_a_disconnected_integration_is_not_returned(self, service, world, db, tables):
+        world.mallory_integration.status = tables.IntegrationStatus.DISCONNECTED
         db.add(world.mallory_integration)
         await db.commit()
 
         assert await service._get_shopify_integration(user_id=world.mallory) is None
+
+    @pytest.mark.parametrize("named", [None, MALLORY_SHOP])
+    async def test_a_paused_integration_is_returned_to_its_owner_only(self, service, world, db, tables, named):
+        """A pause does not end the Shopify charge, so the plan can still be changed there (BUG-1141)."""
+        world.mallory_integration.status = tables.IntegrationStatus.PAUSED
+        db.add(world.mallory_integration)
+        await db.commit()
+
+        own = await service._get_shopify_integration(user_id=world.mallory, shop_domain=named)
+        others = await service._get_shopify_integration(user_id=world.victor, shop_domain=MALLORY_SHOP)
+
+        assert own.id == world.mallory_integration.id
+        assert others is None
 
     @pytest.mark.parametrize("named", [None, MALLORY_SHOP])
     async def test_an_integration_in_error_is_not_returned_either_it_asks_for_a_reconnect(

@@ -282,6 +282,16 @@ class TestTheWebhookActivatesAnApprovedCharge:
         assert "pending_shopify_subscription_id" not in settings and "pending_tier" not in settings
         assert_nothing_remote_or_secret_logged(caplog)
 
+    async def test_also_while_the_store_is_paused(self, world):
+        """A pause does not end the charge, so an approval is recorded there as well (BUG-1141)."""
+        merchant = await world.account("free")
+        await world.integration(merchant, status=world.tables.IntegrationStatus.PAUSED)
+
+        response = await world.approve()
+
+        assert response.json() == ACTIVATED
+        assert await world.plan(merchant) == PROFESSIONAL
+
     async def test_a_merchant_without_a_local_subscription_gets_one(self, world):
         merchant = await world.account(tier=None)
         await world.integration(merchant)

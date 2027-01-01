@@ -143,7 +143,7 @@ WEBHOOK_CONFIRMATION_SECONDS = 3.0
 #   activated: recorded now. already_recorded: a local subscription holds the charge already.
 #   not_started_here: no integration of the shop (or the caller's) started this charge.
 #   unclaimed: only integrations without an owner started it. integration_not_active: the one
-#   that started it is not ACTIVE (ERROR: the store must be reconnected first).
+#   that started it is neither ACTIVE nor PAUSED (ERROR: the store must be reconnected first).
 #   reconnect_required: its stored token cannot be used. not_confirmed: Shopify could not be
 #   asked, its answer could not be read, or the database failed. not_active: Shopify does not
 #   list it as an ACTIVE subscription of the app on that shop. refused: listed, but a test
@@ -270,7 +270,7 @@ def subscription_gid(charge_id: object) -> str | None:
 # when all of these hold:
 #   - an integration of the shop started it: its settings still hold the charge's id as
 #     pending_shopify_subscription_id (create_subscription writes it, activation removes it).
-#     That integration is ACTIVE and owned; for the webhook, no other account's integration
+#     That integration is ACTIVE or PAUSED, and owned; for the webhook, no other account's integration
 #     holds the same id. The owner is the account whose plan it is, as for POST /verify;
 #   - Shopify, asked with that integration's own token, lists it among the app's active
 #     subscriptions on that shop (currentAppInstallation.activeSubscriptions), with status
@@ -684,7 +684,8 @@ class ShopifyBillingService:
         self, user_id: UUID | None = None, shop_domain: str | None = None, *, changes_plan: bool = False
     ) -> Integration | None:
         """
-        The active Shopify integration of `user_id`: the caller's own, never anyone else's.
+        The Shopify integration of `user_id` that billing uses: an ACTIVE one, else a PAUSED one. The
+        caller's own, never anyone else's.
 
         Every lookup is limited to the integrations this user owns. `shop_domain` only
         chooses among them (a merchant with two shops); it is compared as a shop host, so
@@ -704,7 +705,9 @@ class ShopifyBillingService:
         cancel their subscription.
 
         Raises BillingReconnectRequiredError when none of them is ACTIVE but one is in
-        ERROR (the same owner, platform and shop conditions), and returns nothing to use:
+        ERROR (the same owner, platform and shop conditions; beside a PAUSED one only for another
+        shop, and if it ever held a token: a connection that was refused pays for nothing), and
+        returns nothing to use:
         an integration in ERROR is never used here, whatever its token. ERROR is where the
         app puts a store whose token it cannot use (token_manager for a refresh token
         Shopify refused, the health poll and the manual health check for a token that
@@ -715,7 +718,7 @@ class ShopifyBillingService:
         asking for the reconnect (R7-D review of BUG-507).
 
         `changes_plan` (create, cancel), for a caller that named no shop: it raises too when
-        another shop than the ACTIVE ones is in ERROR and holds or held a token
+        another shop than the ACTIVE and PAUSED ones is in ERROR and holds or held a token
         (_held_a_token). The account's one plan can be billed there, and a change made in the
         ACTIVE shop would end the plan here while that charge goes on (BUG-012: a token that
         cannot be read puts its store in ERROR at the first request).
@@ -726,12 +729,16 @@ class ShopifyBillingService:
         active = await self._owned_shopify_integrations(user_id, shop_domain, IntegrationStatus.ACTIVE)
         if active and (shop_domain or not changes_plan):
             return active[0]
+        # A pause stops this app's syncs and price pushes, not Shopify's charge (_may_still_bill): the
+        # plan that a paused store pays for is still shown, changed and cancelled there (BUG-1141).
+        paused = await self._owned_shopify_integrations(user_id, shop_domain, IntegrationStatus.PAUSED)
+        usable = [*active, *filter(_held_a_token, paused)]
         in_error = await self._owned_shopify_integrations(user_id, shop_domain, IntegrationStatus.ERROR)
-        if active:
-            usable = {self._shop_host_or_none(i.store_url) for i in active}
-            in_error = [i for i in in_error if self._shop_host_or_none(i.store_url) not in usable and _held_a_token(i)]
+        if usable:
+            shops = {self._shop_host_or_none(i.store_url) for i in usable}
+            in_error = [i for i in in_error if self._shop_host_or_none(i.store_url) not in shops and _held_a_token(i)]
             if not in_error:
-                return active[0]
+                return usable[0]
         if in_error:
             # The id only: not the integration's error_message, and never its token.
             logger.warning(
@@ -787,7 +794,7 @@ class ShopifyBillingService:
     async def _other_shops_still_billed(self, integration: Integration, shop: str) -> dict[str | None, Integration]:
         """
         The shops of `integration`'s owner besides `shop` that may still be billed (_may_still_bill),
-        each once, with the integration to ask it with: its ACTIVE one, if it has one.
+        each once, with the integration to ask it with: its ACTIVE one, else a PAUSED one, if it has one.
         """
         connections = await self.session.execute(
             select(Integration).where(
@@ -795,13 +802,12 @@ class ShopifyBillingService:
                 Integration.platform == EcommercePlatform.SHOPIFY,
             )
         )
+        by_use = {IntegrationStatus.ACTIVE: 0, IntegrationStatus.PAUSED: 1}
         others: dict[str | None, Integration] = {}
-        for row in connections.scalars().all():
+        for row in sorted(connections.scalars().all(), key=lambda row: by_use.get(row.status, 2)):
             other = self._shop_host_or_none(row.store_url)
-            if other == shop or not _may_still_bill(row):
-                continue
-            if other not in others or row.status == IntegrationStatus.ACTIVE:
-                others[other] = row
+            if other != shop and _may_still_bill(row):
+                others.setdefault(other, row)
         return others
 
     async def _charge_on(self, integration: Integration, shop: str, charge: str, *, quick: bool = False) -> dict | None:
@@ -843,9 +849,10 @@ class ShopifyBillingService:
         The plan records its charge (shopify_charge_id), not the shop. So this shop is asked for
         that charge, unless it is `active_here`. Shopify answers null for a charge of another shop,
         and the subscription for one of this shop, also when it has ended. When it is not of this
-        shop, the owner's other ACTIVE shops that may still bill the account (_may_still_bill) are
-        asked, one after the other, until one knows it. One that cannot be asked (not ACTIVE, no
-        token that works, no answer) may be the one that pays, so it is "another_store" then too.
+        shop, the owner's other ACTIVE and PAUSED shops that may still bill the account
+        (_may_still_bill) are asked, one after the other, until one knows it. One that cannot be asked
+        (another status, no token that works, no answer) may be the one that pays, so it is
+        "another_store" then too.
         Without that question two shops named each other once the third, which paid, was deleted
         here, and the plan could be changed in neither.
 
@@ -868,7 +875,8 @@ class ShopifyBillingService:
 
         may_pay = set(others)
         for other, connection in others.items():
-            if other is None or connection.status != IntegrationStatus.ACTIVE or not holds_token(connection):
+            asked = connection.status in (IntegrationStatus.ACTIVE, IntegrationStatus.PAUSED)
+            if other is None or not asked or not holds_token(connection):
                 continue
             try:
                 found = await self._charge_on(connection, other, charge, quick=True)
@@ -1317,7 +1325,7 @@ class ShopifyBillingService:
            "state_refused".
         2. The charge is then verified exactly as POST /verify verifies it for a signed-in
            user, for the user and the shop the state names (verify_subscription): only that
-           user's ACTIVE integration of that shop, its own stored token, node(id:) on
+           user's ACTIVE or PAUSED integration of that shop, its own stored token, node(id:) on
            Shopify, and the local subscription activated only if Shopify answers ACTIVE:
            "activated", else "not_active". When the charge could not be verified (BUG-507):
            "reconnect_required" for a stored token that cannot be used or an integration in
@@ -1385,7 +1393,7 @@ class ShopifyBillingService:
         paying_store when this store does not pay for the account's plan (_plan_paid_elsewhere),
         or when that plan is paid with MNEE: a plan chosen here would replace it (BUG-1114).
         Shopify is asked more only if the plan has another charge than this store's active one:
-        this store for it, then the account's other ACTIVE stores until one knows it. Never
+        this store for it, then the account's other stores in use until one knows it. Never
         raises: a failure is logged by its type, and the status is answered without the three.
         """
         try:
@@ -1555,17 +1563,18 @@ class ShopifyBillingService:
         if len({integration.user_id for integration in owned}) > 1:
             logger.warning("Approved Shopify subscription %s: integrations of several accounts hold it", gid)
             return "refused"
-        active = [integration for integration in owned if integration.status == IntegrationStatus.ACTIVE]
-        if not active:
+        # A paused store too: a pause does not end the charge (_get_shopify_integration, BUG-1141).
+        usable = [i for i in owned if i.status in (IntegrationStatus.ACTIVE, IntegrationStatus.PAUSED)]
+        if not usable:
             # ERROR above all: its token is never read here (as _get_shopify_integration).
             logger.warning(
-                "Approved Shopify subscription %s: integration %s that started it is not active; "
+                "Approved Shopify subscription %s: integration %s that started it is not connected; "
                 "left for GET /status once it is",
                 gid,
                 owned[0].id,
             )
             return "integration_not_active"
-        integration = active[0]
+        integration = usable[0]
 
         try:
             shop = self._get_shop_domain(integration)
