@@ -16,7 +16,7 @@ from core.rate_limit import grant_ai_calls
 from db.session import get_session
 from models.competitor import Competitor
 from models.competitor_price_history import CompetitorPriceHistory
-from models.competitor_product import CompetitorProduct
+from models.competitor_product import PRICE_LASTS, CompetitorProduct
 from models.product import Product
 from models.user import User
 from schemas.competitor import CompetitorAlert, CompetitorPriceComparison
@@ -33,8 +33,8 @@ async def compare_prices(
     current_user: User = Depends(get_current_user),
 ):
     """
-    Compare your product price against all tracked competitors. A price in another currency than
-    your store's is left out, and the recommendation says so (BUG-625).
+    Compare your product price against all tracked competitors. Left out, and the recommendation says so: a price
+    in another currency than your store's (BUG-625), and one that was not read again for a week (BUG-1146).
     """
     result = await db.execute(select(Product).where(Product.id == product_id).where(Product.user_id == current_user.id))
     product = result.scalars().first()
@@ -49,12 +49,19 @@ async def compare_prices(
         .where(CompetitorProduct.current_price.is_not(None))
     )
     tracked = cp_result.scalars().all()
-    competitor_products = await comparable_prices(db, tracked)
-    foreign = sorted({cp.currency for cp in tracked if cp not in competitor_products})
-    left_out = (
-        f"{len(tracked) - len(competitor_products)} of {len(tracked)} competitor prices left out: they are in another "
-        f"currency than your store ({', '.join(foreign)})."
-    )
+    comparable = await comparable_prices(db, tracked)
+    competitor_products = [cp for cp in comparable if not cp.price_too_old]
+    left_out = []
+    if foreign := sorted({cp.currency for cp in tracked if cp not in comparable}):
+        left_out.append(
+            f"{len(tracked) - len(comparable)} of {len(tracked)} competitor prices left out: they are in another "
+            f"currency than your store ({', '.join(foreign)})."
+        )
+    if too_old := len(comparable) - len(competitor_products):
+        left_out.append(
+            f"{too_old} of {len(tracked)} competitor prices left out: they were not read again for more than "
+            f"{PRICE_LASTS.days} days."
+        )
 
     if not competitor_products:
         return CompetitorPriceComparison(
@@ -63,7 +70,7 @@ async def compare_prices(
             your_price=product.current_price,
             competitor_prices=[],
             your_position="no_data",
-            recommendation=left_out if tracked else "Add competitor product links to enable price comparison.",
+            recommendation=" ".join(left_out) or "Add competitor product links to enable price comparison.",
         )
 
     # Batch-fetch all competitors in one query instead of N+1
@@ -107,8 +114,6 @@ async def compare_prices(
         recommendation = f"You're the price leader at {((average - product.current_price) / average * 100):.1f}% below average. Opportunity to increase margins."
     else:
         recommendation = "Competitively positioned. Monitor for competitor changes."
-    if foreign:
-        recommendation = f"{recommendation} {left_out}"
 
     return CompetitorPriceComparison(
         product_id=product_id,
@@ -119,7 +124,7 @@ async def compare_prices(
         highest_competitor_price=highest,
         average_competitor_price=average.quantize(Decimal("0.01")),
         your_position=position,
-        recommendation=recommendation,
+        recommendation=" ".join([recommendation, *left_out]),
     )
 
 

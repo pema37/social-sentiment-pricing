@@ -85,6 +85,9 @@ export interface CompetitorProduct {
   current_price: string | null;
   last_price_update: string | null;
   price_available: boolean;            // Default: true
+  last_checked_at?: string | null;     // The daily look at its page: when the last one was,
+  last_check_error?: string | null;    // and why it failed, if it did
+  price_too_old?: boolean;             // Not read again for 7 days: recommendations leave the price out
   created_at: string;
   updated_at: string;
   store_currency?: string | null;      // Of your own price; null when your store has not said it

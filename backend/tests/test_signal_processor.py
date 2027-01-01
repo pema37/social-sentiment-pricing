@@ -465,8 +465,8 @@ class TestGetCompetitorPrices:
         mock_select.return_value = mock_chain
 
         db = make_mock_db()
-        cp1 = MagicMock(competitor_id=COMP_ID_A, current_price=Decimal("95"))
-        cp2 = MagicMock(competitor_id=COMP_ID_B, current_price=Decimal("110"))
+        cp1 = MagicMock(competitor_id=COMP_ID_A, current_price=Decimal("95"), price_too_old=False)
+        cp2 = MagicMock(competitor_id=COMP_ID_B, current_price=Decimal("110"), price_too_old=False)
         result_mock = MagicMock()
         result_mock.all.return_value = [(cp1, "Rival"), (cp2, "Other")]
         db.execute.return_value = result_mock
@@ -485,8 +485,8 @@ class TestGetCompetitorPrices:
         mock_select.return_value = mock_chain
 
         db = make_mock_db()
-        cp1 = MagicMock(competitor_id=COMP_ID_A, current_price=Decimal("95"))
-        cp2 = MagicMock(competitor_id=COMP_ID_B, current_price=no_price)
+        cp1 = MagicMock(competitor_id=COMP_ID_A, current_price=Decimal("95"), price_too_old=False)
+        cp2 = MagicMock(competitor_id=COMP_ID_B, current_price=no_price, price_too_old=False)
         result_mock = MagicMock()
         result_mock.all.return_value = [(cp1, "Rival"), (cp2, "Other")]
         db.execute.return_value = result_mock

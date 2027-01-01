@@ -111,7 +111,7 @@ SERVICE_PATH = "services.competitor_scraper"
 
 PUBLIC = "93.184.216.34"
 OTHER_PUBLIC = "93.184.216.35"
-BROWSER_UA = CompetitorScraperService.DEFAULT_HEADERS["User-Agent"]
+OUR_NAME = CompetitorScraperService.DEFAULT_HEADERS["User-Agent"]
 PRODUCT_PAGE = '<html><head><title>Widget</title></head><body><span class="price">$45.00</span></body></html>'
 
 
@@ -306,21 +306,20 @@ class TestCompetitorScraperServiceInit:
         svc = CompetitorScraperService()
         assert svc.timeout == 30.0
         assert svc.max_retries == 3
-        assert svc.respect_robots is True
 
     def test_custom_params(self):
-        svc = CompetitorScraperService(timeout=10.0, max_retries=1, respect_robots=False)
+        svc = CompetitorScraperService(timeout=10.0, max_retries=1)
         assert svc.timeout == 10.0
         assert svc.max_retries == 1
-        assert svc.respect_robots is False
 
     def test_price_validation_constants(self):
         assert CompetitorScraperService.MAX_PRICE_INCREASE_RATIO == Decimal("5.0")
         assert CompetitorScraperService.MIN_PRICE_DECREASE_RATIO == Decimal("0.1")
         assert CompetitorScraperService.MAX_COMPETITOR_VS_OUR_PRICE_RATIO == Decimal("20.0")
 
-    def test_has_default_headers(self):
-        assert "User-Agent" in CompetitorScraperService.DEFAULT_HEADERS
+    def test_it_says_who_it_is(self):
+        """BUG-679: it gave itself out as Chrome on Windows."""
+        assert CompetitorScraperService.DEFAULT_HEADERS["User-Agent"].startswith("ActualPrice/")
 
 
 # ============================================================
@@ -1127,7 +1126,7 @@ class TestLegitimateCompetitorUrls:
         assert result.price == Decimal("45.00")
         assert net.urls == [requested]
         assert net.addresses == [PUBLIC]
-        assert net.requests[0].headers["user-agent"] == BROWSER_UA
+        assert net.requests[0].headers["user-agent"] == OUR_NAME
         assert net.requests[0].headers["accept-encoding"] == "identity"
 
     @pytest.mark.asyncio
@@ -1389,7 +1388,7 @@ class TestConfiguredHeaders:
         assert "cookie" not in other_origin
         assert "accept-language" not in other_origin
         for headers in (first, same_origin, other_origin):
-            assert headers["user-agent"] == BROWSER_UA
+            assert headers["user-agent"] == OUR_NAME
             assert headers["accept-encoding"] == "identity"
             assert "authorization" not in headers
             assert "x-forwarded-for" not in headers

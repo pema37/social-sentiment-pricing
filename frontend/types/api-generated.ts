@@ -1912,8 +1912,8 @@ export interface paths {
         };
         /**
          * Compare Prices
-         * @description Compare your product price against all tracked competitors. A price in another currency than
-         *     your store's is left out, and the recommendation says so (BUG-625).
+         * @description Compare your product price against all tracked competitors. Left out, and the recommendation says so: a price
+         *     in another currency than your store's (BUG-625), and one that was not read again for a week (BUG-1146).
          */
         get: operations["compare_prices_api_v1_competitors_compare__product_id__get"];
         put?: never;
@@ -6994,6 +6994,15 @@ export interface components {
              * @default true
              */
             price_available: boolean;
+            /** Last Checked At */
+            last_checked_at?: string | null;
+            /** Last Check Error */
+            last_check_error?: string | null;
+            /**
+             * Price Too Old
+             * @default false
+             */
+            price_too_old: boolean;
             /**
              * Created At
              * Format: date-time
@@ -7091,6 +7100,15 @@ export interface components {
              * @default true
              */
             price_available: boolean;
+            /** Last Checked At */
+            last_checked_at?: string | null;
+            /** Last Check Error */
+            last_check_error?: string | null;
+            /**
+             * Price Too Old
+             * @default false
+             */
+            price_too_old: boolean;
             /**
              * Created At
              * Format: date-time

@@ -180,7 +180,7 @@ TO_WOO = {"json": {"integration_id": str(WOO)}}
 
 # What the source of a handler names when it asks something outside other than an AI model.
 _ASKS_OUTSIDE = re.compile(
-    r"\b(find_competitors|scrape_price|_get_live_external_price_for_link|get_access_token|verify_credentials"
+    r"\b(find_competitors|read_page|_get_live_external_price_for_link|get_access_token|verify_credentials"
     r"|_check_saved_credentials"
     r"|register_webhooks|unregister_webhooks|register_if_active|sync_single_product|push_all_pending_prices"
     r"|ShopifyBillingService|_activate_an_approved_charge|get_mnee_service|clean_up_stores|send_audit_pdf"

@@ -633,7 +633,9 @@ async def test_the_diagnosis_of_a_product_with_a_competitor_says_when_its_price_
             "competitor_product_name": "Rival serum",
             "current_price": "38.00",
             "price_available": available,
-            "last_checked_at": stored_at and stored_at.isoformat(),
+            "last_price_update": stored_at and stored_at.isoformat(),
+            "last_checked_at": None,
+            "last_check_error": None,
         }
     ]
     assert body["summary"]["has_competitor_prices"] is True

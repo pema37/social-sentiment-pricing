@@ -108,6 +108,7 @@ async def list_competitor_products(
     items = [
         CompetitorProductResponse(
             **cp.model_dump(),
+            price_too_old=cp.price_too_old,
             store_currency=own.get(cp.product_id),
             your_product_name=product_name,
             your_current_price=product_price,
@@ -161,6 +162,7 @@ async def get_competitor_product(
 
     return CompetitorProductWithDetails(
         **cp.model_dump(),
+        price_too_old=cp.price_too_old,
         store_currency=store_currency,
         competitor_name=competitor.name,
         your_product_name=product.name,
@@ -198,6 +200,11 @@ async def update_competitor_product(
         # The price and the stock are another page's, read there or found there by a search: they say nothing
         # about this one, and are no measure for its first price (BUG-1144). One sent with the address is kept.
         cp.current_price, cp.last_price_update, cp.price_available = None, None, True
+    if update_data.get("competitor_product_url", old_address) != old_address:
+        # Nor do the looks at the old page: the daily job reads the new one at its next run (BUG-1146).
+        cp.last_checked_at, cp.check_failures, cp.last_check_error = None, 0, None
+    if "current_price" in update_data:
+        cp.last_price_update = None  # typed in: only a read of its page dates a price
     for field, value in update_data.items():
         setattr(cp, field, value)
 

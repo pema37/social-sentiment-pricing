@@ -1537,7 +1537,7 @@ def _configured_headers(config: dict) -> dict[str, str]:
 _SCHEME = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 
-def _page_url(url: object) -> str:
+def page_url(url: object) -> str:
     """
     The stored URL as fetched: surrounding blanks dropped, and https:// before a bare host
     ("shop.example/p/1", which the competitor forms accept). A URL with any scheme keeps
@@ -1563,9 +1563,10 @@ class CompetitorScraperService:
     """
 
     # Default request headers. User-Agent goes as safe_fetch's user_agent; encoding and
-    # connection handling are safe_fetch's (identity encoding).
+    # connection handling are safe_fetch's (identity encoding). The shop is told who asks: until 2026-12-31 it
+    # was "Chrome on Windows" (BUG-679).
     DEFAULT_HEADERS = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "User-Agent": safe_fetch.DEFAULT_USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.5",
     }
@@ -1579,10 +1580,9 @@ class CompetitorScraperService:
     MAX_COMPETITOR_VS_OUR_PRICE_RATIO = Decimal("20.0")
     # ========== END NEW ==========
 
-    def __init__(self, timeout: float = 30.0, max_retries: int = 3, respect_robots: bool = True):
+    def __init__(self, timeout: float = 30.0, max_retries: int = 3):
         self.timeout = timeout  # seconds for the whole fetch, every attempt included
         self.max_retries = max_retries
-        self.respect_robots = respect_robots
 
     async def scrape_price(
         self,
@@ -1755,7 +1755,7 @@ class CompetitorScraperService:
         timeout and a 5xx answer. Not retried: a URL or an answer safe_fetch refuses
         (the same next time) and any other status.
         """
-        url = _page_url(url)
+        url = page_url(url)
         headers = {name.lower(): value for name, value in self.DEFAULT_HEADERS.items() if name != "User-Agent"}
         headers.update(_configured_headers(config))
         loop = asyncio.get_running_loop()

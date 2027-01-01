@@ -61,6 +61,8 @@ Patch history:
                          class Celery puts in the place of one it cannot pickle (BUG-833).
   PATCHED (2026-12-30): [FIXED] a worker that had once lost Redis while jobs ran did not end at the next
                          deploy, and what ran then came back 12 hours later (ForgetLostJobs, BUG-1066).
+  PATCHED (2026-12-31): [ADDED] workers.tasks.competitor_tasks and the read-competitor-prices beat
+                         entry, every 10 minutes (BUG-1146: nothing read a competitor's page by itself).
 
 DEPLOY COMMANDS (what workers/supervisor.py, which start.sh starts, runs in the container next to the API):
 
@@ -618,6 +620,7 @@ celery_app = Celery(
         "workers.tasks.notification_tasks",
         "workers.tasks.alert_tasks",
         "workers.tasks.payment_tasks",
+        "workers.tasks.competitor_tasks",
     ],
 )
 
@@ -844,6 +847,14 @@ celery_app.conf.beat_schedule = {
     "confirm-waiting-payments": {
         "task": "payments.confirm_waiting",
         "schedule": crontab(minute="*/10"),
+        "options": {"queue": "celery", "expires": 540},
+    },
+    # === Competitors ===
+    # Reads each linked competitor page once a day (BUG-1146, 2026-12-31): every run takes the pages
+    # that are due. The task begins no page after 170 s.
+    "read-competitor-prices": {
+        "task": "competitors.read_prices",
+        "schedule": crontab(minute="7-59/10"),
         "options": {"queue": "celery", "expires": 540},
     },
 }

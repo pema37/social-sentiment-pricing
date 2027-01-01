@@ -100,15 +100,20 @@
 ### Competitors (`/api/v1/competitors`)
 | Method | Path | Request | Response | Notes |
 |--------|------|---------|----------|-------|
-| GET | / | `?page, page_size` | `PaginatedResponse<Competitor>` | |
+| GET | / | `?is_active, page, page_size` | `PaginatedResponse<Competitor>` | |
 | POST | / | `CompetitorCreate` | `Competitor` | |
 | GET | /{id} | - | `Competitor` | |
-| PUT | /{id} | `CompetitorUpdate` | `Competitor` | |
-| DELETE | /{id} | - | `{ success }` | |
-| GET | /{id}/products | - | `CompetitorProduct[]` | |
-| GET | /{id}/price-history | - | `CompetitorPriceHistory[]` | |
-| POST | /{id}/scrape | - | `ScrapeResult` | Trigger manual scrape |
-| POST | /{id}/ai-analysis | - | `AIAnalysis` | AI competitor analysis |
+| PATCH | /{id} | `CompetitorUpdate` | `Competitor` | |
+| DELETE | /{id} | - | 204 | Its linked products go with it |
+| GET | /{id}/ai-analysis | - | `AICompetitorAnalysisResponse` | AI competitor analysis |
+| GET | /products/ | `?product_id, competitor_id, is_active, page, page_size` | `PaginatedResponse<CompetitorProduct>` | |
+| POST | /products/ | `CompetitorProductCreate` | `CompetitorProduct` | Links a competitor's product to one of yours |
+| GET | /products/{id} | - | `CompetitorProductWithDetails` | |
+| PATCH | /products/{id} | `CompetitorProductUpdate` | `CompetitorProduct` | A `current_price` typed in stays until its page shows a new one, or for 7 days when the page cannot be read |
+| DELETE | /products/{id} | - | 204 | |
+| POST | /products/{id}/scrape | - | `CompetitorPriceHistory` | Reads its page now ("Refresh price"). The worker reads every linked page once a day (`competitors.read_prices`) |
+| GET | /products/{id}/history | `?days, limit` | `{ items, total, competitor_product_id, days }` | An entry for each time the price or the availability changed |
+| GET | /compare/{product_id} | - | `CompetitorPriceComparison` | Leaves out prices in another currency, and prices not read again for more than 7 days |
 
 ### Integrations (`/api/v1/integrations`)
 | Method | Path | Request | Response | Notes |
@@ -370,18 +375,24 @@ interface SentimentStats {
 interface Competitor extends BaseEntity {
   user_id: string;
   name: string;
-  website_url: string;
-  description?: string;
+  website: string | null;
+  description: string | null;
   is_active: boolean;
+  last_scraped_at: string | null;
 }
 
 interface CompetitorProduct extends BaseEntity {
   competitor_id: string;
-  product_id?: string;        // Linked SSP product
-  name: string;
-  url: string;
-  current_price: number;
-  last_scraped_at?: string;
+  product_id: string;                // Your product it is linked to
+  competitor_product_name: string;
+  competitor_product_url: string;    // '' when there is none: its price is then only the one typed in
+  current_price: string | null;      // Decimal as string
+  currency: string;                  // '' when it is not known
+  price_available: boolean;
+  last_price_update: string | null;  // When its page last gave the price; null for one typed in or found by a search
+  last_checked_at: string | null;    // When the daily job last tried to read its page
+  last_check_error: string | null;   // Why that failed, if it did
+  price_too_old: boolean;            // Not read again for more than 7 days: recommendations leave the price out
 }
 ```
 ### Payment Schemas (updated)

@@ -19,8 +19,8 @@ missed the rules for all products, a list of products and categories. Both choos
 task does now (PricingRule.applies_to_product; workers/tasks/pricing_tasks.py).
 
 FIX (2026-12-23, BUG-921): diagnose answered 500 for a product with an active competitor: it read
-CompetitorProduct.last_checked_at, which the model does not have. "last_checked_at" in its answer
-is last_price_update, the time the scraper stored the price.
+CompetitorProduct.last_checked_at, which the model did not have then. Until 2026-12-31 "last_checked_at" in
+its answer was last_price_update, the time the scraper stored the price; now it says both.
 
 FIX (2026-12-23, review F6, BUG-971): generate-all's answer says which recommendations were applied
 at once: "status" in each result with a recommendation, and "recommendations_applied".
@@ -58,7 +58,7 @@ from core.deps import get_current_user
 from core.rate_limit import ANALYSIS_RATE_LIMIT, limiter
 from db.session import get_session
 from models.competitor import Competitor
-from models.competitor_product import CompetitorProduct
+from models.competitor_product import PRICE_LASTS, CompetitorProduct
 from models.price_recommendation import RecommendationStatus
 from models.pricing_rule import PricingRule, RuleType
 from models.product import Product
@@ -208,7 +208,10 @@ async def diagnose_product_recommendations(
     on_sale = {
         competitor.name.lower().strip()
         for cp, competitor in competitor_products
-        if cp.current_price and cp.price_available and can_be_compared(cp.currency, own_currency)
+        if cp.current_price
+        and cp.price_available
+        and not cp.price_too_old
+        and can_be_compared(cp.currency, own_currency)
     }
     for cp, competitor in competitor_products:
         diagnosis["competitors"].append(
@@ -219,7 +222,9 @@ async def diagnose_product_recommendations(
                 "current_price": str(cp.current_price) if cp.current_price else None,
                 # False: its price counts only when the competitor has no available page with one
                 "price_available": cp.price_available,
-                "last_checked_at": cp.last_price_update.isoformat() if cp.last_price_update else None,
+                "last_price_update": cp.last_price_update.isoformat() if cp.last_price_update else None,
+                "last_checked_at": cp.last_checked_at.isoformat() if cp.last_checked_at else None,
+                "last_check_error": cp.last_check_error,
             }
         )
 
@@ -229,6 +234,11 @@ async def diagnose_product_recommendations(
             diagnosis["issues"].append(
                 f"COMPETITOR_PRICE_IN_ANOTHER_CURRENCY: Competitor '{competitor.name}' sells in {cp.currency} and your "
                 f"store in {own_currency}, so this price is not used"
+            )
+        elif cp.price_too_old:
+            diagnosis["issues"].append(
+                f"COMPETITOR_PRICE_TOO_OLD: The price of competitor '{competitor.name}' was not read again for more "
+                f"than {PRICE_LASTS.days} days, so it is not used"
             )
         elif not cp.price_available and competitor.name.lower().strip() in on_sale:
             diagnosis["issues"].append(

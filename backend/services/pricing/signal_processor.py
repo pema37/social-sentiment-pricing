@@ -202,7 +202,8 @@ class SignalProcessor:
 
     async def _get_competitor_prices(self, product_id: UUID) -> dict[UUID, Decimal]:
         """
-        Get current competitor prices for the product, without those in another currency (BUG-625).
+        Get current competitor prices for the product, without those in another currency (BUG-625) and those that
+        were not read again for a week (BUG-1146).
         Of a competitor's listings the lowest price counts. One that said "sold out" when it was last
         read (price_available) counts only when the competitor has no available one with a price.
         """
@@ -221,7 +222,8 @@ class SignalProcessor:
         listings = [
             cp
             for cp in await comparable_prices(self.db, [cp for cp, _ in rows])
-            if cp.current_price and cp.current_price.is_finite()  # PostgreSQL's numeric can hold NaN
+            # PostgreSQL's numeric can hold NaN
+            if cp.current_price and cp.current_price.is_finite() and not cp.price_too_old
         ]
         on_sale = {names[cp.id] for cp in listings if cp.price_available}
 

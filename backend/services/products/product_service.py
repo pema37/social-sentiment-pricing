@@ -18,7 +18,7 @@ local: the store kept its price, and PriceSyncService, which reads it before a r
 made, put it back. A store in ERROR or PAUSED counts as connected: its links stay, and its price
 is put back once the store is active again.
 FIX (2026-12-23, BUG-921): _fetch_competitor_prices read CompetitorProduct.last_checked_at, which
-the model does not have, so the price suggestion of every product with a priced, active competitor
+the model did not have, so the price suggestion of every product with a priced, active competitor
 failed. It reads last_price_update.
 FIX (2026-12-23, BUG-966): list() narrows the products to a store platform and orders them. The
 products page did both in the browser, with the 20 products of the page it was showing.
@@ -486,6 +486,10 @@ class ProductService:
             # Skip if no price set or price is invalid
             if not cp.current_price or cp.current_price <= 0:
                 logger.debug(f"Skipping competitor {competitor.name}: no valid price")
+                continue
+
+            if cp.price_too_old:
+                logger.debug(f"Skipping competitor {competitor.name}: its price was not read again for a week")
                 continue
 
             # Skip obviously bad prices (scraping errors)

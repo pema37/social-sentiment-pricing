@@ -162,8 +162,8 @@ async def listing(app, sessions, monkeypatch):
     async def read_page(page, config):
         return shown["price"], str(shown["price"]), shown["is_available"], shown["currency"]
 
-    monkeypatch.setattr(app.competitors.scraping.competitor_scraper, "_fetch_page", fetch)
-    monkeypatch.setattr(app.competitors.scraping.competitor_scraper, "_read_page", read_page)
+    monkeypatch.setattr(app.scraper.competitor_scraper, "_fetch_page", fetch)
+    monkeypatch.setattr(app.scraper.competitor_scraper, "_read_page", read_page)
 
     async def ask(method, path, refused=False, **request):
         response = await client.request(method, f"{API}{path}", **request)

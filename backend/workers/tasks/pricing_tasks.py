@@ -488,7 +488,7 @@ async def _check_competitor_prices():
     Check for competitor price changes and trigger recommendations.
 
     Flow:
-    1. Get all active competitor products whose price is in the currency of the merchant's store
+    1. Get all active competitor products whose price is in the currency of the merchant's store, and not too old
     2. Compare with the prices of our active products of open accounts
     3. Trigger recommendation generation for significant changes (>5%), once per product: a
        generation reads the prices of all its competitors
@@ -520,7 +520,7 @@ async def _check_competitor_prices():
         queued: set[UUID] = set()
 
         for cp in competitor_products:
-            if not cp.current_price or not cp.product_id:
+            if not cp.current_price or not cp.product_id or cp.price_too_old:
                 continue
 
             our_product = products_map.get(cp.product_id)

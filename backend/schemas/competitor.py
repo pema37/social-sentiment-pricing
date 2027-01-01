@@ -130,6 +130,10 @@ class CompetitorProductResponse(CompetitorProductBase):
     current_price: Decimal | None = None
     last_price_update: datetime | None = None
     price_available: bool = True
+    # The daily look at its page (BUG-1146): when the last one was, and why, if it failed
+    last_checked_at: datetime | None = None
+    last_check_error: str | None = None
+    price_too_old: bool = False  # not read again for a week: recommendations leave this price out
     created_at: datetime
     updated_at: datetime
     # The currency of your own price, when your store has said it: a price in another one is not

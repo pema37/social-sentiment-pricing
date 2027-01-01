@@ -2,7 +2,7 @@
 
 // Competitor product card component
 import { useState } from 'react';
-import { ExternalLink, Trash2, RefreshCw } from 'lucide-react';
+import { ExternalLink, Pencil, Trash2, RefreshCw } from 'lucide-react';
 import { canBeCompared } from '@/lib/domain/currencies';
 import { formatTimeAgo } from '@/lib/domain/dates';
 import { 
@@ -10,6 +10,7 @@ import {
   useScrapeCompetitorPrice 
 } from '@/lib/hooks/use-competitors';
 import type { CompetitorProduct } from '@/types';
+import { CompetitorPriceForm } from './CompetitorPriceForm';
 
 interface CompetitorProductCardProps {
   competitorProduct: CompetitorProduct;
@@ -25,6 +26,7 @@ export function CompetitorProductCard({
   yourPrice,
 }: CompetitorProductCardProps) {
   const [isDeleting, setIsDeleting] = useState(false);
+  const [isTypingPrice, setIsTypingPrice] = useState(false);
   const deleteProduct = useDeleteCompetitorProduct();
   const scrapePrice = useScrapeCompetitorPrice();
 
@@ -130,6 +132,10 @@ export function CompetitorProductCard({
             )}
           </div>
 
+          {isTypingPrice && (
+            <CompetitorPriceForm competitorProduct={competitorProduct} onClose={() => setIsTypingPrice(false)} />
+          )}
+
           {inAnotherCurrency && (
             <p className="text-xs text-gray-600 mt-2">
               Not compared with your price: your store sells in {storeCurrency}.
@@ -140,6 +146,20 @@ export function CompetitorProductCard({
           {competitorProduct.last_price_update && (
             <p className="text-xs text-gray-400 mt-2">
               Price updated {formatTimeAgo(competitorProduct.last_price_update, 'at an unknown time')}
+            </p>
+          )}
+
+          {/* The daily look at its page (BUG-1146): why the last one failed, and what that means for the price. */}
+          {competitorProduct.last_check_error && (
+            <p className="text-xs text-gray-600 mt-2 break-words">
+              Its page gave no price {formatTimeAgo(competitorProduct.last_checked_at, 'at an unknown time')}:{' '}
+              {competitorProduct.last_check_error}
+            </p>
+          )}
+          {competitorProduct.price_too_old && (
+            <p className="text-xs text-gray-600 mt-2">
+              Not read again for more than 7 days: recommendations leave this price out. Refresh it, or type in
+              today&apos;s price.
             </p>
           )}
         </div>
@@ -153,6 +173,14 @@ export function CompetitorProductCard({
             title="Refresh price"
           >
             <RefreshCw className={`w-4 h-4 ${scrapePrice.isPending ? 'animate-spin' : ''}`} />
+          </button>
+
+          <button
+            onClick={() => setIsTypingPrice(true)}
+            className="p-1.5 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded"
+            title="Type in the price"
+          >
+            <Pencil className="w-4 h-4" />
           </button>
 
           <button

@@ -25,6 +25,7 @@ FIX (2026-12-24, BUG-726): the three kept a connection of the API's pool while t
 """
 
 import logging
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated
 from uuid import UUID
@@ -594,6 +595,7 @@ async def _auto_link_competitors(
                     # One read on the page stays when the search result names none
                     existing.currency = match.currency or existing.currency
                     existing.match_confidence = Decimal(str(match.confidence_score))
+                    existing.updated_at = datetime.now(UTC)  # the price is of today, also when it is the same
                 else:
                     # Create new link
                     link = CompetitorProduct(
