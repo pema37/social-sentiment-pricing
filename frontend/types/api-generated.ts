@@ -698,6 +698,7 @@ export interface paths {
          *
          *     409 when current_price would change on a product whose price comes from a connected
          *     store (audit-v-1): the store keeps its price, so the change belongs in the store.
+         *     422 when a new min_price or max_price would leave the min price at or above the max price.
          */
         patch: operations["update_product_api_v1_products__product_id__patch"];
         trace?: never;
@@ -853,6 +854,9 @@ export interface paths {
          *     - The product already exists in both systems
          *     - Auto-sync failed and you want to manually specify the mapping
          *     - You imported products separately and need to connect them
+         *
+         *     The store is asked for the item first: 404 when it has none with this ID, 503 when it gives
+         *     no answer, 400 when it is not connected. No link is made or changed then.
          */
         post: operations["link_product_to_store_api_v1_products__product_id__link_post"];
         delete?: never;
@@ -969,6 +973,8 @@ export interface paths {
          *     SKU an item of the store has, except a further variant's: all variants of an item go to one
          *     product. A Shopify item without a SKU is linked to the product an earlier sync made for it
          *     (BUG-573), whose SKU is "SHOPIFY-<variant id>" or, from an older sync, "SHOPIFY-<product id>".
+         *     An item whose further variant has the SKU of the product the merchant unlinked it from goes back to that
+         *     product (BUG-678).
          *     An item without a SKU goes back to the product the merchant unlinked it from (BUG-575), except in a
          *     Shopify store of more than 100 products when that one has a SKU of its own (_create_or_link). It never
          *     links through a SKU made from a WooCommerce store's id (post ids repeat between sites), nor a
@@ -1090,7 +1096,8 @@ export interface paths {
         };
         /**
          * Diagnose Product Recommendations
-         * @description Diagnose why recommendations aren't being generated for a product.
+         * @description Diagnose why recommendations aren't being generated for a product. Nothing is stored: "recommendations"
+         *     holds what a generation would recommend now, as a preview without an id.
          *
          *     Returns detailed information about:
          *     - Product status
@@ -1167,6 +1174,13 @@ export interface paths {
          *     FIX (2026-12-23): each result with a recommendation has its "status" once an automatic apply
          *     is over: "applied" when the product's price was changed at once, "pending" when it waits for
          *     the merchant. "recommendations_applied" counts the applied ones.
+         *
+         *     FIX (2026-12-29, BUG-1041): the request went through the whole catalogue before it answered, with
+         *     a read from the store for each product. More than 25 products are queued now, as a run the merchant
+         *     asked for (services/pricing/generation_runs.py), and so are fewer while a job is at work on them.
+         *     The answer comes at once: "queued" is true, "products_queued" says how many, and the counts are 0.
+         *     While a run they asked for goes on, the same answer and no second one. 503 when nothing could be
+         *     queued.
          */
         post: operations["generate_all_recommendations_api_v1_pricing_recommendations_generate_all_post"];
         delete?: never;
@@ -1275,6 +1289,7 @@ export interface paths {
          *     - NO_ACTIVE_INTEGRATION_LINK: Product not linked to any store
          *     - INTEGRATION_NOT_ACTIVE (422): The connection of a linked store is in error; nothing pushed
          *     - VARIANT_PRICES_DIFFER (409): The product's variants have different store prices; nothing pushed
+         *     - VARIANT_PRICE_UNKNOWN (409): The store price of one variant is not known yet; nothing pushed
          *     - PLATFORM_PUSH_FAILED / ALL_PLATFORMS_FAILED / EXCEPTION (502): The store did not take the price
          *     - STORE_RATE_LIMITED (429): The store refused the price for its rate limit; try again later
          *     - METADATA_FLUSH_FAILED (502): The store took the price, but it could not be recorded
@@ -1399,23 +1414,23 @@ export interface paths {
          *
          *     No price is applied here (review F-M2). What the scheduled jobs (workers/celery_app.py) apply
          *     later, under the settings as saved:
-         *       * workers.tasks.pricing_tasks.generate_all_recommendations (hourly, at minute 0), for the
-         *         merchants with an active pricing rule only: their PENDING recommendations that qualify
-         *         now (ApprovalService.process_auto_approvals), and those it generates that qualify;
+         *       * workers.tasks.pricing_tasks.generate_all_recommendations (hourly, at minute 0): the
+         *         PENDING recommendations that qualify now (ApprovalService.process_auto_approvals; until
+         *         2026-12-29 only those of merchants with an active pricing rule, BUG-931), and those it
+         *         generates that qualify;
          *       * workers.tasks.pricing_tasks.check_competitor_prices (at minutes 15 and 45): the
          *         recommendations it has generated (generate_recommendation_for_product) that qualify. A
          *         product with a PENDING recommendation gets no new one until the merchant decides or it
          *         expires (recommendation_valid_hours, 48 by default);
          *       * workers.tasks.pricing_tasks.apply_stuck_recommendations (every 15 minutes): only
          *         recommendations already AUTO_APPROVED.
-         *     So for a merchant without an active pricing rule, no job checks a PENDING recommendation
-         *     again: one the saved settings now let through waits for the merchant, or expires.
          *
          *     A first save writes the new row before the posted values, so they go out as an UPDATE, which
          *     stores a null as NULL. In an INSERT the ORM leaves out a None whose column has a default:
          *     blackout hours cleared on a first save were stored as 0-6 UTC, and automatic applies were
          *     held back every night. (blackout_hours_start and blackout_hours_end are the only settings
-         *     that may be empty and default to a value.) A null for a setting that cannot be empty is
+         *     that may be empty and default to a value; since 2026-12-30 the model keeps their None in an
+         *     INSERT too.) A null for a setting that cannot be empty is
          *     refused (422) before anything is written: a first save stored the default in its place, and
          *     a later save failed the commit (503, "A database error occurred").
          */
@@ -1431,7 +1446,8 @@ export interface paths {
         };
         /**
          * Get Pricing Stats
-         * @description Get pricing statistics.
+         * @description Counts of the recommendations of the last `days`. auto_approval_ratio is the share of the decided ones
+         *     (approved, applied or rejected) that were approved without the merchant, 0.0 to 1.0.
          */
         get: operations["get_pricing_stats_api_v1_pricing_stats_get"];
         put?: never;
@@ -1457,6 +1473,9 @@ export interface paths {
          *
          *     Whether the rule matches the signals, and the price a generation would then recommend for the
          *     rule's product. The rule's cooldown is not looked at, nor whether the rule is active.
+         *
+         *     A rule without a product of its own is tested on the first product it applies to: the active ones
+         *     first, by name. The answer names the product. 404 when the rule applies to none.
          */
         post: operations["test_rule_api_v1_pricing_rules__rule_id__test_post"];
         delete?: never;
@@ -2106,6 +2125,9 @@ export interface paths {
          *
          *     Scans all products for significant sentiment drops and provides
          *     AI-generated analysis of potential PR crises.
+         *
+         *     A product with fewer mentions than the scheduled sentiment alert needs, in the period or in
+         *     the one before, is listed without a verdict (too_few_mentions).
          */
         get: operations["detect_sentiment_crises_api_v1_alerts_crisis_detection_get"];
         put?: never;
@@ -2767,6 +2789,10 @@ export interface paths {
         /**
          * Create Product Link
          * @description Link an SSP product to an external platform product/variant.
+         *
+         *     The link gets the item's price in the store at once (BUG-674): until it has one, no new price is
+         *     pushed to a product with several links. When the store cannot be asked now, the next sync gives it.
+         *     404 for an item the store does not have.
          */
         post: operations["create_product_link_api_v1_integrations__integration_id__links_post"];
         delete?: never;
@@ -2811,7 +2837,7 @@ export interface paths {
          *     audit-r2-5 (2026-12-11): the product has one price, so the new price goes to every active
          *     link of the product (its variants, in every connected store) through
          *     EcommercePushService.push_price, as an applied recommendation's does; when their store
-         *     prices differ, nothing is pushed (409). When every store took the price, the product's
+         *     prices differ, or one is not known, nothing is pushed (409). When every store took the price, the product's
          *     current_price is the new price, committed with its MANUAL PriceHistory row. Refused first:
          *     a price outside the product's min/max bounds (422) and a link whose price sync is off (422).
          *     A failed push changes nothing in ActualPrice and answers success false with a fixed text,
@@ -6283,7 +6309,6 @@ export interface components {
         Body_analyze_competitor_streaming_api_v1_visual_pricing_analyze_post: {
             /**
              * Screenshot
-             * Format: binary
              * @description Competitor product screenshot
              */
             screenshot: string;
@@ -6314,7 +6339,6 @@ export interface components {
         Body_analyze_competitor_sync_api_v1_visual_pricing_analyze_sync_post: {
             /**
              * Screenshot
-             * Format: binary
              * @description Competitor product screenshot
              */
             screenshot: string;
@@ -6347,10 +6371,7 @@ export interface components {
             product: string;
             /** Category */
             category: string;
-            /**
-             * Image
-             * Format: binary
-             */
+            /** Image */
             image: string;
         };
         /** Body_analyze_trends_with_image_api_v1_trends_visual_analyze_with_image_post */
@@ -6422,7 +6443,6 @@ export interface components {
             seasonality: string;
             /**
              * Image
-             * Format: binary
              * @description Chart/graph image for visual analysis
              */
             image: string;
@@ -7471,6 +7491,11 @@ export interface components {
              * @default true
              */
             ai_powered: boolean;
+            /**
+             * Too Few Mentions
+             * @default false
+             */
+            too_few_mentions: boolean;
         };
         /**
          * CrisisDetectionResponse
@@ -7809,6 +7834,8 @@ export interface components {
             image_url?: string | null;
             /** Stock Quantity */
             stock_quantity?: number | null;
+            /** Cost */
+            cost?: number | string | null;
         };
         /**
          * ImportProductsRequest
@@ -10185,6 +10212,13 @@ export interface components {
             rule_id: string;
             /** Rule Name */
             rule_name: string;
+            /**
+             * Product Id
+             * Format: uuid
+             */
+            product_id: string;
+            /** Product Name */
+            product_name: string;
             /** Would Trigger */
             would_trigger: boolean;
             /** Match Details */
@@ -11332,6 +11366,10 @@ export interface components {
             msg: string;
             /** Error Type */
             type: string;
+            /** Input */
+            input?: unknown;
+            /** Context */
+            ctx?: Record<string, never>;
         };
         /**
          * VisualTrendAnalysisResponse
