@@ -59,10 +59,12 @@ describe('integrationErrorText', () => {
       'Could not reach Shopify to finish connecting the store. Please try again.',
       'Shopify returned an unexpected answer while connecting the store. Please try again.',
       'This connection was started with a store URL that is not a Shopify shop domain. Please connect again with your-store.myshopify.com.',
-      'The store returned no products, but 12 products are linked. Nothing was unlinked. Check the store connection and try again.',
+      'The store returned no products, but 12 store items (each variant of a product is one) are linked. Nothing was unlinked. Check the store connection and try again.',
+      'The store returned no products, but 12 products are linked. Nothing was unlinked. Check the store connection and try again.', // until BUG-1151; older rows can hold it
       'The store returned the same products again after 3 pages; paging stopped. Nothing was unlinked.',
       'Stopped after 2000 pages (200000 products) and the store still reports more. Nothing was unlinked.',
-      '40 of the 50 linked products were not in what the store returned. Nothing was unlinked: that many at once is more likely an incomplete fetch than products deleted from the store. Check the store connection and try again.',
+      '40 of the 50 linked store items (each variant of a product is one) were not in what the store returned. Nothing was unlinked: that many at once is more likely an incomplete fetch than products deleted from the store. Check the store connection and try again.',
+      '40 of the 50 linked products were not in what the store returned. Nothing was unlinked: that many at once is more likely an incomplete fetch than products deleted from the store. Check the store connection and try again.', // until BUG-1151; older rows can hold it
     ])('%s', (sentence) => {
       expect(integrationErrorText(sentence)).toBe(sentence);
     });
@@ -121,16 +123,22 @@ describe('integrationErrorText', () => {
 
 describe('missingProductCount', () => {
   const refusal =
-    '450 of the 490 linked products were not in what the store returned. Nothing was unlinked: that many at once is more likely an incomplete fetch than products deleted from the store. Check the store connection and try again.';
+    '450 of the 490 linked store items (each variant of a product is one) were not in what the store returned. Nothing was unlinked: that many at once is more likely an incomplete fetch than products deleted from the store. Check the store connection and try again.';
 
   it("reads the number from a sync's refusal", () => {
     expect(missingProductCount(refusal)).toBe(450);
     expect(missingProductCount(`  ${refusal}\n`)).toBe(450);
   });
 
+  it('reads it from the older sentence too, which called the items products', () => {
+    const older = refusal.replace('store items (each variant of a product is one)', 'products');
+    expect(older).not.toBe(refusal);
+    expect(missingProductCount(older)).toBe(450);
+  });
+
   it.each([
     // The fetch found nothing at all: no number to confirm (the store may be unreachable).
-    'The store returned no products, but 12 products are linked. Nothing was unlinked. Check the store connection and try again.',
+    'The store returned no products, but 12 store items (each variant of a product is one) are linked. Nothing was unlinked. Check the store connection and try again.',
     `x${refusal}`,
     `${refusal} More text.`,
     CREDENTIALS_INVALID_CODE,

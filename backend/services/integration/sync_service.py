@@ -754,8 +754,8 @@ class SyncService:
                 linked = await self._count_linked_products(integration.id)
                 if linked > 0:
                     raise SyncError(
-                        f"The store returned no products, but {linked} products are linked. "
-                        "Nothing was unlinked. Check the store connection and try again."
+                        f"The store returned no products, but {linked} store items (each variant of a product is one) "
+                        "are linked. Nothing was unlinked. Check the store connection and try again."
                     )
 
         return created, updated, deleted
@@ -843,7 +843,7 @@ async def start_integration_sync(
     (round 2b), and skips such items. The key is sent only when True: a routine start sends
     the task exactly as trigger_sync does.
 
-    confirm_missing (BUG-574): how many linked products the merchant has said are gone from the
+    confirm_missing (BUG-574): how many linked store items the merchant has said are gone from the
     store (ProductSyncHandler.sync_all_products). Sent only when given, too.
 
     The caller checks first that the integration is the user's and may be synced (ACTIVE or

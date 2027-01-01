@@ -373,7 +373,7 @@ async def test_the_answer_about_the_missing_products_is_one_too(
 
     assert (status, says.partition(".")[0]) == (
         "ACTIVE",
-        "11 of the 12 linked products were not in what the store returned",
+        "11 of the 12 linked store items (each variant of a product is one) were not in what the store returned",
     )
 
 

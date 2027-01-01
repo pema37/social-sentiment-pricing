@@ -58,7 +58,7 @@ FETCH_FAILED = "Could not fetch products from your store. Try again in a few min
 
 def refusal(missing: int, linked: int) -> str:
     return (
-        f"{missing} of the {linked} linked products were not in what the store returned. "
+        f"{missing} of the {linked} linked store items (each variant of a product is one) were not in what the store returned. "
         "Nothing was unlinked: that many at once is more likely an incomplete fetch than "
         "products deleted from the store. Check the store connection and try again."
     )
@@ -1223,7 +1223,9 @@ class TestAStoreThatReturnsNoProducts:
         assert shop.sync(confirm_missing=12)["success"] is False
 
         assert len(shop.links()) == 12
-        assert shop.state[1].startswith("The store returned no products, but 12 products are linked.")
+        assert shop.state[1].startswith(
+            "The store returned no products, but 12 store items (each variant of a product is one) are linked."
+        )
 
 
 class TestAnUnlinkedProductOfAReplacedStore:

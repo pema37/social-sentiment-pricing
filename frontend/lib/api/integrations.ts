@@ -137,8 +137,8 @@ export async function disconnectIntegration(id: string): Promise<void> {
 /**
  * Trigger a product sync from the e-commerce platform.
  *
- * confirmMissing: the merchant's word that so many linked products are gone from the store
- * (BUG-574). A sync that misses most of them otherwise unlinks nothing and fails.
+ * confirmMissing: the merchant's word that so many linked store items (each variant of a product
+ * is one) are gone (BUG-574). A sync that misses most of them otherwise unlinks nothing and fails.
  */
 export async function triggerSync(
   integrationId: string,

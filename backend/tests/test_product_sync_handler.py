@@ -829,7 +829,7 @@ class TestSyncAllProducts:
         with patch.object(ProductSyncHandler, "get_service", return_value=mock_service):
             with patch.object(handler_module, "decrypt_token", return_value="token"):
                 integration = _make_integration()
-                with pytest.raises(SyncError, match="returned no products, but 490 products are linked"):
+                with pytest.raises(SyncError, match="returned no products, but 490 store items "):
                     await handler.sync_all_products(integration, "full")
 
         link_repo.count_active.assert_awaited_once_with(integration.id)

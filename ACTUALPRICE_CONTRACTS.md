@@ -116,7 +116,7 @@
 | GET | / | - | `Integration[]` | |
 | GET | /{id} | - | `Integration` | |
 | DELETE | /{id} | - | `{ success }` | Disconnect |
-| POST | /{id}/sync | `{ sync_type, confirm_missing? }` | `SyncStatusResponse` | Trigger sync (PULL). `confirm_missing`: how many products the merchant confirms are gone from the store |
+| POST | /{id}/sync | `{ sync_type, confirm_missing? }` | `SyncStatusResponse` | Trigger sync (PULL). `confirm_missing`: how many linked store items (each variant of a product is one) the merchant confirms are gone from the store |
 | POST | /{id}/push-prices | - | `PushResult` | Push prices (PUSH) |
 | GET | /{id}/sync/status | - | `SyncStatusResponse` | |
 | GET | /{id}/sync/logs | `?page, page_size` | `PaginatedResponse<SyncLog>` | |

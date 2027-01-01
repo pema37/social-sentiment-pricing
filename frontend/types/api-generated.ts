@@ -10921,7 +10921,7 @@ export interface components {
             sync_type: string;
             /**
              * Confirm Missing
-             * @description How many linked products are gone from the store, as the refused sync said ('<n> of the <m> linked products were not in what the store returned'). The sync then unlinks up to that many, and links the store's products with their SKUs in their place.
+             * @description How many linked store items (each variant of a product is one) are gone from the store: the number the refused sync named. The sync then unlinks up to that many, and links the store's items with their SKUs in their place.
              */
             confirm_missing?: number | null;
         };

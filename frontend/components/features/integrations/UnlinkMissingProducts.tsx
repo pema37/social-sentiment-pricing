@@ -1,6 +1,6 @@
 'use client';
 
-// Under a sync that missed most of a store's linked products and therefore unlinked none (BUG-574):
+// Under a sync that missed most of a store's linked items and therefore unlinked none (BUG-574):
 // the merchant says that they are gone from the store, and the next sync unlinks them.
 
 import { useState } from 'react';

@@ -18,7 +18,7 @@ vi.mock('next/image', () => ({
 }));
 
 const REFUSAL =
-  '450 of the 490 linked products were not in what the store returned. Nothing was unlinked: that many at once is more likely an incomplete fetch than products deleted from the store. Check the store connection and try again.';
+  '450 of the 490 linked store items (each variant of a product is one) were not in what the store returned. Nothing was unlinked: that many at once is more likely an incomplete fetch than products deleted from the store. Check the store connection and try again.';
 
 const store: Integration = {
   id: 'int-1',
@@ -126,7 +126,7 @@ describe('nothing to confirm', () => {
       'a fetch that found no product at all',
       {
         error_message:
-          'The store returned no products, but 12 products are linked. Nothing was unlinked. Check the store connection and try again.',
+          'The store returned no products, but 12 store items (each variant of a product is one) are linked. Nothing was unlinked. Check the store connection and try again.',
       },
     ],
     ['no error', { error_message: null, sync_status: 'idle' as const }],

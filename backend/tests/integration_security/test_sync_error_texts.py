@@ -270,7 +270,7 @@ class TestRunSyncStoresFixedTexts:
 
     async def test_the_syncs_own_text_stays(self, sync, monkeypatch, caplog):
         """A SyncError of the sync's own (written for the merchant) is stored as it is."""
-        own = "The store returned no products, but 3 products are linked. Nothing was unlinked."
+        own = "The store returned no products, but 3 store items are linked. Nothing was unlinked."
         monkeypatch.setattr(sync.service, "_sync_products", AsyncMock(side_effect=sync.module.SyncError(own)))
 
         raised = await self.run(sync, caplog)

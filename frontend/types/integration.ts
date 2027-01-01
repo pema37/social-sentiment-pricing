@@ -108,7 +108,7 @@ export interface IntegrationUpdate {
  */
 export interface SyncTriggerRequest {
   sync_type?: SyncType;  // Default: "full"
-  confirm_missing?: number;  // How many linked products the merchant says are gone from the store
+  confirm_missing?: number;  // How many linked store items (each variant is one) the merchant says are gone
 }
 
 /**

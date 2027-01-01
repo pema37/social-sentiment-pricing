@@ -133,7 +133,7 @@ class TestTheGuardCountsStoreItems:
         store = await a_migrated_store(db, merchant, post_ids)
         the_store_returns(sync, post_ids[:12])
 
-        with pytest.raises(sync.SyncError, match="18 of the 30 linked products"):
+        with pytest.raises(sync.SyncError, match="18 of the 30 linked store items"):
             await sync.handler(db).sync_all_products(store, "full")
 
         migrated = [link for link in await links_of_store(db, store) if link.external_variant_id is not None]

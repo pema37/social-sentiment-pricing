@@ -79,16 +79,19 @@ const MERCHANT_SENTENCES: ReadonlySet<string> = new Set([
   'This connection was started with a store URL that is not a Shopify shop domain. Please connect again with your-store.myshopify.com.',
 ]);
 
-/** A full sync's refusal to unlink most of a store's products at once, with their number first. */
-const MOST_PRODUCTS_MISSING =
-  /^(\d+) of the \d+ linked products were not in what the store returned\. Nothing was unlinked: that many at once is more likely an incomplete fetch than products deleted from the store\. Check the store connection and try again\.$/;
+/**
+ * A full sync's refusal to unlink most of a store's items at once, with their number first. Older
+ * rows hold the sentence that called them products (BUG-1151).
+ */
+const MOST_ITEMS_MISSING =
+  /^(\d+) of the \d+ linked (?:products|store items \(each variant of a product is one\)) were not in what the store returned\. Nothing was unlinked: that many at once is more likely an incomplete fetch than products deleted from the store\. Check the store connection and try again\.$/;
 
 /** Merchant sentences with numbers filled in (the sync's SyncError texts), shown as they are. */
 const MERCHANT_SENTENCE_PATTERNS: readonly RegExp[] = [
-  /^The store returned no products, but \d+ products are linked\. Nothing was unlinked\. Check the store connection and try again\.$/,
+  /^The store returned no products, but \d+ (?:products|store items \(each variant of a product is one\)) are linked\. Nothing was unlinked\. Check the store connection and try again\.$/,
   /^The store returned the same products again after \d+ pages; paging stopped\. Nothing was unlinked\.$/,
   /^Stopped after \d+ pages \(\d+ products\) and the store still reports more\. Nothing was unlinked\.$/,
-  MOST_PRODUCTS_MISSING,
+  MOST_ITEMS_MISSING,
 ];
 
 const FETCH_FAILED_PREFIX = 'Failed to fetch products:';
@@ -115,11 +118,11 @@ export function integrationErrorText(value: unknown): string | null {
 }
 
 /**
- * How many linked products the last sync missed in the store and refused to unlink at once, or null
+ * How many linked store items (each variant is one) the last sync missed in the store and refused to unlink at once, or null
  * when the stored error is another one. The merchant confirms a sync that unlinks them with this
  * number (BUG-574).
  */
 export function missingProductCount(value: unknown): number | null {
-  const refusal = typeof value === 'string' ? MOST_PRODUCTS_MISSING.exec(value.trim()) : null;
+  const refusal = typeof value === 'string' ? MOST_ITEMS_MISSING.exec(value.trim()) : null;
   return refusal ? Number(refusal[1]) : null;
 }

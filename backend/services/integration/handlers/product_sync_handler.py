@@ -507,8 +507,8 @@ class ProductSyncHandler:
         Args:
             integration: The integration to sync
             sync_type: "full" or "incremental"
-            confirm_missing: how many linked products the merchant has said are gone (the
-                number the refused sync named). A full sync then unlinks up to that many,
+            confirm_missing: how many linked store items the merchant has said are gone (the
+                number the refused sync named; each variant of a product is one). A full sync then unlinks up to that many,
                 even when they are most of the store (see MASS_UNLINK_MIN), and links the
                 store's items with their SKUs in their place (BUG-574). When it does not come
                 to that, the next full sync does it (replaced_products).
@@ -671,8 +671,8 @@ class ProductSyncHandler:
                 linked = await self.link_repo.count_active(integration.id)
                 if linked > 0:
                     raise SyncError(
-                        f"The store returned no products, but {linked} products are linked. "
-                        "Nothing was unlinked. Check the store connection and try again."
+                        f"The store returned no products, but {linked} store items (each variant of a product is one) "
+                        "are linked. Nothing was unlinked. Check the store connection and try again."
                     )
 
         return created, updated, deleted
@@ -824,8 +824,8 @@ class ProductSyncHandler:
         gone = products - {item[0] for item in linked - missing}
         if _are_most(missing, linked) or _are_most(gone, products):
             raise SyncError(
-                f"{len(missing)} of the {len(linked)} linked products were not in what the store returned. "
-                "Nothing was unlinked: that many at once is more likely an incomplete fetch than "
+                f"{len(missing)} of the {len(linked)} linked store items (each variant of a product is one) "
+                "were not in what the store returned. Nothing was unlinked: that many at once is more likely an incomplete fetch than "
                 "products deleted from the store. Check the store connection and try again."
             )
 
