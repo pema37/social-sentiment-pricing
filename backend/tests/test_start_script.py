@@ -335,3 +335,14 @@ def test_docker_compose_sets_up_a_new_volume_and_starts_the_api_alone():
         "python -m alembic upgrade head",
         "exec uvicorn main:app --host 0.0.0.0 --port 8000",
     ]
+
+
+def test_docker_compose_takes_the_keys_from_backend_env():
+    """That is where the documents put them. A line under `environment` wins, and is blank without the variable."""
+    compose = START_SH.parents[1] / "docker-compose.yml"
+    if not compose.exists():
+        pytest.skip("only backend/ is here")
+    text = compose.read_text(encoding="utf-8")
+
+    assert text.count("    env_file:\n      - ./backend/.env\n") == 3  # the API, the worker and beat
+    assert re.findall(r"^ +- \w+=\$.*$", text, re.MULTILINE) == []

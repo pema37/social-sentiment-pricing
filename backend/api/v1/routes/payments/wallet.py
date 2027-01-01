@@ -10,6 +10,10 @@ FIX (2026-12-11, auth-rv-2): a failed balance lookup answered 502 with the excep
 the answer is a fixed text.
 
 FIX (2026-12-24, BUG-726): no database connection is kept while the MNEE API is asked for a balance.
+
+FIX (2026-12-30, BUG-1064): PUT /payments/wallet asked for the MNEE service to check the address, and
+ignored its answer: without MNEE_API_KEY it answered 500, and an address with a character that no
+address has was stored. The format is checked with the request, which needs no settings.
 """
 
 import logging
@@ -21,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core.deps import get_current_user, get_user_and_release_connection
 from db.session import get_session
 from models.user import User
-from services.payment import MneeValidationError, get_mnee_service
+from services.payment import MneeService, MneeValidationError, get_mnee_service
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +62,10 @@ class WalletAddressUpdate(BaseModel):
         # BSV addresses are 25-34 characters
         if len(v) < 25 or len(v) > 34:
             raise ValueError("BSV address must be 25-34 characters")
+
+        # What is left of the service's check: the characters
+        if not MneeService.validate_bsv_address(v):
+            raise ValueError("BSV address has a character that no address has")
 
         return v
 
@@ -120,16 +128,6 @@ async def update_wallet(
     """
     Update user's BSV wallet address.
     """
-    # Validate address with MNEE service
-    try:
-        mnee_service = get_mnee_service()
-        mnee_service.validate_bsv_address(data.bsv_wallet_address)
-    except MneeValidationError as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e),
-        ) from e
-
     # Update user's wallet address
     current_user.bsv_wallet_address = data.bsv_wallet_address
     session.add(current_user)
@@ -141,7 +139,7 @@ async def update_wallet(
     balance = None
     balance_raw = None
     try:
-        balance_data = await mnee_service.get_balance(data.bsv_wallet_address)
+        balance_data = await get_mnee_service().get_balance(data.bsv_wallet_address)
         balance = balance_data.get("balance")
         balance_raw = balance_data.get("balance_raw")
     except Exception:
@@ -176,9 +174,7 @@ async def check_balance(
     Check balance for any BSV address.
     """
     try:
-        mnee_service = get_mnee_service()
-        mnee_service.validate_bsv_address(address)
-        balance_data = await mnee_service.get_balance(address)
+        balance_data = await get_mnee_service().get_balance(address)  # refuses what is no address
 
         return BalanceInfo(
             address=address,

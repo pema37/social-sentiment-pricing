@@ -363,7 +363,7 @@ class TestTheMentions:
 
         await jobs._process_pending_mentions(MagicMock(), batch_size=10)
 
-        assert said == ["gemini does not keep up: it gets no request for 60 s more"]
+        assert said == ["gemini does not keep up: this run stopped asking it"]
         recorded.assert_called_once_with("gemini", "no answer in time, or overloaded")
 
 

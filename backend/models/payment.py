@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID, uuid4
 
-from sqlalchemy import Column, DateTime, Text
+from sqlalchemy import Column, DateTime, Text, UniqueConstraint
 from sqlmodel import Field, SQLModel
 
 
@@ -49,7 +49,7 @@ class PaymentBase(SQLModel):
     payment_type: str = Field(default="subscription", max_length=20)
 
     # Transaction details
-    txid: str | None = Field(default=None, max_length=100, index=True, unique=True)
+    txid: str | None = Field(default=None, max_length=100, index=True)  # unique: Payment.__table_args__
     from_address: str | None = Field(default=None, max_length=50)
     to_address: str | None = Field(default=None, max_length=50)
     memo: str | None = Field(default=None, max_length=200)
@@ -65,6 +65,8 @@ class Payment(PaymentBase, table=True):
     """Payment transaction record."""
 
     __tablename__ = "payments"
+    # Named as in the migration batch24_001, so that a later one finds it in every database
+    __table_args__ = (UniqueConstraint("txid", name="uq_payments_txid"),)
 
     # Primary key - UUID type to match database column
     id: UUID = Field(default_factory=uuid4, primary_key=True)

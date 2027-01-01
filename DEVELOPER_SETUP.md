@@ -413,6 +413,14 @@ psql -l  # Lists all databases. Make sure ssp_dev is there.
 ```
 On an empty database, run `python init_db.py` first (section 2.5).
 
+### "The database has tables but no migration mark"
+`init_db.py` found tables that neither it nor a migration made, for example those of an older version of the script. If it is a local database, delete it with all its data and make it again:
+```bash
+dropdb ssp_dev && createdb ssp_dev   # your own PostgreSQL
+docker-compose down -v               # the one of docker-compose
+```
+For any other database, find out which migrations it already has, and mark the newest of them with `alembic stamp <revision>`.
+
 ### Frontend shows blank page or API errors
 Make sure:
 1. Backend is running on port 8000

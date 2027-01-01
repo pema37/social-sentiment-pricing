@@ -17,6 +17,7 @@ import os
 import pkgutil
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -25,6 +26,7 @@ from pathlib import Path
 
 import psycopg2
 import pytest
+from alembic.script import ScriptDirectory
 from cryptography.fernet import Fernet
 from sqlmodel import SQLModel
 
@@ -196,11 +198,67 @@ def test_every_table_and_view_a_migration_makes_is_there(database):
     assert made - GONE - tables - views == set()
 
 
-def dropped_by(migration: Path) -> set[str]:
-    """The tables that its upgrade() drops."""
+def upgrade_of(migration: Path) -> list[ast.AST]:
+    """All that its upgrade() is made of."""
     code = ast.parse(migration.read_text(encoding="utf-8")).body
     [upgrade] = [node for node in code if isinstance(node, ast.FunctionDef) and node.name == "upgrade"]
-    nodes = list(ast.walk(upgrade))
+    return list(ast.walk(upgrade))
+
+
+def names_given() -> dict[str, bool]:
+    """The constraints and indexes the migrations name and leave behind, and which of them are unique indexes."""
+    names = {}
+    for script in reversed(list(ScriptDirectory(str(BACKEND_DIR / "alembic")).walk_revisions())):
+        calls = [node for node in upgrade_of(Path(script.path)) if isinstance(node, ast.Call) and node.args]
+        for call in sorted(calls, key=lambda call: (call.lineno, call.col_offset)):
+            does, name = getattr(call.func, "attr", ""), call.args[0]
+            if isinstance(name, ast.Call) and name.args:  # op.f("...")
+                name = name.args[0]
+            if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
+                continue  # none given, so PostgreSQL names it, or one that is put together
+            if does in ("drop_constraint", "drop_index"):
+                names.pop(name.value, None)
+            elif does in ("create_unique_constraint", "create_foreign_key", "create_check_constraint", "create_index"):
+                names[name.value] = any(option.arg == "unique" and option.value.value for option in call.keywords)
+    return names
+
+
+def test_a_constraint_has_the_name_its_migration_gave_it(database):
+    """A later migration that changes it by name has to find it in this database as well."""
+    given = names_given()
+    assert {"uq_payments_txid", "fk_price_history_user_id", "uq_products_user_id_sku"} <= set(given)  # it finds them
+
+    returned, output = database.run("init_db.py")
+
+    assert returned == 0, output
+    constraints = {name for (name,) in database.sql("SELECT conname FROM pg_constraint")}
+    indexes = dict(database.sql("SELECT indexname, indexdef LIKE 'CREATE UNIQUE INDEX%' FROM pg_indexes"))
+    assert set(given) - constraints - set(indexes) == set()
+    others = {name: unique for name, unique in given.items() if name not in constraints}
+    assert {name: indexes[name] for name in others} == others
+
+
+@pytest.mark.parametrize("made_before", [False, True])
+def test_the_mark_has_room_for_the_name_of_every_migration(database, made_before):
+    """Alembic makes room for 32 characters, and one has 34 already: a longer one would be refused here only."""
+    longest = max(len(script.revision) for script in ScriptDirectory(str(BACKEND_DIR / "alembic")).walk_revisions())
+    assert longest > 32
+    if made_before:  # by Alembic, without a mark in it
+        database.sql("CREATE TABLE alembic_version (version_num varchar(32) PRIMARY KEY)")
+
+    returned, output = database.run("init_db.py")
+
+    assert returned == 0, output
+    assert {name for (name,) in database.holds()[2]} == newest_migrations()
+    [(room,)] = database.sql(
+        "SELECT character_maximum_length FROM information_schema.columns WHERE table_name = 'alembic_version'"
+    )
+    assert room >= longest
+
+
+def dropped_by(migration: Path) -> set[str]:
+    """The tables that its upgrade() drops."""
+    nodes = upgrade_of(migration)
     calls = [node for node in nodes if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "drop_table"]
     sql = [node.value for node in nodes if isinstance(node, ast.Constant) and isinstance(node.value, str)]
     names = re.findall(r"DROP TABLE (?:IF EXISTS )?(\w+)", " ".join(sql), re.IGNORECASE)
@@ -237,7 +295,27 @@ def test_a_database_with_tables_but_no_mark_is_left_alone(database):
 
     assert returned == 0, output
     assert "products" in output
+    assert "alembic stamp" in output  # what to do now
     assert database.holds() == ({"products"}, set(), [])
+
+
+def test_a_mark_without_any_table_is_not_taken_for_a_database(database):
+    """The migrations find nothing to do then either, and the app would start without its tables."""
+    database.sql("CREATE TABLE alembic_version (version_num varchar(32) PRIMARY KEY)")
+    database.sql("INSERT INTO alembic_version VALUES ('batch24_001')")
+
+    returned, output = database.run("init_db.py")
+
+    assert returned == 1, output
+    assert "none of the app's tables" in output
+    assert database.holds() == ({"alembic_version"}, set(), [("batch24_001",)])
+
+    # What it says to do
+    database.sql("DROP TABLE alembic_version")
+    returned, output = database.run("init_db.py")
+
+    assert returned == 0, output
+    assert "products" in database.holds()[0]
 
 
 def test_the_sample_table_of_a_new_neon_database_is_not_in_the_way(database):
@@ -279,10 +357,105 @@ def test_two_containers_that_start_at_once_do_not_get_in_each_others_way(databas
     assert len(database.holds()[0]) > 20
 
 
+# Runs init_db.py with shorter limits, as the arguments say
+SHORTER = """
+import sys
+
+import init_db
+
+init_db.LOCK_WAIT, init_db.CONNECT_SECONDS = sys.argv[1], int(sys.argv[2])
+init_db.main()
+"""
+
+
+@pytest.fixture
+def shorter(tmp_path):
+    script = tmp_path / "shorter.py"
+    script.write_text(SHORTER, encoding="utf-8")
+    return str(script)
+
+
+def ends(process: subprocess.Popen) -> tuple[int, str]:
+    """Within a minute, and not after the limits the script has of its own."""
+    try:
+        output, _ = process.communicate(timeout=60)
+    finally:
+        process.kill()
+    return process.returncode, output
+
+
+def test_another_container_that_never_ends_is_not_waited_for(database, shorter):
+    key = re.search(r"^LOCK = (\d+)", INIT_DB.read_text(encoding="utf-8"), re.MULTILINE)[1]
+    holder = database.connect()
+    holder.cursor().execute(f"SELECT pg_advisory_lock({key})")
+    try:
+        returned, output = ends(database.start(shorter, "200ms", "10"))
+    finally:
+        holder.close()
+
+    assert returned == 1, output
+    assert "something else has been setting it up" in output
+    assert database.holds() == (set(), set(), [])
+
+
+def test_a_server_that_takes_the_connection_and_says_nothing_is_not_waited_for(shorter):
+    with tempfile.TemporaryDirectory(prefix="pg") as folder, socket.socket(socket.AF_UNIX) as silent:
+        silent.bind(f"{folder}/.s.PGSQL.5432")
+        silent.listen()
+
+        returned, output = ends(Database(folder, "nobody").start(shorter, "200ms", "2"))
+
+    assert returned == 1, output
+    assert "it did not answer" in output
+
+
 def test_a_database_that_does_not_answer_is_named_without_its_address(tmp_path):
     returned, output = Database(str(tmp_path), "nobody").run("init_db.py")
 
     assert returned == 1
     assert len(output.splitlines()) == 1, output  # the migrations say the rest
+    assert "it did not answer" in output
     assert "s3cret" not in output
     assert str(tmp_path) not in output
+
+
+def test_a_refusal_says_what_was_wrong_and_no_name(server):
+    missing = Database(server, "not_there")
+    stranger = Database(server, "postgres")
+    stranger.environment["DATABASE_URL"] = stranger.environment["DATABASE_URL"].replace("tester", "stranger")
+
+    for database, said in ((missing, "has no database"), (stranger, "refused the user or the password")):
+        returned, output = database.run("init_db.py")
+
+        assert returned == 1
+        assert said in output
+        assert len(output.splitlines()) == 1, output
+        assert not re.search("not_there|stranger|s3cret", output)
+
+
+# As libpq says it. The server of these tests asks for no password.
+REFUSED = 'connection to server at "db.example" (192.0.2.1), port 5432 failed: FATAL:  '
+
+
+@pytest.mark.parametrize(
+    ("error", "said"),
+    [
+        (f'{REFUSED}password authentication failed for user "owner"', "refused the user or the password"),
+        ('connection to server at "db.example" failed: fe_sendauth: no password supplied', "refused the user"),
+        (f"{REFUSED}sorry, too many clients already", "it refused the connection"),
+        ('could not translate host name "db.example" to address: nodename nor servname known', "did not answer"),
+    ],
+)
+def test_the_kind_of_a_failure(error, said, tmp_path):
+    script = tmp_path / "say.py"
+    script.write_text(
+        "import sys, init_db, sqlalchemy.exc as exc\n"
+        "print(init_db.what_failed(exc.OperationalError('', {}, Exception(sys.argv[1]))))\n",
+        encoding="utf-8",
+    )
+
+    returned, output = Database(str(tmp_path), "nobody").run(str(script), error)
+
+    assert returned == 0, output
+    assert said in output
+    assert not re.search("example|owner|192", output)

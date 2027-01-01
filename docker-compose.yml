@@ -42,20 +42,14 @@ services:
     ports:
       - "8000:8000"
     environment:
-      # AP-019: Added ENCRYPTION_KEY and JWT_SECRET_KEY — previously missing,
-      # causing startup crash (Settings validator rejects empty values).
-      # AP-019: Renamed SHOPIFY_API_KEY/SECRET → SHOPIFY_CLIENT_ID/SECRET to
-      # match core/config.py field names. Wrong names caused Shopify OAuth to
-      # silently use None for client credentials.
+      # The keys (JWT_SECRET_KEY, ENCRYPTION_KEY, SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET)
+      # come from backend/.env. A line for one here would win over that file, and be blank
+      # unless the shell has the variable too: the services stopped at the start.
       - DATABASE_URL=postgresql://ssp_user:ssp_password@db:5432/ssp_db
       - REDIS_URL=redis://redis:6379/0
       - CELERY_BROKER_URL=redis://redis:6379/1
       - ENVIRONMENT=development
       - DEBUG=true
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
-      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
-      - SHOPIFY_CLIENT_ID=${SHOPIFY_CLIENT_ID}
-      - SHOPIFY_CLIENT_SECRET=${SHOPIFY_CLIENT_SECRET}
     env_file:
       - ./backend/.env
     depends_on:
@@ -88,10 +82,6 @@ services:
       - CELERY_BROKER_URL=redis://redis:6379/1
       - ENVIRONMENT=development
       - DEBUG=true
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
-      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
-      - SHOPIFY_CLIENT_ID=${SHOPIFY_CLIENT_ID}
-      - SHOPIFY_CLIENT_SECRET=${SHOPIFY_CLIENT_SECRET}
     env_file:
       - ./backend/.env
     depends_on:
@@ -118,8 +108,6 @@ services:
       - CELERY_BROKER_URL=redis://redis:6379/1
       - ENVIRONMENT=development
       - DEBUG=true
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
-      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
     env_file:
       - ./backend/.env
     depends_on:

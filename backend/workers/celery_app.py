@@ -59,6 +59,8 @@ Patch history:
                         [FIXED] Celery's own line about a task that failed or is tried again repeats no
                          library's text any more, and names the error that was raised, not the parent
                          class Celery puts in the place of one it cannot pickle (BUG-833).
+  PATCHED (2026-12-30): [FIXED] a worker that had once lost Redis while jobs ran did not end at the next
+                         deploy, and what ran then came back 12 hours later (ForgetLostJobs, BUG-1066).
 
 DEPLOY COMMANDS (what workers/supervisor.py, which start.sh starts, runs in the container next to the API):
 
@@ -86,7 +88,7 @@ import sys
 from contextvars import Token
 from urllib.parse import urlsplit
 
-from celery import Celery
+from celery import Celery, bootsteps
 from celery.exceptions import Reject, Retry, TimeLimitExceeded
 from celery.schedules import crontab
 from celery.signals import (
@@ -700,6 +702,33 @@ celery_app.conf.update(
     task_routes=TASK_ROUTES,
     task_default_queue="celery",
 )
+
+
+# ---------------------------------------------------------------------------
+# The jobs of a lost connection (2026-12-30)
+# ---------------------------------------------------------------------------
+# When the connection to Redis is lost, Celery 5.6.2 lets go of the jobs that run: it drops their
+# results, and Redis gives them out again. But it keeps them in its list of the jobs at work, for good,
+# and does not count their results. At the next deploy the worker waited 30 s for them, and then 30 s
+# more for the processes they had run in, which wait at their end until all their results are counted.
+# The supervisor gives it 45 s and killed it, so that a job that really was at work then was not put back
+# into the queue: it came back only after CELERY_VISIBILITY_TIMEOUT, 12 hours (BUG-1066).
+class ForgetLostJobs(bootsteps.StartStopStep):
+    """Runs each time the worker has connected to Redis, before it takes a job."""
+
+    def start(self, consumer):
+        from celery.worker import state  # not for the API, which only queues jobs: it brings the whole worker
+
+        counters = getattr(getattr(consumer.pool, "_pool", None), "_on_ready_counters", {})
+        for request in tuple(state.active_requests):
+            state.task_ready(request)
+            counter = counters.get(request.worker_pid)  # None: the process is gone
+            if counter is not None:
+                with counter.get_lock():
+                    counter.value += 1
+
+
+celery_app.steps["consumer"].add(ForgetLostJobs)
 
 # ---------------------------------------------------------------------------
 # Beat schedule

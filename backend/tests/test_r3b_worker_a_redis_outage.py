@@ -1,7 +1,7 @@
 """
 A Redis that is away for long, or that goes away without a word, costs the worker no job (2026-12-23).
 
-Three things the time limits of tests/test_r3b_worker_a_connection_settings.py do not show:
+Four things the time limits of tests/test_r3b_worker_a_connection_settings.py do not show:
 
   * Celery gives up a broker it cannot reach after 100 tries, 47 minutes: the worker ends with an
     "Unrecoverable error" (with jobs running, its process even stays alive) and nothing starts it
@@ -11,12 +11,17 @@ Three things the time limits of tests/test_r3b_worker_a_connection_settings.py d
     more, was thrown away when the worker had no free process.
   * retry_on_timeout has to stay on for the broker. With it off, the first job an idle worker took
     after Redis had vanished was lost, and a job that had just ended ran again.
+  * Celery 5.6.2 keeps the jobs that ran when the connection was lost in its list of those at work, and
+    never counts their results. At the next deploy the worker needed a minute to end: the supervisor
+    killed it, and a job that was at work then came back only 12 hours later (BUG-1066, 2026-12-30; seen
+    with a real worker and Redis).
 
 No Redis is needed: refused connections are simulated, and the vanished Redis is a socket of the test.
 """
 
 import contextlib
 import importlib
+import multiprocessing
 import socket
 import threading
 import time
@@ -178,3 +183,32 @@ def test_a_job_taken_just_after_redis_vanished_is_noted_on_a_new_connection(conn
 
     assert [b"HSET", b"unacked", b"after"] in [words[:3] for words in quiet_redis.commands]
     channel.qos.ack("after")  # so that closing the channel gives nothing back
+
+
+class AJob:
+    """One Celery has given to a process of the worker."""
+
+    def __init__(self, id_, worker_pid):
+        self.id, self.name, self.worker_pid = id_, "a.job", worker_pid
+
+
+def test_a_worker_that_has_connected_again_forgets_the_jobs_it_lost(celery_app):
+    from celery.worker import state
+
+    taken = {pid: multiprocessing.Value("i", 5) for pid in (11, 12)}  # results of each process, as it is told
+    pool = SimpleNamespace(is_green=False, _pool=SimpleNamespace(_on_ready_counters=taken))
+    controller = SimpleNamespace(use_eventloop=True)
+    consumer = Consumer(lambda _: None, app=celery_app, hostname="worker@here", pool=pool, controller=controller)
+    [forgets] = [step for step in consumer.steps if step.name == "workers.celery_app.ForgetLostJobs"]
+    assert consumer.steps.index(forgets) < len(consumer.steps) - 1  # the last one takes the jobs
+    assert consumer.steps[-1].last
+
+    lost = [AJob("one", 11), AJob("of a process that is gone", 13)]
+    try:
+        for job in lost:
+            state.task_accepted(job)
+        forgets.start(consumer)
+        assert (state.requests, list(state.active_requests)) == ({}, [])
+        assert {pid: counter.value for pid, counter in taken.items()} == {11: 6, 12: 5}
+    finally:
+        state.reset_state()
