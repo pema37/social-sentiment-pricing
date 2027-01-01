@@ -71,7 +71,7 @@ class TestSentimentAnalyzeRequest:
     @pytest.mark.parametrize("field", ["text", "source", "author", "url"])
     @pytest.mark.parametrize("character", ["\x00", "\ud83d"], ids=["NUL", "half a surrogate pair"])
     def test_a_text_the_database_refuses_raises(self, schema, field, character):
-        """It was a 500, and a bulk request then stored none of its texts (BUG-839)."""
+        """It was a 503, and a bulk request then stored none of its texts (BUG-839)."""
         with pytest.raises(ValidationError):
             schema(**{"text": "test", field: f"a{character}b"})
 
