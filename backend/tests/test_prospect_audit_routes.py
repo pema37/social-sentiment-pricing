@@ -67,6 +67,7 @@ EMPTY_TEASER = {
     "avg_gap_percent": None,
     "top_products": [],
     "remaining_products_count": 0,
+    "assumed_daily_units": 3,
 }
 NO_PRODUCTS = {"detail": "Could not fetch products from the provided store URL."}
 

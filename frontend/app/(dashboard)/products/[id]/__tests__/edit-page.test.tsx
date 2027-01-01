@@ -77,7 +77,7 @@ const field = (name: string) => document.querySelector(`[name="${name}"]`) as HT
 const type = (name: string, value: string) => fireEvent.change(field(name), { target: { value } });
 const form = () => document.querySelector('form') as HTMLFormElement;
 const autoPricing = () =>
-  screen.getByText('Automatically adjust prices based on sentiment').closest('.flex')?.querySelector('button') as HTMLButtonElement;
+  screen.getByText('Auto-Pricing').closest('.flex')?.querySelector('button') as HTMLButtonElement;
 
 it('shows what was changed since, and a save sends what the merchant changes', async () => {
   stored = { ...stored, auto_pricing_enabled: true, max_price: '30.00' };
