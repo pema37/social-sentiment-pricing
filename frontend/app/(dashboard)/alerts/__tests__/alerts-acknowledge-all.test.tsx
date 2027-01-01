@@ -58,12 +58,26 @@ describe('"Acknowledge All" on the alerts page', () => {
     };
   });
 
-  async function acknowledgeAll(severity: string) {
+  function renderPage() {
     render(
       <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
         <AlertsPage />
       </QueryClientProvider>
     );
+  }
+
+  // BUG-1153: the header read "Loading..." for good.
+  it('is off, and the page says why, when the numbers cannot be loaded', async () => {
+    server.use(http.get(`${API}/stats`, () => HttpResponse.json({ detail: 'No' }, { status: 500 })));
+    renderPage();
+
+    expect(await screen.findByText('The number of unread alerts could not be loaded.')).toBeTruthy();
+    expect(screen.queryByText('Loading...')).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Acknowledge All' }).disabled).toBe(true);
+  });
+
+  async function acknowledgeAll(severity: string) {
+    renderPage();
     if (severity) {
       fireEvent.change(screen.getByDisplayValue('All severities'), { target: { value: severity } });
     }

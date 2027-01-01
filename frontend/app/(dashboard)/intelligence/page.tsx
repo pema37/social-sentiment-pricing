@@ -38,6 +38,9 @@ export default function IntelligencePage() {
     min_recommendations: 5,
   });
 
+  // The dashboard's answer holds a short list of them: it is there when their own request is late or fails.
+  const shownCategories = categories ?? dashboard?.top_categories;
+
   function handleRefresh() {
     queryClient.invalidateQueries({ queryKey: intelligenceKeys.all });
   }
@@ -131,8 +134,8 @@ export default function IntelligencePage() {
 
       {/* Category Performance Table — full width */}
       <CategoryPerformanceTable
-        categories={categories ?? dashboard?.top_categories ?? []}
-        isLoading={categoriesLoading && dashboardLoading}
+        categories={shownCategories ?? []}
+        isLoading={!shownCategories && (categoriesLoading || dashboardLoading)}
       />
 
       {/* Outcome Tracking — the feedback loop */}

@@ -9,6 +9,7 @@ import { useState, useEffect } from 'react';
 import { usePathname, useRouter } from 'next/navigation';
 import { Sidebar } from './Sidebar';
 import { Topbar } from './Topbar';
+import { LoadFailedNotice } from './LoadFailedNotice';
 import { Menu, X, User, LogOut } from 'lucide-react';
 import { useSignOut } from '@/lib/hooks/use-auth';
 import { useShopifyEmbedded } from '@/lib/context/shopify-embedded';
@@ -156,6 +157,8 @@ function ShellFrame({ children }: DashboardShellProps) {
 
         {/* Page content */}
         <main className="p-4 lg:p-10">
+          {/* The key: a try that is not over when the page is left is none of the next page's. */}
+          <LoadFailedNotice key={pathname} />
           {children}
         </main>
       </div>

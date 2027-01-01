@@ -76,7 +76,8 @@ export function shouldToastMutationError(mutation: FailedMutation): boolean {
  * Global error handler for queries and mutations.
  * - A failed authentication (401: isAuthError) → redirect to login (standalone mode only; inside
  *   the Shopify admin nothing navigates: handleAuthFailure)
- * - Queries: nothing else (each screen shows its own query error)
+ * - Queries: nothing else (a screen may show its own query error; the dashboard says above every
+ *   page that something on it could not be loaded: components/layout/LoadFailedNotice.tsx)
  * - Mutations: a toast with the human-readable message, for a mutation that asks for it and
  *   has no onError of its own (shouldToastMutationError)
  *

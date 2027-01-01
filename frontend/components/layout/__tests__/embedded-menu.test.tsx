@@ -71,12 +71,16 @@ async function openDocument(mode: DocumentMode, url: string) {
   mocks.pathname = new URL(url, 'https://app.example.test').pathname;
   const provider = await import('@/lib/context/shopify-embedded');
   const shell = await import('@/components/layout/DashboardShell');
+  const { QueryClient, QueryClientProvider } = await import('@tanstack/react-query');
+  const queryClient = new QueryClient();
   const ui = () => (
-    <provider.ShopifyEmbeddedProvider>
-      <shell.DashboardShell>
-        <p>page</p>
-      </shell.DashboardShell>
-    </provider.ShopifyEmbeddedProvider>
+    <QueryClientProvider client={queryClient}>
+      <provider.ShopifyEmbeddedProvider>
+        <shell.DashboardShell>
+          <p>page</p>
+        </shell.DashboardShell>
+      </provider.ShopifyEmbeddedProvider>
+    </QueryClientProvider>
   );
   const view = render(ui());
   /** A client navigation: the URL and the pathname change, the document stays. */

@@ -13,7 +13,7 @@ export default function AlertsPage() {
   const inbox = useAlertsPage();
   const { statusFilter, severityFilter } = inbox;
 
-  const { data: stats } = useAlertStats();
+  const { data: stats, isLoading: areStatsLoading } = useAlertStats();
   const acknowledgeAll = useAcknowledgeAllAlerts();
 
   const handleAcknowledgeAll = () => {
@@ -30,7 +30,9 @@ export default function AlertsPage() {
         <div>
           <h1 className="text-2xl font-bold text-gray-900">Alerts</h1>
           <p className="text-gray-600 mt-1">
-            {stats ? `${stats.total_unread} unread · ${stats.recent_24h} in last 24h` : 'Loading...'}
+            {stats
+              ? `${stats.total_unread} unread · ${stats.recent_24h} in last 24h`
+              : areStatsLoading ? 'Loading...' : 'The number of unread alerts could not be loaded.'}
           </p>
         </div>
 

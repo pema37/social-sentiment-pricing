@@ -18,7 +18,7 @@ vi.mock('@/components/features/intelligence', () => ({
   ExperimentStatusCard: function M(p: EP) { return <div data-testid="experiment-status-card">{p.experiments?.length ?? 0} experiments</div>; },
   CalibrationChart: function M(p: CP) { return <div data-testid="calibration-chart">{p.reports?.length ?? 0} reports</div>; },
   DriftAlertsList: function M(p: DP) { return <div data-testid="drift-alerts-list">{p.alerts?.length ?? 0} alerts</div>; },
-  CategoryPerformanceTable: function M(p: TP) { return <div data-testid="category-performance-table">{p.categories?.length ?? 0} categories</div>; },
+  CategoryPerformanceTable: function M(p: TP) { return <div data-testid="category-performance-table">{p.isLoading ? 'loading' : `${p.categories?.length ?? 0} categories`}</div>; },
   OutcomeDashboard: function M(p: OP) { return <div data-testid="outcome-dashboard">days={p.days ?? 30}</div>; },
 }));
 
@@ -62,6 +62,7 @@ vi.mock('@/lib/hooks/use-intelligence', () => ({
 }));
 
 import IntelligencePage from '@/app/(dashboard)/intelligence/page';
+import { useCategoryPerformance, useIEDashboard } from '@/lib/hooks/use-intelligence';
 
 function createWrapper() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
@@ -95,6 +96,18 @@ describe('Intelligence Dashboard Page', () => {
     expect(screen.getByTestId('calibration-chart').textContent).toContain('1 reports');
     expect(screen.getByTestId('drift-alerts-list').textContent).toContain('1 alerts');
     expect(screen.getByTestId('category-performance-table').textContent).toContain('1 categories');
+  });
+
+  // BUG-1153: "No category data yet." while the dashboard's answer, which holds the list too, was on its way.
+  it.each([
+    ['is still loading', true, 'loading'],
+    ['failed too', false, '0 categories'],
+  ])('waits for the dashboard when the categories failed: it %s', (_name, isLoading, shown) => {
+    const answer = (hook: unknown, value: object) => (hook as ReturnType<typeof vi.fn>).mockReturnValueOnce(value);
+    answer(useIEDashboard, { data: undefined, isLoading, isFetching: isLoading });
+    answer(useCategoryPerformance, { data: undefined, isLoading: false });
+    render(<IntelligencePage />, { wrapper: createWrapper() });
+    expect(screen.getByTestId('category-performance-table').textContent).toBe(shown);
   });
 
   it('has time range options', () => {
