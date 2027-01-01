@@ -18,6 +18,8 @@ merchant cleared were stored as 0-6 UTC), and a null for a setting that cannot b
 refused (422).
 """
 
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -113,6 +115,7 @@ async def update_settings(
 
     for key, value in update_data.items():
         setattr(settings, key, value)
+    settings.updated_at = datetime.now(UTC)  # the column has no onupdate (BUG-1152)
 
     db.add(settings)
     await db.commit()

@@ -408,6 +408,19 @@ async def test_saving_settings_pushes_no_price(app, api, session_factory, store)
     assert (await stored_settings(session_factory, merchant)).auto_approve_max_decrease == Decimal("10")
 
 
+async def test_a_save_stores_when_it_was_made(api, session_factory):
+    """The answer's updated_at was null however often the merchant had saved the settings (BUG-1152)."""
+    merchant = await a_merchant(session_factory, auto_approve_max_decrease=Decimal("1.00"))
+    assert (await stored_settings(session_factory, merchant)).updated_at is None
+    api.user_id = merchant.user_id
+
+    response = await api.client.patch("/api/v1/pricing/settings", json={"auto_approve_max_decrease": 10})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["updated_at"] is not None
+    assert (await stored_settings(session_factory, merchant)).updated_at is not None
+
+
 # ---------------------------------------------------------------------------
 # A first save stores what it is sent (nulls included)
 # ---------------------------------------------------------------------------
