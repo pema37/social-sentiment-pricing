@@ -494,6 +494,8 @@ class TestGetRulePerformance:
         o1.outcome_score = Decimal("0.5")
         o1.revenue_change_percent = Decimal("10.00")
         o1.revenue_change = Decimal("100")
+        o1.revenue_7d_after = None
+        o1.price_applied_at = datetime(2026, 1, 1)
         o1.original_confidence = Decimal("0.85")
 
         o2 = MagicMock()
@@ -501,6 +503,8 @@ class TestGetRulePerformance:
         o2.outcome_score = Decimal("-0.3")
         o2.revenue_change_percent = Decimal("-5.00")
         o2.revenue_change = Decimal("-50")
+        o2.revenue_7d_after = None
+        o2.price_applied_at = datetime(2026, 1, 2)
         o2.original_confidence = Decimal("0.70")
 
         mock_result = MagicMock()
@@ -512,6 +516,7 @@ class TestGetRulePerformance:
         assert result["total_outcomes"] == 2
         assert result["positive_outcomes"] == 1
         assert result["negative_outcomes"] == 1
+        assert (result["total_revenue_impact"], result["avg_revenue_change_percent"]) == (50, Decimal("2.50"))
 
 
 # ============================================================

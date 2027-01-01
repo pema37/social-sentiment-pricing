@@ -115,7 +115,8 @@ export interface AccuracyStatsResponse {
   inconclusive_count: number;
   overall_success_rate: string;
   avg_outcome_score: string;
-  total_revenue_impact: string;
+  /** The 7 days after each price change less those before; null while none is measured. */
+  total_revenue_impact: string | null;
   avg_revenue_change_percent: string | null;
   by_rule_type: Record<string, RuleTypeStats>;
   top_performing_rules: RulePerformanceSummary[];

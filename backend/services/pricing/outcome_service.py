@@ -750,7 +750,7 @@ class OutcomeService:
                 "success_rate": Decimal("0"),
                 "avg_outcome_score": Decimal("0"),
                 "avg_revenue_change_percent": None,
-                "total_revenue_impact": Decimal("0"),
+                "total_revenue_impact": None,
                 "avg_confidence": Decimal("0"),
                 "confidence_accuracy_correlation": None,
             }
@@ -762,12 +762,7 @@ class OutcomeService:
         total = len(outcomes)
         conclusive = _conclusive(outcomes)
 
-        revenue_changes = [o.revenue_change_percent for o in outcomes if o.revenue_change_percent is not None]
-        avg_revenue_change = None
-        if revenue_changes:
-            avg_revenue_change = (sum(revenue_changes) / len(revenue_changes)).quantize(Decimal("0.01"))
-
-        total_revenue_impact = sum(o.revenue_change for o in outcomes)
+        total_revenue_impact, avg_revenue_change = _revenue_figures(outcomes)
 
         avg_confidence = (sum(o.original_confidence for o in outcomes) / total).quantize(Decimal("0.01"))
 
@@ -821,7 +816,7 @@ class OutcomeService:
                 "inconclusive_count": 0,
                 "overall_success_rate": Decimal("0"),
                 "avg_outcome_score": Decimal("0"),
-                "total_revenue_impact": Decimal("0"),
+                "total_revenue_impact": None,
                 "avg_revenue_change_percent": None,
                 "by_rule_type": {},
                 "top_performing_rules": [],
@@ -834,12 +829,7 @@ class OutcomeService:
         total = len(outcomes)
         conclusive = _conclusive(outcomes)
 
-        total_revenue_impact = sum(o.revenue_change for o in outcomes)
-
-        revenue_changes = [o.revenue_change_percent for o in outcomes if o.revenue_change_percent is not None]
-        avg_revenue_change = None
-        if revenue_changes:
-            avg_revenue_change = (sum(revenue_changes) / len(revenue_changes)).quantize(Decimal("0.01"))
+        total_revenue_impact, avg_revenue_change = _revenue_figures(outcomes)
 
         of_type: dict[str, list[RecommendationOutcome]] = {}
         for o in outcomes:
@@ -849,7 +839,7 @@ class OutcomeService:
                 "count": len(its),
                 "positive": sum(1 for o in its if o.outcome_label == OutcomeLabel.POSITIVE),
                 "inconclusive": len(its) - len(_conclusive(its)),
-                "revenue_impact": float(sum(o.revenue_change for o in its)),
+                "revenue_impact": float(_revenue_figures(its)[0] or 0),
                 "success_rate": float(_success_rate(_conclusive(its))),
             }
             for rule_type, its in of_type.items()
@@ -954,6 +944,35 @@ def _average_score(conclusive: Sequence[RecommendationOutcome]) -> Decimal:
     if not conclusive:
         return Decimal("0")
     return (sum(o.outcome_score for o in conclusive) / len(conclusive)).quantize(Decimal("0.01"))
+
+
+def _revenue_figures(outcomes: Sequence[RecommendationOutcome]) -> tuple[Decimal | None, Decimal | None]:
+    """
+    (what the revenue changed by in all, the average change in percent): the 7 days after each price
+    change beside the 7 days before it. None each while none is measured; no percent of a revenue of 0.
+
+    A product's sales count once: a change within 7 days of the last one counted is left out, for a
+    price may change every day. Those sales are what the measurement task writes. The sum read
+    revenue_change, which only record_outcome writes, for a recommendation that no apply has recorded:
+    it was 0.00 whatever was measured (BUG-1158). A change recorded by hand is added as it is.
+    """
+    changes: list[tuple[Decimal, Decimal | None]] = []
+    counted_until: dict[UUID, datetime] = {}
+    for o in sorted(outcomes, key=lambda o: o.price_applied_at):
+        if o.revenue_7d_after is None or o.measurement_window_hours <= 0:
+            if o.revenue_change or o.revenue_change_percent is not None:  # recorded by hand
+                changes.append((o.revenue_change, o.revenue_change_percent))
+        elif o.product_id not in counted_until or o.price_applied_at >= counted_until[o.product_id]:
+            counted_until[o.product_id] = o.price_applied_at + timedelta(days=7)
+            before = o.revenue_before * 7 * 24 / o.measurement_window_hours
+            change = o.revenue_7d_after - before
+            changes.append((change, change / before * 100 if before > 0 else None))
+    percents = [percent for _, percent in changes if percent is not None]
+    cent = Decimal("0.01")
+    return (
+        sum(money for money, _ in changes).quantize(cent) if changes else None,
+        (sum(percents) / len(percents)).quantize(cent) if percents else None,
+    )
 
 
 # ──────────────────────────────────────────────

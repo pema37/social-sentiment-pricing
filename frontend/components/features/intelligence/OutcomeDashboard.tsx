@@ -199,7 +199,7 @@ function AccuracySummaryItems({ stats }: { stats: AccuracyStats }) {
       bg: 'bg-blue-50',
     },
     {
-      label: 'Revenue Impact (store currency)',
+      label: 'Revenue Impact, First 7 Days (store currency)',
       value: figure(formatRevenueImpact(stats.total_revenue_impact)),
       icon: TrendingUp,
       color: 'text-purple-600',

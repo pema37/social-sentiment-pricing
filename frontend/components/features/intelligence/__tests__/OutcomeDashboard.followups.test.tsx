@@ -3,7 +3,7 @@
 // R9-F (R7-C follow-ups, BUG-495 follow-up):
 // - The summary strip showed overall_success_rate as the API sends it, a percentage string
 //   ("59.70"), without "%", and total_revenue_impact, a sum of money ("4210.00"), as it came. They
-//   read "59.7%" and "+4,210.00" now, under "Revenue Impact (store currency)": the API does not say
+//   read "59.7%" and "+4,210.00" now, under "Revenue Impact ... (store currency)": the API does not say
 //   the currency, so no symbol is invented.
 // - When a refresh of the summary failed while figures were shown, the strip kept them without a
 //   word; the list says so in the same case. The strip now does too, in its own live region.
@@ -188,7 +188,7 @@ describe('OutcomeDashboard summary strip: what the figures are (R9-F)', () => {
 
     expect(await screen.findByText('59.7%')).toBeTruthy();
     expect(screen.getByText('+4,210.00')).toBeTruthy();
-    expect(screen.getByText('Revenue Impact (store currency)')).toBeTruthy();
+    expect(screen.getByText('Revenue Impact, First 7 Days (store currency)')).toBeTruthy();
     const strip = summaryStrip();
     // The bare API strings were shown before.
     expect(within(strip).queryByText('59.70')).toBeNull();

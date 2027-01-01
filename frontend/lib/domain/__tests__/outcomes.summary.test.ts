@@ -96,9 +96,13 @@ describe('formatRevenueImpact', () => {
   });
 
   it('is a dash, read out, for an amount it cannot read', () => {
-    for (const bad of [null, undefined, '', 'abc', 'NaN', Number.POSITIVE_INFINITY, {}]) {
+    for (const bad of [undefined, '', 'abc', 'NaN', Number.POSITIVE_INFINITY, {}]) {
       expect(formatRevenueImpact(bad)).toEqual({ text: '—', srText: 'Revenue impact not recorded' });
     }
+  });
+
+  it('is a dash, not "0.00", while no outcome is measured (BUG-1158)', () => {
+    expect(formatRevenueImpact(null)).toEqual({ text: '—', srText: 'No revenue change measured for the prices applied in this period' });
   });
 });
 

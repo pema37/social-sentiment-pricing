@@ -14,7 +14,7 @@ On the databases of tests/test_price_kept_once_the_stores_have_it.py.
 # ruff: noqa: F811
 
 import importlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -40,7 +40,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(180)]
 NO_RESULT = (OutcomeLabel.INCONCLUSIVE, "0")
 
 
-async def outcomes(shop, *results, rule_id=None, revenue="10.00"):
+async def outcomes(shop, *results, rule_id=None, revenue="10.00", **fields):
     """One outcome of the rule (by default the shop's) for each (label, score)."""
     for label, score in results:
         recommendation_id = await shop.recommendation(RecommendationStatus.APPLIED)
@@ -60,7 +60,7 @@ async def outcomes(shop, *results, rule_id=None, revenue="10.00"):
                     outcome_label=label,
                     outcome_score=Decimal(score),
                     original_confidence=Decimal("0.80"),
-                    price_applied_at=datetime.now(UTC),
+                    **{"price_applied_at": datetime.now(UTC), **fields},
                 )
             )
             await db.commit()
@@ -108,3 +108,72 @@ async def test_a_rule_without_a_result_is_neither_good_nor_bad(app, sessions):
     of_type = stats["by_rule_type"]["time_based"]  # its count tells this 0 from "none succeeded"
     assert (of_type["success_rate"], of_type["count"], of_type["inconclusive"]) == (0, 2, 2)
     assert (stats["top_performing_rules"], stats["worst_performing_rules"]) == ([], [])
+
+
+async def measured(shop, before, after_7_days, **fields):
+    """An applied price's outcome as the measurement task leaves it: no revenue_change (BUG-1158)."""
+    fields = {"measurement_window_hours": 168, **fields}
+    await outcomes(
+        shop, NO_RESULT, revenue="0", revenue_before=Decimal(before), revenue_7d_after=Decimal(after_7_days), **fields
+    )
+
+
+def revenue(figures):
+    return [(each["total_revenue_impact"], each["avg_revenue_change_percent"]) for each in figures]
+
+
+async def test_the_revenue_impact_is_what_the_task_measured(app, sessions):
+    """The 7 days after each change less the 7 days before: it was 0.00 for every merchant (BUG-1158)."""
+    shop = await a_shop(sessions)
+    await shop.rule()
+    await measured(shop, "100.00", "130.00", price_applied_at=datetime.now(UTC) - timedelta(days=20))
+    await measured(shop, "80.00", "60.00", price_applied_at=datetime.now(UTC) - timedelta(days=10))
+    await outcomes(shop, NO_RESULT, revenue="0", measurement_window_hours=0)  # applied, not measured yet
+
+    stats, rule = await figures(app, shop)
+
+    assert revenue((stats, rule)) == [(Decimal("10.00"), Decimal("2.50"))] * 2
+    assert stats["by_rule_type"]["time_based"]["revenue_impact"] == 10.0
+
+
+async def test_the_same_sales_count_once_when_the_price_changed_every_day(app, sessions):
+    """The changes of days 0 to 6 share most of the 7 days after them: +30.00, not seven times that."""
+    shop = await a_shop(sessions)
+    await shop.rule()
+    start = datetime.now(UTC) - timedelta(days=20)
+    for day in (3, 0, 1, 2, 4, 5, 6):
+        await measured(shop, "100.00", "130.00", price_applied_at=start + timedelta(days=day))
+    await measured(shop, "130.00", "140.00", price_applied_at=start + timedelta(days=7))
+
+    assert revenue(await figures(app, shop)) == [(Decimal("40.00"), Decimal("18.85"))] * 2
+
+
+async def test_a_product_that_sold_nothing_before_counts_with_its_sales_and_no_percentage(app, sessions):
+    shop = await a_shop(sessions)
+    await shop.rule()
+    await measured(shop, "0", "40.00")
+
+    assert revenue(await figures(app, shop)) == [(Decimal("40.00"), None)] * 2
+
+
+async def test_periods_of_another_length_are_made_equal(app, sessions):
+    """record_outcome's 48 hours, in which 20.00 came in, are 70.00 in 7 days."""
+    shop = await a_shop(sessions)
+    await shop.rule()
+    await measured(shop, "20.00", "105.00", measurement_window_hours=48)
+
+    assert revenue(await figures(app, shop)) == [(Decimal("35.00"), Decimal("50.00"))] * 2
+
+
+@pytest.mark.parametrize("fields", [{"measurement_window_hours": 0}, {"measurement_window_hours": 168}])
+async def test_there_is_no_revenue_impact_while_nothing_is_measured(app, sessions, fields):
+    """Not 0.00, which says that the prices changed nothing. With 168: its sales could not be read afterwards."""
+    shop = await a_shop(sessions)
+    await shop.rule()
+    assert revenue(await figures(app, shop)) == [(None, None)] * 2  # no outcome at all
+    await outcomes(shop, NO_RESULT, revenue="0", **fields)
+
+    stats, rule = await figures(app, shop)
+
+    assert revenue((stats, rule)) == [(None, None)] * 2
+    assert stats["by_rule_type"]["time_based"]["revenue_impact"] == 0

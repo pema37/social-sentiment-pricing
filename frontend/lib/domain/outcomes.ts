@@ -356,9 +356,10 @@ export function formatAverageScore(
 }
 
 /**
- * The strip's revenue impact (R9-F): `total_revenue_impact`, the sum of revenue after minus revenue
- * before over the period's outcomes, a sum of money sent as a string ("4210.00") and shown as it
- * came. It reads "+4,210.00" now: signed, grouped, two decimals; "0.00" when it rounds to zero.
+ * The strip's revenue impact (R9-F): `total_revenue_impact`, the sum of revenue in the 7 days after
+ * a price change minus the 7 days before it, over the period's outcomes, a sum of money sent as a
+ * string ("4210.00") and shown as it came. It reads "+4,210.00" now: signed, grouped, two decimals;
+ * "0.00" when it rounds to zero. The API sends null while no outcome is measured (BUG-1158: "0.00").
  *
  * No currency symbol: the API does not say the currency. The revenue is the store's own sales, in
  * the store's currency, and nothing in the outcome, the product or this response records which it
@@ -366,6 +367,7 @@ export function formatAverageScore(
  * label says "store currency" instead.
  */
 export function formatRevenueImpact(value: unknown): SummaryFigure {
+  if (value === null) return dashFigure('No revenue change measured for the prices applied in this period');
   const amount = decimalOf(value);
   if (amount === null) return dashFigure('Revenue impact not recorded');
   const magnitude = twoDecimals(Math.abs(amount));

@@ -5656,7 +5656,7 @@ export interface components {
             /** Avg Outcome Score */
             avg_outcome_score: string;
             /** Total Revenue Impact */
-            total_revenue_impact: string;
+            total_revenue_impact: string | null;
             /** Avg Revenue Change Percent */
             avg_revenue_change_percent: string | null;
             /** By Rule Type */
@@ -10126,7 +10126,7 @@ export interface components {
             /** Avg Revenue Change Percent */
             avg_revenue_change_percent: string | null;
             /** Total Revenue Impact */
-            total_revenue_impact: string;
+            total_revenue_impact: string | null;
             /** Avg Confidence */
             avg_confidence: string;
             /** Confidence Accuracy Correlation */

@@ -559,7 +559,7 @@ class RulePerformanceResponse(BaseModel):
     avg_outcome_score: Decimal
     avg_revenue_change_percent: Decimal | None
 
-    total_revenue_impact: Decimal
+    total_revenue_impact: Decimal | None  # None while none is measured
     avg_confidence: Decimal
     confidence_accuracy_correlation: Decimal | None
 
@@ -578,7 +578,7 @@ class AccuracyStatsResponse(BaseModel):
     overall_success_rate: Decimal
     avg_outcome_score: Decimal
 
-    total_revenue_impact: Decimal
+    total_revenue_impact: Decimal | None  # the 7 days after each change less those before; None while none is measured
     avg_revenue_change_percent: Decimal | None
 
     by_rule_type: dict
