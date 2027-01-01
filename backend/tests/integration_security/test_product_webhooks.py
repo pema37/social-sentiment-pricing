@@ -419,6 +419,18 @@ class TestAShopifyProduct:
         assert await shopify.links() == {("1", "11"): 99.0}
         assert f"Store product {SHIRT} of integration {shopify.integration_id} skipped" in caplog.text
 
+    async def test_one_whose_sku_the_merchant_has_in_other_letters_is_skipped_too(self, shopify, network):
+        """BUG-676: it was stored as a second product. The merchant's has no item in the store any more."""
+        await shopify.has("1", {"11": "99.00"}, name="Another", sku=" shirt-1")
+        await shopify.turn_off("11")
+        network.answer("POST", GRAPHQL_URL, httpx.Response(200, json=shopify_product(SIZES)))
+
+        response = await shopify.send("products/create", {"id": int(SHIRT)})
+
+        assert (response.status_code, response.json()["link_id"]) == (200, None)
+        assert await shopify.products() == {" shirt-1": ("Another", 99.0, 99.0)}
+        assert await shopify.links() == {}
+
     async def test_one_the_store_does_not_have_changes_nothing(self, shopify, network):
         await shopify.has(SHIRT, SIZES)
         network.answer("POST", GRAPHQL_URL, httpx.Response(200, json={"data": {"product": None}}))
@@ -597,6 +609,16 @@ class TestAWooCommerceProduct:
         assert (response.status_code, response.json()["link_id"]) == (200, None)
         assert await woo.products() == {"MUG": ("Another", 99.0, 99.0)}
         assert await woo.links() == {("5", None): 99.0}
+
+    async def test_one_whose_sku_the_merchant_has_in_other_letters_is_skipped_too(self, woo):
+        await woo.has("5", {None: "99.00"}, name="Another", sku="mug")
+        await woo.turn_off(None)
+
+        response = await woo.send("product.created", woo_product())
+
+        assert (response.status_code, response.json()["link_id"]) == (200, None)
+        assert await woo.products() == {"mug": ("Another", 99.0, 99.0)}
+        assert await woo.links() == {}
 
     @pytest.mark.parametrize("topic", ["order.created", "customer.deleted", "coupon.updated", "action.x", "product"])
     async def test_a_topic_about_something_else_changes_nothing(self, woo, topic):
@@ -823,11 +845,15 @@ async def test_a_paused_store_changes_nothing(connect, network, platform, topics
 
 
 class TestADatabaseThatRefuses:
-    async def test_a_product_another_delivery_has_just_stored_is_updated(self, woo, modules, monkeypatch):
+    @pytest.mark.parametrize("found_by_its_sku", [False, True])
+    async def test_a_product_another_delivery_has_just_stored_is_updated(
+        self, woo, modules, monkeypatch, found_by_its_sku
+    ):
         """
         A store sends "created" and "updated" of a new product together. This one looks for the
         product before the other one's is there (simulated), and the database refuses a second one.
-        It ended in a 500.
+        It ended in a 500. Or the other one's is there when this one looks for the SKU: its message
+        was left out then, and the older price stayed (BUG-680).
         """
         assert_processed(await woo.send("product.created", woo_product()))
         looked = 0
@@ -844,7 +870,8 @@ class TestADatabaseThatRefuses:
 
         blind_the_first_time(modules.links, "find_by_external_id", counts=True)
         blind_the_first_time(modules.links, "find_any_by_external_product")
-        blind_the_first_time(modules.products, "find_by_sku")
+        if not found_by_its_sku:
+            blind_the_first_time(modules.products, "find_by_sku")
 
         assert_processed(await woo.send("product.updated", woo_product(price="13.00")))
 

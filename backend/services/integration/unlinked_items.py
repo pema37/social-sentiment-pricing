@@ -150,13 +150,17 @@ async def of_deleted_products(db: AsyncSession, items: Iterable[UnlinkedItem]) -
 
 
 async def product_unlinked_from(
-    db: AsyncSession, integration: Integration, items: Iterable[UnlinkedItem], item: StoreItem
+    db: AsyncSession, integration: Integration, items: list[UnlinkedItem], item: StoreItem
 ) -> Product | None:
     """
     The product the merchant unlinked a store item from, as `items` note it, unless it is linked to another
     item of the store by now. Only one of the merchant's: PATCH /integrations/{id} stores any settings.
+
+    A variant the store product got since has no note, and none has when its options were made again. The
+    notes about its other variants count then (BUG-678, _only_product_of).
     """
-    product_id = next((_as_uuid(noted.product_id) for noted in items if noted[:2] == item), None)
+    named = next((noted.product_id for noted in items if noted[:2] == item), None) or _only_product_of(items, item[0])
+    product_id = _as_uuid(named) if named else None
     if product_id is None:
         return None
     linked = select(ProductIntegrationLink.id).where(
@@ -199,6 +203,16 @@ async def forget_store_product(db: AsyncSession, integration_id: UUID, external_
         return False
     await _change_notes(db, integration_id, lambda item: item.external_product_id != external_product_id)
     return True
+
+
+def _only_product_of(items: list[UnlinkedItem], external_product_id: str) -> str | None:
+    """
+    The product that the notes about a store product name, when it is only one. None when another store product
+    was unlinked from it too: which of the two would get it?
+    """
+    named = {item.product_id for item in items if item.external_product_id == external_product_id}
+    unlinked_from_it = {item.external_product_id for item in items if item.product_id in named}
+    return named.pop() if len(named) == len(unlinked_from_it) == 1 else None
 
 
 def _as_uuid(text: str) -> UUID | None:

@@ -147,18 +147,28 @@ PATCHED (2026-12-24), BUG-666: WooCommerce's products are read by page number. W
 meanwhile, those behind it move up, and the first of the next page is then on the page that was read
 already: the sync took it for deleted and turned its link off. The store is now asked about the products
 its pages did not have before that (_ask_about_missing).
+
+PATCHED (2026-12-30), a second product for an item whose product the merchant has already:
+- BUG-676: "MUG-1" in the store and "mug-1" here are one SKU to the relink. A routine sync and a webhook
+  imported such an item as a new product. They leave it out now, as one with the very same SKU.
+- BUG-678: the relink looked for a note about the item's first variant only (unlinked_items). When that one
+  is new in the store, the notes about the others say which product the item belongs to.
+
+PATCHED (2026-12-31), BUG-680: an item that a webhook or another sync stored while this one was at it is
+looked up once more, and updated. It counted as "not saved", or as one whose SKU another item of the store has.
 """
 
 import logging
 import re
 from collections import Counter
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from datetime import UTC, datetime
 from typing import NoReturn
 from uuid import UUID
 
 from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -309,7 +319,8 @@ SKIP_NOT_SAVED = "not_saved"
 # What a sync's log says of each (describe_skips): fixed texts, no exception's text
 SKIP_REASONS = {
     SKIP_SKU_TAKEN: (
-        "SKU already used by another product of yours (link the two by hand, or relink the store's products)"
+        "SKU already used by another product of yours, perhaps with other capitals or with spaces around it "
+        "(link the two by hand, or relink the store's products)"
     ),
     SKIP_GENERATED_SKU_TAKEN: (
         "no SKU in the store, and the SKU made for it is already used by another product of yours "
@@ -324,6 +335,24 @@ SKIP_REASONS = {
 }
 
 
+def _plain(sku: str | None) -> str:
+    """In small letters and without spaces around it, as lower(trim()) has it in the database."""
+    return str(sku or "").strip(" ").lower()  # str(): an odd one must not fail the others of its page
+
+
+def _can_be_stored(text: str) -> bool:
+    """PostgreSQL takes neither a NUL nor half of a surrogate pair, and refuses the whole query for it."""
+    return "\0" not in text and text == text.encode("utf-8", "replace").decode()
+
+
+def written_in_two_ways(skus: Iterable[str]) -> list[str]:
+    """Those of a store's SKUs that differ only in capitals, or in spaces around them: "MUG-1" and "mug-1"."""
+    ways: dict[str, set[str]] = {}
+    for sku in skus:
+        ways.setdefault(_plain(sku), set()).add(sku)
+    return sorted(sku for same in ways.values() if len(same) > 1 for sku in same)
+
+
 class ProductSkippedError(SyncError):
     """One store product is not stored; the sync goes on without it.
 
@@ -336,8 +365,15 @@ class ProductSkippedError(SyncError):
         self.reason = reason
 
 
+class StoredMeanwhileError(ProductSkippedError):
+    """
+    A webhook, another sync or "Link again" has just stored the item: no link of it was found a moment ago, and now
+    the product with its SKU has one. The next try finds it (BUG-680).
+    """
+
+
 class _OnlyAGuessError(Exception):
-    """A relink can only guess which product a store item belongs to: it is stored after the others."""
+    """A sync can only guess which product a store item belongs to: it is stored after the others."""
 
 
 def describe_skips(skipped: Mapping[str, int]) -> str | None:
@@ -381,6 +417,10 @@ class ProductSyncHandler:
     links_replacements (BUG-574): a store item is linked to the merchant's product with its SKU when
     that product has lost its item (_has_lost_its_item). Only once the merchant has confirmed that
     products are gone from the store.
+
+    twin_skus (BUG-676): for a chunk, the SKUs the store has written in two ways, "MUG-1" and "mug-1"
+    (written_in_two_ways). The merchant's product with one of them is that of the item with the very SKU,
+    which the chunk may not see: no other item gets it. A handler that reads the whole store needs no such list.
     """
 
     # Service instances (cached at class level)
@@ -395,6 +435,7 @@ class ProductSyncHandler:
         adopt_by_sku: bool = False,
         updates_base_price: bool = True,
         links_replacements: bool = False,
+        twin_skus: Iterable[str] = (),
     ):
         self.db = db
         self.product_repo = product_repo
@@ -402,6 +443,7 @@ class ProductSyncHandler:
         self.adopt_by_sku = adopt_by_sku
         self.updates_base_price = updates_base_price
         self.links_replacements = links_replacements
+        self.twin_skus = frozenset(twin_skus)
         self.skipped: Counter[str] = Counter()
         # The store ids of the products skipped (upsert_products), for sync_all_products' unlinking
         self.skipped_store_ids: set[str | None] = set()
@@ -410,9 +452,13 @@ class ProductSyncHandler:
         # The items the merchant unlinked (BUG-575): read when an item without a link is met
         self._unlinked_items: list[UnlinkedItem] | None = None
         self._unlinked_ids: set[str] = set()  # the store products counted for it in `skipped`
-        # What a relink stores after the other items (_OnlyAGuessError); None: it is stored at once
+        # What is stored after the other items (_OnlyAGuessError); None: it is stored at once
         self._guesses: list[ExternalProduct] | None = None
         self._reads_whole_store = False  # not a chunk
+        # The products stored together (upsert_products), and which of their SKUs the merchant's products
+        # have (_is_in_use): read when the first new one is met
+        self._page: list[ExternalProduct] | None = None
+        self._skus_in_use: set[str] | None = None
 
     @classmethod
     def get_service(cls, platform: EcommercePlatform) -> EcommerceService:
@@ -477,7 +523,7 @@ class ProductSyncHandler:
                 MAX_SYNC_PAGES pages; no product could be saved while at least one could not
                 (NOTHING_SAVED_MESSAGE, 2026-12-21; `skipped` says how many); or a full sync
                 would unlink most of the store. Pages already stored stay committed, without the
-                items a relink keeps for after the last page (_OnlyAGuessError); nothing is unlinked.
+                items kept for after the last page (_OnlyAGuessError); nothing is unlinked.
             CredentialsInvalidError: the stored token cannot be decrypted (2026-12-14), or
                 Shopify refused to refresh it (get_access_token): the merchant has to
                 reconnect. Nothing is fetched or unlinked. Also (2026-12-21) when the store
@@ -508,7 +554,7 @@ class ProductSyncHandler:
 
         pages = 0
         has_more = True
-        self._guesses = [] if self.adopt_by_sku else None  # for after the last page
+        self._guesses = [] if self.adopt_by_sku or self.links_replacements else None  # for after the last page
         self._reads_whole_store = True
         while has_more:
             result = await service.fetch_products(
@@ -601,8 +647,10 @@ class ProductSyncHandler:
                     integration.id,
                     seen_link_keys | kept_migrated,
                 )
-                if deleted and self._refused:
-                    c, u = await self._store_replacements(integration, self._refused)
+                # If nothing was unlinked, one refused for a product without a link would only be refused again
+                again = [kept for kept in self._refused or [] if deleted or kept[1] != SKIP_SKU_TAKEN]
+                if again:
+                    c, u = await self._store_replacements(integration, again)
                     created += c
                     updated += u
                 # A new item can be on none of the pages too (BUG-666). It has no link the store could be asked
@@ -861,7 +909,8 @@ class ProductSyncHandler:
     ) -> tuple[int, int]:
         """
         After the merchant's word that products are gone (BUG-574): store the products this sync refused
-        once more. One whose SKU belonged to a product that is unlinked now takes its item's place.
+        once more. One whose SKU belonged to a product that is unlinked now takes its item's place. One
+        with nearly the SKU of a product that is still linked gets a product of its own.
         """
         self._refused = None
         self.skipped -= Counter(reason for _, reason in refused)
@@ -921,7 +970,9 @@ class ProductSyncHandler:
             because partial-chunk deletion would be incorrect.
         """
         self._unlinked_items = None  # read again for each page: a merchant can unlink while a sync runs
-        if self.adopt_by_sku and self._guesses is None:  # a chunk of a relink: its page is all it has
+        self._page, self._skus_in_use = external_products, None
+        if (self.adopt_by_sku or self.links_replacements) and self._guesses is None:
+            # A chunk: its page is all it has
             self._guesses = []
             created, updated = await self._upsert_each(integration, external_products)
             guesses, self._guesses = self._guesses, None
@@ -929,11 +980,14 @@ class ProductSyncHandler:
             created, updated = created + c, updated + u
         else:
             created, updated = await self._upsert_each(integration, external_products)
+        self._page = None
 
         # The rest after the links: it locks the store's row.
         if self.adopt_by_sku:
             keys = self._link_keys(external_products)
             complete = {p.id for p in external_products if p.variants and not self._may_lack_variants(integration, p)}
+            # One that is stored later, or was left out, keeps its notes: they say which product is its own
+            complete -= {p.id for p in self._guesses or []} | self.skipped_store_ids
             await forget_items(
                 self.db,
                 integration.id,
@@ -957,8 +1011,12 @@ class ProductSyncHandler:
         updated = 0
         for external_product in external_products:
             try:
-                async with self.db.begin_nested():
-                    c, u = await self.upsert_product(integration, external_product)
+                try:
+                    c, u = await self._upsert_alone(integration, external_product)
+                except (IntegrityError, StoredMeanwhileError):
+                    # A webhook or another sync has stored the item since it was looked for here, or may have.
+                    # Now it is found (BUG-680).
+                    c, u = await self._upsert_alone(integration, external_product)
                 created += c
                 updated += u
             except _OnlyAGuessError:
@@ -989,6 +1047,11 @@ class ProductSyncHandler:
                     type(exc).__name__,
                 )
         return created, updated
+
+    async def _upsert_alone(self, integration: Integration, external_product: ExternalProduct) -> tuple[int, int]:
+        """upsert_product in a SAVEPOINT of its own."""
+        async with self.db.begin_nested():
+            return await self.upsert_product(integration, external_product)
 
     # ─── Product upsert logic ────────────────────────────────────
 
@@ -1180,6 +1243,7 @@ class ProductSyncHandler:
         merchant already has it, the store product is skipped (ProductSkippedError, see
         _refuse_adoption) unless this handler adopts by SKU (adopt_by_sku) and the adoption is
         allowed; an adopted product is linked through the usual link + update path (BUG-324).
+        So it is with a product that has the SKU in other letters (BUG-676, _unlinked_with_a_similar_sku).
         Only when no product has the SKU is a new Product created; with adopt_by_sku, also only when
         there is no likely one (_likely_product). The store's other items come before that guess: one of
         them can have the very SKU of the product, given to it after the wrong item was unlinked. A chunk
@@ -1249,6 +1313,10 @@ class ProductSyncHandler:
                     )
             if likely:
                 existing, generated_sku = likely, False  # not known by the SKU made for the item
+        elif existing is None and variant_sku:
+            existing = await self._unlinked_with_a_similar_sku(integration.user_id, variant_sku)
+            if existing and self._guesses is not None:
+                raise _OnlyAGuessError  # another item can have the very SKU
         if existing:
             await self._refuse_adoption(integration, external_product, existing, sku, generated_sku=generated_sku)
             logger.info(f"Linking store product {external_product.id} to existing product {existing.id}")
@@ -1361,7 +1429,8 @@ class ProductSyncHandler:
             await self.db.execute(select(Product.id).where(Product.id == existing.id).with_for_update(key_share=True))
         holder = await self.link_repo.find_active_for_product(existing.id, integration.id)
         if holder:
-            raise ProductSkippedError(
+            this_item = holder.external_product_id == external_product.id
+            raise (StoredMeanwhileError if this_item else ProductSkippedError)(
                 SKIP_DUPLICATE_SKU_IN_STORE,
                 f"SKU {sku!r} of store product {external_product.id} already belongs to product "
                 f"{existing.id}, which is linked to store product {holder.external_product_id}",
@@ -1398,7 +1467,8 @@ class ProductSyncHandler:
         """
         For the merchant's relink, when no product has the item's SKU: the product they unlinked the item
         from, else one with nearly the same SKU (_unlinked_with_a_similar_sku). Not the first when both have
-        a SKU of their own: they are not the same then.
+        a SKU of their own: they are not the same then. Unless the product's is that of another variant of the
+        item: a sync made the product while that variant was the first (BUG-678).
         """
         noted = await product_unlinked_from(
             self.db,
@@ -1406,9 +1476,12 @@ class ProductSyncHandler:
             await self._items_the_merchant_unlinked(integration.id),
             store_item(external_product.id, variant_id),
         )
+        if noted and noted.sku in self.twin_skus:
+            noted = None  # the product of the item with that very SKU
         if not variant_sku:
             return noted
-        if noted and (not noted.sku or self._made_by_a_sync(noted.sku, integration)):
+        its_skus = {_plain(variant.sku) for variant in external_product.variants or []} - {""}
+        if noted and (not noted.sku or self._made_by_a_sync(noted.sku, integration) or _plain(noted.sku) in its_skus):
             return noted
         return await self._unlinked_with_a_similar_sku(integration.user_id, variant_sku)
 
@@ -1419,11 +1492,11 @@ class ProductSyncHandler:
 
     async def _unlinked_with_a_similar_sku(self, user_id: UUID, sku: str) -> Product | None:
         """
-        For the merchant's relink: their product whose SKU differs from the store's only in upper and lower
-        case, or in spaces around it. Only when there is one such product, and no store is linked to it. A
-        push takes the two for the same (DUPLICATE_SKU), so the product could not be linked in any way.
+        The merchant's product whose SKU differs from the store's only in upper and lower case, or in spaces
+        around it. Only when there is one such product, and no store is linked to it. A push takes the two for
+        the same (DUPLICATE_SKU), so the product could not be linked in any way.
         """
-        if not sku.strip():
+        if not sku.strip() or not await self._is_in_use(user_id, sku):
             return None
         linked = select(ProductIntegrationLink.id).where(
             ProductIntegrationLink.product_id == Product.id, ProductIntegrationLink.sync_enabled
@@ -1437,7 +1510,26 @@ class ProductSyncHandler:
         if len(found) != 1:
             return None
         [(product, is_linked)] = found
-        return None if is_linked else product
+        if product.sku in self.twin_skus:
+            return None  # the product of the item with that very SKU
+        # With confirm_missing, the sync may turn that link off at its end. It stores what it refused again then.
+        return None if is_linked and self._refused is None else product
+
+    async def _is_in_use(self, user_id: UUID, sku: str) -> bool:
+        """
+        Whether one of the merchant's products can have this SKU, in whatever letters. One query for the
+        products stored together, not one for each new item: the first import of a store makes a product for
+        each of thousands. Only the first variant's SKU of an item is ever looked for.
+        """
+        if self._page is None:
+            return True  # stored alone, for a webhook: the one query after this tells
+        if self._skus_in_use is None:
+            asked = {_plain(item.variants[0].sku if item.variants else item.sku) for item in self._page} - {""}
+            asked = {sku for sku in asked if _can_be_stored(sku)}  # an item with another one fails alone
+            plain = func.lower(func.trim(Product.sku))
+            stmt = select(plain).where(Product.user_id == user_id, plain.in_(asked))
+            self._skus_in_use = set((await self.db.execute(stmt)).scalars())
+        return _plain(sku) in self._skus_in_use
 
     async def _has_lost_its_item(self, product_id: UUID, integration_id: UUID) -> bool:
         """

@@ -8,6 +8,7 @@ pg_ctl) they are skipped.
 # ruff: noqa: F811
 
 import asyncio
+import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -32,6 +33,12 @@ pytestmark = [pytest.mark.slow, pytest.mark.timeout(600)]
 
 NOON = datetime(2026, 12, 1, 12, tzinfo=UTC)
 INDEX = "SELECT indexdef FROM pg_indexes WHERE indexname = 'uq_link_integration_item_without_variant'"
+
+
+@pytest.fixture(autouse=True)
+def a_deletion_of_products_that_deletes(monkeypatch):
+    """tests/test_cascade_delete.py leaves a module that is bound to its stand-ins for the models."""
+    monkeypatch.delitem(sys.modules, "services.products.cascade_delete", raising=False)
 
 
 @pytest.fixture
@@ -163,8 +170,11 @@ async def has_to_wait(database, task: asyncio.Task) -> None:
         await asyncio.sleep(0.1)
 
 
-async def test_a_relink_leaves_a_link_made_at_the_same_moment_alone(database, sessions, merchant, product):
-    """The merchant's own link for the item is stored, and not yet committed, when the relink comes to the item."""
+async def test_a_relink_updates_a_link_made_at_the_same_moment(database, sessions, merchant, product):
+    """
+    The merchant's own link for the item is stored, and not yet committed, when the relink comes to the item. The
+    database refuses a second one, and the relink looks the item up once more (BUG-680).
+    """
     shop = a_shop(merchant)
     set_up(database)
     store(database, merchant, product, shop)
@@ -183,9 +193,9 @@ async def test_a_relink_leaves_a_link_made_at_the_same_moment_alone(database, se
         created, _, _ = await relink
         await sync.commit()
 
-    assert (created, handler.skipped.total()) == (1, 1)
+    assert (created, handler.skipped.total()) == (1, 0)
     links = database.sql("SELECT external_product_id, external_price FROM product_integration_links ORDER BY 1")
-    assert links == [("4711", None), ("4712", 5)]
+    assert links == [("4711", 9.5), ("4712", 5)]
 
 
 async def test_a_push_takes_the_link_that_its_webhook_is_making(database, sessions, merchant, product):

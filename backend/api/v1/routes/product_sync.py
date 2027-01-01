@@ -554,6 +554,8 @@ async def bulk_import_from_store(
     SKU an item of the store has, except a further variant's: all variants of an item go to one
     product. A Shopify item without a SKU is linked to the product an earlier sync made for it
     (BUG-573), whose SKU is "SHOPIFY-<variant id>" or, from an older sync, "SHOPIFY-<product id>".
+    An item whose further variant has the SKU of the product the merchant unlinked it from goes back to that
+    product (BUG-678).
     An item without a SKU goes back to the product the merchant unlinked it from (BUG-575), except in a
     Shopify store of more than 100 products when that one has a SKU of its own (_create_or_link). It never
     links through a SKU made from a WooCommerce store's id (post ids repeat between sites), nor a

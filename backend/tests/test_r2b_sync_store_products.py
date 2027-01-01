@@ -555,6 +555,45 @@ class TestTheOnePassSyncSkipsAFailingProduct:
         assert link.sync_enabled is True
         assert (await products_by_sku(db, merchant.id))["MUG-1"].name == "Mug"
 
+    @pytest.mark.parametrize(
+        "looks_too_early",
+        [
+            {"find_by_external_product": {}},  # and the database refuses a second link
+            {"find_by_external_product": {}, "find_any_by_external_product": None},  # and its SKU's product has one
+        ],
+        ids=["the first look", "both looks for the item"],
+    )
+    async def test_an_item_stored_meanwhile_is_updated(self, sync, db, merchant, shop, monkeypatch, looks_too_early):
+        """BUG-680: a webhook, another sync or "Link again" stored it after this one had looked for it."""
+        mug = await a_product(db, merchant, "MUG-1", name="Mug")
+        await a_link(db, mug, shop, "gid-mug", "gid-mug-v1")
+        mug_id = mug.id
+        handler = sync.handler(db)
+
+        def too_early_at_first(look, nothing):
+            looks = []
+
+            async def answer(*item):
+                looks.append(item)
+                return await look(*item) if len(looks) > 1 else nothing
+
+            return answer
+
+        for name, nothing in looks_too_early.items():
+            monkeypatch.setattr(handler.link_repo, name, too_early_at_first(getattr(handler.link_repo, name), nothing))
+        item = shopify_item(sync, "gid-mug", "MUG-1", title="Mug XL", price=15.0)
+        item.variants.append(sync.ExternalProductVariant(id="gid-mug-v2", title="Large", price=17.0, sku="MUG-2"))
+        result = await handler.upsert_products(shop, [item, shopify_item(sync, "gid-b", "B-1")])
+        await db.commit()
+
+        assert (result, dict(handler.skipped), handler.skipped_store_ids) == ((1, 2, 0), {}, set())
+        assert {link.external_variant_id: link.external_price for link in await links_of(db, mug_id)} == {
+            "gid-mug-v1": 15.0,
+            "gid-mug-v2": 17.0,
+        }
+        products = await products_by_sku(db, merchant.id)
+        assert (set(products), products["MUG-1"].name) == ({"MUG-1", "B-1"}, "Mug XL")
+
 
 # =====================================================================
 # WooCommerce links in the migrated (X, X) form (missed-2)

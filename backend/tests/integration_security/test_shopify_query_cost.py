@@ -242,12 +242,12 @@ class TestEveryRequestIsWithinTheLimit:
             "fetch_products(limit=1000) #1": 279,  # at most 250 a page
             "fetch_products(limit=250, after a cursor) #1": 279,
             "fetch_products(limit=250, after a cursor) #2": 29,  # a product with more than 250 variants
-            "fetch_product_cursors(page_size=100) #1": 12,  # Shopify: 11
-            "fetch_product_cursors(page_size=100) #2": 12,
-            "fetch_product_cursors(page_size=250) #1": 14,  # Shopify: 13
-            "fetch_product_cursors(page_size=250) #2": 14,
-            "fetch_product_cursors(page_size=1000) #1": 14,
-            "fetch_product_cursors(page_size=1000) #2": 14,
+            "fetch_product_cursors(page_size=100) #1": 39,  # Shopify: 38 (2026-12-31)
+            "fetch_product_cursors(page_size=100) #2": 39,
+            "fetch_product_cursors(page_size=250) #1": 47,  # Shopify: 46 (2026-12-31)
+            "fetch_product_cursors(page_size=250) #2": 47,
+            "fetch_product_cursors(page_size=1000) #1": 47,
+            "fetch_product_cursors(page_size=1000) #2": 47,
             "fetch_single_product #1": 29,  # Shopify: 28
             "fetch_product_sales_data #1": 443,  # Shopify: 233 (the orders, with their first 100 line items)
             "fetch_product_sales_data #2": 48,  # Shopify: 25 (an order's further line items)
@@ -256,7 +256,8 @@ class TestEveryRequestIsWithinTheLimit:
     async def test_shopify_s_own_figures_for_these_requests(self, svc, network):
         """
         What Shopify's cost calculator answered for these requests, sent as they are here
-        (2026-01; the products queries on 2026-12-24, the orders queries on 2026-12-11). Priced
+        (2026-01; the products queries on 2026-12-24, their listing on 2026-12-31, the orders
+        queries on 2026-12-11). Priced
         with PageInfo at 0, as Shopify prices it, this helper gives
         exactly those figures for the products queries, and more for the orders queries (their
         money objects: 0 at Shopify, 1 here).
@@ -268,9 +269,9 @@ class TestEveryRequestIsWithinTheLimit:
             "fetch_products(limit=100) #1": 219,
             "fetch_products(limit=250) #1": 267,
             "fetch_products(limit=250, after a cursor) #1": 267,
-            "fetch_product_cursors(page_size=100) #1": 11,
-            "fetch_product_cursors(page_size=250) #1": 13,
-            "fetch_product_cursors(page_size=250) #2": 13,
+            "fetch_product_cursors(page_size=100) #1": 38,
+            "fetch_product_cursors(page_size=250) #1": 46,
+            "fetch_product_cursors(page_size=250) #2": 46,
             "fetch_products(limit=250, after a cursor) #2": 28,
             "fetch_single_product #1": 28,
             "fetch_product_sales_data #1": 233,

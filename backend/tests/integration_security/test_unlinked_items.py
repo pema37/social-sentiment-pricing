@@ -163,10 +163,10 @@ class Shop:
         self.skipped = dict(handler.skipped)
         return counts
 
-    async def chunk(self, *items, relink=False) -> tuple:
+    async def chunk(self, *items, relink=False, twin_skus=()) -> tuple:
         """What a chunk of a large Shopify store's sync does."""
         async with self._sessions() as session:
-            handler = self._handler(session, adopt_by_sku=relink)
+            handler = self._handler(session, adopt_by_sku=relink, twin_skus=twin_skus)
             integration = await session.get(self._tables.Integration, self.id)
             counts = await handler.upsert_products(integration, list(items))
             await session.commit()
@@ -324,6 +324,22 @@ async def woo(connect):
     shop = await connect("woocommerce")
     assert await shop.full_sync([shop.item("77", sku="MUG")]) == (1, 0, 0)
     return shop
+
+
+@pytest_asyncio.fixture
+async def product(db, tables, user_id):
+    """product(sku) -> the id of a product the merchant has added by hand; `link`: to an item of a store."""
+
+    async def product(sku, **link):
+        row = tables.Product(user_id=user_id, name=sku, sku=sku, base_price=9, current_price=9)
+        db.add(row)
+        await db.flush()
+        if link:
+            db.add(tables.ProductIntegrationLink(product_id=row.id, external_product_id="1", **link))
+        await db.commit()
+        return row.id
+
+    return product
 
 
 NOW = {"S": 20.0, "M": 21.0, "L": 22.0}
@@ -556,6 +572,182 @@ class TestLinkedAgain:
         assert {variant for _, variant in await shop.links()} == {"M", "L"}
         assert await shop.product_ids() == [shirt]
 
+    @pytest.mark.parametrize("large", [False, True])
+    @pytest.mark.parametrize("sku", [None, "TEE", "tee"])
+    async def test_by_a_relink_after_the_item_got_a_new_first_size(self, connect, sku, large):
+        """
+        BUG-678: no note names the new size, and the relink made a second product for the item. The merchant's has
+        the SKU of the size that was the first, or one a sync made from that size's id.
+        """
+        shop = await connect("shopify")
+        await shop.chunk(shop.item(prices=NOW, sku=sku and "TEE"))
+        [shirt] = await shop.product_ids()
+        await shop.unlink("S", "M", "L")
+        item = shop.item(prices={"XS": 19.0, **NOW}, sku=sku)
+
+        await (shop.chunk(item, relink=True) if large else shop.full_sync([item], relink=True))
+
+        assert await shop.product_ids() == [shirt]
+        assert {size for _, size in await shop.links()} == {"XS", "S", "M", "L"}
+        assert shop.skipped == {}
+
+    @pytest.mark.parametrize("large", [False, True])
+    @pytest.mark.parametrize("skus", [(None, None, None, None), ("TEE-XS", "TEE-S", "TEE-M", "TEE-L")])
+    async def test_by_a_relink_after_its_options_were_made_again(self, connect, skus, large):
+        """Every size has another id than the one the notes name."""
+        shop = await connect("shopify")
+        await shop.chunk(shop.item(prices=NOW, sku=skus[0] and "TEE"))
+        [shirt] = await shop.product_ids()
+        await shop.unlink("S", "M", "L")
+        item = shop.item(prices={"new-XS": 19.0, "new-S": 20.0, "new-M": 21.0, "new-L": 22.0})
+        for variant, sku in zip(item.variants, skus, strict=True):
+            variant.sku = sku
+
+        await (shop.chunk(item, relink=True) if large else shop.full_sync([item], relink=True))
+
+        assert await shop.product_ids() == [shirt]
+        assert {size for _, size in await shop.links()} == {"new-XS", "new-S", "new-M", "new-L"}
+        assert await shop.settings() == {"unlinked_items": []}  # the store has none of those sizes any more
+
+    async def test_by_a_relink_when_a_size_that_was_not_the_first_is_now(self, shopify):
+        """Its note names the product, whose SKU is that of the size that was the first."""
+        [shirt] = await shopify.product_ids()
+        await shopify.unlink("S", "M", "L")
+
+        await shopify.full_sync([shopify.item(prices={"M": 21.0, "S": 20.0, "L": 22.0})], relink=True)
+
+        assert await shopify.product_ids() == [shirt]
+        assert {size for _, size in await shopify.links()} == {"S", "M", "L"}
+
+    @pytest_asyncio.fixture
+    async def two_products(self, shopify, db, tables, product):
+        """The merchant had given the medium size a product of its own, and has unlinked all of the item since."""
+        [shirt], medium = await shopify.product_ids(), await product("MEDIUM")
+        (await db.get(tables.ProductIntegrationLink, await shopify.link_id("M"))).product_id = medium
+        await db.commit()
+        await shopify.unlink("S", "L", product_id=shirt)
+        await shopify.unlink("M", product_id=medium)
+        return shirt, medium
+
+    @pytest.mark.parametrize("sku", [None, "SHIRT"])
+    async def test_but_not_by_a_relink_when_the_notes_name_two_products(self, shopify, two_products, sku):
+        """Which of the two would get the new size?"""
+        await shopify.full_sync([shopify.item(prices={"XS": 19.0, **NOW}, sku=sku)], relink=True)
+
+        assert {size for _, size in await shopify.links()} == {"XS", "S", "M", "L"}
+        assert len(await shopify.product_ids()) == 3  # a new one has them all
+
+    @pytest.mark.parametrize("first", ["S", "M"])
+    async def test_unless_there_is_one_about_the_first_size(self, shopify, two_products, db, tables, first):
+        """Its product gets them all, as before."""
+        item = shopify.item(prices={first: 20.0, **NOW}, sku=None)
+
+        await shopify.full_sync([item], relink=True)
+
+        linked = (await db.execute(select(tables.ProductIntegrationLink.product_id))).scalars().all()
+        assert linked == [two_products[first == "M"]] * 3
+
+    @pytest.mark.parametrize("sku", [None, "SHIRT"])
+    async def test_but_not_a_new_size_when_the_product_has_another_item_of_the_store_now(
+        self, shopify, db, tables, sku
+    ):
+        [shirt] = await shopify.product_ids()
+        await shopify.unlink("S", "M", "L")
+        db.add(tables.ProductIntegrationLink(product_id=shirt, integration_id=shopify.id, external_product_id="79"))
+        await db.commit()
+        items = [shopify.item(prices={"XS": 19.0, **NOW}, sku=sku), shopify.item("79", sku=None)]
+
+        await shopify.full_sync(items, relink=True)
+
+        assert (await shopify.link_of("79")).product_id == shirt
+        assert len(await shopify.links()) == 5
+        assert len(await shopify.product_ids()) == 2
+
+    @pytest.mark.parametrize("sku", ["MY-SHIRT", " "])
+    async def test_but_not_a_new_size_when_the_products_sku_is_none_of_the_items(self, shopify, db, tables, sku):
+        """The merchant unlinked the item and gave the product another SKU: the two are not the same."""
+        [shirt] = await shopify.product_ids()
+        await shopify.unlink("S", "M", "L")
+        (await db.get(tables.Product, shirt)).sku = sku
+        await db.commit()
+        item = shopify.item(prices={"XS": 19.0, **NOW})
+        item.variants[-1].sku = None
+
+        await shopify.full_sync([item], relink=True)
+
+        assert len(await shopify.links()) == 4
+        assert len(await shopify.product_ids()) == 2
+
+    @pytest.mark.parametrize("pages", [1, 2])
+    async def test_but_not_a_new_size_when_another_item_has_the_products_sku(self, shopify, pages):
+        """As for an item without a SKU: the one with the very SKU of the product comes first."""
+        [shirt] = await shopify.product_ids()
+        await shopify.unlink("S", "M", "L")
+        item, other = shopify.item(prices={"XS": 19.0, **NOW}), shopify.item("79", {"S": 20.0})
+
+        await shopify.full_sync(*([[item, other]] if pages == 1 else [[item], [other]]), relink=True)
+
+        assert (await shopify.link_of("79")).product_id == shirt
+        assert len(await shopify.links()) == 5
+        assert len(await shopify.product_ids()) == 2
+
+    @pytest.mark.parametrize("pages", [1, 2])
+    @pytest.mark.parametrize("sku", [None, "SHIRT"])
+    async def test_but_not_a_new_size_when_another_item_was_unlinked_from_the_product_too(
+        self, shopify, db, tables, sku, pages
+    ):
+        """That one's note is about the very item. It gets the product as before, whichever of the two comes first."""
+        [shirt] = await shopify.product_ids()
+        await shopify.unlink("S", "M", "L")
+        db.add(tables.ProductIntegrationLink(product_id=shirt, integration_id=shopify.id, external_product_id="79"))
+        await db.commit()
+        await shopify.unlink(None, item_id="79", product_id=shirt)
+        item, other = shopify.item(prices={"XS": 19.0, **NOW}, sku=sku), shopify.item("79", sku=None)
+
+        await shopify.full_sync(*([[item, other]] if pages == 1 else [[item], [other]]), relink=True)
+
+        assert (await shopify.link_of("79")).product_id == shirt
+        assert len(await shopify.links()) == 5
+        assert len(await shopify.product_ids()) == 2
+
+    @pytest.mark.parametrize("large", [False, True])
+    @pytest.mark.parametrize("sku", [None, "Shirt-S"])
+    async def test_but_not_when_a_later_item_has_the_very_sku_of_the_product(self, shopify, sku, large):
+        """That item is its own, and the one with the note gets a new one."""
+        [shirt] = await shopify.product_ids()
+        await shopify.unlink("S", "M", "L")
+        item, very = shopify.item(prices=NOW, sku=None), shopify.item("79", {"S": 20.0})
+        item.variants[0].sku = sku
+
+        if large:
+            twins = ["SHIRT-S", "Shirt-S"]
+            await shopify.chunk(item, relink=True, twin_skus=twins)
+            await shopify.chunk(very, relink=True, twin_skus=twins)
+        else:
+            await shopify.full_sync([item], [very], relink=True)
+
+        assert (await shopify.link_of("79")).product_id == shirt
+        assert len(await shopify.links()) == 4
+        assert len(await shopify.product_ids()) == 2
+
+    @pytest.mark.parametrize("large", [False, True])
+    async def test_but_not_a_new_size_when_the_product_is_linked_to_another_store(self, connect, db, tables, large):
+        """The owner's rule, as below. The next sync leaves the item out too, although no note names a size it has."""
+        shop, other = await connect("shopify"), await connect("woocommerce")
+        await shop.chunk(shop.item(prices=NOW, sku=None))
+        [shirt] = await shop.product_ids()
+        await shop.unlink("S", "M", "L")
+        db.add(tables.ProductIntegrationLink(product_id=shirt, integration_id=other.id, external_product_id="1"))
+        await db.commit()
+        item = shop.item(prices={"new-S": 20.0, "new-M": 21.0}, sku=None)
+
+        await (shop.chunk(item, relink=True) if large else shop.full_sync([item], relink=True))
+        assert shop.skipped == {"sku_linked_to_another_store": 1}
+        await (shop.chunk(item) if large else shop.full_sync([item]))
+
+        assert await shop.links() == {}
+        assert await shop.product_ids() == [shirt]
+
     async def test_but_not_by_a_relink_when_the_sku_says_otherwise(self, woo, db, tables):
         """The merchant unlinked the item and gave the product another SKU: the two are not the same."""
         [mug] = await woo.product_ids()
@@ -625,6 +817,34 @@ class TestLinkedAgain:
         await shopify.full_sync([shopify.item(prices=NOW)])
         assert await shopify.links() == {**LEFT, (SHIRT, "M"): 21.0}
 
+    async def test_on_the_products_page_when_a_relink_left_it_out(self, shopify, api):
+        """
+        A chunk cannot tell whether another item has the product's SKU. The store has none of the sizes the notes
+        name any more, but without them the next sync made a second product, and the page had nothing to offer.
+        """
+        [shirt] = await shopify.product_ids()
+        await shopify.unlink("S", "M", "L")
+        item = shopify.item(prices={"new-S": 20.0, "new-M": 21.0}, sku=None)
+
+        await shopify.chunk(item, relink=True)
+        assert shopify.skipped == {"unlinked_by_merchant": 1}
+        await shopify.chunk(item)
+        assert await shopify.links() == {}
+        [noted, *_] = (await shopify.status())["unlinked_items"]
+        response = await api.post(
+            f"/api/v1/integrations/{shopify.id}/links",
+            json={
+                "product_id": str(shirt),
+                "external_product_id": noted["external_product_id"],
+                "external_variant_id": noted["external_variant_id"],
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        await shopify.chunk(item)
+        assert {size for _, size in await shopify.links()} == {noted["external_variant_id"], "new-S", "new-M"}
+        assert await shopify.product_ids() == [shirt]
+
     async def test_and_unlinked_once_more(self, shopify):
         await shopify.unlink("M")
         await shopify.full_sync([shopify.item(prices=NOW)], relink=True)
@@ -673,19 +893,6 @@ class TestARelinkAndASkuWrittenAnotherWay:
     A push refuses a product whose SKU the store has in other letters ("shirt" and "SHIRT"): the
     merchant's relink has to link the two then.
     """
-
-    @pytest_asyncio.fixture
-    async def product(self, db, tables, user_id):
-        async def product(sku, **link):
-            row = tables.Product(user_id=user_id, name=sku, sku=sku, base_price=9, current_price=9)
-            db.add(row)
-            await db.flush()
-            if link:
-                db.add(tables.ProductIntegrationLink(product_id=row.id, external_product_id="1", **link))
-            await db.commit()
-            return row.id
-
-        return product
 
     async def test_links_the_merchants_product(self, connect, product):
         shop = await connect("woocommerce")
@@ -758,13 +965,170 @@ class TestARelinkAndASkuWrittenAnotherWay:
 
         assert (await shop.link_of("77")).product_id != theirs
 
-    async def test_a_routine_sync_still_makes_a_product_of_its_own(self, connect, product):
-        shop = await connect("woocommerce")
-        mug = await product("mug-1")
 
-        await shop.full_sync([shop.item("77", sku="MUG-1")])
+async def bring_in(shop, way, *items) -> None:
+    """A store's items come in by a sync, or by their webhooks, without the merchant's relink."""
+    if way == "one page":
+        await shop.full_sync(list(items))
+    elif way == "two pages":
+        await shop.full_sync(*([item] for item in items))
+    elif way == "one chunk":
+        await shop.chunk(*items)
+    else:
+        for item in items:
+            await (shop.chunk(item) if way == "two chunks" else shop.webhook(item))
+
+
+class TestAnyOtherSyncAndASkuWrittenAnotherWay:
+    """
+    BUG-676: the item was imported as a second product, and the merchant's relink found it linked then. It is
+    left out now, as one with the very same SKU is, and the relink links it.
+    """
+
+    @pytest.mark.parametrize("way", ["one page", "one chunk", "webhook"])
+    @pytest.mark.parametrize(("ours", "theirs"), [("mug-1", "MUG-1"), ("MUG-1", " Mug-1 "), (" mug-1", "mug-1")])
+    async def test_leaves_the_item_to_the_relink(self, connect, product, way, ours, theirs):
+        shop = await connect("woocommerce")
+        mug = await product(ours)
+        item = shop.item("77", sku=theirs)
+
+        await bring_in(shop, way, item)
+
+        assert await shop.product_ids() == [mug]
+        assert await shop.links() == {}
+
+        await shop.full_sync([item], relink=True)
+
+        assert (await shop.link_of("77")).product_id == mug
+        assert await shop.product_ids() == [mug]
+
+    async def test_on_a_later_page_too(self, connect, product):
+        """The SKUs in use are read for each page."""
+        shop = await connect("woocommerce")
+        await product("mug-1")
+
+        await shop.full_sync([shop.item("76", sku="CUP")], [shop.item("77", sku="MUG-1")])
+
+        assert set(await shop.links()) == {("76", None)}
+        assert shop.skipped == {"sku_taken": 1}
+
+    @pytest.mark.parametrize("odd", [78, "\0-1", "\ud83d-1"], ids=["a number", "NUL", "half a surrogate pair"])
+    async def test_an_odd_sku_keeps_no_other_item_out(self, connect, sqlite, odd):
+        """One a plugin of the store sends as a number, and two that PostgreSQL refuses with the whole query."""
+
+        @event.listens_for(sqlite.engine.sync_engine, "before_cursor_execute")
+        def as_postgresql(_connection, _cursor, _statement, parameters, *_):
+            for value in parameters:
+                if isinstance(value, str) and "\0" in value.encode().decode():  # encode() refuses the other one
+                    raise ValueError("invalid byte sequence")
+
+        shop = await connect("woocommerce")
+
+        await shop.chunk(shop.item("77", sku="MUG-1"), shop.item("78", sku=odd), shop.item("79", sku="CUP"))
+
+        assert {("77", None), ("79", None)} <= set(await shop.links())
+
+    async def test_says_what_helps(self, connect, product, modules):
+        shop = await connect("shopify")
+        await product("tee-ONE")
+
+        assert await shop.full_sync([shop.item("77", {"one": 5.0, "two": 6.0}, sku="TEE")]) == (0, 0, 0)
+
+        assert shop.skipped == {"sku_taken": 1}
+        assert modules.handler.describe_skips(shop.skipped) == (
+            "Skipped 1 store product. SKU already used by another product of yours, perhaps with other capitals or "
+            "with spaces around it (link the two by hand, or relink the store's products): 1."
+        )
+
+    @pytest.mark.parametrize("way", ["one page", "one chunk", "webhook"])
+    async def test_leaves_out_an_item_the_store_deleted_and_made_again(self, woo, way):
+        [mug] = await woo.product_ids()
+        await woo.deleted_in_the_store("77")
+        again = woo.item("78", sku="mug")
+
+        await bring_in(woo, way, again)
+
+        assert await woo.product_ids() == [mug]
+        assert await woo.links() == {}
+
+        await woo.full_sync([again], relink=True)
+
+        assert (await woo.link_of("78")).product_id == mug
+
+    @pytest.mark.parametrize("way", ["one page", "two pages", "one chunk", "two chunks", "webhooks"])
+    @pytest.mark.parametrize("skus", [("mug-1", "MUG-1"), ("MUG-1", "mug-1 ")])
+    async def test_two_items_of_the_store_stay_two_products(self, connect, way, skus):
+        shop = await connect("woocommerce")
+        items = [shop.item("77", sku=skus[0]), shop.item("79", sku=skus[1])]
+
+        for _ in range(2):
+            await bring_in(shop, way, *items)
+
+            assert (await shop.link_of("77")).product_id != (await shop.link_of("79")).product_id
+            assert len(await shop.product_ids()) == 2
+            assert shop.skipped == {}
+
+    @pytest.mark.parametrize("way", ["one page", "one chunk", "webhook"])
+    async def test_a_product_of_another_store_keeps_out_of_it(self, connect, product, way):
+        """A new product for the item, as before: nothing could link it to the one the other store has."""
+        shop = await connect("woocommerce")
+        other = await connect("shopify")
+        mug = await product("mug-1", integration_id=other.id)
+
+        await bring_in(shop, way, shop.item("77", sku="MUG-1"))
 
         assert (await shop.link_of("77")).product_id != mug
+
+    @pytest.mark.parametrize("way", ["one page", "one chunk", "webhook"])
+    async def test_does_not_guess_between_two(self, connect, product, way):
+        """The relink would link neither."""
+        shop = await connect("woocommerce")
+        ours = {await product("mug-1"), await product("Mug-1")}
+
+        await bring_in(shop, way, shop.item("77", sku="MUG-1"))
+
+        assert (await shop.link_of("77")).product_id not in ours
+
+    @pytest.mark.parametrize("way", ["one page", "one chunk", "webhook"])
+    async def test_is_nothing_to_another_merchants_product(self, connect, product, db, tables, way):
+        shop = await connect("woocommerce")
+        theirs = await product("mug-1")
+        (await db.get(tables.Product, theirs)).user_id = uuid4()
+        await db.commit()
+
+        await bring_in(shop, way, shop.item("77", sku="MUG-1"))
+
+        assert (await shop.link_of("77")).product_id != theirs
+
+    @pytest.mark.parametrize("way", ["one page", "one chunk", "webhook"])
+    async def test_does_not_concern_an_item_without_a_sku(self, connect, product, way):
+        """The one a sync makes for it, "WOOCOMMERCE-77", is not one of the store's."""
+        shop = await connect("woocommerce")
+        mug = await product("woocommerce-77")
+
+        await bring_in(shop, way, shop.item("77", sku=None))
+
+        assert (await shop.link_of("77")).product_id != mug
+
+    async def test_costs_one_query_for_a_page_however_many_of_its_items_are_new(self, connect, sqlite):
+        """
+        The first import of a store makes thousands of products, and each query takes its time. An item without a
+        SKU has none that could be written in another way: the two pages differ in this query only.
+        """
+        shop = await connect("woocommerce")
+        with_skus = [shop.item(f"1{n}", sku=f"SKU-{n}") for n in range(30)]
+        without = [shop.item(f"2{n}", sku=None) for n in range(30)]
+        sent = []
+        event.listen(sqlite.engine.sync_engine, "before_cursor_execute", lambda *args: sent.append(args[2]))
+
+        async def statements_for(items) -> int:
+            sent.clear()
+            await shop.chunk(*items)
+            return len(sent)
+
+        assert await statements_for(with_skus) == await statements_for(without) + 1
+        assert len(await shop.product_ids()) == 60
+        assert await statements_for(with_skus) == await statements_for(without)  # none of them is new now
 
 
 class TestThePageIsTold:

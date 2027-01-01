@@ -201,7 +201,7 @@ class TestTheIdsOfTheProducts:
         assert await svc.fetch_product_cursors(SHOP, TOKEN, product_ids=ids) == [None, "a2"]
 
         assert ids == {"1", "2", "3"}
-        assert all("edges { cursor node { id } }" in " ".join(query.split()) for query in fake.queries)
+        assert all("edges { cursor node { id variants" in " ".join(query.split()) for query in fake.queries)
 
     async def test_an_empty_store_has_none(self, svc, shop):
         shop(page_of(has_next_page=False))
@@ -232,6 +232,55 @@ class TestTheIdsOfTheProducts:
         await enumeration_error(svc, error_class, product_ids=ids)
 
         assert ids == set()
+
+
+# ---------------------------------------------------------------------------
+# The SKU of each one's first variant: which are written in two ways (BUG-676)
+# ---------------------------------------------------------------------------
+
+
+def with_sku(number: int, *skus) -> dict:
+    return a_product(number) | {"variants": {"nodes": [{"sku": sku} for sku in skus]}}
+
+
+class TestTheSkusOfTheProducts:
+    async def test_every_page_s_as_the_store_has_them(self, svc, shop):
+        fake = shop(
+            page_of(("a1", with_sku(1, "MUG-1")), ("a2", with_sku(2, " mug-1")), has_next_page=True),
+            page_of(("b1", with_sku(3, "CUP")), ("b2", with_sku(4, "CUP")), has_next_page=False),
+        )
+        skus: set[str] = set()
+
+        assert await svc.fetch_product_cursors(SHOP, TOKEN, skus=skus) == [None, "a2"]
+
+        assert skus == {"MUG-1", " mug-1", "CUP"}
+        assert all("node { id variants(first: 1) { nodes { sku } } }" in " ".join(q.split()) for q in fake.queries)
+
+    @pytest.mark.parametrize(
+        "node",
+        [
+            None,
+            a_product(1),
+            *(a_product(1) | {"variants": variants} for variants in (None, {"nodes": None}, {"nodes": [None]})),
+            *(with_sku(1, *skus) for skus in ((), (None,), ("",), (7,))),
+        ],
+        ids=repr,
+    )
+    async def test_a_product_without_one_is_left_out(self, svc, shop, node):
+        shop(page_of(("a1", node), ("a2", with_sku(2, "CUP")), has_next_page=False))
+        skus: set[str] = set()
+
+        assert await svc.fetch_product_cursors(SHOP, TOKEN, skus=skus) == [None]
+
+        assert skus == {"CUP"}
+
+    async def test_a_page_that_cannot_be_read_leaves_none(self, svc, shop, error_class):
+        shop(page_of(("a1", with_sku(1, "CUP")), has_next_page=True), http_status_error(503))
+        skus: set[str] = set()
+
+        await enumeration_error(svc, error_class, skus=skus)
+
+        assert skus == set()
 
 
 # ---------------------------------------------------------------------------

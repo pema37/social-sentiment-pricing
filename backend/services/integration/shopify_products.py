@@ -426,11 +426,12 @@ class ShopifyProductsMixin:
         page_size: int = 100,
         *,
         product_ids: set[str] | None = None,
+        skus: set[str] | None = None,
     ) -> list[str | None]:
         """
         Enumerate all page-boundary cursors for parallel chunk dispatch.
 
-        Makes a lightweight pass through all products fetching only cursors and ids
+        Makes a lightweight pass through all products fetching only cursors, ids and one SKU each
         (no full product data). Returns one cursor per chunk where each cursor
         is the starting point for that chunk:
           [None, cursor_after_page1, cursor_after_page2, ...]
@@ -440,6 +441,9 @@ class ShopifyProductsMixin:
         product_ids (BUG-655): a set that gets the id of every product of the store, once the
         whole list has been read. It says which linked products the store no longer has, so it
         stays empty when a product came without an id.
+
+        skus (BUG-676): the same for the SKU of each product's first variant, by which a sync knows
+        the merchant's product. A product without one leaves no gap in it.
 
         The complete list, or ProductCursorEnumerationError: never the cursors read so far
         (BUG-467). Raised for a GraphQL error, an HTTP error status (after the client's
@@ -456,13 +460,14 @@ class ShopifyProductsMixin:
         cursors: list[str | None] = [None]  # First chunk always starts at None
         returned_by: dict[str, int] = {}  # each cursor listed -> the page that returned it
         listed: list[str] = []  # the id of each product
+        first_skus: set[str] = set()
         current_cursor: str | None = None
 
         # The same text for every page: the cursor is the variable $after (as in fetch_products).
         query = f"""
             query ProductCursors($after: String) {{
                 products(first: {safe_size}, after: $after) {{
-                    edges {{ cursor node {{ id }} }}
+                    edges {{ cursor node {{ id variants(first: 1) {{ nodes {{ sku }} }} }} }}
                     pageInfo {{ hasNextPage }}
                 }}
             }}
@@ -479,9 +484,12 @@ class ShopifyProductsMixin:
                 raise self._cursor_enumeration_error(shop_domain, page, reason, detail) from exc
 
             listed += (self._listed_id(edge) for edge in edges)
+            first_skus.update(self._listed_sku(edge) for edge in edges)
             if next_cursor is None:
                 if product_ids is not None and all(listed):
                     product_ids.update(listed)
+                if skus is not None:
+                    skus.update(first_skus - {""})
                 return cursors
             if next_cursor in returned_by:
                 raise self._cursor_enumeration_error(
@@ -508,6 +516,16 @@ class ShopifyProductsMixin:
         node = edge.get("node")
         gid = node.get("id") if isinstance(node, dict) else None
         return self._numeric_id(gid) if isinstance(gid, str) else ""
+
+    @staticmethod
+    def _listed_sku(edge: dict) -> str:
+        """The SKU of a listed product's first variant, "" when it came without one."""
+        node = edge.get("node")
+        variants = node.get("variants") if isinstance(node, dict) else None
+        nodes = variants.get("nodes") if isinstance(variants, dict) else None
+        first = nodes[0] if isinstance(nodes, list) and nodes else None
+        sku = first.get("sku") if isinstance(first, dict) else None
+        return sku if isinstance(sku, str) else ""
 
     @staticmethod
     def _cursor_page_failure(exc: Exception) -> tuple[str, str]:

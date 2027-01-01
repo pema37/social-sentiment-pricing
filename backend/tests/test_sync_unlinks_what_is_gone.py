@@ -92,9 +92,11 @@ class Shop:
 
     # --- the store's side
 
-    async def _list_pages(self, *, store_url, access_token, page_size, product_ids=None):
+    async def _list_pages(self, *, store_url, access_token, page_size, product_ids=None, skus=None):
         if product_ids is not None:
             product_ids.update(self.items)
+        if skus is not None:
+            skus.update(sku for variants in self.items.values() if (sku := next(iter(variants.values()), None)))
         if self.while_listing:
             hook, self.while_listing = self.while_listing, None
             await hook()
@@ -210,16 +212,17 @@ class Shop:
 
     # --- a sync, as start_integration_sync starts it
 
-    def sync(self, *, confirm_missing=None, then=None, results=lambda results: results) -> dict:
+    def sync(self, *, confirm_missing=None, relink=False, then=None, results=lambda results: results) -> dict:
         """
-        A whole sync. `then` runs once the chunks are queued; `results` changes what they report to the
-        chord's body.
+        A whole sync; `relink`: the merchant's "Fix Now". `then` runs once the chunks are queued; `results`
+        changes what they report to the chord's body.
         """
         self.monkeypatch.setattr(self.tasks, "get_task_session_maker", lambda: self._session)
         self._connect()
         self.store.log = self.database.a_sync_log(self.store.integration)
         self.database.run(write(self.database, self.store, sync_status="syncing"))
         options = {} if confirm_missing is None else {"confirm_missing": confirm_missing}
+        options |= {"adopt_by_sku": True} if relink else {}
         RecordedChord.sent.clear()
         ended = self.database.run(
             self.tasks._orchestrate_sync_inner(
@@ -970,6 +973,42 @@ class TestAStoreThatReplacedItsProducts:
         assert not any(item == "twin" for item, _ in shop.links())
         assert shop.log.error_details == "Skipped 1 store product. SKU also used by another item of the store: 1."
 
+    def test_an_item_with_its_sku_in_other_letters_takes_a_place_too(self, a_shop, platform):
+        """BUG-676: it got a product of its own, and the merchant's was left without a store."""
+        shop = a_replaced_store(a_shop(platform))
+        shop.items["new-1"] = {"new-10": " sku-1"}
+
+        assert shop.sync(confirm_missing=12)["success"] is True
+
+        assert shop.links() == {(f"new-{n}", f"new-{n}0"): f"SKU-{n}" for n in range(1, 13)}
+        assert shop.skus() == {f"SKU-{n}" for n in range(1, 13)}
+        assert shop.log.error_details is None
+
+    @pytest.mark.parametrize("very", [1, 12], ids=["same-page", "last-page"])
+    def test_but_after_the_one_with_the_very_sku(self, a_shop, platform, very):
+        """The store has "sku-1" and "SKU-1" now: two products, as after any other sync."""
+        shop = a_replaced_store(a_shop(platform))
+        shop.items = {"twin": {"twin0": f"sku-{very}"}} | shop.items
+
+        assert shop.sync(confirm_missing=12)["success"] is True
+
+        links = shop.links()
+        assert (links[(f"new-{very}", f"new-{very}0")], links[("twin", "twin0")]) == (f"SKU-{very}", f"sku-{very}")
+        assert shop.log.error_details is None
+
+    @pytest.mark.parametrize("gone", [0, 2])
+    def test_and_not_that_of_an_item_that_is_still_there(self, a_shop, platform, gone):
+        """It gets a product of its own by the same sync, whether that one unlinks anything or not."""
+        shop = with_linked_items(a_shop(platform), many(1, 5))
+        shop.items = many(1 + gone, 5) | {"twin": {"twin0": "sku-5"}}
+
+        assert shop.sync(confirm_missing=12)["success"] is True
+
+        links = shop.links()
+        assert (links[("5", "50")], links[("twin", "twin0")]) == ("SKU-5", "sku-5")
+        assert len(shop.links(on=False)) == gone
+        assert shop.log.error_details is None
+
     def test_nothing_is_missing_after_all(self, a_shop, platform):
         shop = with_linked_items(a_shop(platform), many(1, 5))
 
@@ -977,6 +1016,17 @@ class TestAStoreThatReplacedItsProducts:
 
         assert shop.links(on=False) == {}
         assert not any("links_replacements" in chunk for chunk in shop.chunks)
+
+    def test_no_item_takes_a_place_then(self, a_shop, platform):
+        """One the sync before has left out stays so, and the log says it once."""
+        shop = with_linked_items(a_shop(platform), many(1, 5))
+        shop.items = many(2, 5) | {"new-1": {"new-10": "SKU-1"}}
+        shop.sync()
+
+        assert shop.sync(confirm_missing=12)["success"] is True
+
+        assert not any(item == "new-1" for item, _ in shop.links())
+        assert shop.log.error_details.startswith("Skipped 1 store product. SKU already used by another product")
 
     def test_without_the_merchants_word_no_item_takes_a_place(self, a_shop, platform):
         """The owner's decision of 2026-12-11: a routine sync links nothing by SKU."""
@@ -1012,6 +1062,63 @@ class TestANewItemThatMovedWhileTheReplacementWasRead:
         assert shop.sync()["success"] is True
         assert shop.links()[("new-3", "new-30")] == "SKU-3"
         assert shop.replacing is False
+
+
+@IN_CHUNKS_AND_IN_ONE_PASS
+class TestTwoItemsWhoseSkusDifferOnlyInTheirLetters:
+    """
+    BUG-676. The merchant has added "mug-1" by hand, and the store has it twice, as "MUG-1" and "mug-1". "Fix Now"
+    gave the merchant's product to the item that came first, when the two were in different chunks: the wrong one
+    kept it, and got its next price.
+    """
+
+    @pytest.fixture
+    def with_twins(self, a_shop, platform, database):
+        def make(*in_this_order):
+            shop = with_linked_items(a_shop(platform), many(1, 3))
+            twins = [{f"item {sku}": {"0": sku}} for sku in in_this_order]
+            shop.items = twins[0] | shop.items | twins[1]
+
+            async def add_by_hand():
+                async with database.sessions() as db:
+                    db.add(Product(user_id=shop.store.user_id, name="mug-1", sku="mug-1", current_price=Decimal("9")))
+                    await db.commit()
+
+            database.run(add_by_hand())
+            return shop
+
+        return make
+
+    @pytest.mark.parametrize("in_this_order", [("MUG-1", "mug-1"), ("mug-1", "MUG-1"), (" mug-1", "mug-1")], ids=repr)
+    def test_the_merchants_product_is_that_of_the_very_sku(self, with_twins, in_this_order):
+        shop = with_twins(*in_this_order)
+        [other] = set(in_this_order) - {"mug-1"}
+
+        for _ in range(2):  # the second one changes nothing
+            assert shop.sync(relink=True)["success"] is True
+
+            assert (shop.links()[("item mug-1", "0")], shop.links()[(f"item {other}", "0")]) == ("mug-1", other)
+            assert shop.skus() == {"SKU-1", "SKU-2", "SKU-3", "mug-1", other}
+            assert shop.log.error_details is None
+
+    def test_a_routine_sync_leaves_both_to_it(self, with_twins, platform):
+        """As when only one of the two is in the store. Its chunks are sent as before, without a word on SKUs."""
+        shop = with_twins("MUG-1", "mug-1")
+
+        assert shop.sync()["success"] is True
+
+        assert set(shop.links()) == {("1", "10"), ("2", "20"), ("3", "30")}
+        assert shop.log.error_details.startswith("Skipped 2 store products. SKU already used by another product")
+        assert not any("twin_skus" in chunk for chunk in shop.chunks)
+
+    def test_only_what_is_written_in_two_ways_is_said_to_the_chunks(self, with_twins, platform):
+        shop = with_twins("MUG-1", "mug-1")
+        shop.sync(relink=True)
+        assert [chunk["twin_skus"] for chunk in shop.chunks] == [["MUG-1", "mug-1"]] * (3 if platform == SHOPIFY else 0)
+
+        del shop.items["item MUG-1"]
+        shop.sync(relink=True)
+        assert not any("twin_skus" in chunk for chunk in shop.chunks)
 
 
 @IN_CHUNKS_AND_IN_ONE_PASS
@@ -1056,6 +1163,24 @@ class TestAConfirmedSyncThatDidNotEnd:
         assert shop.links() == {(f"new-{n}", f"new-{n}0"): f"SKU-{n}" for n in range(1, 13)}
         assert shop.skus() == {f"SKU-{n}" for n in range(1, 13)}
         assert (shop.log.error_details, shop.state, shop.replacing) == (None, ("idle", None), False)
+
+    @pytest.mark.parametrize("very", [1, 12], ids=["same-page", "last-page"])
+    def test_the_next_sync_links_one_with_its_sku_in_other_letters_last(self, a_shop, platform, cut_short, very):
+        """BUG-676. The item with the very SKU can come after it, on a later page too."""
+        shop = a_replaced_store(a_shop(platform))
+        shop.items["new-5"] = {"new-50": "sku-5"}
+        cut_short(shop)
+        shop.items = {"twin": {"twin0": f"sku-{very}"}} | shop.items
+
+        assert shop.sync()["success"] is True
+
+        links = shop.links()
+        assert (links.pop(("twin", "twin0")), shop.skus()) == (
+            f"sku-{very}",
+            {f"SKU-{n}" for n in range(1, 13)} | {f"sku-{very}"},
+        )
+        assert links == {(f"new-{n}", f"new-{n}0"): f"SKU-{n}" for n in range(1, 13)}
+        assert (shop.log.error_details, shop.replacing) == (None, False)
 
     def test_a_product_that_could_not_be_saved_is_left_for_the_sync_after_that(
         self, a_shop, platform, cut_short, handlers, monkeypatch

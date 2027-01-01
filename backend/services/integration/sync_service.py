@@ -499,7 +499,7 @@ class SyncService:
         ProductSyncHandler._refuse_adoption), or the database refuses it as it is. Neither is an
         error to the webhook: the same delivery again would end the same way.
         """
-        from .handlers.product_sync_handler import ProductSkippedError, ProductSyncHandler
+        from .handlers.product_sync_handler import ProductSkippedError, ProductSyncHandler, StoredMeanwhileError
         from .repositories.link_repo import LinkRepository
         from .repositories.product_repo import ProductRepository
 
@@ -512,6 +512,8 @@ class SyncService:
                     link_repo.turn_off(await handler.links_of_missing_variants(integration, [product]))
                 return True
             except ProductSkippedError as skipped:
+                if isinstance(skipped, StoredMeanwhileError) and not last_try:
+                    continue  # the race below, noticed before the database had to refuse anything
                 logger.warning(
                     "Store product %s of integration %s skipped (%s)", product.id, integration.id, skipped.reason
                 )

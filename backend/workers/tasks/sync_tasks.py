@@ -948,12 +948,14 @@ async def _orchestrate_sync_inner(
     # Either way the sync ends as failed: no chunk is sent and nothing is unlinked (OQ5,
     # 2026-12-11, round 2b).
     listed: set[str] = set()  # the id of every product of the store (BUG-655)
+    skus: set[str] = set()  # and the SKU of each one's first variant (BUG-676)
     try:
         cursors = await shopify.fetch_product_cursors(
             store_url=store_url,
             access_token=access_token,
             page_size=CHUNK_SIZE,
             product_ids=listed,
+            skus=skus,
         )
     except ProductCursorEnumerationError as exc:
         # HTTP 401 for a page, although the store took the token for the check above: the same end
@@ -1018,7 +1020,7 @@ async def _orchestrate_sync_inner(
 
     # adopt_by_sku only when asked: a routine sync's chunks are sent as before, which a worker
     # still running the code from before the argument existed takes too.
-    chunk_options = {"adopt_by_sku": True} if adopt_by_sku else {}
+    chunk_options: dict[str, bool | list[str]] = {"adopt_by_sku": True} if adopt_by_sku else {}
 
     # What the chord's body needs to unlink what is gone (BUG-655), sent only when there is something
     body_options: dict[str, list[str] | int] = {} if confirm_missing is None else {"confirm_missing": confirm_missing}
@@ -1042,6 +1044,12 @@ async def _orchestrate_sync_inner(
     if replacing:
         chunk_options["links_replacements"] = True
         body_options["links_replacements"] = True
+    if chunk_options:
+        # These chunks give an item the merchant's product with nearly its SKU, and none sees the whole store
+        from services.integration.handlers.product_sync_handler import written_in_two_ways
+
+        if in_two_ways := written_in_two_ways(skus):
+            chunk_options["twin_skus"] = in_two_ways
 
     chunk_tasks = group(
         sync_integration_products_chunk.si(
@@ -1184,6 +1192,7 @@ def sync_integration_products_chunk(
     limit: int,
     adopt_by_sku: bool = False,
     links_replacements: bool = False,
+    twin_skus: list[str] | None = None,
 ) -> dict:
     """Fetch and upsert one page of products starting at `cursor`.
 
@@ -1191,15 +1200,22 @@ def sync_integration_products_chunk(
     handlers, which know which sync it belongs to. Its own failure hooks set the status
     whatever sync was running by then, and a failed chunk reaches the chord's errback anyway.
 
-    adopt_by_sku: see sync_integration_products; links_replacements: see ProductSyncHandler. The
-    result's "skipped" counts the store products the chunk skipped, by reason
+    adopt_by_sku: see sync_integration_products; links_replacements and twin_skus: see
+    ProductSyncHandler. The result's "skipped" counts the store products the chunk skipped, by reason
     (ProductSyncHandler.skipped), and "gone_links" names the links of variants they no longer have.
     """
     chunk = _ChunkRetry(self)
     try:
         return run_async(
             _sync_chunk(
-                chunk, integration_id, user_id, cursor, limit, adopt_by_sku, links_replacements=links_replacements
+                chunk,
+                integration_id,
+                user_id,
+                cursor,
+                limit,
+                adopt_by_sku,
+                links_replacements=links_replacements,
+                twin_skus=twin_skus,
             )
         )
     except SoftTimeLimitExceeded as err:
@@ -1224,6 +1240,7 @@ async def _sync_chunk(
     limit: int,
     adopt_by_sku: bool = False,
     links_replacements: bool = False,
+    twin_skus: list[str] | None = None,
 ) -> dict:
     from models.integration import Integration, IntegrationStatus
     from services.integration.handlers.product_sync_handler import (
@@ -1278,7 +1295,12 @@ async def _sync_chunk(
             product_repo = ProductRepository(db)
             link_repo = LinkRepository(db)
             handler = ProductSyncHandler(
-                db, product_repo, link_repo, adopt_by_sku=adopt_by_sku, links_replacements=links_replacements
+                db,
+                product_repo,
+                link_repo,
+                adopt_by_sku=adopt_by_sku,
+                links_replacements=links_replacements,
+                twin_skus=twin_skus or (),
             )
 
             created, updated, deleted = await handler.upsert_products(

@@ -1076,6 +1076,7 @@ class ShopifyService(
         page_size: int = 100,
         *,
         product_ids: set[str] | None = None,
+        skus: set[str] | None = None,
     ) -> list[str | None]:
         if not self._is_shop(store_url, "fetch_product_cursors"):
             # What a store whose pages cannot be listed raises (BUG-467 follow-up). [None], what
@@ -1086,7 +1087,9 @@ class ShopifyService(
                 f"Shopify product pages could not be listed (page 1): {InvalidShopDomainError.MESSAGE}",
                 reason=ProductCursorEnumerationError.REQUEST_FAILED,
             )
-        return await super().fetch_product_cursors(store_url, access_token, page_size, product_ids=product_ids)
+        return await super().fetch_product_cursors(
+            store_url, access_token, page_size, product_ids=product_ids, skus=skus
+        )
 
     async def fetch_single_product(
         self,
