@@ -7,6 +7,13 @@ client, and 25 from all the clients together that it does not know. A browser or
 signed in to it before does not feel the second count (core/password_attempts.py): so strangers do not
 lock the merchant out, and "forgot password" lets them in on a new device.
 
+The pages that ask a signed-in user for the current password count the wrong ones the same way, apart from
+those at the sign-in: whoever holds a session could guess it there (BUG-730). And a sign-in takes as long
+for an address without an account as for one with (BUG-732).
+
+One password is compared or hashed at a time, in a thread, while the application answers everybody else
+(BUG-734).
+
 The real routes (auth, users) with a real AsyncSession on SQLite and the real limiter, in memory. Every
 request comes from the address its X-Real-IP names, as behind Railway's edge. bcrypt is replaced:
 it takes a quarter of a second for each password, and here it is only asked which ones it saw.
@@ -16,6 +23,7 @@ import asyncio
 import importlib
 import logging
 import re
+import threading
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from types import SimpleNamespace
@@ -25,6 +33,7 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI, HTTPException
 from slowapi.errors import RateLimitExceeded
+from sqlmodel import select
 
 _REAL_ASYNC_CLIENT = httpx.AsyncClient  # kept before any test replaces it (see conftest.network)
 
@@ -36,7 +45,9 @@ LOGIN = "/api/v1/auth/login"
 FORM_LOGIN = "/api/v1/auth/login/oauth"
 LOGOUT = "/api/v1/auth/logout"
 RESET = "/api/v1/auth/reset-password"
-CHANGE_PASSWORD = "/api/v1/users/me/change-password"
+ME = "/api/v1/users/me"
+CHANGE_PASSWORD = f"{ME}/change-password"
+REGISTER = "/api/v1/auth/register"
 
 MERCHANT = "merchant@example.com"
 NOBODY = "nobody@example.com"
@@ -47,6 +58,10 @@ HOME, ELSEWHERE, ANYWHERE = "198.51.100.23", "192.0.2.77", "192.0.2.88"
 INCORRECT = "Incorrect email or password"
 WAIT = "Too many wrong passwords for this email address. Try again in 15 minutes"
 TOO_MANY = f"{WAIT}, or reset your password and open the emailed link on this device."
+NOT_THE_CURRENT_ONE = "Current password is incorrect"
+WAIT_SIGNED_IN = "Too many wrong passwords for this account. Try again in 15 minutes"
+BY_OTHERS = f"{WAIT_SIGNED_IN}, or sign in again with your password on this device first."
+BY_YOURSELF = f'{WAIT_SIGNED_IN}, or sign out and reset your password with "Forgot password?".'
 COOKIE = "ssp_browser"
 QUARTER, DAY = 15 * 60, 24 * 60 * 60
 
@@ -91,9 +106,8 @@ def looked_at(modules, monkeypatch) -> list[str]:
         seen.append(password)
         return password == stored
 
-    for routes in (modules.auth, modules.users):
-        monkeypatch.setattr(routes, "verify_password", verify)
-        monkeypatch.setattr(routes, "hash_password", lambda password: password)
+    monkeypatch.setattr(modules.auth, "verify_password", verify)
+    monkeypatch.setattr(modules.auth, "hash_password", lambda password: password)
     return seen
 
 
@@ -109,7 +123,8 @@ async def site(modules, session_factory, settings, clock, looked_at, monkeypatch
             return True
 
     monkeypatch.setattr(importlib.import_module("core.token_revocation"), "_get_client", Marks)
-    monkeypatch.setattr(modules.auth, "reset_mail_available", lambda: True)
+    for routes in (modules.auth, modules.users):
+        monkeypatch.setattr(routes, "reset_mail_available", lambda: True)
     monkeypatch.setattr(settings, "CORS_ORIGINS", FRONTEND)
     limiter = modules.rate_limit.limiter
     app = FastAPI()
@@ -126,7 +141,7 @@ async def site(modules, session_factory, settings, clock, looked_at, monkeypatch
 
     app.dependency_overrides[modules.auth.get_session] = _get_session
 
-    async def send(path, address, body=None, browser=None, **headers):
+    async def send(path, address, body=None, browser=None, method="POST", **headers):
         async with _REAL_ASYNC_CLIENT(
             transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
             base_url=BACKEND,
@@ -134,7 +149,7 @@ async def site(modules, session_factory, settings, clock, looked_at, monkeypatch
             cookies=browser,
         ) as client:
             what = {"data": body} if path == FORM_LOGIN else {"json": body}
-            answer = await client.post(path, **what)
+            answer = await client.request(method, path, **what)
             if browser is not None:
                 browser.clear()
                 browser.update(client.cookies)
@@ -213,6 +228,39 @@ def reset(site, modules, merchant):
         answer = await site(RESET, address, {"token": token, "new_password": NEW_PASSWORD}, browser)
         assert answer.status_code == 200, answer.text
         return answer
+
+    return send
+
+
+@pytest.fixture
+def session(site, modules, merchant):
+    """
+    `await session(address, current)`: whoever holds a session of the merchant's account gives this as the
+    current password, for a new e-mail address, or on `page`.
+    """
+    token = modules.security.create_access_token({"sub": str(merchant), "role": "USER"})
+    pages = {
+        "email": ("PATCH", ME, {"email": OTHER}),
+        "password": ("POST", CHANGE_PASSWORD, {"new_password": NEW_PASSWORD}),
+        "close": ("DELETE", ME, {}),
+    }
+
+    async def send(address, current=PASSWORD, page="email"):
+        method, path, body = pages[page]
+        body = body | ({} if current is None else {"current_password": current})
+        return await site(path, address, body, method=method, Authorization=f"Bearer {token}")
+
+    return send
+
+
+@pytest.fixture
+def current_guesses(session, strangers):
+    """`await current_guesses(n)`: n wrong current passwords, each from another address, on one page after the other."""
+
+    async def send(times, pages=("email", "password", "close")):
+        return [
+            await session(next(strangers), f"current {number}", pages[number % len(pages)]) for number in range(times)
+        ]
 
     return send
 
@@ -570,6 +618,298 @@ class TestTheBrowsersCookie:
         assert browser[COOKIE] == before and "ssp_access_token" not in browser
 
 
+@pytest.mark.usefixtures("merchant")
+class TestTheCurrentPassword:
+    """Of a signed-in user (BUG-730): a session does not tell the password to whoever holds it."""
+
+    async def test_an_account_takes_25_wrong_ones_whatever_their_addresses(self, current_guesses, looked_at):
+        answers = await current_guesses(28)
+
+        assert statuses(answers) == [400] * 25 + [429] * 3  # one on each page
+        assert {answer.json()["detail"] for answer in answers[:25]} == {NOT_THE_CURRENT_ONE}
+        assert {answer.json()["detail"] for answer in answers[25:]} == {BY_OTHERS}
+        assert {answer.headers["Retry-After"] for answer in answers[25:]} == {str(QUARTER)}
+        assert len(looked_at) == 25
+
+    @pytest.mark.parametrize("page", ["email", "password", "close"])
+    async def test_nor_is_the_right_one_looked_at_then(
+        self, session, current_guesses, looked_at, db, tables, merchant, page
+    ):
+        await current_guesses(25)
+
+        assert (await session(ELSEWHERE, page=page)).status_code == 429
+
+        assert PASSWORD not in looked_at
+        user = await db.get(tables.User, merchant, populate_existing=True)
+        assert (user.email, user.hashed_password, user.is_active) == (MERCHANT, PASSWORD, True)
+
+    async def test_and_ten_from_one_of_them(self, session, clock):
+        """On all three pages together, each of which takes five requests a minute from one visitor."""
+        answers = []
+        for number in range(12):
+            clock.now += 0 if number % 3 else 61
+            answers.append(await session(ANYWHERE, f"mine {number}", ("email", "password", "close")[number % 3]))
+
+        assert statuses(answers) == [400] * 10 + [429] * 2
+        assert (await session(ELSEWHERE)).status_code == 200
+
+    @pytest.mark.parametrize(("mail", "told"), [(True, BY_YOURSELF), (False, f"{WAIT_SIGNED_IN}.")])
+    async def test_whoever_gave_them_is_sent_to_the_reset_when_an_email_can_be_sent(
+        self, session, clock, modules, monkeypatch, mail, told
+    ):
+        """Signing in again would not help: they do not know the password."""
+        monkeypatch.setattr(modules.users, "reset_mail_available", lambda: mail)
+        for number in range(10):
+            clock.now += 0 if number % 5 else 61
+            await session(ANYWHERE, f"mine {number}")
+        clock.now -= 61  # to the time of the first
+
+        assert (await session(ANYWHERE, page="password")).json()["detail"] == told
+
+    async def test_requests_sent_at_once_cannot_pass_together(self, session, strangers, looked_at):
+        answers = await asyncio.gather(*(session(next(strangers), f"current {number}") for number in range(40)))
+
+        assert sorted(statuses(answers)) == [400] * 25 + [429] * 15
+        assert len(looked_at) == 25
+
+    async def test_the_merchant_does_not_feel_the_strangers_where_they_signed_in(
+        self, sign_in, session, current_guesses
+    ):
+        await sign_in(HOME)
+        await current_guesses(26)
+
+        assert (await session(ELSEWHERE)).status_code == 429
+        assert (await session(HOME, page="password")).status_code == 200
+
+    @pytest.mark.parametrize("mail", [True, False])
+    async def test_signing_in_again_is_the_way_out_that_the_refusal_names(
+        self, session, current_guesses, sign_in, modules, monkeypatch, mail
+    ):
+        """Whether or not an e-mail can be sent: the guesses are another's, so the password is known."""
+        monkeypatch.setattr(modules.users, "reset_mail_available", lambda: mail)
+        await current_guesses(26)
+        refused = await session(ELSEWHERE, page="password")
+        assert (refused.status_code, refused.json()["detail"]) == (429, BY_OTHERS)
+
+        assert (await sign_in(ELSEWHERE)).status_code == 200
+
+        assert (await session(ELSEWHERE, page="password")).status_code == 200
+
+    async def test_a_new_password_starts_the_count_anew(self, session, current_guesses, reset):
+        """And it ends the sessions of whoever has one."""
+        await current_guesses(26)
+
+        await reset(ELSEWHERE)
+
+        assert (await session(ANYWHERE, NEW_PASSWORD)).status_code == 200
+
+    async def test_guesses_at_the_sign_in_do_not_keep_a_signed_in_owner_from_it(self, session, guesses):
+        assert statuses(await guesses(26)) == [401] * 25 + [429]
+
+        assert (await session(ELSEWHERE, page="password")).status_code == 200
+
+    async def test_nor_the_other_way_round(self, sign_in, current_guesses):
+        await current_guesses(26)
+
+        assert (await sign_in(ELSEWHERE)).status_code == 200
+
+    async def test_what_needs_no_password_is_neither_counted_nor_refused(
+        self, site, session, current_guesses, strangers, modules, merchant
+    ):
+        assert statuses([await session(next(strangers), None) for _ in range(26)]) == [400] * 26, "none given"
+        assert statuses(await current_guesses(26)) == [400] * 25 + [429]
+
+        token = modules.security.create_access_token({"sub": str(merchant), "role": "USER"})
+        renamed = await site(ME, ELSEWHERE, {"full_name": "Mia"}, method="PATCH", Authorization=f"Bearer {token}")
+        assert (renamed.status_code, renamed.json()["full_name"]) == (200, "Mia")
+
+
+@pytest.mark.usefixtures("merchant")
+class TestOnePasswordAtATime:
+    """The hasher needs some tenths of a second for each: in a thread, while the application goes on (BUG-734)."""
+
+    @pytest.fixture
+    def hasher(self, modules, looked_at, monkeypatch):
+        """It has every password right, and works on the first one until `go_on` is set."""
+        begun, go_on = threading.Event(), threading.Event()
+
+        def work(*_given):
+            begun.set()
+            assert go_on.wait(10), "nobody was answered meanwhile"
+            return "a hash"
+
+        monkeypatch.setattr(modules.auth, "verify_password", work)
+        monkeypatch.setattr(modules.auth, "hash_password", work)
+        yield SimpleNamespace(begun=begun, go_on=go_on)
+        go_on.set()
+
+    @staticmethod
+    async def until(condition):
+        async with asyncio.timeout(20):
+            while not condition():
+                await asyncio.sleep(0.005)
+
+    @pytest.fixture
+    def requests(self, site, sign_in, session, modules, merchant):
+        token = modules.security.create_reset_token(str(merchant))
+        return {
+            "sign-in": lambda: sign_in(HOME),
+            "sign-in without an account": lambda: sign_in(HOME, email=NOBODY),
+            "form": lambda: sign_in(HOME, path=FORM_LOGIN),
+            "sign-up": lambda: site(REGISTER, HOME, {"email": OTHER, "password": NEW_PASSWORD}),
+            "reset": lambda: site(RESET, HOME, {"token": token, "new_password": NEW_PASSWORD}),
+            "current password": lambda: session(HOME),
+            "new password": lambda: session(HOME, page="password"),
+        }
+
+    @pytest.mark.parametrize(
+        ("what", "status"),
+        [
+            ("sign-in", 200),
+            ("sign-in without an account", 401),
+            ("form", 200),
+            ("sign-up", 201),
+            ("reset", 200),
+            ("current password", 200),
+            ("new password", 200),
+        ],
+    )
+    async def test_everybody_else_is_answered_meanwhile(self, site, hasher, requests, what, status):
+        working = asyncio.create_task(requests[what]())
+        await self.until(hasher.begun.is_set)
+
+        assert (await site(ME, ELSEWHERE, method="GET")).status_code == 401  # nobody is signed in
+
+        hasher.go_on.set()
+        answer = await working
+        assert answer.status_code == status, answer.text
+
+    async def test_a_password_waits_for_the_one_before_it(self, hasher, requests, modules):
+        working = [asyncio.create_task(requests[what]()) for what in ("sign-in", "reset", "current password")]
+
+        await self.until(lambda: modules.auth._ONE_PASSWORD.statistics().tasks_waiting == 2)
+
+        assert modules.auth._ONE_PASSWORD.borrowed_tokens == 1
+        hasher.go_on.set()
+        assert statuses(await asyncio.gather(*working)) == [200] * 3
+
+    async def test_and_holds_no_connection_while_it_waits(self, modules, session_factory, tables):
+        async def look_at_one(session):
+            async with modules.auth.password_turn(session):
+                assert not session.in_transaction()
+
+        async with session_factory() as first, session_factory() as second:
+            for session in (first, second):
+                await session.execute(select(tables.User))
+                assert session.in_transaction()
+            async with modules.auth.password_turn(first):
+                waiting = asyncio.create_task(look_at_one(second))
+                await self.until(lambda: modules.auth._ONE_PASSWORD.statistics().tasks_waiting == 1)
+                assert not (first.in_transaction() or second.in_transaction())
+            await waiting
+
+    @pytest.mark.parametrize("path", [LOGIN, FORM_LOGIN])
+    async def test_a_database_that_does_not_answer_holds_up_only_who_asked_it(
+        self, sign_in, session_factory, monkeypatch, path
+    ):
+        """The account is looked up before the turn."""
+        asked, answers = asyncio.Event(), asyncio.Event()
+        kind = session_factory.class_
+        execute = kind.execute
+
+        async def hanging(self, statement, *args, **kwargs):
+            if NOBODY in statement.compile().params.values():
+                asked.set()
+                await answers.wait()
+            return await execute(self, statement, *args, **kwargs)
+
+        monkeypatch.setattr(kind, "execute", hanging)
+        waiting = asyncio.create_task(sign_in(HOME, email=NOBODY, path=path))
+        async with asyncio.timeout(20):
+            await asked.wait()
+            assert (await sign_in(ELSEWHERE, path=path)).status_code == 200
+
+        answers.set()
+        assert (await waiting).status_code == 401
+
+    async def test_too_many_that_wait_are_refused(self, hasher, sign_in, session, strangers, modules, monkeypatch):
+        """Also when all of them come at once."""
+        assert modules.auth.MAX_PASSWORDS_WAITING == 40
+        monkeypatch.setattr(modules.auth, "MAX_PASSWORDS_WAITING", 2)
+        sent = [asyncio.create_task(sign_in(next(strangers))) for _ in range(8)]
+        await self.until(lambda: sum(request.done() for request in sent) == 5)
+
+        for refused in [request.result() for request in sent if request.done()] + [await session(ELSEWHERE)]:
+            assert (refused.status_code, refused.headers["Retry-After"]) == (429, "60")
+            assert refused.json()["detail"] == (
+                "Too many passwords are waiting to be checked. Please try again in a minute."
+            )
+
+        hasher.go_on.set()
+        assert sorted(statuses(await asyncio.gather(*sent))) == [200] * 3 + [429] * 5
+        assert (await sign_in(ELSEWHERE)).status_code == 200
+
+
+class TestAnAddressWithoutAnAccount:
+    """The time of an answer tells nothing either (BUG-732)."""
+
+    @pytest.mark.parametrize("path", [LOGIN, FORM_LOGIN])
+    async def test_its_password_is_compared_too(self, sign_in, merchant, modules, monkeypatch, path):
+        compared = []
+
+        def verify(password, stored):
+            compared.append((password, stored))
+            return False
+
+        monkeypatch.setattr(modules.auth, "verify_password", verify)
+
+        for email in (MERCHANT, NOBODY):
+            assert (await sign_in(HOME, "guess", email, path)).status_code == 401
+
+        (_, merchants), (password, nobodys) = compared
+        assert (password, merchants) == ("guess", PASSWORD)
+        # As much work as with the hash of an account made today: the same scheme and cost.
+        made_today = modules.security.hash_password("any")
+        assert nobodys.split("$")[:3] == made_today.split("$")[:3] and len(nobodys) == len(made_today)
+
+    async def test_no_password_opens_it(self, sign_in, modules, monkeypatch):
+        """Not even the one behind that hash."""
+        monkeypatch.setattr(modules.auth, "verify_password", lambda password, stored: True)
+
+        answer = await sign_in(HOME, "guess", NOBODY)
+
+        assert (answer.status_code, answer.json()["detail"]) == (401, INCORRECT)
+        assert await modules.auth.password_matches(None, "guess") is False
+
+    async def test_one_the_hasher_does_not_take_is_a_wrong_one(self, sign_in, modules, monkeypatch, caplog):
+        def verify(password, stored):
+            raise ValueError("NULL bytes")
+
+        monkeypatch.setattr(modules.auth, "verify_password", verify)
+
+        assert (await sign_in(HOME, "gu\x00ess", NOBODY)).status_code == 401
+        assert "could not be checked" not in caplog.text, "that line names an account"
+
+    async def test_nor_does_an_account_whose_hash_cannot_be_read_answer_sooner(
+        self, sign_in, merchant, modules, monkeypatch, caplog
+    ):
+        """No code here stores such a hash. The hasher raises for it before it computes anything."""
+        compared = []
+
+        def verify(password, stored):
+            compared.append((password, stored))
+            if stored == PASSWORD:
+                raise ValueError("hash could not be identified")
+            return True
+
+        monkeypatch.setattr(modules.auth, "verify_password", verify)
+
+        assert (await sign_in(HOME, "guess")).status_code == 401
+
+        assert compared == [("guess", PASSWORD), ("guess", modules.auth._HASH_OF_NOBODY)]
+        assert f"The password of user {merchant} could not be checked: ValueError" in caplog.text
+
+
 class TestWhatIsKept:
     async def test_no_address_and_no_browser_can_be_read_from_the_storage(self, sign_in, guesses, merchant, modules):
         browser = httpx.Cookies()
@@ -597,6 +937,13 @@ class TestWhatIsKept:
         ]
         assert lines == [f"Too many wrong passwords for user {merchant}: sign-ins are refused for a while"]
         assert not any(text in line for line in ours for text in (MERCHANT, NOBODY, "203.0.113."))
+
+    async def test_and_whether_whoever_guesses_holds_a_session(self, current_guesses, merchant, modules, caplog):
+        await current_guesses(27)
+
+        lines = [record.getMessage() for record in caplog.records if record.name == modules.attempts.__name__]
+        what = "changes that need the current one"
+        assert lines == [f"Too many wrong passwords for user {merchant}: {what} are refused for a while"]
 
 
 @pytest.mark.usefixtures("merchant")

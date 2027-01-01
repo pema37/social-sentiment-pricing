@@ -872,7 +872,7 @@ async def test_a_second_delivery_and_a_shop_never_installed_change_nothing(world
 
 
 @pytest.mark.parametrize("signature", ["missing", "wrong digest", "another secret"])
-async def test_an_unsigned_or_wrongly_signed_webhook_deletes_nothing(world, db, post, client, signature):
+async def test_an_unsigned_or_wrongly_signed_webhook_deletes_nothing(world, db, post, client, signature, caplog):
     before = await snapshot(db)
     body = json.dumps({"shop_domain": SHOP}).encode()
 
@@ -886,6 +886,8 @@ async def test_an_unsigned_or_wrongly_signed_webhook_deletes_nothing(world, db, 
 
     assert response.status_code == 401
     assert await snapshot(db) == before
+    # No address: the connection's is that of Railway's edge, the same for every sender (BUG-729).
+    assert "HMAC" in caplog.text and "127.0.0.1" not in caplog.text
 
 
 @pytest.mark.parametrize(

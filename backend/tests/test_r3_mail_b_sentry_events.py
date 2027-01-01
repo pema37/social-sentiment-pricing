@@ -220,17 +220,20 @@ class _DatabaseGone:
 class _NoSuchAccount:
     """Stands in for a database session that finds no row."""
 
+    async def commit(self) -> None:
+        """Whoever waits for the turn of a password gives the connection back (auth.password_turn)."""
+
     async def execute(self, statement):
         return SimpleNamespace(scalars=lambda: SimpleNamespace(first=lambda: None))
 
 
 class _OneAccount:
-    """Stands in for a database session that holds one active account; its commit can fail."""
+    """Stands in for a database session that holds one active account; its commit of a change can fail."""
 
     def __init__(self, commit_fails: bool = False):
         self.account = SimpleNamespace(id=uuid.uuid4(), is_active=True, updated_at=None, hashed_password="not-a-hash")
         self.commit_fails = commit_fails
-        self.committed = False
+        self.changed = self.committed = False
 
     async def get(self, model, key):
         return self.account if key == self.account.id else None
@@ -239,12 +242,12 @@ class _OneAccount:
         pass
 
     def add(self, instance) -> None:
-        pass
+        self.changed = True
 
     async def commit(self) -> None:
-        if self.commit_fails:
+        if self.commit_fails and self.changed:
             raise RuntimeError("database went away")
-        self.committed = True
+        self.committed = self.changed
 
 
 def _forget_breadcrumbs() -> None:

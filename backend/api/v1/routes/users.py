@@ -22,6 +22,9 @@ POST /auth/reset-password does, and signs its caller in anew.
 NEW (2026-12-29, BUG-914): alert e-mails go to a confirmed address only. PATCH /me sends a new
 address the link that confirms it, POST /me/email-confirmation sends another one, and the answers
 say whether the address is confirmed (email_verified).
+
+SECURITY (2026-12-31, BUG-730): wrong current passwords are counted per account, as at the sign-in.
+The limit per visitor alone let whoever held a session guess on from one address after the other.
 """
 
 import logging
@@ -40,16 +43,20 @@ from sqlmodel import select
 
 from api.v1.routes.auth import (
     PASSWORD_NOT_CHANGED,
+    password_hash,
+    password_matches,
+    password_turn,
     require_role,
     service_unavailable,
     start_session,
     store_new_password,
+    too_many_wrong_passwords,
 )
 from core.common_passwords import COMMON_PASSWORD, is_common_password
 from core.deps import get_current_user, get_user_and_release_connection
+from core.password_attempts import count_wrong_password, counts_for_current_password, seconds_to_wait
 from core.rate_limit import AUTH_RATE_LIMIT, WRITE_RATE_LIMIT, get_client_key, limiter
 from core.routing import NoInputInErrorsRoute
-from core.security import hash_password, verify_password
 from db.session import get_session
 from models import User
 from schemas.auth import StorableText
@@ -57,6 +64,7 @@ from schemas.common import PaginatedResponse, PaginationParams
 from services.integration.account_closing import clean_up_stores, disconnect_stores
 from services.notification.email_change_notice import send_email_change_notice
 from services.notification.email_confirmation import Sending, send_confirmation_email
+from services.notification.password_reset_email import reset_mail_available
 
 logger = logging.getLogger(__name__)
 
@@ -149,20 +157,35 @@ class WalletResponse(BaseModel):
 # ───────────────────── User Self-Management ───────────────────── #
 
 
-def _require_current_password(user: User, given: SecretStr | None, needed: str) -> None:
-    """400 `needed` without a password, 400 "Current password is incorrect" with one that is not `user`'s."""
+async def _require_current_password(
+    request: Request, session: AsyncSession, user: User, given: SecretStr | None, needed: str
+) -> None:
+    """
+    400 `needed` without a password, 400 "Current password is incorrect" with one that is not `user`'s,
+    and 429, whatever it is, after too many of those (core.password_attempts).
+    """
     password = "" if given is None else given.get_secret_value()
     if not password:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=needed)
-    try:
-        correct = verify_password(password, user.hashed_password)
-    except ValueError as exc:
-        # passlib raises for a password it never hashes (a NUL, more than 4096 characters) and
-        # for a stored hash it cannot read: neither is a match.
-        logger.warning("The current password of user %s could not be checked: %s", user.id, type(exc).__name__)
-        correct = False
-    if not correct:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_PASSWORD_INCORRECT)
+    counts = counts_for_current_password(user, get_client_key(request))
+    async with password_turn(session):
+        if seconds := seconds_to_wait(counts):
+            raise too_many_wrong_passwords(seconds, "account", _way_out(own=seconds_to_wait(counts[:1]) > 0))
+        if not await password_matches(user, password):
+            count_wrong_password(counts, user)
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_PASSWORD_INCORRECT)
+
+
+def _way_out(own: bool) -> str:
+    """
+    What helps at once against too many wrong passwords: this visitor's `own`, or somebody else's. Those do
+    not count for a network the account knows, and it knows one after a sign-in with the password there.
+    """
+    if not own:
+        return ", or sign in again with your password on this device first"
+    if reset_mail_available():
+        return ', or sign out and reset your password with "Forgot password?"'
+    return ""
 
 
 @router.get("/me", response_model=UserDetailResponse)
@@ -207,7 +230,8 @@ async def update_my_profile(
 
     if email_changes:
         # Before the lookup below, whose answer says which addresses have an account.
-        _require_current_password(current_user, payload.current_password, _PASSWORD_NEEDED_FOR_EMAIL)
+        given, needed = payload.current_password, _PASSWORD_NEEDED_FOR_EMAIL
+        await _require_current_password(request, session, current_user, given, needed)
     unique = (current_user.id, email if email_changes else None, payload.username)
     await _refuse_if_taken(session, *unique)
 
@@ -319,7 +343,8 @@ async def change_my_password(
     down), 503 PASSWORD_NOT_CHANGED: the password and every session stay as they were.
     """
 
-    _require_current_password(current_user, SecretStr(payload.current_password), _PASSWORD_INCORRECT)
+    given = SecretStr(payload.current_password)
+    await _require_current_password(request, session, current_user, given, _PASSWORD_INCORRECT)
 
     if payload.current_password == payload.new_password:
         raise HTTPException(
@@ -342,14 +367,13 @@ async def change_my_password(
     if is_common_password(payload.new_password):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=COMMON_PASSWORD)
 
-    try:
-        hashed_password = hash_password(payload.new_password)
-    except ValueError:
+    hashed_password = await password_hash(session, payload.new_password)
+    if hashed_password is None:
         # The hasher takes no NUL and no text without a UTF-8 form.
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="New password has characters that cannot be used",
-        ) from None
+        )
 
     if not await store_new_password(session, current_user, hashed_password, _PASSWORD_INCORRECT):
         return service_unavailable(PASSWORD_NOT_CHANGED)
@@ -374,7 +398,7 @@ async def delete_my_account(
     are forgotten. The account is closed whatever a store answers.
     """
     given = payload.current_password if payload is not None else None
-    _require_current_password(current_user, given, _PASSWORD_NEEDED_TO_DEACTIVATE)
+    await _require_current_password(request, session, current_user, given, _PASSWORD_NEEDED_TO_DEACTIVATE)
 
     current_user.is_active = False
     session.add(current_user)

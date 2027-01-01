@@ -113,14 +113,14 @@ async def _verify_webhook(request: Request, hmac_sha256: str | None) -> bytes:
         )
 
     if not hmac_sha256:
-        logger.warning(f"Missing HMAC header on billing webhook from {request.client.host}")
+        logger.warning("Missing HMAC header on billing webhook")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing HMAC signature",
         )
 
     if not _verify_shopify_hmac(body, hmac_sha256, secret):
-        logger.warning(f"Invalid HMAC on billing webhook from {request.client.host}")
+        logger.warning("Invalid HMAC on billing webhook")
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid HMAC signature",

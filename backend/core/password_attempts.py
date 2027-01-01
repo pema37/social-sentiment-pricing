@@ -1,6 +1,7 @@
 # backend/core/password_attempts.py
 """
-Wrong passwords at the sign-in, counted per account (BUG-728).
+Wrong passwords, counted per account: at the sign-in (BUG-728), and where a signed-in user has to give
+the current one (BUG-730).
 
 The limit per visitor (AUTH_RATE_LIMIT) does not stop somebody with many addresses, who could go on
 guessing one merchant's password for as long as they liked. So the wrong ones are counted per account:
@@ -18,10 +19,15 @@ Counts and known clients hang on the stored password. A new one starts every cou
 strangers of all clients but the one it came from. So whoever knew the old one has nothing left, and
 "forgot password" is the way in for a merchant on a new device while strangers use up their count.
 
-An address without an account is counted and answered like one with an account. The answer comes sooner,
-though: there is no hash to compare the password with (BUG-732). And one thing shows in the merchant's own
-network, which has a count of its own if the account knows it: when the strangers' count is full and /login
-still looks at a password from there, the account exists.
+Whoever holds a session of the account without knowing its password, a thief or a member of a shop's
+staff, could guess it on the pages that ask for the current one: to change the e-mail address or the
+password, or to close the account. Those guesses have counts of their own, with the same limits:
+guesses at the sign-in must not keep a signed-in owner from a new password.
+
+An address without an account is counted and answered like one with an account, after the same time
+(BUG-732). Only in the merchant's own network one thing shows: the network has a count of its own if the
+account knows it, so when the strangers' count is full and /login still looks at a password from there,
+the account exists.
 
 The counts and the known networks are in the limiter's storage (Redis; in this process while it fails),
 under keyed hashes: no e-mail address and no network address can be read from it.
@@ -50,7 +56,7 @@ T = TypeVar("T")
 
 # The wrong passwords an account takes from one client, and from all strangers together: about a hundred
 # an hour, the most that OWASP's ASVS 4.0 allows for one account (2.2.1). One network alone cannot use up
-# the second.
+# the second. Whoever holds a session of the account has as many again, for the current password.
 CLIENT_LIMIT: str = "10/15minute"
 STRANGERS_LIMIT: str = "25/15minute"
 
@@ -63,6 +69,7 @@ NEW_NETWORKS_LIMIT: str = "10/day"
 
 # The namespaces in the limiter's storage, apart from the limits per visitor.
 _WRONG = "wrong-password"
+_WRONG_CURRENT = "wrong-current-password"
 _KNOWN = "known-network"
 
 # One count, as the limiter's methods take it: the limit, the namespace, the name.
@@ -117,6 +124,14 @@ def counts_for(email: str, user: User | None, network: str, cookie: str | None) 
     ]
 
 
+def counts_for_current_password(user: User, network: str) -> list[Count]:
+    """
+    The same for the current password that the signed-in `user` gives from `network`. Whom the account
+    knows, the network alone says there: the browser's cookie goes to the sign-in only.
+    """
+    return [(limit, _WRONG_CURRENT, name) for limit, _, name in counts_for(user.email, user, network, "")]
+
+
 def seconds_to_wait(counts: list[Count]) -> int:
     """How long no password is looked at because one of `counts` is full; 0 when none is."""
 
@@ -138,7 +153,8 @@ def count_wrong_password(counts: list[Count], user: User | None) -> None:
         return all(strategy.test(*count) for count in counts)
 
     if not _ask_storage(True, ask) and user is not None:
-        logger.warning("Too many wrong passwords for user %s: sign-ins are refused for a while", user.id)
+        what = "sign-ins" if counts[0][1] == _WRONG else "changes that need the current one"
+        logger.warning("Too many wrong passwords for user %s: %s are refused for a while", user.id, what)
 
 
 def browser_cookie(user: User) -> str:

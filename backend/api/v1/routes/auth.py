@@ -32,8 +32,8 @@ as after Sign Out.
 
 FIXED (2026-12-23): a password the hasher raises for (a NUL, more than 4096 characters, text with
 no UTF-8 form) made /login and /login/oauth answer 500, only for an address that has an account:
-it is a wrong password (_password_matches). /register and /reset-password refuse it
-(_password_hash). A 422 of these routes no longer repeats the input, which may be a password or a
+it is a wrong password (password_matches). /register and /reset-password refuse it
+(password_hash). A 422 of these routes no longer repeats the input, which may be a password or a
 token (core.routing.NoInputInErrorsRoute).
 
 NEW (2026-12-29, BUG-914): an address is confirmed with a link before alert e-mails go to it.
@@ -43,6 +43,14 @@ link went to (services/notification/email_confirmation.py).
 SECURITY (2026-12-30, BUG-728): wrong passwords are counted per account too, whatever address they come
 from (core/password_attempts.py). A browser or a network that signed in to the account before has a
 count of its own: a stranger's guesses do not lock the merchant out there.
+
+FIXED (2026-12-31, BUG-732): a wrong password was refused some tenths of a second sooner when the address
+has no account, because there was no hash to compare it with. Whoever measured that learned who has an
+account. It is compared with a hash of nobody's now (password_matches). POST /register still tells, on
+purpose: it answers "User already exists", at three requests a minute.
+
+FIXED (2026-12-31, BUG-734): the whole application stood still while a password was compared or hashed,
+some tenths of a second each time. It goes on now, and the passwords wait for each other (password_turn).
 """
 
 import json
@@ -50,11 +58,13 @@ import logging
 import math
 import secrets
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
+from anyio import CapacityLimiter, to_thread
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from fastapi.security import OAuth2PasswordRequestForm
@@ -269,28 +279,61 @@ def start_session(request: Request, response: Response, user: User, issued_at: f
     return access_token, refresh_token
 
 
-def _password_matches(user: User, password: str) -> bool:
+# The hasher keeps a processor busy for some tenths of a second with each password. One at a time, so that
+# requests sent at once cannot pass a count of wrong passwords together, and in a thread, so that the
+# application answers everybody else meanwhile. With so many waiting, the next would wait ten seconds or more.
+_ONE_PASSWORD = CapacityLimiter(1)
+MAX_PASSWORDS_WAITING = 40
+
+
+@asynccontextmanager
+async def password_turn(session: AsyncSession) -> AsyncIterator[None]:
     """
-    Whether `password` is the user's. One the hasher raises a ValueError for (a NUL, more than
-    4096 characters, text with no UTF-8 form) is not: no stored hash can come from it. Nor is
-    any when the stored hash cannot be read.
+    The turn of one password: from the look at the counts to the count of a wrong one, or while a new one is
+    hashed. Ask the database nothing in it: if it did not answer, nobody else would get a turn. Those that wait
+    keep no connection: `session` gives its own back.
+
+    429 when too many wait, and not a 503: a raised 5xx is an event in Sentry, one for each refused request.
     """
+    await session.commit()  # what was read stays readable: expire_on_commit is off
+    if _ONE_PASSWORD.statistics().tasks_waiting >= MAX_PASSWORDS_WAITING:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many passwords are waiting to be checked. Please try again in a minute.",
+            headers={"Retry-After": "60"},
+        )
+    async with _ONE_PASSWORD:
+        yield
+
+
+# What a password is compared with when the address has no account, so that it takes as long: the hash of
+# one that nobody knows, made like those of the accounts.
+_HASH_OF_NOBODY = hash_password(secrets.token_urlsafe(32))
+
+
+async def password_matches(user: User | None, password: str) -> bool:
+    """
+    Whether `password` is the user's, asked in a password_turn. One the hasher raises a ValueError for (a
+    NUL, more than 4096 characters, text with no UTF-8 form) is not: no stored hash can come from it. Nor is
+    any when the stored hash cannot be read, or without a user: these take as long to say as another one.
+    """
+    stored = _HASH_OF_NOBODY if user is None else user.hashed_password
     try:
-        return verify_password(password, user.hashed_password)
+        return await to_thread.run_sync(verify_password, password, stored) and user is not None
     except ValueError as exc:
-        logger.warning("The password of user %s could not be checked: %s", user.id, type(exc).__name__)
+        if user is not None:
+            logger.warning("The password of user %s could not be checked: %s", user.id, type(exc).__name__)
+            await password_matches(None, password)  # for the time it takes
         return False
 
 
-def _too_many_wrong_passwords(seconds: int) -> HTTPException:
-    """The refusal for `seconds`, the same for an address without an account."""
+def too_many_wrong_passwords(seconds: int, whose: str, way_out: str) -> HTTPException:
+    """The refusal for `seconds`, with the `way_out` while somebody else is guessing: "" or ", or do this"."""
     minutes = math.ceil(seconds / 60)
     wait = "1 minute" if minutes == 1 else f"{minutes} minutes"
-    # The new password starts the counts anew, and the account knows the network it came from.
-    way_in = ", or reset your password and open the emailed link on this device" if reset_mail_available() else ""
     return HTTPException(
         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-        detail=f"Too many wrong passwords for this email address. Try again in {wait}{way_in}.",
+        detail=f"Too many wrong passwords for this {whose}. Try again in {wait}{way_out}.",
         headers={"Retry-After": str(seconds)},
     )
 
@@ -308,16 +351,18 @@ async def _user_signing_in(
         result = await session.execute(select(User).where(User.email == email))
         user = result.scalars().first()
 
-    # No await from here to count_wrong_password: requests sent at once cannot pass a count together.
-    counts = counts_for(email, user, network, cookie)
-    if seconds := seconds_to_wait(counts):
-        raise _too_many_wrong_passwords(seconds)
-    if not user or not _password_matches(user, password):
-        count_wrong_password(counts, user)
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect email or password",
-        )
+    async with password_turn(session):
+        counts = counts_for(email, user, network, cookie)
+        if seconds := seconds_to_wait(counts):
+            # The new password starts the counts anew, and the account knows the network it came from.
+            reset = ", or reset your password and open the emailed link on this device"
+            raise too_many_wrong_passwords(seconds, "email address", reset if reset_mail_available() else "")
+        if not await password_matches(user, password) or user is None:
+            count_wrong_password(counts, user)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Incorrect email or password",
+            )
 
     if not user.is_active:
         raise HTTPException(
@@ -327,12 +372,13 @@ async def _user_signing_in(
     return user
 
 
-def _password_hash(password: str) -> str | None:
-    """The hash of a new password, or None for one the hasher does not take (see _password_matches)."""
-    try:
-        return hash_password(password)
-    except ValueError:
-        return None
+async def password_hash(session: AsyncSession, password: str) -> str | None:
+    """The hash of a new password, or None for one the hasher does not take (see password_matches)."""
+    async with password_turn(session):
+        try:
+            return await to_thread.run_sync(hash_password, password)
+        except ValueError:
+            return None
 
 
 async def store_new_password(session: AsyncSession, user: User, hashed_password: str, superseded: str) -> bool:
@@ -526,7 +572,7 @@ async def register(
             detail="User already exists",
         )
 
-    hashed_password = _password_hash(payload.password)
+    hashed_password = await password_hash(session, payload.password)
     if hashed_password is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -976,7 +1022,7 @@ async def reset_password(
             detail=_RESET_REFUSED,
         )
 
-    hashed_password = _password_hash(payload.new_password)
+    hashed_password = await password_hash(session, payload.new_password)
     if hashed_password is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

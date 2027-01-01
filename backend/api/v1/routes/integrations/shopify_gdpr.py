@@ -66,11 +66,11 @@ async def _verify_webhook(request: Request, hmac_sha256: str | None) -> bytes:
         raise HTTPException(status_code=500, detail="Webhook verification not configured")
 
     if not hmac_sha256:
-        logger.warning(f"Missing HMAC header on GDPR webhook from {request.client.host}")
+        logger.warning("Missing HMAC header on GDPR webhook")
         raise HTTPException(status_code=401, detail="Missing HMAC signature")
 
     if not verify_shopify_hmac(body, hmac_sha256, secret):
-        logger.warning(f"Invalid HMAC on GDPR webhook from {request.client.host}")
+        logger.warning("Invalid HMAC on GDPR webhook")
         raise HTTPException(status_code=401, detail="Invalid HMAC signature")
 
     return body

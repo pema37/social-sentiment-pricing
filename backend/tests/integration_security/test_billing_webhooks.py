@@ -1069,7 +1069,7 @@ class TestSignature:
         ids=["missing", "empty", "wrong", "non-ascii", "non-ascii-long", "latin-1"],
     )
     async def test_a_missing_wrong_or_non_ascii_signature_is_a_401_and_changes_nothing(
-        self, client, world, tables, path, digest
+        self, client, world, tables, path, digest, caplog
     ):
         """A non-ASCII header made hmac.compare_digest raise TypeError: a 500 instead of a 401."""
         merchant = await world.account("merchant")
@@ -1084,6 +1084,8 @@ class TestSignature:
 
         assert response.status_code == 401
         assert await world.state() == before
+        # No address: the connection's is that of Railway's edge, the same for every sender (BUG-729).
+        assert "HMAC" in caplog.text and "127.0.0.1" not in caplog.text
 
     async def test_signed_with_another_secret_is_a_401(self, client, world, path):
         body, headers = webhook({"myshopify_domain": SHOP}, "not-the-client-secret")
