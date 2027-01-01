@@ -500,16 +500,10 @@ class TestServiceWithAPublicStore:
         assert woo.network.requests == []
 
     async def test_update_price_when_reading_the_price_back_fails_reports_a_fixed_text(self, svc, woo, monkeypatch):
+        woo.network.answer("GET", f"{PRODUCTS_URL}/42", httpx.Response(200, json=product()))
         woo.network.answer("PUT", f"{PRODUCTS_URL}/42", httpx.Response(200, json={"id": 42}))
-        answers = iter([None, RuntimeError(REMOTE_TEXT)])  # the price before the update, then the read-back
-
-        async def fetch_single_product(*_args, **_kwargs):
-            answer = next(answers)
-            if isinstance(answer, BaseException):
-                raise answer
-            return answer
-
-        monkeypatch.setattr(svc, "fetch_single_product", fetch_single_product)
+        read_back = AsyncMock(side_effect=RuntimeError(REMOTE_TEXT))
+        monkeypatch.setattr(svc, "fetch_single_product", read_back)
         request = woo.schemas.PriceUpdateRequest(external_product_id="42", new_price=25.0)
 
         response = await svc.update_price(STORE, KEYS, request)
@@ -525,30 +519,27 @@ class TestServiceWithAPublicStore:
         the task. The read-back's broad except turned it into "Verification error", a failed
         push, and the task ran on until the hard limit killed the worker.
         """
+        woo.network.answer("GET", f"{PRODUCTS_URL}/42", httpx.Response(200, json=product()))
         woo.network.answer("PUT", f"{PRODUCTS_URL}/42", httpx.Response(200, json={"id": 42}))
-        answers = iter([None, SoftTimeLimitExceeded()])  # the price before the update, then the read-back
-
-        async def fetch_single_product(*_args, **_kwargs):
-            answer = next(answers)
-            if isinstance(answer, BaseException):
-                raise answer
-            return answer
-
-        monkeypatch.setattr(svc, "fetch_single_product", fetch_single_product)
+        read_back = AsyncMock(side_effect=SoftTimeLimitExceeded())
+        monkeypatch.setattr(svc, "fetch_single_product", read_back)
         request = woo.schemas.PriceUpdateRequest(external_product_id="42", new_price=25.0)
 
         with pytest.raises(SoftTimeLimitExceeded):
             await svc.update_price(STORE, KEYS, request)
 
     async def test_update_price_when_the_product_read_back_is_not_a_product(self, svc, woo):
-        woo.network.answer("GET", f"{PRODUCTS_URL}/42", httpx.Response(200, json=product(price=REMOTE_TEXT)))
+        answers = iter([product(), product(price=REMOTE_TEXT)])  # before the update, then the read-back
+        woo.network.answer("GET", f"{PRODUCTS_URL}/42", lambda _request: httpx.Response(200, json=next(answers)))
         woo.network.answer("PUT", f"{PRODUCTS_URL}/42", httpx.Response(200, json={}))
         request = woo.schemas.PriceUpdateRequest(external_product_id="42", new_price=25.0)
 
         response = await svc.update_price(STORE, KEYS, request)
 
-        assert response.result == woo.schemas.PriceUpdateResult.FAILED
-        assert "REMOTE" not in (response.error or "")
+        assert (response.result, response.error) == (
+            woo.schemas.PriceUpdateResult.FAILED,
+            "Price verification failed: Verification error",
+        )
 
     @pytest.mark.parametrize(
         ("answer", "error"),

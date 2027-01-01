@@ -254,6 +254,22 @@ class TestParseProduct:
         assert product.price == 15.00
         assert product.compare_at_price == 20.00
 
+    @pytest.mark.parametrize("flag", [{"on_sale": False}, {}], ids=["on_sale-false", "without-on_sale"])
+    def test_a_sale_price_that_is_not_charged_now_is_not_the_price(self, flag):
+        """Before a planned sale begins and, since WooCommerce 10.5, after one has ended (BUG-1155)."""
+        prices = {"price": "20.00", "sale_price": "15.00", "regular_price": "20.00", **flag}
+        product = WooCommerceService()._parse_product({"id": 1, "name": "Planned", "variations": [prices], **prices})
+        assert (product.price, product.compare_at_price) == (20.00, None)
+        assert (product.variants[0].price, product.variants[0].compare_at_price) == (20.00, None)
+
+    def test_a_variation_on_sale(self):
+        prices = {"price": "15.00", "sale_price": "15.00", "regular_price": "20.00", "on_sale": True}
+        product = WooCommerceService()._parse_product(
+            {"id": 1, "name": "Variable", "price": "15.00", "variations": [prices]}
+        )
+        assert (product.price, product.compare_at_price) == (15.00, None)
+        assert (product.variants[0].price, product.variants[0].compare_at_price) == (15.00, 20.00)
+
     def test_variation_as_dict(self):
         svc = WooCommerceService()
         data = {

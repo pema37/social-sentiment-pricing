@@ -432,7 +432,7 @@ WOOCOMMERCE = [
         [("GET", f"{PRODUCTS_URL}/42"), ("PUT", f"{PRODUCTS_URL}/42"), ("GET", f"{PRODUCTS_URL}/42")],
         ("success", 19.99, None),
         ("failed", None, NOT_ALLOWED),
-        2,
+        1,  # the item is read first: nothing is written without it
         ("failed", None, STORE_ERROR),
         ("failed", None, UNREACHABLE),
     ),

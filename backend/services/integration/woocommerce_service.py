@@ -35,6 +35,12 @@ product deleted meanwhile moves the ones behind it to other pages.
 
 ADDED (2026-12-29): BUG-1120, may_write. A store was connected with keys that can only read, which
 is what WooCommerce makes unless the merchant chooses otherwise, and took no price and no webhook.
+
+FIXED: BUG-1155. A new price always went into regular_price. For an item on sale that changed the price
+the shop crosses out, and comes back to after the sale, while it went on selling at the sale price, so
+the update counted as failed. It changes the sale price now (_fields_to_charge), so the item is read
+first, and nothing is written when it cannot be. And a sale price that the shop does not charge, before a
+planned sale and after one that has ended, was read as the price (_prices_now).
 """
 
 import base64
@@ -435,20 +441,16 @@ class WooCommerceService(EcommerceService):
 
             item = self._priced_item(request.external_product_id, request.external_variant_id)
 
-            # Get old price
-            current = await self.fetch_single_product(store_url, access_token, item)
-            old_price = current.price if current else None
-
             url = f"{base_url}/wp-json/{self.API_VERSION}/products/{item}"
 
-            # Build payload
-            update_data = {"regular_price": str(request.new_price)}
-            if request.compare_at_price:
-                update_data["sale_price"] = str(request.new_price)
-                update_data["regular_price"] = str(request.compare_at_price)
-
             async with RetryableClient(store_url, "woocommerce", self.retry_config, 15.0) as client:
-                answer = await client.put(url, auth=(key, secret), json=update_data)
+                # Which field holds the price depends on the item as it is now. Nothing is written when it
+                # cannot be read: a regular price alone would spoil the one of an item on sale.
+                now = (await client.get(url, auth=(key, secret))).json()
+                if "price" not in now:
+                    raise ValueError("not a product: every product and variation has a price, be it an empty one")
+                old_price, _ = self._prices_now(now)
+                answer = await client.put(url, auth=(key, secret), json=self._fields_to_charge(request, now))
 
                 # ========== NEW: Verify price was actually set ==========
                 verification_result = await self._verify_price_update(
@@ -530,6 +532,28 @@ class WooCommerceService(EcommerceService):
     def _priced_item(product_id: str, variation_id: str | None) -> str:
         """What holds the price, as in the address after /products/: a variation has one of its own."""
         return f"{product_id}/variations/{variation_id}" if variation_id else str(product_id)
+
+    def _fields_to_charge(self, request: PriceUpdateRequest, now: dict) -> dict[str, str]:
+        """
+        The fields that make the new price the one the shop charges, for a product or variation that is `now`.
+
+        With a price to cross out, the one asked for or the regular price of an item on sale, the new price
+        is the sale price. At or above it nothing is left to cross out, and the sale ends: WooCommerce
+        drops a sale price that is not below the regular one, and would charge the regular one.
+        """
+        _, on_sale_from = self._prices_now(now)
+        crossed_out = request.compare_at_price or on_sale_from
+        if not crossed_out:
+            return {"regular_price": str(request.new_price)}
+        if request.new_price >= crossed_out:
+            return {"regular_price": str(request.new_price), "sale_price": ""}
+        if not request.compare_at_price:
+            return {"sale_price": str(request.new_price)}
+        fields = {"sale_price": str(request.new_price), "regular_price": str(request.compare_at_price)}
+        if on_sale_from is None and (now.get("date_on_sale_from") or now.get("date_on_sale_to")):
+            # The dates of a sale that is planned or over would hold this one back. "" clears a date, null keeps it.
+            fields |= {"date_on_sale_from": "", "date_on_sale_to": ""}
+        return fields
 
     def _took_the_price(self, answer: httpx.Response, expected_price: Decimal) -> bool:
         """Whether the store's answer to the update, the product or variation as it is now, has the expected price."""
@@ -771,6 +795,25 @@ class WooCommerceService(EcommerceService):
     def _parse_credentials(self, access_token: str) -> tuple[str, str]:
         return parse_credentials(access_token)
 
+    @staticmethod
+    def _prices_now(item: dict) -> tuple[float | None, float | None]:
+        """
+        What the shop charges for a product or variation, and the regular price it crosses out beside it:
+        None when the item is not on sale now.
+
+        `price` is what the shop charges, and `on_sale` goes by the sale's dates. A `sale_price` says nothing
+        about today: it is there before a planned sale begins and, since WooCommerce 10.5, after a sale has
+        ended, and a product given away (a sale price of 0) is answered with an empty one.
+        """
+        price = float(item["price"]) if item.get("price") else None
+        regular = float(item["regular_price"]) if item.get("regular_price") else None
+        if price is None or regular is None:
+            return price, None
+        on_sale = item.get("on_sale")
+        if not isinstance(on_sale, bool):
+            on_sale = bool(item.get("sale_price")) and price < regular
+        return price, regular if on_sale else None
+
     def _parse_product(self, data: dict) -> ExternalProduct:
         # WooCommerce returns variations as IDs (integers) in product list,
         # not full objects. Full variation data requires separate API calls.
@@ -779,16 +822,15 @@ class WooCommerceService(EcommerceService):
         for v in variations_data:
             if isinstance(v, dict):
                 # Full variation object (from single product or variation endpoint)
+                price, compare_at = self._prices_now(v)
                 variants.append(
                     ExternalProductVariant(
                         id=str(v.get("id")),
                         title=v.get("attributes", [{}])[0].get("option", "") if v.get("attributes") else "",
-                        price=float(v.get("price", 0)) if v.get("price") else None,
+                        price=price,
                         sku=v.get("sku"),
                         inventory_quantity=v.get("stock_quantity"),
-                        compare_at_price=float(v.get("regular_price", 0))
-                        if v.get("regular_price") and v.get("sale_price")
-                        else None,
+                        compare_at_price=compare_at,
                     )
                 )
             elif isinstance(v, int):
@@ -802,12 +844,7 @@ class WooCommerceService(EcommerceService):
             if img.get("src") and img.get("src", "").startswith(("https://", "http://"))
         ]
 
-        price, compare_at = None, None
-        if data.get("sale_price"):
-            price = float(data["sale_price"])
-            compare_at = float(data.get("regular_price", 0)) if data.get("regular_price") else None
-        elif data.get("price"):
-            price = float(data["price"])
+        price, compare_at = self._prices_now(data)
 
         return ExternalProduct(
             id=str(data.get("id")),
