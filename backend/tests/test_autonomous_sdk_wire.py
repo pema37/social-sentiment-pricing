@@ -13,23 +13,20 @@ way the route builds it, so its requests go out through services/ai_generator.py
 (generate_content_with_config, the app's one AI entry point, BUG-358) and that service's
 own Gemini client.
 
-Scripted answers: the Scout calls its functions in two rounds before it answers, and each
-of its answers also holds a search that Google ran for it; the Analyst calls its functions
-once (and one that is not declared for it); the Strategist explains and calls
-calculate_optimal_price, then explains and calls write_price_to_chain with a price within
-the allowed range. The tests check what was sent:
+Scripted answers: the Scout calls its functions in two rounds before it answers; the Analyst
+calls its functions once (and one that is not declared for it); the Strategist explains and
+calls calculate_optimal_price, then explains and calls write_price_to_chain with a price
+within the allowed range. The tests check what was sent:
   * the model in each request path;
   * no additionalProperties anywhere in a request (google-genai refuses a response schema
     that has it before sending anything to the Gemini Developer API);
   * no OBJECT parameter without properties, at any depth of any function declaration (the
     Gemini API answers 400 INVALID_ARGUMENT to one);
   * the thinking level of each agent, and none of temperature, top_p, top_k, candidate_count;
-  * the flag the Gemini API demands from a request with a built-in tool and functions of ours
-    (the Scout's), and no tool config from the other agents;
+  * no tool but functions of ours: the Scout does not search with Google (BUG-719);
   * the per-request timeout;
   * that a tool round's request carries the model's turn exactly as it was answered
-    (thought signatures and Google's own search included) and one user turn with the
-    function responses.
+    (thought signatures included) and one user turn with the function responses.
 and what was decided: a simulated write, said to be one, on data said to be simulated.
 
 A second child runs the Strategist alone on answers the real SDK parses: answers with nothing
@@ -180,26 +177,11 @@ ASSESSMENT = {
 }
 
 
-def _search(search_id: str, query: str) -> list[dict]:
-    """A search Google ran for the model, as the API reports it when a request has the flag for it."""
-    call = {"id": search_id, "toolType": "GOOGLE_SEARCH_WEB", "args": {"queries": [query]}}
-    result = {
-        "id": search_id,
-        "toolType": "GOOGLE_SEARCH_WEB",
-        "response": {"search_suggestions": f"<div>{query}</div>"},
-    }
-    return [
-        {"toolCall": call, "thoughtSignature": "c2lnbmF0dXJlLXNlYXJjaA=="},
-        {"toolResponse": result, "thoughtSignature": "c2lnbmF0dXJlLXJlc3VsdA=="},
-    ]
-
-
 # The model's turns that call functions, with Gemini 3 thought signatures (base64) on the first call part.
-# The Scout takes two tool rounds, and Google searches for it in each turn.
+# The Scout takes two tool rounds.
 SCOUT_CALL_TURN = {
     "role": "model",
     "parts": [
-        *_search("search-1", "electronics competitor price drop"),
         {
             "functionCall": {
                 "id": "scout-call-1",
@@ -213,7 +195,6 @@ SCOUT_CALL_TURN = {
 SCOUT_SECOND_CALL_TURN = {
     "role": "model",
     "parts": [
-        *_search("search-2", "electronics price history"),
         {
             "functionCall": {
                 "id": "scout-call-2",
@@ -279,7 +260,7 @@ def _write_turn(new_price: float, confidence: float, text: str = REASONING) -> d
 REPLIES = [
     _answer(SCOUT_CALL_TURN),
     _answer(SCOUT_SECOND_CALL_TURN),
-    _answer({"role": "model", "parts": [*_search("search-3", "electronics news"), {"text": json.dumps(SIGNAL)}]}),
+    _text(json.dumps(SIGNAL)),
     _answer(ANALYST_CALL_TURN),
     _text(json.dumps(ASSESSMENT)),
     _answer(STRATEGIST_CALL_TURN),
@@ -405,11 +386,6 @@ def _thinking_level(request: dict) -> str:
     return thinking.get("thinkingLevel", thinking.get("thinking_level"))
 
 
-def _as_answered(turn: dict) -> dict:
-    """`turn` as the API wrote it: the SDK sends toolType back as tool_type, and the API takes either name."""
-    return json.loads(json.dumps(turn).replace('"tool_type"', '"toolType"'))
-
-
 def test_the_pipeline_runs_to_a_decision_on_the_real_sdk(wire):
     assert wire["error"] is None
     assert wire["unanswered"] == 0, "every scripted answer was asked for"
@@ -499,7 +475,6 @@ def test_response_formats_and_declared_tools(wire):
         )
 
     assert functions(scout) == ["detect_price_change", "fetch_competitor_price"]
-    assert any("googleSearch" in tool for tool in scout["tools"])
     assert functions(analyst) == ["analyze_sentiment", "assess_risk", "calculate_elasticity"]
     assert functions(strategist) == ["calculate_optimal_price", "write_price_to_chain"]
     for body in (scout, analyst):
@@ -508,22 +483,15 @@ def test_response_formats_and_declared_tools(wire):
     assert "responseSchema" not in strategist["generationConfig"]
 
 
-def test_only_the_scout_asks_for_googles_own_tool_calls(wire):
+def test_no_agent_searches_with_google(wire):
     """
-    The Scout has a built-in tool (the search) next to functions of ours. The Gemini API answers
-    400 INVALID_ARGUMENT to that without the flag, in every request of a run, and refuses the
-    function calling mode AUTO next to it, so none is sent.
+    Google's terms allow little of what the pipeline did with the results (BUG-719): functions of ours are
+    its only tools. They need no tool config; Google's own next to them did (BUG-718).
     """
-    tool_configs = {
-        agent: [request["body"].get("toolConfig") for request in _requests_of(wire, agent)]
-        for agent in ("Scout", "Analyst", "Strategist")
-    }
-
-    assert tool_configs == {
-        "Scout": [{"includeServerSideToolInvocations": True}] * 3,
-        "Analyst": [None, None],
-        "Strategist": [None, None],
-    }
+    assert wire["sent"]
+    for request in wire["sent"]:
+        assert [set(tool) for tool in request["body"]["tools"]] == [{"functionDeclarations"}]
+        assert "toolConfig" not in request["body"]
 
 
 def test_per_request_timeouts_in_seconds(wire):
@@ -564,7 +532,7 @@ def test_tool_round_sends_back_the_model_turn_and_the_function_responses(wire, a
     assert [turn["role"] for turn in first["body"]["contents"]] == ["user"]
     assert [turn["role"] for turn in contents] == ["user", "model", "user"]
     assert contents[0] == first["body"]["contents"][0]  # the same prompt
-    assert _as_answered(contents[1]) == call_turn  # as answered: thought signatures and Google's search included
+    assert contents[1] == call_turn  # as answered: thought signatures included
     responses = [part["functionResponse"] for part in contents[2]["parts"]]
     assert [(r["name"], r.get("id")) for r in responses] == [(name, call_id) for name, call_id, _ in expected_responses]
     for response, (_name, _call_id, key) in zip(responses, expected_responses, strict=True):
@@ -576,12 +544,12 @@ def test_tool_round_sends_back_the_model_turn_and_the_function_responses(wire, a
 
 
 def test_a_second_tool_round_sends_back_both_model_turns(wire):
-    """Google wants every earlier turn back whole: its own searches, the call ids, the thought signatures."""
+    """Google wants every earlier turn back whole: the call ids, the thought signatures."""
     first, _second, third = _requests_of(wire, "Scout")
     contents = third["body"]["contents"]
 
     assert [turn["role"] for turn in contents] == ["user", "model", "user", "model", "user"]
-    assert [_as_answered(contents[1]), _as_answered(contents[3])] == [SCOUT_CALL_TURN, SCOUT_SECOND_CALL_TURN]
+    assert [contents[1], contents[3]] == [SCOUT_CALL_TURN, SCOUT_SECOND_CALL_TURN]
     answered = [part["functionResponse"] for turn in (contents[2], contents[4]) for part in turn["parts"]]
     assert [(response["name"], response["id"]) for response in answered] == [
         ("fetch_competitor_price", "scout-call-1"),

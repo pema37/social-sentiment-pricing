@@ -8975,7 +8975,7 @@ export interface components {
             executed_at?: string | null;
             /**
              * Simulated Inputs
-             * @description True when the decision rests on simulated demo data (a function answered with simulated values)
+             * @description True when the decision rests on simulated demo data. Every run does: its agents get no other
              * @default false
              */
             simulated_inputs: boolean;

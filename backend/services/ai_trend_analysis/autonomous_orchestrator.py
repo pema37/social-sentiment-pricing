@@ -75,7 +75,7 @@ class MarketSignal(BaseModel):
     price_change_pct: float = Field(description="Percentage change from last known price")
     signal_type: str = Field(description="Type: price_drop, price_increase, new_product, stockout")
     product_category: str = Field(description="Product category being monitored")
-    source: str = Field(description="Data source: google_search, api, scraper")
+    source: str = Field(description="Where the data came from: the source that the function result names")
     confidence: float = Field(ge=0.0, le=1.0, description="Signal confidence score")
     raw_data: dict = Field(default_factory=dict, description="Raw scraped/fetched data")
     timestamp: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
@@ -122,7 +122,7 @@ class PricingDecision(BaseModel):
     executed_at: str | None = Field(default=None, description="ISO timestamp of the simulated on-chain write")
     simulated_inputs: bool = Field(
         default=False,
-        description="True when the decision rests on simulated demo data (a function answered with simulated values)",
+        description="True when the decision rests on simulated demo data. Every run does: its agents get no other",
     )
 
 
@@ -184,7 +184,7 @@ class _Run:
     this goes through the run's own calls, never on it.
     """
 
-    simulated_inputs: bool = False  # a function answered with simulated (demo) values
+    simulated_inputs: bool = False  # it rests on simulated (demo) values
 
 
 class AgentResponseError(RuntimeError):
@@ -500,10 +500,6 @@ def _response_schema(model: type[BaseModel], *, leave_out: frozenset[str] = froz
 # ---------------------------------------------------------------------------
 # Tool Declarations for Each Agent
 # ---------------------------------------------------------------------------
-
-SCOUT_TOOLS = [
-    types.Tool(google_search=types.GoogleSearch()),  # Grounding in real-time web data
-]
 
 
 # The Scout's MarketSignal and the Analyst's MarketAssessment as function parameters. Every
@@ -1143,9 +1139,9 @@ class AutonomousOrchestrator:
         to a function in `runnable` runs through handle_tool_call (simulated data, no side
         effects), with the model's arguments, except those `run_arguments` gives that function
         (the run's own numbers); a call to any other name is answered with an error, and nothing
-        runs. The model's turn goes back unchanged (Gemini 3 needs its thought signatures, and the
-        parts of the searches Google ran for it), then one user turn with the function responses,
-        and the model is asked again. Stops at the first answer with no call to run; raises
+        runs. The model's turn goes back unchanged (Gemini 3 needs its thought signatures), then one
+        user turn with the function responses, and the model is asked again. Stops at the first
+        answer with no call to run; raises
         AgentResponseError after MAX_TOOL_ROUNDS rounds without one. Logs tool names and round
         counts only.
         """
@@ -1210,7 +1206,9 @@ class AutonomousOrchestrator:
     ) -> MarketSignal:
         """
         Scout Agent: Monitors markets, detects signals.
-        Uses Google Search grounding + function calling.
+        Uses function calling. Until 2026-12-31 it could search with Google too. Google's terms let an
+        app show what such a search found only next to the search suggestions that came with it, and
+        not work on it any further, as the Analyst and the Strategist do (BUG-719).
         Thinking level: minimal (speed-optimized). gemini-3.6-flash documents minimal, low,
         medium and high; minimal is not supported on Gemini 4 models or gemini-3.8-flash.
 
@@ -1220,25 +1218,21 @@ class AutonomousOrchestrator:
         `run`: the state of the run it is part of (a run of its own when not given).
         """
         run = run if run is not None else _Run()
+        # Also when it calls no function: these are its only source, so its signal is made up then.
+        run.simulated_inputs = True
         category = _product_text(product_category) or "not given"
         name = _product_text(product_name)
         name_line = f"Product name: {name}.\n" if name else ""
         system_prompt = """You are the Scout Agent in an autonomous pricing system.
 Your job is to detect market signals — competitor price changes, new product launches,
-sentiment shifts — using real-time data. You act WITHOUT human prompting.
+sentiment shifts — in the data your tools give you. You act WITHOUT human prompting.
 
-When you detect a signal, use your tools to gather data, then return a structured
-MarketSignal with your findings. Be precise with numbers. Speed matters."""
+Use your tools to gather data first, then return a structured MarketSignal with what
+they gave you. Be precise with numbers. Speed matters."""
 
         config = types.GenerateContentConfig(
             system_instruction=system_prompt,
-            tools=[SCOUT_FUNCTION_TOOLS, types.Tool(google_search=types.GoogleSearch())],
-            # Without this flag the Gemini API answers 400 INVALID_ARGUMENT to a built-in tool (the
-            # search) next to functions of ours (BUG-718). With it, an answer also carries the
-            # searches Google ran, as toolCall and toolResponse parts, which go back with the model's
-            # turn. No function calling mode is set: the API refuses AUTO here and defaults to
-            # VALIDATED. The field needs google-genai 1.68.0 or newer.
-            tool_config=types.ToolConfig(include_server_side_tool_invocations=True),
+            tools=[SCOUT_FUNCTION_TOOLS],
             max_output_tokens=SCOUT_MAX_TOKENS,
             thinking_config=types.ThinkingConfig(thinking_level="minimal"),
             response_mime_type="application/json",
@@ -1321,9 +1315,8 @@ and recommended pricing direction. Use your tools to gather additional data.""",
         passes); a call to write_price_to_chain ends the loop and is never run as a tool. Without
         that call nothing is written (BUG-143): the decision is escalated for review (held when the
         Analyst recommends holding), at the current price. A refused call writes nothing and is
-        escalated too. The reasoning starts with fixed notices: the decision rests on simulated
-        data (when a function answered with simulated values), and what happened to the price; the
-        model's own text follows.
+        escalated too. The reasoning starts with fixed notices: that the decision rests on simulated
+        data, when the run does, and what happened to the price; the model's own text follows.
         `run`: the state of the run it is part of (a run of its own when not given).
         """
         run = run if run is not None else _Run()

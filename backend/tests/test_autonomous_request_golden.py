@@ -30,12 +30,14 @@ from services.ai_trend_analysis.autonomous_orchestrator import (
     MarketSignal,
 )
 
+# Changed on purpose (2026-12-31, BUG-719): it said "using real-time data". The Scout no longer searches
+# with Google, and its functions are all it has.
 SCOUT_SYSTEM = """You are the Scout Agent in an autonomous pricing system.
 Your job is to detect market signals — competitor price changes, new product launches,
-sentiment shifts — using real-time data. You act WITHOUT human prompting.
+sentiment shifts — in the data your tools give you. You act WITHOUT human prompting.
 
-When you detect a signal, use your tools to gather data, then return a structured
-MarketSignal with your findings. Be precise with numbers. Speed matters."""
+Use your tools to gather data first, then return a structured MarketSignal with what
+they gave you. Be precise with numbers. Speed matters."""
 
 ANALYST_SYSTEM = """You are the Analyst Agent in an autonomous pricing system.
 You receive MarketSignals from the Scout and produce a MarketAssessment.
@@ -151,7 +153,12 @@ SCOUT_SCHEMA = {
             "title": "Signal Type",
             "type": "string",
         },
-        "source": {"description": "Data source: google_search, api, scraper", "title": "Source", "type": "string"},
+        # Changed on purpose (2026-12-31, BUG-719): it offered "google_search, api, scraper", none of them true.
+        "source": {
+            "description": "Where the data came from: the source that the function result names",
+            "title": "Source",
+            "type": "string",
+        },
         "timestamp": {"title": "Timestamp", "type": "string"},
     },
     "required": [
@@ -237,10 +244,8 @@ GOLDEN = {
         "config": {
             "GenerateContentConfig": {
                 "system_instruction": SCOUT_SYSTEM,
-                "tools": ["SCOUT_FUNCTION_TOOLS", {"Tool": {"google_search": {"GoogleSearch": {}}}}],
-                # Added on purpose (2026-12-23): the Gemini API answers 400 INVALID_ARGUMENT to a built-in
-                # tool next to functions of ours without this flag. The other agents have functions only.
-                "tool_config": {"ToolConfig": {"include_server_side_tool_invocations": True}},
+                # Changed on purpose (2026-12-31, BUG-719): Google's search is gone, and the flag it needed.
+                "tools": ["SCOUT_FUNCTION_TOOLS"],
                 # Added on purpose, for each agent: what an answer may write, its thinking included (BUG-710).
                 "max_output_tokens": 8_192,
                 # Changed on purpose: back to "minimal", the Scout's original level (fast data gathering).
@@ -472,12 +477,9 @@ RECORDING_TYPES = SimpleNamespace(
             "Content",
             "FunctionResponse",
             "GenerateContentConfig",
-            "GoogleSearch",
             "HttpOptions",
             "Part",
             "ThinkingConfig",
-            "Tool",
-            "ToolConfig",
         )
     }
 )

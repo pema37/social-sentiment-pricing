@@ -1954,7 +1954,7 @@ class TestTheModelsWriteFollowsThePromptsRule:
         assert [event["agent"] for event in events][-2:] == ["strategist", "pipeline"]
         strategist = json.loads(events[-2]["content"])
         assert strategist["action"] == "escalate"
-        assert strategist["reasoning"].startswith(_refused(reason))
+        assert strategist["reasoning"].startswith(f"{SIMULATED_DATA} {_refused(reason)}")
         assert strategist["confidence"] == shown  # the confidence that failed, next to the reason
         assert events[-1]["content"] == LAST_EVENT_NOT_WRITTEN
 
@@ -2826,9 +2826,8 @@ class TestRunPipelineStreaming:
         assert [event["agent"] for event in events][-2:] == ["strategist", "pipeline"]
         strategist = json.loads(events[-2]["content"])
         assert strategist["action"] == "escalate"
-        assert strategist["reasoning"].startswith(
-            _refused("the requested price is outside the allowed range ($88.00 to $99.99)")
-        )
+        refused = _refused("the requested price is outside the allowed range ($88.00 to $99.99)")
+        assert strategist["reasoning"].startswith(f"{SIMULATED_DATA} {refused}")
         assert events[-1]["content"] == LAST_EVENT_NOT_WRITTEN
 
     @pytest.mark.asyncio
@@ -2900,6 +2899,10 @@ _SIMULATED_ANALYST = [
     _text_only_response(_assessment_answer()),
 ]
 _WRITE_89_99 = _write_call_response(product_id="prod-1", new_price=89.99, confidence=0.9)
+# The orchestrator's own module, whatever other test files did to sys.modules.
+_ORCHESTRATOR_GLOBALS = AutonomousOrchestrator._run_scout.__globals__
+_RUN = _ORCHESTRATOR_GLOBALS["_Run"]
+_SCOUT_FUNCTION_NAMES = _ORCHESTRATOR_GLOBALS["SCOUT_FUNCTION_NAMES"]
 
 
 class TestWhatIsSimulatedIsSaidToBe:
@@ -2922,74 +2925,55 @@ class TestWhatIsSimulatedIsSaidToBe:
         assert decision.reasoning.startswith(f"{SIMULATED_DATA} {_written(89.99)} ")
 
     @pytest.mark.asyncio
-    async def test_a_decision_on_the_agents_own_answers_does_not_say_so(self):
+    async def test_a_decision_on_the_agents_own_answers_says_so_too(self):
+        """
+        No agent called a function. The Scout has no other source (its Google search is gone since
+        2026-12-31, BUG-719), so what it reports then is made up.
+        """
         orch, _generate = _orchestrator_with_replies(
             [_text_only_response(json.dumps(SCOUT_ANSWER)), _text_only_response(_assessment_answer()), _WRITE_89_99]
         )
 
         decision = await orch.run_pipeline("prod-1")
 
-        assert decision.simulated_inputs is False
-        assert decision.reasoning == f"{_written(89.99)} Executing the decision."
+        assert decision.simulated_inputs is True
+        assert decision.reasoning == f"{SIMULATED_DATA} {_written(89.99)} Executing the decision."
 
     @pytest.mark.asyncio
-    async def test_a_function_not_declared_for_the_agent_gives_no_simulated_data(self):
-        orch, _generate = _orchestrator_with_replies(
-            [
-                _calling_response(
-                    "write_price_to_chain", {"new_price": 1.0}
-                ),  # not the Scout's: an error, nothing runs
-                _text_only_response(json.dumps(SCOUT_ANSWER)),
-                _text_only_response(_assessment_answer()),
-                _text_only_response("Hold for now."),
-            ]
-        )
+    @pytest.mark.parametrize(
+        ("name", "args", "simulated"),
+        [
+            ("fetch_competitor_price", {"product_category": "electronics"}, True),
+            # It compares the two prices it is given: its result is not demo data.
+            ("detect_price_change", {"current_price": 85.0, "last_known_price": 100.0, "product_id": "prod-1"}, False),
+            # Not the Scout's: it gets an error, and nothing runs.
+            ("write_price_to_chain", {"new_price": 1.0}, False),
+        ],
+        ids=["demo data", "a comparison", "not declared"],
+    )
+    async def test_a_function_that_gives_simulated_data_marks_the_run(self, name, args, simulated):
+        run = _RUN()
+        call = _types.SimpleNamespace(name=name, args=args, id=None)
 
-        decision = await orch.run_pipeline("prod-1")
+        await AutonomousOrchestrator._run_tool("scout", call, _SCOUT_FUNCTION_NAMES, run)
 
-        assert decision.simulated_inputs is False
-
-    @pytest.mark.asyncio
-    async def test_a_function_that_computes_from_its_arguments_gives_no_simulated_data(self):
-        """detect_price_change compares the two prices it is given: its result is not demo data."""
-        orch, _generate = _orchestrator_with_replies(
-            [
-                _calling_response(
-                    "detect_price_change", {"current_price": 85.0, "last_known_price": 100.0, "product_id": "prod-1"}
-                ),
-                _text_only_response(json.dumps(SCOUT_ANSWER)),
-                _text_only_response(_assessment_answer()),
-                _text_only_response("Hold for now."),
-            ]
-        )
-
-        decision = await orch.run_pipeline("prod-1")
-
-        assert decision.simulated_inputs is False
-        assert decision.reasoning == f"{NOT_REQUESTED} Hold for now."
+        assert run.simulated_inputs is simulated
 
     @pytest.mark.asyncio
-    async def test_a_simulated_function_that_failed_gives_no_simulated_data(self):
-        """The call ran but its handler raised: the model got an error, not demo data."""
-        orch, _generate = _orchestrator_with_replies(
-            [
-                *_SIMULATED_SCOUT,  # fetch_competitor_price, whose handler fails here
-                _text_only_response(_assessment_answer()),
-                _text_only_response("Hold for now."),
-            ]
-        )
+    async def test_a_simulated_function_that_failed_does_not_mark_the_run(self):
+        """The call ran but its handler raised: the model gets an error, not demo data."""
+        run = _RUN()
+        call = _types.SimpleNamespace(name="fetch_competitor_price", args={}, id=None)
         failing = AsyncMock(side_effect=RuntimeError("monitoring API down"))
 
-        with patch.dict(AutonomousOrchestrator._run_scout.__globals__, {"_handle_fetch_competitor_price": failing}):
-            decision = await orch.run_pipeline("prod-1")
+        with patch.dict(_ORCHESTRATOR_GLOBALS, {"_handle_fetch_competitor_price": failing}):
+            await AutonomousOrchestrator._run_tool("scout", call, _SCOUT_FUNCTION_NAMES, run)
 
         failing.assert_awaited_once()
-        assert decision.simulated_inputs is False
-        assert decision.reasoning == f"{NOT_REQUESTED} Hold for now."
+        assert run.simulated_inputs is False
 
     @pytest.mark.asyncio
-    async def test_the_stream_marks_each_event_that_rests_on_simulated_data(self):
-        """The Scout answered on its own; the Analyst used simulated data, so from there on the events say so."""
+    async def test_the_stream_says_so_with_each_agents_result(self):
         orch, _generate = _orchestrator_with_replies(
             [_text_only_response(json.dumps(SCOUT_ANSWER)), *_SIMULATED_ANALYST, _text_only_response("Hold for now.")]
         )
@@ -2997,52 +2981,50 @@ class TestWhatIsSimulatedIsSaidToBe:
         events = _sse_events([event async for event in orch.run_pipeline_streaming("prod-1")])
 
         complete = {event["agent"]: event for event in events if event["phase"] == "complete"}
-        assert [complete[agent]["data"] for agent in ("scout", "analyst", "strategist")] == [
-            {"simulated_inputs": False},
-            {"simulated_inputs": True},
-            {"simulated_inputs": True},
-        ]
-        # The merchant's cards show every key of the content: the flag is there only when it is true.
-        assert "simulated_inputs" not in json.loads(complete["scout"]["content"])
-        assert json.loads(complete["analyst"]["content"])["simulated_inputs"] is True
+        for agent in ("scout", "analyst", "strategist"):
+            assert complete[agent]["data"] == {"simulated_inputs": True}
+            assert json.loads(complete[agent]["content"])["simulated_inputs"] is True
         strategist = json.loads(complete["strategist"]["content"])
-        assert strategist["simulated_inputs"] is True
         assert strategist["reasoning"].startswith(f"{SIMULATED_DATA} {NOT_REQUESTED}")
+
+    def test_an_event_that_rests_on_no_simulated_data_does_not_name_it(self):
+        """The merchant's cards show every key of the content: the flag is there only when it is true."""
+        (event,) = _sse_events(
+            [AutonomousOrchestrator._agent_event("scout", {"competitor_name": "X"}, simulated_inputs=False)]
+        )
+
+        assert event["data"] == {"simulated_inputs": False}
+        assert json.loads(event["content"]) == {"competitor_name": "X"}
 
     @pytest.mark.asyncio
     async def test_runs_on_one_orchestrator_do_not_share_what_they_learned(self):
         """
-        The orchestrator is shared: two runs at the same time, one of them on simulated data.
-        Only that one says so.
+        The orchestrator is shared: the Analysts of two runs at the same time, and only one of them
+        is given simulated data. (Every Scout marks its run.)
         """
         built = []
 
         async def answer(*, contents, config, purpose):
             await asyncio.sleep(0)  # the other run goes on in between
-            prompt = contents if isinstance(contents, str) else contents[0].parts[0].text
-            simulated = "prod-sim" in prompt or "SimCo" in prompt
-            agent = purpose.removeprefix("autonomous.")
-            if agent == "scout":
-                if simulated and isinstance(contents, str):
-                    return _SIMULATED_SCOUT[0]
-                return _text_only_response(
-                    json.dumps({**SCOUT_ANSWER, "competitor_name": "SimCo" if simulated else "PlainCo"})
-                )
-            if agent == "analyst":
-                return _text_only_response(_assessment_answer())
-            return _WRITE_89_99
+            first = isinstance(contents, str)
+            if first and "SimCo" in contents:
+                return _SIMULATED_ANALYST[0]
+            return _text_only_response(_assessment_answer())
 
         ai = _fake_ai()
         ai.generate_content_with_config.side_effect = answer
         orch = AutonomousOrchestrator(ai=ai)
+        simulated, plain = _RUN(), _RUN()
+        signal = _price_drop_signal(confidence=0.85)
 
-        with patch.dict(AutonomousOrchestrator._run_scout.__globals__, {"types": _recording_types(built)}):
-            simulated, plain = await asyncio.gather(orch.run_pipeline("prod-sim"), orch.run_pipeline("prod-plain"))
+        with patch.dict(_ORCHESTRATOR_GLOBALS, {"types": _recording_types(built)}):
+            await asyncio.gather(
+                orch._run_analyst(signal.model_copy(update={"competitor_name": "SimCo"}), run=simulated),
+                orch._run_analyst(signal.model_copy(update={"competitor_name": "PlainCo"}), run=plain),
+            )
 
         assert (simulated.simulated_inputs, plain.simulated_inputs) == (True, False)
-        assert simulated.reasoning.startswith(SIMULATED_DATA)
-        assert not plain.reasoning.startswith(SIMULATED_DATA)
-        assert ai.generate_content_with_config.await_count == 7  # 4 for the simulated run, 3 for the other
+        assert ai.generate_content_with_config.await_count == 3  # 2 for the simulated run, 1 for the other
 
     @pytest.mark.asyncio
     async def test_the_simulated_write_is_reported_as_simulated_with_no_explorer_link(self):

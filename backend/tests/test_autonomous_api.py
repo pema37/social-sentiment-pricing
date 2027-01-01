@@ -490,7 +490,9 @@ class TestTriggerEndpoint:
         assert decision["tx_hash"] is None
         assert decision["executed_at"] is None
         # Whose confidence failed, and that confidence (it said "the confidence", next to any confidence).
-        assert decision["reasoning"].startswith("Not executed: the Scout signal's confidence is not above 0.7.")
+        assert decision["reasoning"].startswith(
+            "Based on simulated demo data. Not executed: the Scout signal's confidence is not above 0.7."
+        )
         assert decision["confidence_score"] == 0.4
 
     def test_trigger_writes_nothing_without_the_strategists_write_call(self, client, route_module):
@@ -500,7 +502,9 @@ class TestTriggerEndpoint:
         decision = client.post("/api/v1/autonomous/trigger", json={"product_id": "test-001"}).json()["decision"]
 
         assert (decision["action"], decision["recommended_price"], decision["tx_hash"]) == ("escalate", 99.99, None)
-        assert decision["reasoning"].startswith("Not executed: the Strategist did not request a price change.")
+        assert decision["reasoning"].startswith(
+            "Based on simulated demo data. Not executed: the Strategist did not request a price change."
+        )
 
     def test_trigger_reports_the_write_as_simulated_with_no_explorer_link(self, client):
         response = client.post("/api/v1/autonomous/trigger", json={"product_id": "test-001"})
@@ -508,9 +512,10 @@ class TestTriggerEndpoint:
         decision = response.json()["decision"]
         assert decision["action"] == "execute"
         assert decision["reasoning"] == (
-            f"Simulated on-chain write of $89.99: no store price was changed. {STRATEGIST_REASONING}"
+            "Based on simulated demo data. Simulated on-chain write of $89.99: no store price was changed. "
+            f"{STRATEGIST_REASONING}"
         )
-        assert decision["simulated_inputs"] is False  # the mocked agents called no simulated function
+        assert decision["simulated_inputs"] is True
         for claim in ("bscscan", "explorer", "BNB Chain Testnet"):
             assert claim not in response.text
 
