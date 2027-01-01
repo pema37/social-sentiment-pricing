@@ -19,6 +19,8 @@ import pytest
 import pytest_asyncio
 from celery.schedules import crontab
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
 from sqlmodel import SQLModel
 
 pytestmark = pytest.mark.timeout(300)
@@ -31,6 +33,23 @@ OUR_NAME = "ActualPrice/1.0 (+https://getactualprice.com)"
 
 def shows(price):
     return httpx.Response(200, html=f'<html><body><span class="price">${price}</span></body></html>')
+
+
+@pytest_asyncio.fixture
+async def sqlite(sqlite, tmp_path):
+    """
+    conftest's database in a file, where every session has a connection of its own, as the application's have.
+
+    In memory all sessions share one connection, and the end of a session took back what another one had written and
+    not committed yet: of two runs at once, both read the same page now and then.
+    """
+    file = tmp_path / "pages.db"
+    async with sqlite.engine.connect() as connection:
+        await connection.exec_driver_sql(f"VACUUM INTO '{file}'")
+    engine = create_async_engine(f"sqlite+aiosqlite:///{file}", poolclass=NullPool)
+    engine.dialect.colspecs = sqlite.engine.dialect.colspecs
+    yield SimpleNamespace(engine=engine)
+    await engine.dispose()
 
 
 @pytest.fixture

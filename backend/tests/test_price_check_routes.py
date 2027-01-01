@@ -371,7 +371,7 @@ def logged(caplog) -> list[str]:
     return [
         record.getMessage()
         for record in caplog.records
-        if not (record.name == "httpx" and "http://testserver/" in record.getMessage())
+        if not (record.name in ("httpx", "httpx2") and "http://testserver/" in record.getMessage())
     ]
 
 
