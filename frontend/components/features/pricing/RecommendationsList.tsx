@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Pagination } from '@/components/ui/Pagination';
 import { usePricingSettings, useRecommendationQueue } from '@/lib/hooks/use-pricing';
+import { NotUpdated } from '@/components/ui/NotUpdated';
 import { useProductLabels } from '@/lib/hooks/use-products';
 import { RecommendationCard } from './RecommendationCard';
 import { cn } from '@/lib/utils';
@@ -23,6 +24,8 @@ interface RecommendationsListProps {
   productNames: Record<string, string>;
   /** Map of product IDs to SKUs */
   productSkus?: Record<string, string | null>;
+  /** Map of product IDs to their Auto-Pricing switches */
+  productAutoPricing?: Record<string, boolean>;
   /** Current filter status */
   filterStatus?: RecommendationStatus | 'all';
   /** Callback when filter changes */
@@ -218,6 +221,7 @@ function FilterTabs({
 export function RecommendationsList({
   productNames,
   productSkus,
+  productAutoPricing,
   filterStatus = 'all',
   onFilterChange,
   onApprove,
@@ -257,6 +261,7 @@ export function RecommendationsList({
       )}
 
       {/* Recommendations */}
+      {data && error && <NotUpdated onRetry={retry} />}
       {!data && (error ? <LoadError onRetry={retry} /> : <RecommendationsListSkeleton />)}
       {data && recommendations.length === 0 && (
         <EmptyState filterStatus={filterStatus} customMessage={emptyMessage} />
@@ -270,6 +275,9 @@ export function RecommendationsList({
               productName={nameOf(recommendation.product_id)}
               productSku={productSkus?.[recommendation.product_id] ?? products[recommendation.product_id]?.sku}
               settings={settings}
+              autoPricing={
+                productAutoPricing?.[recommendation.product_id] ?? products[recommendation.product_id]?.autoPricing
+              }
               onApprove={onApprove}
               onReject={onReject}
               onView={onView}

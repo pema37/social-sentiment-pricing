@@ -15,7 +15,7 @@ import {
   YAxis,
   CartesianGrid,
 } from 'recharts';
-import { Card, CardTitle } from '@/components/ui';
+import { Card, CardTitle, NotLoaded, NotUpdated } from '@/components/ui';
 import { useAlertAnalytics } from '@/lib/hooks/use-analytics';
 
 interface AlertsBreakdownChartProps {
@@ -47,7 +47,7 @@ const STATUS_COLORS: Record<string, string> = {
 };
 
 export function AlertsBreakdownChart({ days = 30 }: AlertsBreakdownChartProps) {
-  const { data, isLoading } = useAlertAnalytics(days);
+  const { data, isLoading, error, refetch } = useAlertAnalytics(days);
 
   const severityData = useMemo(() => {
     if (!data?.by_severity) return [];
@@ -85,6 +85,15 @@ export function AlertsBreakdownChart({ days = 30 }: AlertsBreakdownChartProps) {
     );
   }
 
+  if (error && !data) {
+    return (
+      <Card>
+        <CardTitle>Alert Analytics</CardTitle>
+        <NotLoaded what="The alert statistics" onRetry={() => refetch()} />
+      </Card>
+    );
+  }
+
   const hasData = data && data.total_alerts_7d > 0;
 
   return (
@@ -97,6 +106,8 @@ export function AlertsBreakdownChart({ days = 30 }: AlertsBreakdownChartProps) {
           </p>
         </div>
       </div>
+
+      {error && <NotUpdated onRetry={() => refetch()} />}
 
       {hasData ? (
         <div className="mt-6 grid grid-cols-1 lg:grid-cols-3 gap-6">

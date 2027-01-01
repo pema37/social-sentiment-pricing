@@ -214,7 +214,7 @@ describe('the status tabs ask the API', () => {
 });
 
 describe("the merchant's own limits", () => {
-  it('say why a recommendation was not applied automatically (BUG-906)', async () => {
+  beforeEach(() => {
     server.use(
       http.get(`${API}/api/v1/pricing/settings`, () =>
         HttpResponse.json({
@@ -226,6 +226,36 @@ describe("the merchant's own limits", () => {
         })
       )
     );
+  });
+
+  it("say that a product's Auto-Pricing is off, and lead to its switch", async () => {
+    serveProductsById({ 'product-off': 'Walnut Desk (off)', 'product-on': 'Blue Mug' });
+    stored = [
+      apiRecommendation({ id: 'rec-1', product_id: 'product-off' }),
+      apiRecommendation({ id: 'rec-2', product_id: 'product-on' }),
+      apiRecommendation({ id: 'rec-3', product_id: 'product-named' }),
+    ];
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <RecommendationsList
+          productNames={{ 'product-named': 'Lamp' }}
+          productAutoPricing={{ 'product-named': false }}
+          filterStatus="pending"
+        />
+      </QueryClientProvider>
+    );
+
+    const links = await screen.findAllByRole('link', { name: 'Auto-Pricing is off for this product' });
+    await waitFor(() =>
+      expect(screen.getAllByRole('link').map((link) => link.getAttribute('href'))).toEqual([
+        '/products/product-off',
+        '/products/product-named',
+      ])
+    );
+    expect(links.length).toBeGreaterThan(0);
+  });
+
+  it('say why a recommendation was not applied automatically (BUG-906)', async () => {
     stored = [
       apiRecommendation({ id: 'rec-1', product_id: 'product-a', confidence_score: '0.65' }),
       apiRecommendation({ id: 'rec-2', product_id: 'product-b', confidence_score: '0.72' }),

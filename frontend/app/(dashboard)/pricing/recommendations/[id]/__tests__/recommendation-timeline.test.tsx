@@ -33,6 +33,7 @@ vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 vi.mock('@/lib/hooks/use-pricing', () => ({
   useRecommendation: () => ({ data: mocks.recommendation, isLoading: false, isError: false, refetch: vi.fn() }),
+  usePricingSettings: () => ({ data: undefined }),
   useApproveRecommendation: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useRejectRecommendation: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));

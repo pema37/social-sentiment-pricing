@@ -15,7 +15,7 @@ import { getAllSyncStatus } from '@/lib/api/integrations';
 import { integrationKeys } from '@/lib/api/query-keys';
 import { useShopifyEmbedded } from '@/lib/context/shopify-embedded';
 import { platformsToConnect, syncEndNotice } from '@/lib/domain/integrations';
-import { SectionHeader } from '@/components/ui';
+import { NotUpdated, SectionHeader } from '@/components/ui';
 import { IntegrationsList } from '@/components/features/integrations/IntegrationsList';
 import { ConnectPlatformCard } from '@/components/features/integrations/ConnectPlatformCard';
 import { IntegrationsEmptyState } from '@/components/features/integrations/IntegrationsEmptyState';
@@ -44,7 +44,7 @@ export default function IntegrationsPage() {
 function IntegrationsContent() {
   const searchParams = useSearchParams();
   const queryClient = useQueryClient();
-  const { data, isLoading, error } = useIntegrations();
+  const { data, isLoading, error, refetch } = useIntegrations();
   const { isEmbedded } = useShopifyEmbedded();
   
   // ========== Sync status polling ==========
@@ -163,8 +163,9 @@ function IntegrationsContent() {
         </div>
       )}
 
-      {/* Error state */}
-      {error && (
+      {/* Error state. Not in place of the stores: the API keys being typed on a card would be gone. */}
+      {error && data && <NotUpdated onRetry={() => refetch()} />}
+      {error && !data && (
         <div className="rounded-lg border border-red-200 bg-red-50 p-4">
           <p className="text-sm text-red-800">
             Failed to load integrations. Please try again.
@@ -173,7 +174,7 @@ function IntegrationsContent() {
       )}
 
       {/* Content */}
-      {!isLoading && !error && (
+      {!isLoading && (data || !error) && (
         <>
           {/* Connected integrations */}
           {hasIntegrations && (

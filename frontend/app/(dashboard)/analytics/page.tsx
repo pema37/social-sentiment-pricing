@@ -4,7 +4,7 @@
 // Charts and deeper insights into pricing, sentiment, and alerts
 
 import { useState } from 'react';
-import { SectionHeader, Card, CardTitle } from '@/components/ui';
+import { SectionHeader, Card, CardTitle, NotLoaded, NotUpdated } from '@/components/ui';
 import { Button } from '@/components/ui/Button';
 import {
   SentimentTrendChart,
@@ -26,7 +26,7 @@ type TimeRange = 7 | 14 | 30 | 90;
 
 export default function AnalyticsPage() {
   const [timeRange, setTimeRange] = useState<TimeRange>(30);
-  const { data: overview, isLoading: overviewLoading, isFetching } = useDashboardOverview();
+  const { data: overview, isLoading: overviewLoading, isFetching, error, refetch } = useDashboardOverview();
   const { refresh } = useRefreshDashboard();
 
   const timeRangeOptions: { value: TimeRange; label: string }[] = [
@@ -39,28 +39,28 @@ export default function AnalyticsPage() {
   const summaryStats = [
     {
       label: 'Total Products',
-      value: overview?.total_products ?? 0,
+      value: overview?.total_products ?? '—',
       icon: Package,
       color: 'text-blue-600',
       bgColor: 'bg-blue-50',
     },
     {
       label: 'Competitors Tracked',
-      value: overview?.total_competitors ?? 0,
+      value: overview?.total_competitors ?? '—',
       icon: Users,
       color: 'text-purple-600',
       bgColor: 'bg-purple-50',
     },
     {
       label: 'Pending Recommendations',
-      value: overview?.pending_recommendations ?? 0,
+      value: overview?.pending_recommendations ?? '—',
       icon: TrendingUp,
       color: 'text-green-600',
       bgColor: 'bg-green-50',
     },
     {
       label: 'Unread Alerts',
-      value: overview?.unread_alerts ?? 0,
+      value: overview?.unread_alerts ?? '—',
       icon: Bell,
       color: 'text-amber-600',
       bgColor: 'bg-amber-50',
@@ -106,6 +106,9 @@ export default function AnalyticsPage() {
         }
       />
 
+      {error && overview && <NotUpdated onRetry={() => refetch()} />}
+      {error && !overview && <NotLoaded what="Your numbers" onRetry={() => refetch()} />}
+
       {/* Summary Stats */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         {summaryStats.map((stat) => (
@@ -150,6 +153,8 @@ export default function AnalyticsPage() {
               <div className="h-12 bg-gray-100 rounded-lg animate-pulse" />
               <div className="h-12 bg-gray-100 rounded-lg animate-pulse" />
             </>
+          ) : !overview ? (
+            <NotLoaded what="Your insights" onRetry={() => refetch()} />
           ) : (
             <>
               {/* Sentiment Insight */}

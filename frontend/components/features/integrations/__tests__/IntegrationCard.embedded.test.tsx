@@ -149,6 +149,22 @@ describe('Reconnect in the Shopify admin', () => {
   });
 });
 
+describe('A disconnected store inside the admin', () => {
+  const disconnected = { status: 'disconnected' as const, error_message: null };
+
+  it("offers Connect again for a WooCommerce store, and not for Shopify's: that leads out of the admin", () => {
+    const { rerender } = render(<IntegrationCard integration={storeInError(disconnected)} />);
+    expect(screen.queryByRole('button', { name: 'Connect again' })).toBeNull();
+
+    rerender(
+      <IntegrationCard
+        integration={storeInError({ ...disconnected, platform: 'woocommerce', store_url: 'https://shop.example.com' })}
+      />
+    );
+    expect(screen.getByRole('button', { name: 'Connect again' })).toBeTruthy();
+  });
+});
+
 describe('Reconnect outside the admin', () => {
   it('starts the OAuth, whatever the session of the context holds', () => {
     inTheAdmin();

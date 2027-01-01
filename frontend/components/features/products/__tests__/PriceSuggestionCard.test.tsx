@@ -89,11 +89,12 @@ function renderCard(platformsLinked?: Product['platforms_linked']) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  return render(
+  render(
     <QueryClientProvider client={queryClient}>
       <PriceSuggestionCard productId="p-1" currentPrice="20.00" platformsLinked={platformsLinked} />
     </QueryClientProvider>
   );
+  return queryClient;
 }
 
 const applyButton = () => screen.queryByRole('button', { name: /apply suggested price/i });
@@ -130,6 +131,36 @@ describe('PriceSuggestionCard', () => {
       expect(screen.queryByText(MODEL_TEXT)).toBeNull();
       // Nothing on the card calls its text AI-written.
       expect(screen.queryByText(/\bAI\b/)).toBeNull();
+    });
+  });
+
+  describe('a suggestion that cannot be loaded again', () => {
+    /** The card with its suggestion, after a reload that was answered with `status`. */
+    async function reloaded(status: number) {
+      serveSuggestion();
+      const client = renderCard();
+      await screen.findByText(ENGINE_REASONING);
+      server.use(
+        http.get(`${API}/api/v1/products/p-1/price-suggestion`, () =>
+          HttpResponse.json({ detail: 'Not now' }, { status })
+        )
+      );
+      await client.refetchQueries();
+    }
+
+    it('stays, with a line that it may be old, when no answer comes', async () => {
+      await reloaded(500);
+
+      expect((await screen.findByRole('alert')).textContent).toMatch(/^Could not be updated, what you see may be old/);
+      expect(screen.getByText(ENGINE_REASONING)).toBeTruthy();
+      expect(applyButton()).toBeTruthy();
+    });
+
+    it('goes when the server says that there is none now', async () => {
+      await reloaded(404);
+
+      await waitFor(() => expect(applyButton()).toBeNull());
+      expect(screen.queryByText(ENGINE_REASONING)).toBeNull();
     });
   });
 

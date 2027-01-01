@@ -104,14 +104,24 @@ function limitsPassed(
   ].filter((text): text is string => typeof text === 'string');
 }
 
+/** The product's own switch: off for a new product, and nothing is applied automatically without it. */
+export const AUTO_PRICING_IS_OFF = 'Auto-Pricing is off for this product';
+
 /**
- * Why a pending recommendation waits for the merchant: what the engine flagged and, with automatic
- * approval on, the merchant's own limits it passes. Empty when it is not pending, or when neither
- * says anything (automatic approval is off, or the day's changes are used up).
+ * Why a pending recommendation waits for the merchant: with automatic approval on, that its product
+ * is left out of it (`autoPricing` false; undefined when that is not known), then what the engine
+ * flagged, then the merchant's own limits it passes. Empty when it is not pending, or when none of
+ * them says anything (automatic approval is off; or the day's changes are used up, the product's
+ * price changed a short while ago, or these are the blackout hours).
  */
-export function reasonsForReview(recommendation: PriceRecommendation, settings?: AutomationSettings): string[] {
+export function reasonsForReview(
+  recommendation: PriceRecommendation,
+  settings?: AutomationSettings,
+  autoPricing?: boolean
+): string[] {
   if (recommendation.status !== 'pending') return [];
   return [
+    ...(settings?.auto_approve_enabled && autoPricing === false ? [AUTO_PRICING_IS_OFF] : []),
     ...manualReviewRows(recommendation.factors).map(({ label, value }) => `${label}: ${value}`),
     ...(settings?.auto_approve_enabled ? limitsPassed(recommendation, settings) : []),
   ];

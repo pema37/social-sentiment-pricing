@@ -478,7 +478,7 @@ const MESSAGES: Record<EmbeddedSessionStatus, string | null> = {
     'This store is connected to more than one ActualPrice account. In the account you want to use, disconnect the store and connect it again, or contact support.',
   inactive: 'This ActualPrice account has been deactivated. Please contact support.',
   admin_account:
-    "Administrator accounts cannot be used inside Shopify: everyone who can open this store's admin would share the administrator's rights. Disconnect the store in that account, then open the app here again and link another account.",
+    "Administrator accounts cannot be used inside Shopify: everyone who can open this store's admin would share the administrator's rights. Disconnect the store in that account and sign out of ActualPrice in this browser, then open the app here again and link another account.",
   unavailable: 'Sign-in from the Shopify admin is not available right now. Please try again later.',
   rate_limited: 'Too many attempts. Wait a minute, then try again.',
   error: 'Something went wrong while connecting to ActualPrice. Try again.',

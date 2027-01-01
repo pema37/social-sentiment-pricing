@@ -18,14 +18,18 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
+import { NotUpdated } from '@/components/ui/NotUpdated';
 import { ConfidenceIndicator } from '@/components/features/pricing';
 import { RecommendationFactors } from '@/components/features/pricing/RecommendationFactors';
 import { RecommendationNote } from '@/components/features/pricing/RecommendationNote';
 import { RecommendationStatusBadge } from '@/components/features/pricing/RecommendationStatusBadge';
 import { RecommendationTimeline } from '@/components/features/pricing/RecommendationTimeline';
+import { ReviewReasons } from '@/components/features/pricing/ReviewReasons';
+import { ApiError } from '@/lib/api/client';
 import { formatTimeAgo } from '@/lib/domain/dates';
 import { cn, formatCurrency, formatPercentage } from '@/lib/utils';
 import {
+  usePricingSettings,
   useRecommendation,
   useApproveRecommendation,
   useRejectRecommendation,
@@ -45,8 +49,12 @@ export default function RecommendationDetailPage() {
   const {
     data: recommendation,
     isLoading,
+    error,
     refetch,
   } = useRecommendation(recommendationId);
+  // Deleted since the page was opened, with its product
+  const isGone = error instanceof ApiError && error.status === 404;
+  const { data: settings } = usePricingSettings();
 
   // Fetch product details
   const { data: product, isError: isProductError } = useProduct(recommendation?.product_id ?? '');
@@ -59,7 +67,7 @@ export default function RecommendationDetailPage() {
   const [rejectReason, setRejectReason] = useState('');
   const [rejectError, setRejectError] = useState('');
 
-  const isPending = recommendation?.status === 'pending';
+  const isPending = recommendation?.status === 'pending' && !isGone;
   const isIncrease = Number(recommendation?.change_percent ?? 0) > 0;
 
   // Handle approve
@@ -185,6 +193,13 @@ export default function RecommendationDetailPage() {
       </div>
 
       <div className="space-y-6">
+        {isGone && (
+          <p role="alert" className="text-sm text-gray-700">
+            This recommendation no longer exists. Its product may have been deleted.
+          </p>
+        )}
+        {error && !isGone && <NotUpdated onRetry={() => refetch()} />}
+
         {/* Price Change Card */}
         <Card padding="md">
           <h2 className="text-lg font-semibold text-gray-900 mb-4 flex items-center gap-2">
@@ -312,6 +327,11 @@ export default function RecommendationDetailPage() {
               Review the recommendation details above and approve or reject this price change.
             </p>
             <RecommendationNote recommendation={recommendation} />
+            <ReviewReasons
+              recommendation={recommendation}
+              settings={settings}
+              autoPricing={product?.auto_pricing_enabled}
+            />
 
             <div className="flex items-center gap-3">
               <Button

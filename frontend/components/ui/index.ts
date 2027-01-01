@@ -5,6 +5,8 @@ export { Button } from './Button';
 export { Card, CardHeader, CardTitle } from './Card';
 export { ErrorBoundary } from './error-boundary';
 export { Input } from './Input';
+export { NotLoaded } from './NotLoaded';
+export { NotUpdated } from './NotUpdated';
 export { Pagination } from './Pagination';
 export { ProductSelect } from './ProductSelect';
 export { SectionHeader } from './SectionHeader';

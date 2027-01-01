@@ -103,6 +103,44 @@ beforeEach(() => {
   mocks.connectWoo.error = null;
 });
 
+// Beside another active store of its platform a disconnected one could only be deleted (2026-12-31):
+// the page offers no platform that has an active store.
+describe('IntegrationCard of a disconnected store', () => {
+  const disconnected = { status: 'disconnected' as const, error_message: null };
+  const again = () => screen.queryByRole('button', { name: 'Connect again' });
+
+  it('connects a Shopify store again, and says why when that fails', () => {
+    const { rerender } = render(<IntegrationCard integration={integrationOn('shopify', disconnected)} />);
+
+    fireEvent.click(again() as HTMLElement);
+    expect(mocks.initOAuth.mutate).toHaveBeenCalledExactlyOnceWith({
+      platform: 'shopify',
+      store_url: 'demo.myshopify.com',
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    mocks.initOAuth.isError = true;
+    mocks.initOAuth.error = new Error('Too many stores');
+    rerender(<IntegrationCard integration={integrationOn('shopify', { ...disconnected })} />);
+    expect(screen.getByRole('alert').textContent).toMatch(/^Could not connect this store: /);
+  });
+
+  it('asks for the keys of a WooCommerce store', () => {
+    render(<IntegrationCard integration={integrationOn('woocommerce', disconnected)} />);
+
+    fireEvent.click(again() as HTMLElement);
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    expect(mocks.initOAuth.mutate).not.toHaveBeenCalled();
+  });
+
+  it('offers it neither for a platform the app does not know nor for a connected store', () => {
+    render(<IntegrationCard integration={integrationOn('bigcommerce', disconnected)} />);
+    render(<IntegrationCard integration={integrationOn('shopify')} />);
+
+    expect(again()).toBeNull();
+  });
+});
+
 describe('IntegrationCard reconnect (BUG-493)', () => {
   it.each([
     ['shopify', 'demo.myshopify.com'],

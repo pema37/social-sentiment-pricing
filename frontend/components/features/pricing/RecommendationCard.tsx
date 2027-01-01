@@ -24,6 +24,8 @@ interface RecommendationCardProps {
   productSku?: string | null;
   /** The merchant's pricing settings, for why a pending recommendation was not applied automatically */
   settings?: AutomationSettings;
+  /** The product's Auto-Pricing switch, for the same */
+  autoPricing?: boolean;
   onApprove?: (id: string) => void;
   onReject?: (id: string) => void;
   onView?: (id: string) => void;
@@ -58,6 +60,7 @@ export function RecommendationCard({
   productName,
   productSku,
   settings,
+  autoPricing,
   onApprove,
   onReject,
   onView,
@@ -124,7 +127,7 @@ export function RecommendationCard({
       </div>
 
       <RecommendationNote recommendation={recommendation} />
-      <ReviewReasons recommendation={recommendation} settings={settings} />
+      <ReviewReasons recommendation={recommendation} settings={settings} autoPricing={autoPricing} />
 
       {/* Price Change */}
       <div className="flex items-center gap-4 mb-4">

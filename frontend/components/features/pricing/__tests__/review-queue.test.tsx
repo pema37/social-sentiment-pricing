@@ -132,6 +132,44 @@ describe('the pricing page', () => {
   });
 });
 
+describe('a queue that cannot be loaded again', () => {
+  const fails = () =>
+    server.use(http.get(`${API}/api/v1/pricing/recommendations`, () => HttpResponse.json({}, { status: 500 })));
+
+  it('stays, and says that it may be old, until it is', async () => {
+    showPage();
+    await screen.findByRole('heading', { name: 'Walnut Desk' });
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    fails();
+    fireEvent.click(screen.getByRole('button', { name: /refresh/i }));
+
+    expect((await screen.findByRole('alert')).textContent).toMatch(/^Could not be updated, what you see may be old/);
+    expect(screen.getByRole('heading', { name: 'Walnut Desk' })).toBeTruthy();
+
+    serveRecommendations(() => stored);
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  });
+
+  it('shows what was just approved as applied, not as waiting', async () => {
+    showPage();
+    await screen.findByRole('heading', { name: 'Walnut Desk' });
+    server.use(
+      http.post(`${API}/api/v1/pricing/recommendations/:id/approve`, () => {
+        fails();
+        return HttpResponse.json(apiRecommendation({ id: 'rec-old', product_id: 'product-old', status: 'applied' }));
+      })
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+
+    await screen.findByRole('alert');
+    expect(screen.getByRole('heading', { name: 'Walnut Desk' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull();
+  });
+});
+
 describe("the pricing page's own request (BUG-1132)", () => {
   /** Answers 500 to the requests that `fails` names; the others get what is stored. */
   function failRequests(fails: (query: URLSearchParams) => boolean) {

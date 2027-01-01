@@ -71,7 +71,10 @@ export function serveRecommendations(stored: () => PriceRecommendation[]): URLSe
   return asked;
 }
 
-/** Serves GET /products/{id} for the products of `names` (404 for any other). Returns the ids asked, as they come. */
+/**
+ * Serves GET /products/{id} for the products of `names` (404 for any other); Auto-Pricing is on unless
+ * the name ends in "(off)". Returns the ids asked, as they come.
+ */
 export function serveProductsById(names: Record<string, string>): string[] {
   const asked: string[] = [];
   server.use(
@@ -79,7 +82,13 @@ export function serveProductsById(names: Record<string, string>): string[] {
       const id = String(params.id);
       asked.push(id);
       return id in names
-        ? HttpResponse.json({ id, name: names[id], sku: `SKU-${id}`, current_price: '24.99' })
+        ? HttpResponse.json({
+            id,
+            name: names[id],
+            sku: `SKU-${id}`,
+            current_price: '24.99',
+            auto_pricing_enabled: !names[id].endsWith('(off)'),
+          })
         : HttpResponse.json({ detail: 'Product not found' }, { status: 404 });
     })
   );

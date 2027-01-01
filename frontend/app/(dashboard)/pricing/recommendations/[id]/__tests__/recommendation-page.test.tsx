@@ -15,7 +15,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
+import { ApiError } from '@/lib/api/client';
 import type { PriceRecommendation } from '@/types';
 import {
   apiRecommendation,
@@ -24,7 +25,12 @@ import {
 
 const mocks = vi.hoisted(() => ({
   recommendation: null as PriceRecommendation | null,
-  product: { data: undefined, isError: false } as { data?: { name: string }; isError: boolean },
+  product: { data: undefined, isError: false } as {
+    data?: { name: string; auto_pricing_enabled?: boolean };
+    isError: boolean;
+  },
+  error: null as Error | null,
+  refetch: vi.fn(),
 }));
 
 vi.mock('next/navigation', () => ({
@@ -33,7 +39,15 @@ vi.mock('next/navigation', () => ({
 }));
 
 vi.mock('@/lib/hooks/use-pricing', () => ({
-  useRecommendation: () => ({ data: mocks.recommendation, isLoading: false, isError: false, refetch: vi.fn() }),
+  useRecommendation: () => ({
+    data: mocks.recommendation,
+    isLoading: false,
+    error: mocks.error,
+    refetch: mocks.refetch,
+  }),
+  usePricingSettings: () => ({
+    data: { auto_approve_enabled: true, auto_approve_min_confidence: '0.80', auto_approve_max_increase: '10.00' },
+  }),
   useApproveRecommendation: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useRejectRecommendation: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
@@ -59,6 +73,8 @@ const factor = (label: string) => card('Contributing Factors').getByText(label).
 
 beforeEach(() => {
   mocks.product = { data: undefined, isError: false };
+  mocks.error = null;
+  mocks.refetch.mockClear();
 });
 
 describe('Contributing Factors', () => {
@@ -131,6 +147,37 @@ describe('a recommendation that waits for the merchant', () => {
     const action = card('Pending Action Required');
     expect(action.getByText(note)).toBeTruthy();
     expect(action.getByRole('button', { name: 'Approve' })).toBeTruthy();
+  });
+
+  it('gives the reasons the queue gives', () => {
+    mocks.product = { data: { name: 'Walnut Desk', auto_pricing_enabled: false }, isError: false };
+    showPage({ status: 'pending', confidence_score: '0.72' });
+
+    const reasons = card('Pending Action Required').getAllByRole('listitem').map((item) => item.textContent);
+    expect(reasons).toEqual([
+      'Auto-Pricing is off for this product',
+      'Confidence below your minimum for automatic changes (80%)',
+    ]);
+  });
+});
+
+describe('a page that cannot be loaded again', () => {
+  it('says that it may be old, and can be asked again', () => {
+    mocks.error = new ApiError(500, 'Internal Server Error');
+    showPage({ status: 'pending' });
+
+    expect(screen.getByRole('alert').textContent).toMatch(/^Could not be updated, what you see may be old/);
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(mocks.refetch).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeTruthy();
+  });
+
+  it('says that the recommendation is gone, and offers nothing more to do with it', () => {
+    mocks.error = new ApiError(404, 'Recommendation not found');
+    showPage({ status: 'pending' });
+
+    expect(screen.getByRole('alert').textContent).toMatch(/^This recommendation no longer exists/);
+    for (const name of ['Approve', 'Reject', 'Try again']) expect(screen.queryByRole('button', { name })).toBeNull();
   });
 });
 

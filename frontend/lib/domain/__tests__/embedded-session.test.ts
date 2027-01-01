@@ -630,6 +630,8 @@ describe('embeddedSessionMessage, retryActionOf, bannerOf, isSessionSettled', ()
     expect(message).toMatch(/administrator accounts cannot be used inside Shopify/i);
     expect(message).toMatch(/everyone who can open this store's admin/i);
     expect(message).toMatch(/disconnect the store in that account.*link another account/i);
+    // Still signed in there, the link was offered to the administrator's account again (2026-12-31)
+    expect(message).toMatch(/sign out of ActualPrice in this browser, then open the app here again/i);
   });
 
   it('offers "Try again" as a new sign-in, or as connecting the store with retry=1', () => {

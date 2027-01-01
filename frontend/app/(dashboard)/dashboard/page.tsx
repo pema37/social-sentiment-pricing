@@ -5,7 +5,7 @@
 
 import Link from 'next/link';
 import { Package, DollarSign, Users, Bell, RefreshCw, Eye, SearchX, ArrowRight } from 'lucide-react';
-import { Card, CardTitle, SectionHeader } from '@/components/ui';
+import { Card, CardTitle, NotLoaded, NotUpdated, SectionHeader } from '@/components/ui';
 import { Button } from '@/components/ui/Button';
 import {
   StatCard,
@@ -91,33 +91,25 @@ export default function DashboardPage() {
   const refreshDashboard = useRefreshDashboard();
 
   // Fetch data with React Query hooks
-  const {
-    data: overview,
-    isLoading: overviewLoading,
-    isFetching: overviewFetching,
-  } = useDashboardOverview();
-
-  const { data: products, isLoading: productsLoading } = useProductSummaries(6);
-
-  const { data: alertsData, isLoading: alertsLoading } = useAlerts({
-    page_size: 5,
-    status: 'pending',
-  });
-
-  const { data: recommendationsData, isLoading: recommendationsLoading } = useRecommendations({
-    status: 'pending',
-    page_size: 5,
-  });
-
-  const isRefreshing = overviewFetching;
+  const overviewQuery = useDashboardOverview();
+  const { data: overview, isLoading: overviewLoading } = overviewQuery;
+  const productsQuery = useProductSummaries(6);
+  const products = productsQuery.data;
+  const alertsQuery = useAlerts({ page_size: 5, status: 'pending' });
+  const recommendationsQuery = useRecommendations({ status: 'pending', page_size: 5 });
 
   const handleRefresh = () => {
     refreshDashboard.refresh();
+    alertsQuery.refetch();
+    recommendationsQuery.refetch();
   };
 
-  // Extract data from paginated responses
-  const alerts = alertsData?.items || [];
-  const recommendations = recommendationsData?.items || [];
+  // Some of what is shown is from before a reload that failed
+  const isOld = [overviewQuery, productsQuery, alertsQuery, recommendationsQuery].some(
+    ({ data, error }) => data && error
+  );
+  /** A number of the overview; a dash when that could not be loaded. */
+  const count = (value: number | undefined) => value?.toString() ?? '—';
 
   return (
     <div className="space-y-6">
@@ -130,19 +122,22 @@ export default function DashboardPage() {
             variant="secondary"
             size="sm"
             onClick={handleRefresh}
-            disabled={isRefreshing}
+            disabled={overviewQuery.isFetching}
           >
-            <RefreshCw className={`w-4 h-4 mr-2 ${isRefreshing ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-4 h-4 mr-2 ${overviewQuery.isFetching ? 'animate-spin' : ''}`} />
             Refresh
           </Button>
         }
       />
 
+      {isOld && <NotUpdated onRetry={handleRefresh} />}
+      {overviewQuery.error && !overview && <NotLoaded what="Your numbers" onRetry={() => overviewQuery.refetch()} />}
+
       {/* Stats grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
         <StatCard
           title="Products Tracked"
-          value={overview?.total_products?.toString() || '0'}
+          value={count(overview?.total_products)}
           subtitle={
             overview ? `${overview.products_with_auto_pricing} with auto-pricing` : undefined
           }
@@ -154,7 +149,7 @@ export default function DashboardPage() {
         />
         <StatCard
           title="Pending Recommendations"
-          value={overview?.pending_recommendations?.toString() || '0'}
+          value={count(overview?.pending_recommendations)}
           subtitle={
             overview ? `${overview.applied_recommendations_7d} applied this week` : undefined
           }
@@ -167,7 +162,7 @@ export default function DashboardPage() {
         />
         <StatCard
           title="Active Alerts"
-          value={overview?.unread_alerts?.toString() || '0'}
+          value={count(overview?.unread_alerts)}
           subtitle={overview ? `${overview.alerts_today} new today` : undefined}
           trend={overview && overview.unread_alerts > 5 ? 'up' : 'neutral'}
           icon={Bell}
@@ -178,7 +173,7 @@ export default function DashboardPage() {
         />
         <StatCard
           title="Competitors"
-          value={overview?.total_competitors?.toString() || '0'}
+          value={count(overview?.total_competitors)}
           subtitle={overview ? `${overview.total_mentions_24h} mentions (24h)` : undefined}
           icon={Users}
           iconBgColor="bg-purple-50"
@@ -218,7 +213,7 @@ export default function DashboardPage() {
               </Link>
             </div>
 
-            {productsLoading ? (
+            {productsQuery.isLoading ? (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {Array.from({ length: 6 }).map((_, i) => (
                   <div key={i} className="h-32 bg-gray-100 rounded-lg animate-pulse" />
@@ -230,6 +225,8 @@ export default function DashboardPage() {
                   <ProductSummaryCard key={product.id} product={product} />
                 ))}
               </div>
+            ) : productsQuery.error && !products ? (
+              <NotLoaded what="Your products" onRetry={() => productsQuery.refetch()} />
             ) : (
               <div className="flex flex-col items-center justify-center py-8 text-gray-500">
                 <Package className="w-8 h-8 mb-2 text-gray-400" />
@@ -251,7 +248,11 @@ export default function DashboardPage() {
                 </Button>
               </Link>
             </div>
-            <RecentAlerts alerts={alerts} isLoading={alertsLoading} maxItems={5} />
+            {alertsQuery.error && !alertsQuery.data ? (
+              <NotLoaded what="Your alerts" onRetry={() => alertsQuery.refetch()} />
+            ) : (
+              <RecentAlerts alerts={alertsQuery.data?.items ?? []} isLoading={alertsQuery.isLoading} maxItems={5} />
+            )}
           </Card>
 
           {/* Pending Recommendations */}
@@ -264,11 +265,15 @@ export default function DashboardPage() {
                 </Button>
               </Link>
             </div>
-            <PendingRecommendations
-              recommendations={recommendations}
-              isLoading={recommendationsLoading}
-              maxItems={5}
-            />
+            {recommendationsQuery.error && !recommendationsQuery.data ? (
+              <NotLoaded what="Your recommendations" onRetry={() => recommendationsQuery.refetch()} />
+            ) : (
+              <PendingRecommendations
+                recommendations={recommendationsQuery.data?.items ?? []}
+                isLoading={recommendationsQuery.isLoading}
+                maxItems={5}
+              />
+            )}
           </Card>
         </div>
       </div>

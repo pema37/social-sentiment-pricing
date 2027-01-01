@@ -168,6 +168,10 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
     });
   }, [config?.authType, isTheAdminsStore, connectStore, initOAuth, integration.platform, integration.store_url]);
 
+  // Beside another active store of the platform, the page does not offer the platform (platformsToConnect):
+  // a disconnected one could only be deleted. Not Shopify's inside its admin, for the reason given there.
+  const canConnectAgain = isDisconnected && config !== null && !(isEmbedded && integration.platform === 'shopify');
+
   const isReconnecting = isTheAdminsStore ? install.phase === 'starting' : initOAuth.isPending;
   let reconnectError: string | null = null;
   if (isTheAdminsStore) {
@@ -328,6 +332,13 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
         </div>
       )}
 
+      {/* Without the block above, which says it itself */}
+      {canConnectAgain && reconnectError && !errorText && (
+        <p role="alert" className="mt-3 text-xs text-red-700">
+          Could not connect this store: {reconnectError}
+        </p>
+      )}
+
       {/* Neither Disconnect nor Delete ends the charge of a store that pays for the plan (BUG-986). */}
       {showConfirm && integration.platform === 'shopify' && (
         <p className="mt-4 text-xs text-gray-600">
@@ -349,6 +360,12 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
           </Button>
         )}
         
+        {canConnectAgain && !showConfirm && (
+          <Button variant="secondary" size="sm" onClick={handleReconnect} disabled={isReconnecting}>
+            {isReconnecting ? `Redirecting to ${config.name}…` : 'Connect again'}
+          </Button>
+        )}
+
         {/* Disconnect/Delete button */}
         {!showConfirm ? (
           <Button

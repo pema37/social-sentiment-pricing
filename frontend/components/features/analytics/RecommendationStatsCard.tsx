@@ -1,7 +1,7 @@
 // Recommendation statistics card
 'use client';
 
-import { Card, CardTitle } from '@/components/ui';
+import { Card, CardTitle, NotLoaded, NotUpdated } from '@/components/ui';
 import { useRecommendationStats } from '@/lib/hooks/use-analytics';
 import { 
   Clock, 
@@ -18,7 +18,7 @@ interface RecommendationStatsCardProps {
 }
 
 export function RecommendationStatsCard({ days = 30 }: RecommendationStatsCardProps) {
-  const { data, isLoading } = useRecommendationStats(days);
+  const { data, isLoading, error, refetch } = useRecommendationStats(days);
 
   const stats = [
     {
@@ -71,6 +71,15 @@ export function RecommendationStatsCard({ days = 30 }: RecommendationStatsCardPr
     );
   }
 
+  if (error && !data) {
+    return (
+      <Card>
+        <CardTitle>Recommendation Stats</CardTitle>
+        <NotLoaded what="The recommendation statistics" onRetry={() => refetch()} />
+      </Card>
+    );
+  }
+
   return (
     <Card>
       <div className="flex items-center justify-between">
@@ -79,6 +88,8 @@ export function RecommendationStatsCard({ days = 30 }: RecommendationStatsCardPr
           <p className="text-sm text-gray-500 mt-1">Last {days} days</p>
         </div>
       </div>
+
+      {error && <NotUpdated onRetry={() => refetch()} />}
 
       {/* Stats Grid */}
       <div className="mt-4 grid grid-cols-2 sm:grid-cols-5 gap-4">

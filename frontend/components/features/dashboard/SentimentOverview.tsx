@@ -12,7 +12,7 @@ import {
   ResponsiveContainer,
   ReferenceLine,
 } from 'recharts';
-import { Card, CardTitle } from '@/components/ui';
+import { Card, CardTitle, NotLoaded, NotUpdated } from '@/components/ui';
 import { useSentimentTrend } from '@/lib/hooks/use-analytics';
 import { formatLocaleDate } from '@/lib/domain/dates';
 import { TrendingUp, TrendingDown, Minus } from 'lucide-react';
@@ -30,7 +30,7 @@ function toSafeNumber(value: unknown, fallback = 0): number {
 }
 
 export function SentimentOverview({ productId, days = 30 }: SentimentOverviewProps) {
-  const { data, isLoading } = useSentimentTrend({ product_id: productId, days });
+  const { data, isLoading, error, refetch } = useSentimentTrend({ product_id: productId, days });
 
   const chartData = useMemo(() => {
     if (!data?.timeline) return [];
@@ -74,6 +74,15 @@ export function SentimentOverview({ productId, days = 30 }: SentimentOverviewPro
     );
   }
 
+  if (error && !data) {
+    return (
+      <Card>
+        <CardTitle>Sentiment Trend</CardTitle>
+        <NotLoaded what="The sentiment trend" onRetry={() => refetch()} />
+      </Card>
+    );
+  }
+
   return (
     <Card>
       <div className="flex items-center justify-between">
@@ -93,6 +102,8 @@ export function SentimentOverview({ productId, days = 30 }: SentimentOverviewPro
           )}
         </div>
       </div>
+
+      {error && <NotUpdated onRetry={() => refetch()} />}
 
       <div className="h-64 mt-4">
         {chartData.length > 0 ? (

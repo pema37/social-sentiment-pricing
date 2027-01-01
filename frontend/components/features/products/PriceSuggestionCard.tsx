@@ -6,12 +6,14 @@
 import { TrendingUp, Check, RefreshCw, AlertCircle, Info, ExternalLink } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
+import { NotUpdated } from '@/components/ui/NotUpdated';
 import { ConfidenceIndicator } from '@/components/features/pricing/ConfidenceIndicator';
 import Link from 'next/link';
 import {
   usePriceSuggestion,
   useApplyPriceSuggestion,
 } from '@/lib/hooks/use-products';
+import { ApiError } from '@/lib/api/client';
 import { confidenceLevel } from '@/lib/domain/confidence';
 import {
   STORE_PRICE_NOTICE,
@@ -292,8 +294,11 @@ export function PriceSuggestionCard({ productId, currentPrice, platformsLinked }
     return <LoadingState />;
   }
 
+  // A shown suggestion stays when no answer came, not when the server says that there is none now.
+  const isRefused = error instanceof ApiError && error.status >= 400 && error.status < 500;
+
   // ========== PATCH: Use parseApiError for better error display ==========
-  if (error) {
+  if (error && (isRefused || !suggestion)) {
     const { message, code, suggestion: errorSuggestion } = parseApiError(error);
     return (
       <ErrorState 
@@ -362,6 +367,8 @@ export function PriceSuggestionCard({ productId, currentPrice, platformsLinked }
       </div>
 
       <div className="space-y-4">
+        {error && <NotUpdated onRetry={() => refetch()} />}
+
         {/* Suggested Price */}
         <div>
           <p className="text-3xl font-bold text-blue-600">
