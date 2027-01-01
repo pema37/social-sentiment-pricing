@@ -737,21 +737,27 @@ class TestCalculatePriceImpact:
         product = make_product()
         impacts = self.sp.calculate_price_impact(signals, product)
         assert "sentiment" in impacts
-        # (0.8 - 0.5) * 10 = 3.0
-        assert impacts["sentiment"] == 3.0
+        # 0.8 * 5 = 4.0
+        assert impacts["sentiment"] == 4.0
 
     def test_negative_sentiment_impact(self):
-        signals = make_signals(sentiment_score=Decimal("0.2"))
+        signals = make_signals(sentiment_score=Decimal("-0.2"))
         product = make_product()
         impacts = self.sp.calculate_price_impact(signals, product)
-        # (0.2 - 0.5) * 10 = -3.0
-        assert impacts["sentiment"] == -3.0
+        # -0.2 * 5 = -1.0
+        assert impacts["sentiment"] == -1.0
 
     def test_neutral_sentiment_zero_impact(self):
-        signals = make_signals(sentiment_score=Decimal("0.5"))
+        """The score goes from -1 to 1: neutral is 0, not 0.5 (BUG-1149)."""
+        signals = make_signals(sentiment_score=Decimal("0"))
         product = make_product()
         impacts = self.sp.calculate_price_impact(signals, product)
         assert impacts["sentiment"] == 0.0
+
+    @pytest.mark.parametrize(("score", "impact"), [("-1", -5.0), ("1", 5.0)])
+    def test_sentiment_impact_ends_at_five_percent(self, score, impact):
+        impacts = self.sp.calculate_price_impact(make_signals(sentiment_score=Decimal(score)), make_product())
+        assert impacts["sentiment"] == impact
 
     def test_volume_impact(self):
         signals = make_signals(mention_count_24h=200, mention_baseline=100)

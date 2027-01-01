@@ -549,7 +549,7 @@ async def test_without_a_session_or_ids_nothing_is_read(app, database):
 # Signal agreement on the impacts SignalProcessor builds (review E-M1)
 # ---------------------------------------------------------------------------
 
-UP, DOWN = Decimal("0.8"), Decimal("0.2")  # sentiment scores: an impact of +3.0 and of -3.0
+UP, DOWN = Decimal("0.6"), Decimal("-0.6")  # sentiment scores: an impact of +3.0 and of -3.0
 MORE, FEWER = {"mention_count_24h": 120, "mention_baseline": 60}, {"mention_count_24h": 30, "mention_baseline": 60}
 VIRAL = {"viral_detected": True}
 TRENDING = {"is_trending": True, "trend_strength": Decimal("0.9")}

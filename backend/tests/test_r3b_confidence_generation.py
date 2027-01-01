@@ -737,7 +737,7 @@ RICH = {
     "competitors": 3,
 }
 # As RICH, with a sentiment that points the other way: the two impacts disagree.
-RICH_OPPOSED = {**RICH, "sentiment_score": Decimal("0.2")}
+RICH_OPPOSED = {**RICH, "sentiment_score": Decimal("-0.2")}
 FAVOURABLE = {"prices": STEADY_PRICES, "posts": CALM_POSTS, "outcomes": MOSTLY_RIGHT}
 UNFAVOURABLE = {"prices": MOVING_PRICES, "posts": (), "outcomes": ALWAYS_WRONG}
 NO_HISTORY = {"prices": (), "posts": (), "outcomes": ()}

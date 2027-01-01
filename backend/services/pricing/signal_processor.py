@@ -102,10 +102,10 @@ class SignalProcessor:
         """Calculate price impact factors from signals."""
         impacts = {}
 
-        # Sentiment impact
+        # Sentiment impact. The score goes from -1 to 1 and 0 is neutral (BUG-1149: 0.5 was taken
+        # for neutral, so that a neutral mood counted as -5 %).
         if signals.sentiment_score is not None:
-            sentiment_impact = (signals.sentiment_score - Decimal("0.5")) * Decimal("10")  # -5 to +5%
-            impacts["sentiment"] = float(sentiment_impact)
+            impacts["sentiment"] = float(signals.sentiment_score * Decimal("5"))  # -5 to +5%
 
         # Volume impact
         if signals.mention_baseline > 0:
