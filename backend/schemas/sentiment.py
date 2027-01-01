@@ -1,9 +1,10 @@
 # backend/schemas/sentiment.py
 from datetime import datetime
 from decimal import Decimal
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from schemas.auth import StorableText
 
@@ -27,33 +28,35 @@ AUTHOR_MAX_LENGTH = 255
 URL_MAX_LENGTH = 2048
 
 
+def _no_analyzer(value: str) -> str:
+    """
+    FIX (2026-12-10): POST /sentiment/analyze/{product_id} stores this source when no AI
+    model analyzed the text, so {"source": "gemini"} made a VADER analysis read back as
+    ai_powered=true. Only the server names the analyzer.
+    """
+    if value.strip().lower() in _ANALYZER_SOURCES:
+        raise ValueError("source names where the text came from, not an analyzer ('gemini', 'openai', 'vader')")
+    return value
+
+
+# Where the text came from: "manual", "reddit", "twitter", ... (the frontend's SentimentSource).
+TextSource = Annotated[StorableText, AfterValidator(_no_analyzer)]
+
+
 class SentimentAnalyzeRequest(BaseModel):
     """Analyze a single piece of text"""
 
     text: StorableText = Field(..., min_length=1, max_length=TEXT_MAX_LENGTH)
-    # Where the text came from: "manual", "reddit", "twitter", ... (the frontend's SentimentSource).
-    source: StorableText = Field(default="manual", max_length=SOURCE_MAX_LENGTH)
+    source: TextSource = Field(default="manual", max_length=SOURCE_MAX_LENGTH)
     author: StorableText | None = Field(default=None, max_length=AUTHOR_MAX_LENGTH)
     url: StorableText | None = Field(default=None, max_length=URL_MAX_LENGTH)
-
-    @field_validator("source")
-    @classmethod
-    def source_is_not_an_analyzer(cls, value: str) -> str:
-        """
-        FIX (2026-12-10): POST /sentiment/analyze/{product_id} stores this source when no AI
-        model analyzed the text, so {"source": "gemini"} made a VADER analysis read back as
-        ai_powered=true. Only the server names the analyzer.
-        """
-        if value.strip().lower() in _ANALYZER_SOURCES:
-            raise ValueError("source names where the text came from, not an analyzer ('gemini', 'openai', 'vader')")
-        return value
 
 
 class SentimentBulkItem(BaseModel):
     """Single item for bulk analysis"""
 
     text: StorableText = Field(..., min_length=1, max_length=TEXT_MAX_LENGTH)
-    source: StorableText | None = Field(default=None, max_length=SOURCE_MAX_LENGTH)
+    source: TextSource | None = Field(default=None, max_length=SOURCE_MAX_LENGTH)
     author: StorableText | None = Field(default=None, max_length=AUTHOR_MAX_LENGTH)
     url: StorableText | None = Field(default=None, max_length=URL_MAX_LENGTH)
 

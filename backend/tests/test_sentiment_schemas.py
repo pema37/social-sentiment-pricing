@@ -78,6 +78,12 @@ class TestSentimentAnalyzeRequest:
         assert getattr(schema(**{"text": "test", field: "Naïve \U0001f600,\nsecond line"}), field)
 
     @pytest.mark.parametrize("schema", [SentimentAnalyzeRequest, SentimentBulkItem])
+    @pytest.mark.parametrize("source", ["gemini", " OpenAI ", "vader"])
+    def test_an_analyzer_is_no_source(self, schema, source):
+        with pytest.raises(ValidationError, match="not an analyzer"):
+            schema(text="test", source=source)
+
+    @pytest.mark.parametrize("schema", [SentimentAnalyzeRequest, SentimentBulkItem])
     def test_the_limits_of_length_hold(self, schema):
         for field, longest in (("text", 5000), ("source", 50), ("author", 255), ("url", 2048)):
             assert getattr(schema(**{"text": "test", field: "x" * longest}), field) == "x" * longest

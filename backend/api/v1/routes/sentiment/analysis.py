@@ -103,6 +103,11 @@ def _analyzer_name(analysis: dict[str, Any]) -> str:
     return "vader"
 
 
+def _row_source(analyzer: str, source: str | None) -> str:
+    """The row's source: the AI that analyzed the text, else where the caller says it came from, else "vader"."""
+    return analyzer if analyzer != "vader" else source or "vader"
+
+
 # Set on a result that is rule-based because the AI provider refused the text at its own rate
 # limit, or did not answer in time. Internal to this module: no response or event carries it.
 _PROVIDER_RATE_LIMITED = "provider_rate_limited"
@@ -218,18 +223,9 @@ async def analyze_and_save(
     analysis = await get_sentiment_result(payload.text, _ai_granted(use_ai, current_user.id))
     analyzer = _analyzer_name(analysis)
 
-    # The row's source: the AI that analyzed the text, else where the caller says the text
-    # came from, else "vader"
-    if analyzer != "vader":
-        source = analyzer
-    elif payload.source:
-        source = payload.source
-    else:
-        source = "vader"
-
     sentiment_record = Sentiment(
         product_id=product_id,
-        source=source,
+        source=_row_source(analyzer, payload.source),
         raw_text=payload.text,
         compound_score=analysis["score"],
         positive_score=analysis["emotions"]["positive"],
@@ -291,12 +287,11 @@ async def analyze_bulk(
         if analysis.get(_PROVIDER_RATE_LIMITED):
             ask_model = False
 
-        # The row's source and analyzer, and the event's analyzed_by
-        source = _analyzer_name(analysis)
+        analyzer = _analyzer_name(analysis)  # the event's analyzed_by too
 
         sentiment_record = Sentiment(
             product_id=product_id,
-            source=source,
+            source=_row_source(analyzer, item.source),
             raw_text=item.text,
             compound_score=analysis["score"],
             positive_score=analysis["emotions"]["positive"],
@@ -304,7 +299,9 @@ async def analyze_bulk(
             neutral_score=analysis["emotions"]["neutral"],
             sentiment_label=analysis["label"],
             confidence=analysis["confidence"],
-            analyzer=source,
+            analyzer=analyzer,
+            author=item.author,
+            url=item.url,
         )
         # Written with the others, after the loop: a flush here takes a connection again and keeps
         # it while the model works on the next text. The row has its id already.
@@ -327,7 +324,7 @@ async def analyze_bulk(
     if results:
         # One event for the whole request, not one per row: the frontend only refetches on it.
         await _broadcast_sentiment_saved(
-            product_id, current_user.id, sentiment_record.id, analysis, source, count=len(results)
+            product_id, current_user.id, sentiment_record.id, analysis, analyzer, count=len(results)
         )
     # Whether a model analyzed any of the texts, not whether the request asked for one.
     return {"results": results, "count": len(results), "ai_powered": any(row["ai_powered"] for row in results)}

@@ -292,6 +292,30 @@ async def test_a_bulk_request_sends_one_event_with_its_last_row_and_the_count(po
     assert log[-2:] == ["commit", "publish"]
 
 
+async def test_a_bulk_request_stores_where_each_text_came_from(post, sent, product):
+    """The route took an item's source, author and address, and forgot them (BUG-1145)."""
+    items = [
+        {"text": "Love it", "source": "reddit", "author": "mia", "url": "https://forum.example/1"},
+        {"text": "Hate it"},
+        {"text": "Meh", "source": "twitter", "author": "sam"},
+    ]
+
+    response, session = await post(
+        f"/api/v1/sentiment/analyze/{product.id}/bulk",
+        {"items": items},
+        product,
+        [LOVE_IT, HATE_IT, by_ai(MEH, "gemini")],
+    )
+
+    assert response.status_code == 200
+    assert [(row.source, row.analyzer, row.author, row.url) for row in session.added] == [
+        ("reddit", "vader", "mia", "https://forum.example/1"),
+        ("vader", "vader", None, None),
+        ("gemini", "gemini", "sam", None),
+    ]
+    assert sent[0]["kwargs"]["message"]["data"]["analyzed_by"] == "gemini"
+
+
 async def test_a_bulk_request_keeps_no_connection_while_it_analyzes(post, sent, log, product):
     """Fifteen at a time kept all there are, and nobody else could sign in (BUG-672)."""
 
