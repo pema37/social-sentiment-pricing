@@ -830,6 +830,7 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
     (left_for_next_run in the result).
     """
     begun_at = _clock()
+    from core.ai_spend import background_ai_spend_left
     from models.sentiment import Sentiment
     from models.social_mention import SocialMention
     from models.user import User
@@ -884,6 +885,8 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
                 left = circuit.seconds_left()
                 logger.warning(f"Circuit {name} is OPEN for {left} s more: {circuit.last_failure_message}")
                 analyzer.pause(name, left, overloaded=not circuit.rate_limited)
+        if not background_ai_spend_left():
+            logger.info("A quarter of the day's total for AI is spent: these mentions are scored without it")
         remembered = analyzer.pauses
 
         processed_count = 0
@@ -924,7 +927,7 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
                 if mention is None:  # deleted since the batch was read
                     continue
 
-                use_ai = analyzer.can_ask_ai()
+                use_ai = analyzer.can_ask_ai() and background_ai_spend_left()
 
                 sentiment_result = None  # until the analyzer answers
                 try:

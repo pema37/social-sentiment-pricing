@@ -24,12 +24,17 @@ BUG-710 (2026-12-29), checked on the same routes: a route that counts each model
 of the user's budget for one billed call. OpenAI's, after an answer of Gemini's that was billed and is
 of no use, is a second unit, and it is not made when the user has none left.
 
+BUG-709 (2026-12-31), checked on the same routes: what the answers cost counts for the day's total and
+for the user's part of it, and once the total is spent the routes answer without asking a model. The owner
+hears of that day once: nothing that these requests log or raise would go to Sentry.
+
 Nothing is sent over the network.
 """
 
 import asyncio
 import importlib
 import inspect
+import logging
 import re
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -41,6 +46,7 @@ import pytest
 import pytest_asyncio
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from sqlalchemy import select
+from starlette.exceptions import HTTPException
 
 # The class itself, kept before any test replaces httpx.AsyncClient (see conftest.network).
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -126,6 +132,10 @@ WITHOUT_AN_ANSWER = {
     "/api/v1/autonomous/health": '"status":"degraded"',
 }
 
+# What each answers on a day whose total for AI is spent (BUG-709). The price suggestion says whether a
+# model wrote its reasoning only when one was asked.
+ON_A_SPENT_DAY = {**WITHOUT_AN_ANSWER, "/api/v1/products/{product_id}/price-suggestion": '"reasoning":'}
+
 # What the source of a handler that asks a model names: a call that takes from an AI budget
 # (core/rate_limit.py, and sentiment/analysis.py's own), or the autonomous health probe, which
 # asks the model without one.
@@ -189,6 +199,7 @@ class Model:
     def __init__(self, pool):
         self._pool = pool
         self.held: list[int] = []  # at each call, in order
+        self.asked = 0  # these calls without the web searches
         self.answers = asyncio.Event()
         self.answers.set()
         self.error = RuntimeError("no model in this test")
@@ -204,6 +215,7 @@ class Model:
         self.held.append(self._pool.checkedout())
 
     async def _ask(self, **_request):
+        self.asked += 1
         self.note()
         await self.answers.wait()
         raise self.error
@@ -211,35 +223,72 @@ class Model:
 
 @pytest.fixture
 def nobody_paused(engine, monkeypatch):
-    """The sentiment routes share one analyzer, and a test before this one may have left a provider paused."""
+    """What a test before this one may have left: the sentiment routes share one analyzer, which leaves a
+    provider paused, and the autonomous health route keeps its last answer for a minute."""
     analyzer = importlib.import_module("services.hybrid_sentiment_analyzer").hybrid_sentiment_analyzer
     monkeypatch.setattr(analyzer, "pauses", {})
     monkeypatch.setattr(analyzer, "_late", {})
+    monkeypatch.setattr(importlib.import_module("api.v1.routes.autonomous_pipeline"), "_health_probe", None)
 
 
-@pytest_asyncio.fixture
-async def model(engine, settings, nobody_paused, monkeypatch):
-    stand_in = Model(engine.pool)
-    ai_generator = importlib.import_module("services.ai_generator").ai_generator
-    monkeypatch.setattr(ai_generator, "gemini_client", stand_in.gemini)
-    monkeypatch.setattr(ai_generator, "_using_new_api", True)
-    monkeypatch.setattr(ai_generator, "openai_client", stand_in.openai)
-
-    # The market intelligence route searches the web first.
+@pytest.fixture
+def web_search(engine, settings, monkeypatch):
+    """The market intelligence route searches the web first, and finds a page. Each search calls the functions in
+    this list."""
     youcom = importlib.import_module("services.youcom_client")
+    on_search = []
 
     async def search(_client, query, **_options):
-        stand_in.note()
+        for call in on_search:
+            call()
         found = youcom.WebResult(url="https://acme.example/serum", title="Acme Serum", description="36 dollars")
         return youcom.SearchResponse(query=query, web_results=[found])
 
     monkeypatch.setattr(youcom.YouComClient, "search", search)
     monkeypatch.setattr(settings, "YOUCOM_API_KEY", "test-youcom-key")
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-gemini-key")
+    return on_search
 
-    # The autonomous health route keeps its last answer for a minute.
-    monkeypatch.setattr(importlib.import_module("api.v1.routes.autonomous_pipeline"), "_health_probe", None)
+
+@pytest_asyncio.fixture
+async def model(engine, web_search, nobody_paused, monkeypatch):
+    stand_in = Model(engine.pool)
+    ai_generator = importlib.import_module("services.ai_generator").ai_generator
+    monkeypatch.setattr(ai_generator, "gemini_client", stand_in.gemini)
+    monkeypatch.setattr(ai_generator, "_using_new_api", True)
+    monkeypatch.setattr(ai_generator, "openai_client", stand_in.openai)
+
+    web_search.append(stand_in.note)
     return stand_in
+
+
+@pytest.fixture
+def reported(real_application_modules, monkeypatch):
+    """reported(): the error lines and the HTTPExceptions with a 5xx so far that core/sentry.py lets through."""
+    before_send = importlib.import_module("core.sentry")._before_send
+    lines, raised = [], []
+
+    class Lines(logging.Handler):
+        def emit(self, record):
+            """At once, as the SDK does: while the exception that the line is about is at hand."""
+            hint = {"log_record": record, "exc_info": record.exc_info}
+            if before_send({"logger": record.name}, hint) is not None:
+                lines.append(record.getMessage())
+
+    def note(error, *args, **kwargs):
+        real_init(error, *args, **kwargs)
+        raised.append(error)
+
+    real_init = HTTPException.__init__
+    monkeypatch.setattr(HTTPException, "__init__", note)
+    handler = Lines(logging.ERROR)
+    logging.getLogger().addHandler(handler)
+
+    def let_through(error):
+        return error.status_code >= 500 and before_send({}, {"exc_info": (type(error), error, None)}) is not None
+
+    yield lambda: lines + [error.detail for error in raised if let_through(error)]
+    logging.getLogger().removeHandler(handler)
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +327,24 @@ async def test_a_model_that_does_not_answer_in_time_is_no_error_of_ours(method, 
     else:
         assert response.status_code == 200, response.text
         assert expected in response.text
+
+
+@asks
+async def test_on_a_spent_day_no_model_is_asked(method, path, sent, api, merchant, model, reported):
+    """The answers are those of a day on which no provider can be reached. The owner has been told of it once."""
+    spend = importlib.import_module("core.ai_spend")
+    spend.count_ai_spend(spend.DOLLARS_PER_DAY * 1_000_000)
+    [told] = reported()
+    assert told.startswith("The day's total for AI is spent")
+    url = path.format(product_id=PRODUCT, competitor_id=COMPETITOR)
+
+    response = await api.request(method, url, headers=merchant.headers, **sent)
+
+    assert model.asked == 0
+    expected = ON_A_SPENT_DAY[path]
+    assert response.status_code == (503 if expected == 503 else 200), response.text
+    assert expected == 503 or expected in response.text
+    assert reported() == [told]
 
 
 def test_every_route_that_asks_a_model_is_in_the_list(production):
@@ -403,17 +470,16 @@ MODEL_CALLS = 30  # a minute
 
 
 class NoText:
-    """An answer of Gemini's that is billed and of no use, whole or as a stream: it reached its limit
-    while the model was still thinking."""
+    """An answer of Gemini's that is billed and of no use, whole or as a stream of one chunk: it reached its
+    limit while the model was still thinking."""
 
     text = None
     candidates = (SimpleNamespace(finish_reason="MAX_TOKENS"),)
+    usage_metadata = SimpleNamespace(prompt_token_count=1000, thoughts_token_count=100)
+    COST = 1000 * 1.5 + 100 * 7.5  # in millionths of a dollar
 
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        raise StopAsyncIteration
+    async def __aiter__(self):
+        yield self
 
 
 class Providers:
@@ -478,3 +544,17 @@ async def test_one_unit_pays_for_one_billed_call(method, path, sent, api, mercha
 
     # The last unit: Gemini's answer took it, and the route gives its answer without a model.
     assert await ask(units_left=1) == (["gemini"], 1, status)
+
+
+@asks
+async def test_what_the_answers_cost_counts_for_the_user(method, path, sent, api, merchant, providers, web_search):
+    """All of it: of one answer or of several, whole or streamed. Nobody is charged for the health probe."""
+    spend = importlib.import_module("core.ai_spend")
+    providers.answers = True
+    url = path.format(product_id=PRODUCT, competitor_id=COMPETITOR)
+
+    await api.request(method, url, headers=merchant.headers, **sent)
+
+    total = spend._spent("all")
+    assert total == providers.asked.count("gemini") * NoText.COST > 0
+    assert spend._spent(str(merchant.id)) == (0 if path.endswith("/health") else total)

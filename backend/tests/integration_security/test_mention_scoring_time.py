@@ -1,6 +1,6 @@
 """
 The job that scores mentions keeps its time when the AI providers are slow (BUG-1110, 2026-12-29), and
-asks each of them for what it can give (2026-12-30).
+asks each of them for what it can give (2026-12-30) and for what it may cost (BUG-709, 2026-12-31).
 
 With Google's service under load a request for one mention got no answer for minutes. The job waited
 for it and was cut off at its own time limit, 270 seconds: no event went out for what it had scored.
@@ -73,7 +73,8 @@ class Provider:
         return self
 
     async def _gemini(self, *, contents, **_request):
-        return SimpleNamespace(text=await self._answer(contents))
+        usage = SimpleNamespace(prompt_token_count=1000, candidates_token_count=200)
+        return SimpleNamespace(text=await self._answer(contents), usage_metadata=usage)
 
     async def _openai(self, *, messages, **_request):
         answer = await self._answer(messages[-1]["content"])
@@ -147,6 +148,9 @@ class Job:
         monkeypatch.setattr(self.tasks, "_clock", clock.time, raising=False)
         for module in (analyzer, circuits, self.tasks):
             monkeypatch.setattr(module, "datetime", Now)
+        self.spend = importlib.import_module("core.ai_spend")
+        monkeypatch.setattr(self.spend, "time", SimpleNamespace(time=lambda: Now.now().timestamp()))
+        importlib.import_module("core.rate_limit").limiter.reset()  # nothing is spent yet
 
     def start_process(self):
         """The worker process that the next runs are in: it remembers nothing of the providers."""
@@ -584,6 +588,51 @@ def test_a_batch_begins_with_what_the_circuits_remember(job):
     assert (job.gemini.asked, openai.asked) == ([], mentions)
     assert job.circuit("openai") == ("closed", 0, "")
     assert job.circuits.get_circuit("gemini").seconds_left() == 3600 - 100 - 2
+
+
+# ---------------------------------------------------------------------------
+# What the answers may cost (BUG-709)
+# ---------------------------------------------------------------------------
+
+
+def test_three_quarters_of_the_days_total_are_left_for_the_merchants(job):
+    """When the first is spent, the word list scores the rest of the batch and the next ones, until midnight UTC."""
+    job.monkeypatch.setattr(job.spend, "DOLLARS_PER_DAY", 0.04)  # a quarter of it is three answers and a third
+    mentions = job.add(6)
+    openai = job.provider("openai", 1)
+    assert job.run().degraded_count == 2
+    del mentions[4:]
+
+    job.add(3)
+    result = job.run()
+
+    assert (result.processed_count, result.degraded_count, result.error_count) == (3, 3, 0)
+    assert "a quarter of the day's total for ai is spent" in job.logged()
+    assert job.warned() == []
+    assert job.circuit("gemini") == job.circuit("openai") == ("closed", 0, "")
+
+    job.pass_time(job.spend.seconds_left_today())
+    mentions += job.add(2)
+    assert job.run().degraded_count == 0
+    assert (job.gemini.asked, openai.asked) == (mentions, [])
+
+
+def test_a_day_that_is_spent_during_a_run(job):
+    """
+    By the merchants' pages, right after the job looked what is left. The word list scores the mentions, and no
+    provider is to blame.
+    """
+    job.monkeypatch.setattr(job.spend, "background_ai_spend_left", lambda: True)
+    mentions = job.add(4)
+    openai = job.provider("openai", 1)
+    job.gemini.on_request = lambda name: job.spend.count_ai_spend(8_000_000) if name == mentions[1] else None
+
+    result = job.run()
+
+    assert (job.gemini.asked, openai.asked) == (mentions[:2], [])
+    assert (result.processed_count, result.degraded_count, result.error_count) == (4, 2, 0)
+    assert job.warned() == []
+    assert job.circuit("gemini") == job.circuit("openai") == ("closed", 0, "")
 
 
 # ---------------------------------------------------------------------------

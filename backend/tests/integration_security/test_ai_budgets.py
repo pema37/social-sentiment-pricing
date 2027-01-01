@@ -395,7 +395,7 @@ class TestWhenTheCountersCannotBeReached:
         assert contextvars.copy_context().run(request) is False
 
     def test_the_log_names_the_error_class_not_its_text(self, rate_limit, broken):
-        rate_limit.grant_ai_calls(uuid4(), 5)
+        refused(rate_limit.charge_ai_call, uuid4())
 
         assert broken.warning.call_count == 1
         logged = repr(broken.warning.call_args)

@@ -89,8 +89,8 @@ class StandInRedis:
     fails(how), until answers_again():
       lost            connections are closed and refused
       hangs           connections are taken, nothing is answered
-      holds_writes    a PING is answered, a count is not (its writes are paused, for a failover)
-      refuses_writes  a PING is answered, a count is an error (its memory is full)
+      holds_writes    a PING and a GET are answered, a count is not (its writes are paused, for a failover)
+      refuses_writes  a PING and a GET are answered, a count is an error (its memory is full)
       answers_nobody  a count is made and not answered (the answer is lost, or too late)
     """
 
@@ -118,6 +118,9 @@ class StandInRedis:
             return b"+PONG\r\n"
         if command == "CLIENT":  # CLIENT SETINFO, sent with every new connection
             return b"+OK\r\n"
+        if command == "GET":  # what an answer of an AI provider added to the day's total
+            count = str(self.counts[words[1]]) if words[1] in self.counts else None
+            return b"$%d\r\n%b\r\n" % (len(count), count.encode()) if count else b"$-1\r\n"
         if self.failure == "holds_writes":
             return b""
         if command == "EVALSHA" and words[1] == READS_A_WINDOW:
@@ -403,6 +406,39 @@ class TestAnAIBudget:
         rate_limit.check_ai_call_budget(user)  # the first to ask Redis: not refused
         assert rate_limit.grant_ai_calls(user, 2) == 2
         self._refused(rate_limit.check_ai_call_budget, user)
+
+
+@pytest.mark.usefixtures("limiter")
+class TestTheDaysTotalForAI:
+    """BUG-709: core/ai_spend.py counts in the same storage."""
+
+    @pytest.fixture
+    def spend(self, real_application_modules, monkeypatch):
+        module = importlib.import_module("core.ai_spend")
+        module._account.set(None)  # a test before this one may have charged someone
+        monkeypatch.setattr(module, "DOLLARS_PER_DAY", 8)
+        return module
+
+    def test_it_is_counted_in_redis_while_that_answers(self, spend, redis):
+        """For all processes together: the API's and the worker's."""
+        spend.count_ai_spend(3_000_000)
+        spend.count_ai_spend(4_999_999)
+        assert spend.ai_spend_left()
+
+        spend.count_ai_spend(1)
+
+        assert not spend.ai_spend_left()
+        assert list(redis.counts.values()) == [8_000_000]
+        assert list(redis.expiries.values()) == [24 * 60 * 60]
+
+    @pytest.mark.parametrize("failure", FAILURES)
+    def test_it_is_counted_in_memory_when_redis_fails(self, spend, redis, failure):
+        redis.fails(failure)
+        assert spend.ai_spend_left()
+
+        spend.count_ai_spend(8_000_000)
+
+        assert not spend.ai_spend_left()
 
 
 @pytest.mark.usefixtures("limiter")

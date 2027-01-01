@@ -65,6 +65,9 @@ and the correlation id, which are new in every line, and never saw the exception
 FIX (2026-12-29): one exception makes one event, whoever reports it on its way out of a request or a
 task (_was_sent, BUG-834). An unanswered error of a route made three: two log lines and the
 handler's report; a line in the service made it four.
+
+NEW (2026-12-31, BUG-709): when the day's total for AI is spent, core/ai_spend.py logs one ERROR line. What every
+request that is refused from then on logs, two or three lines each, makes no event (_says_no_model_answered).
 """
 
 import logging
@@ -311,12 +314,35 @@ def _before_send(event, hint):
     if any(_mechanism(exception) in _AI_INTEGRATIONS for exception in _exceptions(event)):
         return None
 
+    # ... and that no model answered on a day whose total is spent: the owner has been told of that
+    if any(map(_says_no_model_answered, _exceptions_at_hand(hint))) and _ai_day_is_spent():
+        return None
+
     _withhold_texts(event, hint)
     _scrub(event)
     if error is not None:
         with suppress(Exception):  # one that takes no attribute
             setattr(error, _SENT, _trace_of(event))
     return event
+
+
+def _says_no_model_answered(error: BaseException | None) -> bool:
+    """
+    Whether the exception says so (`no_answer`: services/ai_generator.py and its callers), or one that it was
+    raised in place of. Another that came up while that one was being handled is none of it.
+    """
+    for _ in range(20):  # more than any chain here has; one can lead back to itself
+        if error is None or getattr(error, "no_answer", None) is True:
+            return error is not None
+        error = (error.__cause__ or error.__context__) if error.__suppress_context__ else None
+    return False
+
+
+def _ai_day_is_spent() -> bool:
+    """Imported on use: this module is loaded before the application's others."""
+    from core.ai_spend import ai_day_is_spent
+
+    return ai_day_is_spent()
 
 
 def _trace_of(event) -> str | None:

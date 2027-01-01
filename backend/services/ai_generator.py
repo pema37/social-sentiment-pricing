@@ -7,6 +7,7 @@ Uses Google Gemini (primary, GEMINI_MODEL) with OpenAI as the fallback (OPENAI_M
 
 import asyncio
 import base64
+import contextvars
 import json
 import logging
 import time
@@ -15,6 +16,7 @@ from contextlib import aclosing, suppress
 from typing import Any
 
 from core.ai_payer import one_more_ai_call
+from core.ai_spend import ai_spend_left, count_ai_spend
 from core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,12 @@ GEMINI_API_VERSION = "v1beta"
 # the model here, and check _openai_options below against the new one. gpt-4o-mini, used until
 # 2026-12-23, is switched off on 2027-01-14; OpenAI lists gpt-6-luna as its replacement (BUG-945).
 OPENAI_MODEL = "gpt-6-luna"
+
+# Dollars for a million tokens, (read, written), as the providers' price lists have them on 2026-12-31:
+# what core/ai_spend.py counts by. They change with the models. Google's is the one from 2027-01-01, twice
+# that of 2026.
+GEMINI_PRICE = (1.50, 7.50)
+OPENAI_PRICE = (0.10, 0.50)
 
 # How long a request may take, in seconds (BUG-1110). Left alone, Google's library waits for ever and
 # OpenAI's ten minutes, three times over.
@@ -132,6 +140,12 @@ class OpenAIUnavailableError(RuntimeError):
 class AINoAnswerError(ValueError):
     """No provider is configured, or each one asked gave no answer (see no_ai_answer)."""
 
+    no_answer = True  # for core/sentry.py
+
+
+class AISpendLimitError(AINoAnswerError):
+    """No provider was asked: what they may cost today is spent (core/ai_spend.py)."""
+
 
 class UnusableAnswerError(ValueError):
     """A provider answered, and bills it, but the answer is of no use: no text, or cut off at the
@@ -181,8 +195,11 @@ def openai_may_follow(error: BaseException) -> bool:
     An answer that cannot be used is billed, so OpenAI is a second paid call: counted here for the user
     of this request, and not made when the budget has none left. A request that got no answer (no
     connection, 429, 5xx, the time limit) and OpenAI's are one call together, although Google may bill
-    a request that ran out of time: whether it did, nobody here can know.
+    a request that ran out of time: whether it did, nobody here can know. When the day's spend is used
+    up, OpenAI is not asked either.
     """
+    if isinstance(error, AISpendLimitError):
+        return False
     if not isinstance(error, UnusableAnswerError) or one_more_ai_call():
         return True
     logger.warning("OpenAI is not asked: it would be a second paid call, and the user's AI budget is spent")
@@ -196,11 +213,36 @@ _no_provider_left_logged: dict[str, float] = {}  # purpose: when, by time.monoto
 
 def log_no_provider_left(purpose: str, error: BaseException) -> None:
     """The error line, which Sentry gets, of a feature that goes on without the model because no provider
-    is left to ask after `error`: nobody would hear of an outage otherwise (BUG-1042)."""
+    is left to ask after `error`: nobody would hear of an outage otherwise (BUG-1042). Of a spent day
+    core/ai_spend.py has told already."""
+    if isinstance(error, AISpendLimitError):
+        return
     now, last = time.monotonic(), _no_provider_left_logged.get(purpose)
     if last is None or now - last >= NO_PROVIDER_LEFT_SECONDS:
         _no_provider_left_logged[purpose] = now
         logger.error("No AI provider is left to answer: purpose=%s error=%s", purpose, type(error).__name__)
+
+
+def _refuse_when_spent() -> None:
+    """In front of each request to a provider."""
+    if not ai_spend_left():
+        raise AISpendLimitError("What the AI providers may cost today is spent")
+
+
+def _count_tokens(price: tuple[float, float], usage: Any, read: tuple[str, ...], written: tuple[str, ...]) -> None:
+    """Count what an answer cost, by the token counts of these names in its `usage`."""
+
+    def tokens(names: tuple[str, ...]) -> int:
+        counts = (getattr(usage, name, None) for name in names)
+        return sum(count for count in counts if isinstance(count, int) and not isinstance(count, bool))
+
+    count_ai_spend(tokens(read) * price[0] + tokens(written) * price[1])
+
+
+def _count_gemini(usage: Any) -> None:
+    """Of a Gemini answer: its usage_metadata."""
+    read = ("prompt_token_count", "tool_use_prompt_token_count")
+    _count_tokens(GEMINI_PRICE, usage, read, ("candidates_token_count", "thoughts_token_count"))
 
 
 def gemini_text_config(max_output_tokens: int = GEMINI_TEXT_TOKENS) -> Any:
@@ -315,9 +357,12 @@ class AIGeneratorService:
         The SDK's limit counts each wait by itself (to connect, to send, for every piece of the
         answer), so the whole is measured here. A request that is over it, or cancelled, is closed.
         """
+        _refuse_when_spent()
         config, seconds = _with_time_limit(config, seconds)
         async with asyncio.timeout(seconds):
-            return await self.gemini_client.aio.models.generate_content(model=model, contents=contents, config=config)
+            answer = await self.gemini_client.aio.models.generate_content(model=model, contents=contents, config=config)
+        _count_gemini(getattr(answer, "usage_metadata", None))
+        return answer
 
     async def _gemini_chunks(self, model: str, contents: Any, config: Any = None) -> AsyncGenerator[Any, None]:
         """The chunks of one Gemini stream. TimeoutError when Gemini is silent for longer than
@@ -325,8 +370,11 @@ class AIGeneratorService:
         else GEMINI_STREAM_SECONDS. What the caller does between two chunks does not count. The
         connection is closed at the end, also when the caller stops reading early.
         """
+        _refuse_when_spent()
         config, left = _with_time_limit(config, GEMINI_STREAM_SECONDS)
-        chunks = None
+        chunks = usage = None
+        # Whom it costs: when its reader is gone, the garbage collector may end it during another's request.
+        this_request = contextvars.copy_context()
         try:
             while True:
                 asked_at = time.monotonic()
@@ -341,8 +389,10 @@ class AIGeneratorService:
                     except StopAsyncIteration:
                         return
                 left -= time.monotonic() - asked_at
+                usage = getattr(chunk, "usage_metadata", None) or usage  # of all chunks up to this one
                 yield chunk
         finally:
+            this_request.run(_count_gemini, usage)
             if chunks is not None:
                 # One more read, cancelled at once: the SDK closes its connection when a read fails.
                 # Its stream's own aclose() leaves the connection open for the garbage collector.
@@ -360,12 +410,14 @@ class AIGeneratorService:
             config = gemini_text_config(max_output_tokens)
             response = await self._ask_gemini(self.gemini_model_name, full_prompt, config, GEMINI_TEXT_SECONDS)
         else:
+            _refuse_when_spent()
             response = await asyncio.to_thread(
                 self.gemini_client.generate_content,
                 full_prompt,
                 generation_config={"max_output_tokens": max_output_tokens},
                 request_options={"timeout": GEMINI_TEXT_SECONDS},
             )
+            _count_gemini(getattr(response, "usage_metadata", None))
         text = "" if hit_output_limit(response) else (response.text or "").strip()
         if not text:
             raise UnusableAnswerError("The answer has no text or was cut off")
@@ -389,12 +441,15 @@ class AIGeneratorService:
 
         As in _ask_gemini, the SDK's limit counts each wait by itself, so the whole is measured here.
         """
+        _refuse_when_spent()
         client, more_tries = self.openai_client, OPENAI_MORE_TRIES
         if max_retries is not None:  # the SDK takes it for a client only; the copy shares the connections
             client, more_tries = client.with_options(max_retries=max_retries), max_retries
         seconds = options.get("timeout", OPENAI_SECONDS)
         async with asyncio.timeout(seconds + more_tries * (OPENAI_PAUSE_SECONDS + seconds)):
-            return await client.chat.completions.create(model=self.openai_model, messages=messages, **options)
+            answer = await client.chat.completions.create(model=self.openai_model, messages=messages, **options)
+        _count_tokens(OPENAI_PRICE, getattr(answer, "usage", None), ("prompt_tokens",), ("completion_tokens",))
+        return answer
 
     async def _generate(
         self,
@@ -409,6 +464,7 @@ class AIGeneratorService:
         Generate text using Gemini (primary) with OpenAI fallback.
         Returns (response_text, provider_used)
         """
+        _refuse_when_spent()
         no_answer = True  # until a provider asked fails in another way
         ask_openai = self.openai_client is not None
         # Try Gemini first (primary)

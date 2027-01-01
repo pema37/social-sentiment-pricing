@@ -56,6 +56,7 @@ from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
+from core.ai_spend import account_ai_spend_left, ai_spend_left, seconds_left_today, set_ai_account
 from core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -502,7 +503,9 @@ def take_back_confirmation_reminder(account_id: UUID) -> None:
 #                                model, and counts the call (charge_ai_call) only then
 # A counted call can become two paid ones: Gemini gives an answer that cannot be used, and OpenAI is
 # asked. services/ai_generator.py then counts the second for the same user (core/ai_payer.py).
-# A budget bounds one account. Nothing here bounds what many accounts spend together.
+# A budget bounds what one account asks for. What the answers cost is counted apart, for each account and for
+# all together (core/ai_spend.py, BUG-709): an account that has used up half of the day's total gets nothing
+# more from either budget until midnight UTC.
 
 # A multi-agent run: three or more model calls for one request, some with an image, tools or
 # a paid web search.
@@ -510,14 +513,15 @@ AI_PIPELINE_RATE_LIMIT: str = "5/minute;40/hour"
 # A single model call: a chat turn, a summary, an explanation, one text's sentiment.
 AI_CALL_RATE_LIMIT: str = "30/minute;300/hour"
 # One search for competitors' offers (BUG-715): a request to every search provider that is set
-# up, some of them paid per search (SerpAPI, Google Custom Search). A bulk match makes one for
-# each of its products, 20 at most.
+# up, one of them paid per search (SerpAPI). A bulk match makes one for each of its products,
+# 20 at most.
 COMPETITOR_SEARCH_RATE_LIMIT: str = "40/minute;100/hour;200/day"
 
 # The budgets' namespaces in the limiter's storage, apart from the limits per address.
 _AI_PIPELINE_SCOPE = "ai-pipeline"
 _AI_CALL_SCOPE = "ai-call"
 _COMPETITOR_SEARCH_SCOPE = "competitor-search"
+_AI_SCOPES = (_AI_PIPELINE_SCOPE, _AI_CALL_SCOPE)
 
 
 def _budget_counter() -> MovingWindowRateLimiter:
@@ -560,6 +564,10 @@ def _grant(limit_string: str, scope: str, user_id: UUID | str, wanted: int) -> t
         return wanted, 0
     key = f"user:{user_id}"
     try:
+        if scope in _AI_SCOPES:
+            set_ai_account(user_id)
+            if not account_ai_spend_left(user_id):
+                return 0, seconds_left_today()
         strategy = _budget_counter()
         windows = sorted(parse_limits(limit_string), key=lambda window: window.get_expiry())
         if wanted == 1:
@@ -609,6 +617,8 @@ def _wait(limit_string: str, scope: str, user_id: UUID | str) -> int:
         return 0
     key = f"user:{user_id}"
     try:
+        if scope in _AI_SCOPES and not account_ai_spend_left(user_id):
+            return seconds_left_today()
         strategy = _budget_counter()
         now = time.time()
         waits = [
@@ -670,7 +680,10 @@ def grant_ai_calls(user_id: UUID | str, wanted: int = 1) -> int:
     """
     How many of `wanted` single model calls the user may make now: 0 to `wanted`, already
     counted against AI_CALL_RATE_LIMIT. For a route that has an answer without the model (a
-    rule-based summary, VADER) for the calls that are not granted.
+    rule-based summary, VADER) for the calls that are not granted. None once the day's total is
+    spent, whoever spent it: no provider would be asked.
     """
+    if not ai_spend_left():
+        return 0
     _set_payer(user_id)
     return _grant(AI_CALL_RATE_LIMIT, _AI_CALL_SCOPE, user_id, wanted)[0]

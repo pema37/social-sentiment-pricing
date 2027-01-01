@@ -49,7 +49,7 @@ from sentry_sdk.transport import Transport
 from sqlalchemy import create_engine, text
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from services.ai_generator import AIGeneratorService
+from services.ai_generator import AIGeneratorService, AINoAnswerError, AISpendLimitError, GeminiStreamError
 
 # The first test imports the libraries that the SDK's integrations hook.
 pytestmark = pytest.mark.timeout(300)
@@ -742,6 +742,82 @@ def test_an_exception_that_is_kept_and_raised_again_is_one_event_for_each_reques
     ask(route, status=500)
 
     assert [told(event) for event in sentry.recorder.errors()] == [[("StoreError", "no store")]] * 2
+
+
+# ---------------------------------------------------------------------------
+# A day whose total for AI is spent (BUG-709): the owner has been told
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def day(monkeypatch):
+    """What core/ai_spend.py says of the day: `day.is_spent`."""
+    said = SimpleNamespace(is_spent=True)
+    monkeypatch.setitem(sys.modules, "core.ai_spend", SimpleNamespace(ai_day_is_spent=lambda: said.is_spent))
+    return said
+
+
+def refused_in_the_service():
+    try:
+        raise AISpendLimitError("What the AI providers may cost today is spent")
+    except Exception as error:
+        logging.getLogger("services.accounts").error("AI generation failed: %s", type(error).__name__)
+        raise AINoAnswerError("AI generation failed") from error
+
+
+def refused_in_a_stream():
+    """This error carries no cause and no context, and says itself that no model answered."""
+    raise GeminiStreamError(no_answer=True)
+
+
+@pytest.mark.parametrize("kind", ["structured", "standard"])
+@pytest.mark.parametrize("refused", [refused_in_the_service, refused_in_a_stream])
+def test_a_request_that_is_refused_then_makes_no_event(sentry, day, refused, kind):
+    """Not its lines, with the exception or without, and not the 503. On another day each of them does: an outage."""
+    log = getattr(sentry, f"{kind}_logger")
+
+    def route():
+        try:
+            refused()
+        except Exception as error:
+            log.error("No description for %s", "4711")
+            log.exception("Description generation failed")
+            log.error("The cause: %s", error)
+            raise HTTPException(status_code=503, detail=UNAVAILABLE) from None
+
+    ask(route, status=503)
+    assert sentry.recorder.errors() == []
+
+    day.is_spent = False
+    ask(route, status=503)
+    assert len(sentry.recorder.errors()) >= 4
+
+
+def test_every_other_error_is_reported_on_such_a_day(sentry, day):
+    """One of a request that has nothing to do with it, and one that came up while the refusal was being handled."""
+
+    def another_page():
+        raise StoreError("no store")
+
+    def the_answer_without_a_model():
+        try:
+            refused_in_a_stream()
+        except GeminiStreamError:
+            raise StoreError("no list of words")
+
+    for route in (another_page, the_answer_without_a_model):
+        ask(route, status=500)
+
+    first, second = sentry.recorder.errors()
+    assert told(first) == [("StoreError", "no store")]
+    assert told(second)[-1] == ("StoreError", "no list of words")
+
+
+def test_the_line_that_tells_of_the_day_is_reported(sentry, day):
+    logging.getLogger("core.ai_spend").error("The day's total for AI is spent (%s dollars)", 6)
+
+    [event] = sentry.recorder.errors()
+    assert event["logentry"]["formatted"] == "The day's total for AI is spent (6 dollars)"
 
 
 # ---------------------------------------------------------------------------
