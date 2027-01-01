@@ -161,6 +161,7 @@ async def test_the_answer_gives_the_ids_back(routes):
 
 
 LAST_ALERT = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+CHOSEN = {"product_ids": [str(PRODUCTS[0])], "conditions": {"threshold_percent": 10}}
 
 
 @pytest.mark.parametrize(
@@ -172,12 +173,17 @@ LAST_ALERT = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
         ({"is_active": False}, {"name": "Reviews of the serum"}, LAST_ALERT),
         ({}, {"is_active": False}, LAST_ALERT),
         ({}, {"is_active": True, "channels": ["in_app", "email"]}, LAST_ALERT),
+        (CHOSEN, {"product_ids": PRODUCTS}, None),
+        (CHOSEN, {"product_ids": None}, None),
+        (CHOSEN, {"product_ids": PRODUCTS[:1], "conditions": {"threshold_percent": 10}}, LAST_ALERT),  # as they were
+        (CHOSEN, {"conditions": {"threshold_percent": 5}}, None),
+        (CHOSEN, {"cooldown_minutes": 5, "max_per_day": 50}, LAST_ALERT),
     ],
 )
-async def test_an_alert_that_is_switched_on_starts_again(routes, before, change, last_alert):
+async def test_an_alert_that_is_switched_on_or_watches_something_else_starts_again(routes, before, change, last_alert):
     """
     Its next alert reports what came since its last one: for an alert that was off since December 1 that
-    would be all that happened while it was off.
+    would be all that happened while it was off, and for a lower threshold all that did not reach the old one.
     """
     row = AlertConfiguration(
         user_id=USER.id,
