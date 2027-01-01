@@ -6,6 +6,7 @@ import { useAlertStats, useAcknowledgeAllAlerts } from '@/lib/hooks/use-alerts';
 import { useAlertsPage } from '@/lib/hooks/use-alerts-page';
 import { AlertsList, CrisisDetectionCard } from '@/components/features/alerts';
 import { AlertsPager } from '@/components/features/alerts/AlertsPager';
+import { NotUpdated } from '@/components/ui';
 import type { AlertSeverity, AlertStatus } from '@/types';
 
 export default function AlertsPage() {
@@ -102,11 +103,12 @@ export default function AlertsPage() {
       )}
 
       {/* Alerts list */}
+      {inbox.data && inbox.error && <NotUpdated onRetry={inbox.retry} />}
       <div className="bg-white rounded-lg border border-gray-200 overflow-hidden">
         <AlertsList
           alerts={inbox.data?.items ?? []}
           isLoading={inbox.isLoading}
-          error={inbox.error}
+          error={inbox.data ? null : inbox.error}
         />
       </div>
 

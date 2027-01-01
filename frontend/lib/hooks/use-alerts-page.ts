@@ -26,6 +26,8 @@ export interface AlertsPageState {
   totalPages: number;
   isLoading: boolean;
   error: Error | null;
+  /** Asks for the page shown again. */
+  retry: () => void;
 }
 
 /**
@@ -94,5 +96,6 @@ export function useAlertsPage(pageSize = 20): AlertsPageState {
     totalPages: shown?.total_pages ?? 0,
     isLoading: query.isLoading || (mustConfirm && !isError),
     error: query.error,
+    retry: () => void refetch(),
   };
 }
