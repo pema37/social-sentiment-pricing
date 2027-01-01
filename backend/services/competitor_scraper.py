@@ -88,6 +88,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import NamedTuple
+from urllib.parse import parse_qsl, urlsplit
 
 import soupsieve
 from bs4 import BeautifulSoup, NavigableString, ParserRejectedMarkup, Tag
@@ -1494,6 +1495,15 @@ class _Offered(NamedTuple):
     raw_text: str
     currency: str | None
     can_be_ordered: bool | None  # None when it does not say
+    address: str | None  # its own: Shopify names the variant in it, "https://shop.example/products/mug?variant=123"
+
+
+def _choice_in(address: str | None) -> dict[str, str]:
+    """What an address chooses on its page: the parameters of its query."""
+    try:
+        return dict(parse_qsl(urlsplit(address).query)) if isinstance(address, str) else {}
+    except ValueError:  # no address: "http://[mug"
+        return {}
 
 
 def _meta(soup: BeautifulSoup, name: str) -> str | None:
@@ -1871,9 +1881,9 @@ class CompetitorScraperService:
             raise ScrapeError(TIMED_OUT) from None
 
     def _read_answer_now(self, page: safe_fetch.FetchResult, config: dict) -> PageReading:
-        return self._read_page_now(page.text(), config)
+        return self._read_page_now(page.text(), config, page.url)
 
-    def _read_page_now(self, html: str, config: dict) -> PageReading:
+    def _read_page_now(self, html: str, config: dict, address: str = "") -> PageReading:
         try:
             soup = parse_page(html)
         except _PageTooLargeError:
@@ -1883,9 +1893,9 @@ class CompetitorScraperService:
         except (ParserRejectedMarkup, ValueError):
             raise ScrapeError(PAGE_UNREADABLE) from None
         try:
-            price, raw_text = self._extract_price_now(soup, config)
+            price, raw_text = self._extract_price_now(soup, config, address)
             currency = self._currency_of(soup, price, raw_text) if price else None
-            return PageReading(price, raw_text, self._check_availability(soup, config), currency)
+            return PageReading(price, raw_text, self._check_availability(soup, config, address), currency)
         finally:
             take_apart(soup)  # here, not in a collection on whatever thread (see take_apart)
 
@@ -1901,7 +1911,9 @@ class CompetitorScraperService:
         """
         return self._extract_price_now(soup, config)
 
-    def _extract_price_now(self, soup: BeautifulSoup, config: dict) -> tuple[Decimal | None, str | None]:
+    def _extract_price_now(
+        self, soup: BeautifulSoup, config: dict, address: str = ""
+    ) -> tuple[Decimal | None, str | None]:
         raw_text = None
 
         # Method 1: Configured CSS selector
@@ -1913,7 +1925,7 @@ class CompetitorScraperService:
                     return price, raw_text
 
         # Method 2: JSON-LD structured data
-        price, raw = self._extract_from_json_ld(soup)
+        price, raw = self._extract_from_json_ld(soup, address)
         if price:
             return price, raw
 
@@ -1972,14 +1984,26 @@ class CompetitorScraperService:
                 return declared.pop() if len(declared) == 1 else None
         return None
 
-    def _extract_from_json_ld(self, soup: BeautifulSoup) -> tuple[Decimal | None, str | None]:
+    def _extract_from_json_ld(self, soup: BeautifulSoup, address: str = "") -> tuple[Decimal | None, str | None]:
         """Extract price from JSON-LD structured data."""
-        for found in self._json_ld_offers(soup):
-            # The LOWEST of several offers (most likely the single product, not a bundle)
-            logger.debug("JSON-LD had %d offers, using the lowest", len(found))
-            lowest = min(found, key=lambda offer: offer.price)
-            return lowest.price, lowest.raw_text
-        return None, None
+        found = self._offers_of_the_product(soup, address)
+        if not found:
+            return None, None
+        # The LOWEST of several offers (most likely the single product, not a bundle)
+        logger.debug("JSON-LD had %d offers, using the lowest", len(found))
+        lowest = min(found, key=lambda offer: offer.price)
+        return lowest.price, lowest.raw_text
+
+    def _offers_of_the_product(self, soup: BeautifulSoup, address: str) -> list[_Offered]:
+        """
+        The offers of the first product with a price in the page's JSON-LD. Of its variants only the one that the page's
+        address names, if the page has it: a link to the large bag got the price of the small one (BUG-684).
+        """
+        found = next(self._json_ld_offers(soup), [])
+        chosen = _choice_in(address).items()
+        if not chosen:
+            return found
+        return [offer for offer in found if (own := _choice_in(offer.address).items()) and own <= chosen] or found
 
     def _json_ld_offers(self, soup: BeautifulSoup) -> Iterator[list[_Offered]]:
         """
@@ -2012,7 +2036,11 @@ class CompetitorScraperService:
             price = self._parse_price(str(value), data=True) if value else None
             if price:
                 return _Offered(
-                    price, str(value), _currency_of_offer(offer), _can_be_ordered(offer.get("availability"))
+                    price,
+                    str(value),
+                    _currency_of_offer(offer),
+                    _can_be_ordered(offer.get("availability")),
+                    offer.get("url") or offer.get("@id"),
                 )
         return None
 
@@ -2042,7 +2070,7 @@ class CompetitorScraperService:
         text = _price_text(text)
         return price_in_data(text) if data else price_in_label(text)
 
-    def _check_availability(self, soup: BeautifulSoup, config: dict) -> bool:
+    def _check_availability(self, soup: BeautifulSoup, config: dict, address: str = "") -> bool:
         """
         Whether the product can be bought: by the configured selector, else as the page's data says it, else by the
         words on the page. Those are the last resort: "Sold out" stands on every page of many Shopify themes, hidden
@@ -2052,7 +2080,7 @@ class CompetitorScraperService:
         if config.get("out_of_stock_selector") and _select_configured(soup, config["out_of_stock_selector"]):
             return False
 
-        stated = self._stated_availability(soup)
+        stated = self._stated_availability(soup, address)
         if stated is not None:
             return stated
 
@@ -2068,9 +2096,9 @@ class CompetitorScraperService:
         page_text = soup.get_text().lower()
         return all(indicator not in page_text for indicator in out_of_stock_indicators)
 
-    def _stated_availability(self, soup: BeautifulSoup) -> bool | None:
+    def _stated_availability(self, soup: BeautifulSoup, address: str) -> bool | None:
         """What the page's data says; None when it says nothing. Of several variants, one that can be bought is enough."""
-        offers = next(self._json_ld_offers(soup), [])  # of the product whose price is read
+        offers = self._offers_of_the_product(soup, address)  # those the price is read from
         microdata = soup.find(itemprop="availability")
         for stated in (
             {offer.can_be_ordered for offer in offers},

@@ -748,6 +748,59 @@ class TestExtractFromJsonLd:
         assert self.svc._extract_from_json_ld(self._make_soup(json.dumps(data))) == (None, None)
 
 
+class TestTheVariantALinkNames:
+    """BUG-684: a link to the large bag ("?variant=3") got the price of the small one, the lowest on the page."""
+
+    PAGE = "https://shop.example/products/bag"
+
+    def _page(self, address="{page}?variant={number}", field="url"):
+        """As Shopify writes it: each variant has its price, its stock and its address."""
+        variants = [("1", "20.00", "InStock"), ("2", "35.00", "OutOfStock"), ("3", "90.00", "InStock")]
+        offers = [
+            {
+                "@type": "Offer",
+                "price": price,
+                "availability": f"http://schema.org/{stock}",
+                field: address.format(page=self.PAGE, number=number),
+            }
+            for number, price, stock in variants
+        ]
+        group = {"@type": "ProductGroup", "hasVariant": [{"@type": "Product", "offers": offer} for offer in offers]}
+        return f'<script type="application/ld+json">{json.dumps(group)}</script><p>Buy now!</p>'
+
+    @pytest.mark.parametrize(
+        ("query", "price", "available"),
+        [
+            ("", "20.00", True),
+            ("?variant=1", "20.00", True),
+            ("?variant=2", "35.00", False),
+            ("?variant=3", "90.00", True),
+            ("?utm_source=mail&variant=3&_pos=1#details", "90.00", True),
+            ("?variant=4", "20.00", True),  # not on the page any more
+            ("?variant=", "20.00", True),
+            ("?utm_source=mail", "20.00", True),
+        ],
+    )
+    @pytest.mark.parametrize("field", ["url", "@id"])
+    def test_its_price_and_its_stock_are_read(self, query, price, available, field):
+        read = CompetitorScraperService()._read_page_now(self._page(field=field), {}, self.PAGE + query)
+        assert (read.price, read.is_available) == (Decimal(price), available)
+
+    @pytest.mark.parametrize("address", ["{page}", "", "http://[{number}?variant=3", "?variant=3&size={number}"])
+    def test_offers_that_name_no_variant_or_another_choice(self, address):
+        read = CompetitorScraperService()._read_page_now(self._page(address), {}, f"{self.PAGE}?variant=3")
+        assert read.price == Decimal("20.00")
+
+    @pytest.mark.asyncio
+    async def test_the_address_after_a_redirect_counts(self, dns, net):
+        dns.answers("shop.example", [PUBLIC])
+        net.handler = in_turn(redirect("/en-ca/products/bag?variant=3"), page(self._page()))
+
+        result = await scrape("https://shop.example/products/bag", current_price=None)
+
+        assert (result.success, result.price) == (True, Decimal("90.00"))
+
+
 # ============================================================
 # 8. _extract_price (orchestration)
 # ============================================================
@@ -2285,7 +2338,7 @@ class TestReadingPages:
         net.handler = lambda request: page()
         release = threading.Event()
 
-        def stuck(html, config):
+        def stuck(html, config, address):
             release.wait(5)
             return None, None, True
 
@@ -2310,10 +2363,10 @@ class TestReadingPages:
         reading, release = [], threading.Event()
         read = CompetitorScraperService._read_page_now
 
-        def held(self, html, config):
+        def held(self, html, config, address):
             reading.append(threading.current_thread().name)
             release.wait(5)
-            return read(self, html, config)
+            return read(self, html, config, address)
 
         try:
             with patch.object(CompetitorScraperService, "_read_page_now", held):
