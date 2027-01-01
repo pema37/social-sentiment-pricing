@@ -17,7 +17,9 @@ from uuid import uuid4
 
 import pytest
 
-import services.pricing.rule_scope  # noqa: F401  # loaded before the stand-ins below, or it would keep them
+import services.notification.alert_scope  # loaded before the stand-ins below, or it would keep them
+import services.pricing.row_locks  # the same
+import services.pricing.rule_scope  # noqa: F401  # the same
 
 _backend_dir = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
 
@@ -162,11 +164,19 @@ _alert_mod.AlertStatus = _AlertStatus
 sys.modules["models.user"].User = MagicMock()
 sys.modules["models.product"].Product = MagicMock()
 
+SVC_MOD = "services.products.cascade_delete"
+_loaded_before = sys.modules.pop(SVC_MOD, None)
+
 from services.products.cascade_delete import (
     PRODUCT_DEPENDENCIES,
     cascade_delete_product,
     get_deletion_preview,
 )
+
+# The copy on the stand-ins is this file's alone: the files after it would delete with it.
+_cascade_delete = sys.modules.pop(SVC_MOD)
+if _loaded_before is not None:
+    sys.modules[SVC_MOD] = _loaded_before
 
 # Restore
 for _m in _MOCKED:
@@ -186,8 +196,6 @@ for (_mod_key, _attr_name), _orig_val in _saved_attrs.items():
                 pass
         else:
             setattr(sys.modules[_mod_key], _attr_name, _orig_val)
-
-SVC_MOD = "services.products.cascade_delete"
 
 
 # ── Helpers ───────────────────────────────────────────────────────
@@ -246,7 +254,9 @@ class TestCascadeDeleteProduct:
     async def test_calls_execute_for_each_dependency(self):
         session = _make_session(rowcount=0)
         await cascade_delete_product(session, uuid4())
-        assert session.execute.call_count == len(PRODUCT_DEPENDENCIES) + 1  # first, the recommendations are held
+        # First these are held: the owner's alert configurations, the rules that name the product (there are none,
+        # so they are only looked for), the product, and its recommendations.
+        assert session.execute.call_count == len(PRODUCT_DEPENDENCIES) + 4
 
     @pytest.mark.asyncio
     async def test_returns_counts_per_table(self):
@@ -351,7 +361,7 @@ class TestGetDeletionPreview:
 
     @pytest.mark.asyncio
     async def test_calls_dry_run(self):
-        with patch(f"{SVC_MOD}.cascade_delete_product", new_callable=AsyncMock) as mock_fn:
+        with patch.object(_cascade_delete, "cascade_delete_product", new_callable=AsyncMock) as mock_fn:
             mock_fn.return_value = {"table_a": 5}
             pid = uuid4()
             session = AsyncMock()

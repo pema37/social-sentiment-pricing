@@ -35,7 +35,7 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import Depends, FastAPI
-from sqlalchemy import event
+from sqlalchemy import JSON, event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
@@ -44,7 +44,7 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel, select
 
-from models.alert import Alert, AlertConfiguration
+from models.alert import Alert, AlertConfiguration, AlertType
 from models.competitor import Competitor
 from models.competitor_price_history import CompetitorPriceHistory
 from models.competitor_product import CompetitorProduct
@@ -155,6 +155,7 @@ def app():
 @pytest_asyncio.fixture
 async def session_factory():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
+    engine.dialect.colspecs = {**engine.dialect.colspecs, ARRAY: JSON}
 
     @event.listens_for(engine.sync_engine, "connect")
     def _foreign_keys_on(connection, _record):
@@ -493,6 +494,7 @@ async def test_a_product_deleted_earlier_does_not_keep_a_rule(app, session_facto
     earlier = [str(uuid4()), "not an id"]
     lists = {
         "nothing left": [*earlier, deleted],
+        "its id in capitals too": [deleted.upper(), deleted],
         "its product_id and nothing left": earlier,
         "one left": [earlier[0], other, deleted, earlier[1]],
         "not concerned": earlier,
@@ -628,10 +630,95 @@ async def test_the_rules_are_locked_before_their_lists_are_changed(app, session_
     finally:
         event.remove(engine, "before_execute", executed)
 
-    [lock] = [number for number, (sql, _) in enumerate(asked) if "FROM pricing_rules" in sql and " FOR " in sql]
-    sql, parameters = asked[lock]
-    assert sql.endswith("ORDER BY pricing_rules.id FOR UPDATE")
-    [locked] = parameters.values()
-    assert sorted(locked) == sorted(named)
+    locks = [number for number, (sql, _) in enumerate(asked) if "FROM pricing_rules" in sql and " FOR " in sql]
+    for sql, parameters in (asked[lock] for lock in locks):  # to hold them before the product, and to read their lists
+        assert sql.endswith("ORDER BY pricing_rules.id FOR UPDATE")
+        [locked] = parameters.values()
+        assert sorted(locked) == sorted(named)
+    held = [number for number, (sql, _) in enumerate(asked) if sql.startswith("SELECT products.id FROM products")]
+    [product] = [number for number in held if asked[number][0].endswith("FOR UPDATE")]
     writes = [number for number, (sql, _) in enumerate(asked) if sql.startswith("UPDATE pricing_rules")]
-    assert len(writes) == 2 and min(writes) > lock
+    assert len(locks) == len(writes) == 2
+    assert locks[0] < product < locks[1] < min(writes)
+
+
+# ---------------------------------------------------------------------------
+# The alerts for a deleted product (2026-12-30)
+# ---------------------------------------------------------------------------
+
+
+async def an_alert_for(session_factory, user_id: UUID, product_ids: list[str] | None) -> UUID:
+    config = AlertConfiguration(
+        id=uuid4(), user_id=user_id, name="Moves", alert_type=AlertType.PRICE_APPLIED, product_ids=product_ids
+    )
+    await store(session_factory, config)
+    return config.id
+
+
+async def alerts_for(session_factory, user_id: UUID) -> dict[UUID, tuple]:
+    configs = await rows(session_factory, AlertConfiguration, user_id)
+    return {config.id: (config.product_ids, config.is_active) for config in configs}
+
+
+async def test_a_deleted_product_leaves_the_alerts(app, session_factory):
+    """
+    It stayed in their lists: the settings page counted it as a chosen product, and an alert for it alone
+    looked switched on and could never come.
+    """
+    owner, neighbour = await a_merchant(session_factory), await a_merchant(session_factory)
+    deleted, other = [str(product_id) for product_id in await two_products(session_factory, owner)]
+    earlier = str(uuid4())  # deleted while the lists were not looked at
+    lists = {
+        "both": [deleted, other],
+        "it alone": [deleted],
+        "it and one deleted earlier": [earlier, deleted],
+        "the other": [other],
+        "every product": None,
+        "not concerned": [earlier],
+    }
+    alerts = {name: await an_alert_for(session_factory, owner, listed) for name, listed in lists.items()}
+    theirs = await an_alert_for(session_factory, neighbour, [deleted])
+
+    assert await delete_product(app, session_factory, owner, UUID(deleted)) is True
+
+    assert await alerts_for(session_factory, owner) == {
+        alerts["both"]: ([other], True),
+        alerts["it alone"]: ([], False),
+        alerts["it and one deleted earlier"]: ([], False),
+        alerts["the other"]: ([other], True),
+        alerts["every product"]: (None, True),
+        alerts["not concerned"]: ([earlier], True),
+    }
+    assert await alerts_for(session_factory, neighbour) == {theirs: ([deleted], True)}
+
+
+async def test_the_alerts_are_locked_before_the_recommendations_and_not_for_a_preview(app, session_factory):
+    """
+    An alert that is made writes its configuration, then refers to the product and the recommendation: a
+    deletion that took those first could wait for the alert while the alert waits for it. (The product is
+    held before, in a way that lets others refer to it: FOR NO KEY UPDATE.)
+    """
+    owner = await a_merchant(session_factory)
+    deleted, other = await two_products(session_factory, owner)
+    alert = await an_alert_for(session_factory, owner, [str(deleted), str(other)])
+    engine, asked = session_factory.kw["bind"].sync_engine, []
+
+    def executed(_connection, statement, *_):
+        asked.append(" ".join(str(statement.compile(dialect=postgresql.dialect())).split()))
+
+    event.listen(engine, "before_execute", executed)
+    try:
+        async with session_factory() as db:
+            await app.cascade.get_deletion_preview(db, deleted)
+        assert not [sql for sql in asked if "alert_configurations" in sql]
+        asked.clear()
+        assert await delete_product(app, session_factory, owner, deleted) is True
+    finally:
+        event.remove(engine, "before_execute", executed)
+
+    product, alerts, for_good, recommendations, *_ = [sql for sql in asked if " FOR " in sql]
+    assert "FROM products" in product and product.endswith("FOR NO KEY UPDATE")
+    assert "FROM alert_configurations" in alerts and alerts.endswith("ORDER BY alert_configurations.id FOR UPDATE")
+    assert "FROM products" in for_good and for_good.endswith("ORDER BY products.id FOR UPDATE")
+    assert "FROM price_recommendations" in recommendations
+    assert await alerts_for(session_factory, owner) == {alert: ([str(other)], True)}

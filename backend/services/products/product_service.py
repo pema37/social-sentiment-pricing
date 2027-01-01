@@ -410,40 +410,46 @@ class ProductService:
         Returns:
             True if deleted, False if not found / not authorized
         """
+        # Deferred import: tests import this module on stand-in models (test_product_service.py).
+        from services.pricing.row_locks import tried_twice
+
+        try:
+            return await tried_twice(self.session, lambda: self._delete(product_id, user_id))
+        except Exception as e:
+            await self.session.rollback()
+            logger.error(f"Failed to delete product {product_id}: {type(e).__name__}")
+            raise
+
+    async def _delete(self, product_id: UUID, user_id: UUID) -> bool:
+        """delete() in one transaction, committed."""
         product = await self.get_by_id(product_id, user_id)
 
         if not product:
             return False
 
-        # Deferred import: tests import this module on stand-in models (test_product_service.py).
+        # Deferred import: as in delete().
         from services.integration.unlinked_items import linked_items, note_deleted_product
 
-        try:
-            # Locked as a push and an apply lock it, and before its related records. They write some of
-            # those at their end, so the other way round each could wait for the other.
-            locked = {"populate_existing": True, "with_for_update": {"key_share": True}}
-            if not await self.session.get(Product, product_id, **locked):
-                return False  # deleted meanwhile
+        # Locked as a push and an apply lock it, and before its related records. They write some of
+        # those at their end, so the other way round each could wait for the other.
+        locked = {"populate_existing": True, "with_for_update": {"key_share": True}}
+        if not await self.session.get(Product, product_id, **locked):
+            return False  # deleted meanwhile
 
-            store_items = await linked_items(self.session, product_id)
+        store_items = await linked_items(self.session, product_id)
 
-            # Delete all related records first (FK constraints)
-            deleted_counts = await cascade_delete_product(self.session, product_id)
+        # Delete all related records first (FK constraints)
+        deleted_counts = await cascade_delete_product(self.session, product_id)
 
-            # Now delete the product itself
-            await self.session.delete(product)
-            await self.session.flush()
-            # The next sync would import it again, without its rules, limits and history (BUG-657)
-            await note_deleted_product(self.session, product_id, store_items)
-            await self.session.commit()
+        # Now delete the product itself
+        await self.session.delete(product)
+        await self.session.flush()
+        # The next sync would import it again, without its rules, limits and history (BUG-657)
+        await note_deleted_product(self.session, product_id, store_items)
+        await self.session.commit()
 
-            logger.info(f"Deleted product {product_id} and {sum(deleted_counts.values())} related records")
-            return True
-
-        except Exception as e:
-            await self.session.rollback()
-            logger.error(f"Failed to delete product {product_id}: {type(e).__name__}")
-            raise
+        logger.info(f"Deleted product {product_id} and {sum(deleted_counts.values())} related records")
+        return True
 
     # ═══════════════════════════════════════════════════════════════════════
     # AI PRICE SUGGESTION
@@ -580,6 +586,14 @@ class ProductService:
             f"mentions={mention_volume}, competitors={len(competitor_prices)}"
         )
 
+        # The minimum margin counts for a product with a cost (BUG-520)
+        min_margin_percent = None
+        if product.cost:
+            # Deferred import: importing this module stays free of services.pricing.
+            from services.pricing.settings_service import SettingsService
+
+            min_margin_percent = await SettingsService(self.session).min_margin_percent(user_id)
+
         # ════════════════════════════════════════════════════════════════════
         # STEP 3: Generate suggestion with ALL available data
         # ════════════════════════════════════════════════════════════════════
@@ -588,6 +602,7 @@ class ProductService:
             sentiment_score=sentiment_score,
             mention_volume=mention_volume,
             competitor_prices=competitor_prices if competitor_prices else None,
+            min_margin_percent=min_margin_percent,
         )
 
         # ════════════════════════════════════════════════════════════════════

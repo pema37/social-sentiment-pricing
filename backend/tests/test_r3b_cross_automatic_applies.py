@@ -50,6 +50,7 @@ from sqlmodel import select
 from models.price_history import ChangeReason, PriceHistory
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.product import Product
+from tests.hourly_run import run_hourly
 from tests.test_r3b_guards_cooldown import (  # noqa: F401  fixtures and helpers
     AUTOMATIC_PATHS,
     COOLDOWN,
@@ -397,11 +398,11 @@ async def test_an_apply_that_died_after_its_push_is_not_followed_by_another(app,
         patch.object(app.price_sync.PriceSyncService, "get_live_price", AsyncMock(return_value=Decimal("39.20"))),
         patch.object(app.price_sync, "emit_price_changed", AsyncMock()),
     ):
-        first = await pricing_tasks._generate_all_recommendations()
+        first = await run_hourly(pricing_tasks)
         assert store == []
         await change(shop, unfinished, applied_at=datetime.now(UTC) - timedelta(minutes=31))
         recovery = await pricing_tasks._apply_stuck_recommendations()
-        second = await pricing_tasks._generate_all_recommendations()
+        second = await run_hourly(pricing_tasks)
 
     assert store == []
     assert (recovery["recovered"], recovery["applied"]) == (1, 0)
@@ -634,7 +635,8 @@ async def test_the_price_is_read_again_under_the_products_lock(app, sessions, st
     claim = next(n for n, sql in enumerate(statements) if sql.startswith("UPDATE price_recommendations"))
     assert statements[claim + 1] == "COMMIT"
     after_the_claim = statements[claim + 2 :]
-    [lock] = [n for n, sql in enumerate(after_the_claim) if "FROM products" in sql and " FOR " in sql]
+    apply = after_the_claim[: after_the_claim.index("COMMIT")]  # the outcome, stored after it, keeps the product too
+    [lock] = [n for n, sql in enumerate(apply) if "FROM products" in sql and " FOR " in sql]
     assert after_the_claim[lock].endswith("FOR NO KEY UPDATE")
     assert not [sql for sql in after_the_claim[:lock] if sql.startswith(("UPDATE", "INSERT", "COMMIT"))]
     change = next(n for n, sql in enumerate(after_the_claim) if sql.startswith("UPDATE products"))

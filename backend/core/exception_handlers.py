@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.orm.exc import StaleDataError
 
 from core.alerting import alert_critical, alert_error
 from core.config import settings
@@ -30,6 +31,10 @@ MAX_ERROR_TEXT = 500
 # with one inside JSON. It refuses the same request every time.
 _REFUSED_TEXTS = frozenset({"22001", "22021", "22P05"})
 TEXT_NOT_STORABLE = "A text is too long, or it has a character that cannot be saved."
+
+# Two requests met: one needs a row that the other has just deleted (23503), or each waited for the other (40P01).
+_MET_ANOTHER_REQUEST = frozenset({"23503", "40P01"})
+CHANGED_MEANWHILE = "Something this needs was changed or deleted at the same moment. Reload the page and try again."
 
 
 def _sendable(value: object) -> str:
@@ -150,7 +155,8 @@ async def database_exception_handler(request: Request, exc: Exception):
     Handle database exceptions with critical alerting.
 
     FIX (2026-12-29, BUG-1138): a text that no check of ours stopped and the database refuses is no
-    outage. It is answered with 422 and reported to Sentry, without an alert.
+    outage. It is answered with 422 and reported to Sentry, without an alert. Neither is a request that
+    lost against another one (BUG-1059): 409.
     """
     correlation_id = get_correlation_id()
 
@@ -160,6 +166,14 @@ async def database_exception_handler(request: Request, exc: Exception):
         return JSONResponse(
             status_code=422,
             content={"detail": TEXT_NOT_STORABLE, "error": TEXT_NOT_STORABLE, "correlation_id": correlation_id},
+        )
+
+    if isinstance(exc, StaleDataError) or getattr(getattr(exc, "orig", None), "sqlstate", None) in _MET_ANOTHER_REQUEST:
+        logger.warning("Lost against another request", error=describe_exception(exc), path=request.url.path)
+        capture_exception(exc, path=request.url.path, correlation_id=correlation_id)
+        return JSONResponse(
+            status_code=409,
+            content={"detail": CHANGED_MEANWHILE, "error": CHANGED_MEANWHILE, "correlation_id": correlation_id},
         )
 
     logger.critical(

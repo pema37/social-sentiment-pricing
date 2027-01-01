@@ -96,6 +96,8 @@ from models.recommendation_outcome import RecommendationOutcome
 from models.sentiment import Sentiment
 from models.social_mention import SocialMention
 from services.integration.shopify_auth import InvalidShopDomainError, normalize_shop_domain
+from services.notification.alert_scope import drop_products_from_alerts
+from services.pricing.row_locks import hold_products_for_deletion, tried_twice
 from services.pricing.rule_scope import drop_products_from_rules
 
 logger = logging.getLogger(__name__)
@@ -158,13 +160,17 @@ class ShopErasureService:
         Erase the shop's data and commit. None if no integration names the shop (nothing
         is changed then). On any error the transaction is rolled back and the error raised.
         """
-        try:
+
+        async def erase() -> ShopErasureResult | None:
             result = await self._erase(shop_domain)
             if result is None:
                 await self.session.rollback()  # ends the read transaction and the lock
                 return None
             await self.session.commit()
             return result
+
+        try:
+            return await tried_twice(self.session, erase)
         except Exception:
             await self.session.rollback()
             raise
@@ -293,6 +299,8 @@ class ShopErasureService:
         Everything that refers to the shop's products, except their audit rows (price_history).
         owners: the owners of the shop's integrations, who own every one of these products.
         """
+        await drop_products_from_alerts(self.session, owners, product_ids, chunk_size=ID_CHUNK)
+        await hold_products_for_deletion(self.session, product_ids, chunk_size=ID_CHUNK)
         for chunk in _chunks(product_ids):
             # A subquery, not a list of ids: a product gathers a recommendation per run, and
             # a list of those for ID_CHUNK products could pass the bind-parameter limit.

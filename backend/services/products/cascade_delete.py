@@ -30,6 +30,7 @@ from models.integration import ProductIntegrationLink
 from models.price_history import PriceHistory
 from models.price_recommendation import PriceRecommendation
 from models.pricing_rule import PricingRule
+from models.product import Product
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # RELATED MODELS - All tables with FK to products.id
@@ -38,6 +39,8 @@ from models.pricing_rule import PricingRule
 from models.recommendation_outcome import RecommendationOutcome
 from models.sentiment import Sentiment
 from models.social_mention import SocialMention
+from services.notification.alert_scope import drop_products_from_alerts
+from services.pricing.row_locks import hold_products_for_deletion
 from services.pricing.rule_scope import drop_products_from_rules
 
 logger = logging.getLogger(__name__)
@@ -72,7 +75,8 @@ async def cascade_delete_product(
     Delete all records related to a product, then delete the product.
 
     A pricing rule that covers more than this product only loses the product, and is not counted
-    (services/pricing/rule_scope.py).
+    (services/pricing/rule_scope.py). Neither is an alert configuration that names it: it loses the
+    product and stays (services/notification/alert_scope.py).
 
     Args:
         session: AsyncSession - Database session (caller manages transaction)
@@ -97,8 +101,11 @@ async def cascade_delete_product(
     deleted_counts = {}
 
     if not dry_run:
-        # Held first: the job that records what ran out (OutcomeService.record_expired) could add an
-        # outcome after the outcomes are deleted, and no recommendation can go while one names it.
+        owner = select(Product.user_id).where(Product.id == product_id)
+        # All of it in the order of services/pricing/row_locks.py
+        await drop_products_from_alerts(session, owner, [product_id])
+        await hold_products_for_deletion(session, [product_id])
+        # Before their outcomes, as whoever deletes a rule for all products takes them.
         recommendations = select(PriceRecommendation.id).where(PriceRecommendation.product_id == product_id)
         await session.execute(recommendations.with_for_update())
 

@@ -35,6 +35,7 @@ from models.recommendation_outcome import (
     RecommendationOutcome,
     RecommendationSource,
 )
+from services.pricing.row_locks import keep
 
 logger = logging.getLogger(__name__)
 
@@ -226,7 +227,7 @@ class OutcomeService:
             measured_at=now,
         )
 
-        self.db.add(outcome)
+        await self._add(outcome)
         await self.db.commit()
         await self.db.refresh(outcome)
 
@@ -462,7 +463,7 @@ class OutcomeService:
         # In a savepoint: the recommendation can be deleted by now, with its product. The caller then
         # goes on with this session and with what it has loaded.
         async with self.db.begin_nested():
-            self.db.add(outcome)
+            await self._add(outcome)
         await self.db.commit()
         await self.db.refresh(outcome)
 
@@ -506,8 +507,15 @@ class OutcomeService:
                     await self.db.rollback()
 
     async def _add_expired(self, recommendation_ids: Sequence[UUID]) -> None:
-        """One batch of record_expired(). The recommendations stay until it is committed: a deletion of
-        the product waits for them, and then finds their outcomes."""
+        """One batch of record_expired(). The rules, the products and the recommendations stay until it is
+        committed: a deletion of one waits, and then finds the outcomes."""
+        rows = await self.db.execute(
+            select(PriceRecommendation.triggered_rule_id, PriceRecommendation.product_id)
+            .where(PriceRecommendation.id.in_(recommendation_ids))
+            .distinct()
+        )
+        named = rows.all()
+        await keep(self.db, rules=[rule for rule, _ in named], products=[product for _, product in named])
         rows = await self.db.execute(
             select(PriceRecommendation, PricingRule.rule_type, Product.category)
             .join(Product, Product.id == PriceRecommendation.product_id)
@@ -515,6 +523,7 @@ class OutcomeService:
             .outerjoin(RecommendationOutcome, RecommendationOutcome.recommendation_id == PriceRecommendation.id)
             .where(PriceRecommendation.id.in_(recommendation_ids), RecommendationOutcome.id.is_(None))
             .with_for_update(read=True, key_share=True, of=PriceRecommendation)
+            .execution_options(populate_existing=True)  # a rule deleted before keep() has left them
         )
         self.db.add_all(
             self._outcome_of_decision(
@@ -526,6 +535,14 @@ class OutcomeService:
             for recommendation, rule_type, category in rows.all()
         )
         await self.db.flush()
+
+    async def _add(self, outcome: RecommendationOutcome) -> None:
+        """Add an outcome to the session. What it names stays until the transaction ends (row_locks.py); a rule that
+        was deleted meanwhile leaves it, as a deleted rule leaves the outcomes that are stored."""
+        there = await keep(self.db, rules=[outcome.rule_id], products=[outcome.product_id])
+        if outcome.rule_id not in there:
+            outcome.rule_id = None
+        self.db.add(outcome)
 
     @staticmethod
     def _outcome_of_decision(
