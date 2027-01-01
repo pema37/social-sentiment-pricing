@@ -3,6 +3,9 @@
 """
 Google Custom Search Provider
 
+Not asked any more, whatever keys are set (setup_providers leaves it out, BUG-733): Google takes no new customers
+for this API, and for the others it ends on 2027-01-01. Google's shopping results come from SerpAPI.
+
 Google Custom Search API provides:
 - 100 free searches per day
 - General web results (not shopping-specific)

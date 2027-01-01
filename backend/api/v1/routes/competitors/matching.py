@@ -248,7 +248,7 @@ async def search_competitors(
     """
     Search for competitor products by name.
 
-    This endpoint searches Google Shopping, Google Custom Search, and DuckDuckGo
+    This endpoint searches DuckDuckGo, and Google Shopping when a key for SerpAPI is set,
     to find competitor listings for the given product.
 
     Results are scored by confidence (how well they match your product)

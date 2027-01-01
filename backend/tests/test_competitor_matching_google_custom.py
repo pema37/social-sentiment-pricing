@@ -35,6 +35,22 @@ from services.competitor_matching.schemas import SearchProvider
 # ============================================================
 
 
+def test_it_is_not_asked_any_more(monkeypatch):
+    """Google's API ends on 2027-01-01 (BUG-733): each search would wait for a refusal, and name it as a failure."""
+    from services.competitor_matching import providers
+
+    registry = providers.ProviderRegistry()
+    monkeypatch.setattr(providers, "provider_registry", registry)
+    monkeypatch.setattr(providers.google_custom.settings, "GOOGLE_API_KEY", "key", raising=False)
+    monkeypatch.setattr(providers.google_custom.settings, "GOOGLE_SEARCH_CX", "cx", raising=False)
+    assert GoogleCustomSearchProvider().is_available()
+
+    providers.setup_providers()
+
+    names = {provider.provider_name for provider in registry.get_all()}
+    assert names == {SearchProvider.DUCKDUCKGO, SearchProvider.SERPAPI_GOOGLE_SHOPPING}
+
+
 class TestGoogleCustomProperties:
     def test_provider_name(self):
         p = GoogleCustomSearchProvider(api_key="key", search_engine_id="cx")

@@ -96,7 +96,7 @@ export const competitorsApi = {
 
   /**
    * Search for competitor products by name
-   * Uses Google Shopping, Custom Search, and DuckDuckGo
+   * Uses DuckDuckGo, and Google Shopping when the backend has a key for SerpAPI
    */
   searchCompetitors: (data: CompetitorSearchRequest) =>
     api.post<CompetitorSearchResponse>('/api/v1/competitors/match/search', data),

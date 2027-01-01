@@ -2,7 +2,7 @@
 
 /**
  * Types for Competitor Matching feature
- * Auto URL matching via Google Shopping, Custom Search, DuckDuckGo
+ * Auto URL matching via DuckDuckGo and, with a key for SerpAPI, Google Shopping
  */
 
 // ============================================
