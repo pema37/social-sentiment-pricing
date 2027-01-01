@@ -358,7 +358,8 @@ class TestSendAlert:
         # Should have a section with fields
         section_types = [b["type"] for b in payload["blocks"]]
         assert "section" in section_types
-        assert {"type": "mrkdwn", "text": "*product:*\nWidget"} in payload["blocks"][2]["fields"]
+        product = {"type": "mrkdwn", "text": "*product:*\nWidget", "verbatim": True}
+        assert product in payload["blocks"][2]["fields"]
 
 
 # ──────────────────────────────────────────────

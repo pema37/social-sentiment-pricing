@@ -8,22 +8,13 @@ import {
   useDeleteAlertConfiguration
 } from '@/lib/hooks/use-alerts';
 import { useToast } from '@/lib/hooks/use-toast';
-import { alertIsOn, withInApp } from '@/lib/domain/alerts';
+import { alertIsOn, getAlertTypeLabel, isSlackWebhookUrl, lostItsProducts, withInApp } from '@/lib/domain/alerts';
 import type { AlertConfiguration, AlertChannel } from '@/types';
 
 interface AlertConfigurationCardProps {
   configuration: AlertConfiguration;
   onEdit: (config: AlertConfiguration) => void;
 }
-
-const alertTypeLabels: Record<string, string> = {
-  sentiment_drop: 'Sentiment Drop',
-  sentiment_spike: 'Sentiment Spike',
-  price_recommendation: 'Price Recommendation',
-  competitor_price_change: 'Competitor Price Change',
-  volume_surge: 'Volume Surge',
-  viral_mention: 'Viral Mention',
-};
 
 const channelLabels: Record<AlertChannel, string> = {
   email: 'Email',
@@ -40,6 +31,10 @@ export function AlertConfigurationCard({ configuration, onEdit }: AlertConfigura
   const deleteConfig = useDeleteAlertConfiguration();
 
   const isOn = alertIsOn(configuration);
+  const hasNoProducts = lostItsProducts(configuration);
+  // Saved before 2026-12-30, when any address was taken
+  const isSlackRefused =
+    configuration.channels.includes('slack') && !isSlackWebhookUrl(configuration.channel_settings.slack_webhook_url);
 
   const handleToggleActive = () => {
     // An alert that is off for want of a channel needs one to come on again
@@ -72,7 +67,7 @@ export function AlertConfigurationCard({ configuration, onEdit }: AlertConfigura
           <div className="flex items-center gap-2 mb-1">
             <h3 className="font-medium text-gray-900 truncate">{configuration.name}</h3>
             <span className="px-2 py-0.5 text-xs font-medium bg-gray-100 text-gray-600 rounded-full">
-              {alertTypeLabels[configuration.alert_type] || configuration.alert_type}
+              {getAlertTypeLabel(configuration.alert_type)}
             </span>
           </div>
           
@@ -91,6 +86,15 @@ export function AlertConfigurationCard({ configuration, onEdit }: AlertConfigura
             ))}
           </div>
 
+          {hasNoProducts && (
+            <p className="mt-2 text-sm text-gray-700">Its products were deleted. Edit the alert to choose others.</p>
+          )}
+          {isSlackRefused && (
+            <p className="mt-2 text-sm text-red-600">
+              Slack gets nothing: the address is not a Slack webhook. Edit the alert to correct it.
+            </p>
+          )}
+
           <div className="flex items-center gap-4 mt-3 text-xs text-gray-500">
             <span>Cooldown: {configuration.cooldown_minutes}m</span>
             {configuration.max_per_day && (
@@ -103,7 +107,7 @@ export function AlertConfigurationCard({ configuration, onEdit }: AlertConfigura
           {/* Toggle */}
           <button
             onClick={handleToggleActive}
-            disabled={updateConfig.isPending}
+            disabled={updateConfig.isPending || (hasNoProducts && !isOn)}
             className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${
               isOn ? 'bg-blue-600' : 'bg-gray-200'
             }`}

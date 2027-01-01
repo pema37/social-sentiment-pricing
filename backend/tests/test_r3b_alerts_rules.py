@@ -17,6 +17,7 @@ from services.notification import alert_rules
 from services.notification.alert_rules import AlertEvent, Thresholds
 
 NOW = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+AT_NOW = "On 2026-12-16 12:00 UTC."  # the last line of a message about events of that time
 
 
 def competitor_event(old=10.0, new=11.0, **overrides):
@@ -189,8 +190,22 @@ class TestTexts:
             "Competitor price increase: Acme on Widget"
         )
         assert alert_rules.digest_message(alert_rules.COMPETITOR_PRICE_CHANGE, [event]) == (
-            "Acme on Widget: $10.00 to $11.00 (+10.0%)"
+            f"Acme on Widget: $10.00 to $11.00 (+10.0%)\n{AT_NOW}"
         )
+
+    def test_the_message_says_when_its_events_happened(self):
+        """With a cooldown of a week an alert reports a week, and the e-mail names only its own time."""
+        times = [NOW - timedelta(minutes=5), NOW - timedelta(days=6, hours=3), datetime(2026, 12, 11, 8, 30)]
+        events = [competitor_event(occurred_at=time) for time in times]
+
+        message = alert_rules.digest_message(alert_rules.COMPETITOR_PRICE_CHANGE, events)
+
+        assert message.split("\n")[-1] == "From 2026-12-10 09:00 to 2026-12-16 11:55 UTC."
+
+    def test_a_sentiment_alert_names_its_24_hours_only(self):
+        event = competitor_event(alert_type=alert_rules.VOLUME_SURGE)
+
+        assert "UTC" not in alert_rules.digest_message(alert_rules.VOLUME_SURGE, [event])
 
     def test_a_digest_lists_twenty_events_and_counts_the_rest(self):
         events = [competitor_event(10.0, 11.0, product_name=f"Item {i}") for i in range(30)]
@@ -199,9 +214,9 @@ class TestTexts:
         lines = alert_rules.digest_message(alert_rules.COMPETITOR_PRICE_CHANGE, events).split("\n")
 
         assert title == "30 competitor price changes"
-        assert len(lines) == 21
+        assert len(lines) == 22
         assert lines[0] == "Acme on Item 0: $10.00 to $11.00 (+10.0%)"
-        assert lines[-1] == "...and 10 more."
+        assert lines[-2:] == ["...and 10 more.", AT_NOW]
 
     def test_a_title_fits_the_column_whatever_the_names(self):
         event = competitor_event(product_name="P" * 255, competitor_name="C" * 500)
@@ -222,7 +237,7 @@ class TestTexts:
         message = alert_rules.digest_message(alert_rules.COMPETITOR_PRICE_CHANGE, events, more=True)
 
         assert len(message) <= 2000
-        assert message.endswith("\n...and 20 more.\nMore than 40 in all: this alert reports the oldest 40.")
+        assert message.endswith(f"\n...and 20 more.\nMore than 40 in all: this alert reports the oldest 40.\n{AT_NOW}")
 
     def test_names_are_put_on_one_line(self):
         event = competitor_event(product_name="Widget\r\n[ActualPrice] Reset your password", competitor_name="Ac\x00me")
@@ -257,7 +272,7 @@ class TestTexts:
         data = alert_rules.digest_data(alert_rules.COMPETITOR_PRICE_CHANGE, events, more=True)
 
         assert title == "30+ competitor price changes"
-        assert lines[-2:] == ["...and 10 more.", "More than 30 in all: this alert reports the oldest 30."]
+        assert lines[-3:] == ["...and 10 more.", "More than 30 in all: this alert reports the oldest 30.", AT_NOW]
         assert data["count"] == 30
         assert data["more"] is True
         # Not among the details of the e-mail and Slack ("more: True"): their title and message say
@@ -288,6 +303,36 @@ class TestWindow:
 
         assert alert_rules.window_start(NOW, 60, created) == created
         assert alert_rules.window_start(NOW, 60, NOW - timedelta(days=3)) == NOW - timedelta(minutes=70)
+
+    @pytest.mark.parametrize("cooldown", [1, 60, 10080])
+    @pytest.mark.parametrize(
+        ("last_alert", "start"),
+        [
+            (timedelta(hours=30), timedelta(hours=30, minutes=10)),
+            (timedelta(days=7), timedelta(days=7, minutes=10)),
+            (timedelta(days=30), timedelta(days=8)),
+        ],
+    )
+    def test_after_an_alert_the_window_starts_there(self, last_alert, start, cooldown):
+        """Ten minutes before it, whatever the cooldown is now, and at most eight days ago."""
+        created = NOW - timedelta(days=60)
+
+        assert alert_rules.window_start(NOW, cooldown, created, NOW - last_alert) == NOW - start
+        naive = (NOW - last_alert).replace(tzinfo=None)
+        assert alert_rules.window_start(NOW, cooldown, created, naive) == NOW - start
+
+    @pytest.mark.parametrize(("cooldown", "start"), [(1, 60), (60, 70), (10080, 24 * 60)])
+    def test_soon_after_an_alert_it_starts_the_lookback_ago(self, cooldown, start):
+        """What an alert had no room for (MAX_EVENTS_PER_ALERT) is older than the alert."""
+        created = NOW - timedelta(days=60)
+
+        assert alert_rules.window_start(NOW, cooldown, created, NOW) == NOW - timedelta(minutes=start)
+        assert alert_rules.window_start(NOW, 60, created, NOW - timedelta(minutes=61)) == NOW - timedelta(minutes=71)
+
+    def test_a_first_alert_does_not_open_the_window_before_the_configuration(self):
+        created = NOW - timedelta(minutes=65)
+
+        assert alert_rules.window_start(NOW, 60, created, NOW - timedelta(minutes=61)) == created
 
     def test_a_naive_creation_time_is_read_as_utc(self):
         created = datetime(2026, 12, 16, 11, 55)

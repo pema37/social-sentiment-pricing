@@ -28,7 +28,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, select, text, update
+from sqlalchemy import JSON, event, select, text, update
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.compiler import compiles
@@ -134,6 +134,7 @@ async def full_db(sqlite, models):
         models.Alert,
         models.RetrospectiveAudit,
     ]
+    sqlite.engine.dialect.colspecs = {**sqlite.engine.dialect.colspecs, ARRAY: JSON}
     async with sqlite.engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all, tables=[model.__table__ for model in extra])
     async with sqlite.engine.connect() as conn:  # the one connection every session uses (StaticPool)
@@ -659,6 +660,33 @@ async def test_a_rule_whose_list_names_only_the_shops_products_goes_with_them(fu
         assert (kept.product_id, kept.applies_to_products) == (None, [str(by_hand.id)])
 
 
+async def test_the_shops_products_leave_the_alerts_of_the_account(world, db, post, models):
+    """The one too whose row is kept for its audit rows. An alert for them alone is switched off."""
+    of_the_shop = [str(world.shop_only.id), str(world.audited.id)]
+    lists = {"theirs": of_the_shop, "mixed": [*of_the_shop, str(world.both.id)], "every product": None}
+    alerts = {
+        name: models.AlertConfiguration(
+            user_id=world.a, name=name, alert_type=models.AlertType.PRICE_APPLIED, product_ids=listed
+        )
+        for name, listed in lists.items()
+    }
+    db.add_all(alerts.values())
+    await db.commit()
+    ids = {name: alert.id for name, alert in alerts.items()}
+    before = await snapshot(db)
+
+    await post()
+
+    after = await snapshot(db)
+    assert changed(before, after)["alert_configurations"] == {key(ids["theirs"]), key(ids["mixed"])}
+    kept = {name: await db.get(models.AlertConfiguration, alert_id) for name, alert_id in ids.items()}
+    assert {name: (alert.product_ids, alert.is_active) for name, alert in kept.items()} == {
+        "theirs": ([], False),
+        "mixed": ([str(world.both.id)], True),
+        "every product": (None, True),
+    }
+
+
 async def test_products_of_the_account_that_are_not_only_the_shops_keep_their_data(world, db, post):
     """Linked to another store too, made by hand, or of another store: only the shop link goes."""
     before = await snapshot(db)
@@ -834,13 +862,20 @@ async def test_many_products_are_erased_in_chunks(full_db, db, models, post, mon
     wider_rules = [await w.rule(owner, product.id, applies_to_categories=["Shoes"]) for product in products]
     wider_rules.append(await w.rule(owner, None, applies_to_products=listed))
     wider = {key(rule.id) for rule in wider_rules}
+    alert = await w.add(
+        models.AlertConfiguration(
+            user_id=owner, name="Moves", alert_type=models.AlertType.PRICE_APPLIED, product_ids=listed
+        )
+    )
+    alerts = {key(alert.id)}
     await db.commit()
     before = await snapshot(db)
     full_db.statements.clear()
 
     response = await post()
 
-    # No list of ids is longer than ID_CHUNK, those of the pricing rules and of their products included.
+    # No list of ids is longer than ID_CHUNK, those of the pricing rules and of their products included,
+    # and of the products of the alerts.
     in_lists = [found.count("?") for s in full_db.statements for found in re.findall(r"IN \(([?, ]+)\)", s)]
     assert in_lists and max(in_lists) <= 2, in_lists
     after = await snapshot(db)
@@ -850,7 +885,11 @@ async def test_many_products_are_erased_in_chunks(full_db, db, models, post, mon
     assert gone["products"] == {key(product.id) for product in products if product not in audited}
     assert gone["sentiments"] == union(*(product.rows for product in products))["sentiments"]
     assert gone["pricing_rules"] == union(*(product.rows for product in products))["pricing_rules"]
-    assert changed(before, after) == {"products": {key(product.id) for product in audited}, "pricing_rules": wider}
+    assert changed(before, after) == {
+        "products": {key(product.id) for product in audited},
+        "pricing_rules": wider,
+        "alert_configurations": alerts,
+    }
 
 
 # ---------------------------------------------------------------------------

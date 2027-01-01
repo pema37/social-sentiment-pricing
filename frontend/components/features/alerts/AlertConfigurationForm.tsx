@@ -2,7 +2,7 @@
 
 // frontend/components/features/alerts/AlertConfigurationForm.tsx
 // Enhanced alert configuration form with threshold, product selection, and channel URL fields
-import { useState, useCallback, useMemo } from 'react';
+import { useState, useCallback, useMemo, useRef } from 'react';
 import { X, Info, AlertTriangle } from 'lucide-react';
 import { toast } from 'sonner';
 import type { AlertConfiguration } from '@/types/alert';
@@ -10,6 +10,8 @@ import type { AlertConfiguration } from '@/types/alert';
 // Domain layer
 import {
   alertConfigToFormData,
+  alertTypeNeedsSocialData,
+  isSlackWebhookUrl,
   validateAndCreateAlertConfig,
   validateAndUpdateAlertConfig,
   DEFAULT_ALERT_CONFIG_FORM,
@@ -74,8 +76,11 @@ export function AlertConfigurationForm({
     configuration ? alertConfigToFormData(configuration) : DEFAULT_ALERT_CONFIG_FORM
   );
   const [errors, setErrors] = useState<AlertConfigFormErrors>({});
-  // "Selected products only", apart from product_ids: that is empty until a first one is picked
-  const [selectedOnly, setSelectedOnly] = useState(formData.product_ids.length > 0);
+  // "Selected products only", apart from product_ids: that is empty until a first one is picked, and
+  // when the products of the alert were deleted
+  const [selectedOnly, setSelectedOnly] = useState(!!configuration?.product_ids);
+  // What earlier saves of an edit sent (alertConfigChanges)
+  const sentBefore = useRef<string[]>([]);
 
   // Fetch products for the selector
   const {
@@ -85,6 +90,15 @@ export function AlertConfigurationForm({
     refetch: refetchProducts,
   } = useProducts('all');
   const products = productsData?.items ?? [];
+
+  // A product deleted since is no longer picked. It is known to be deleted once the whole list is here.
+  const areProductsKnown = !!productsData && !productsError;
+  const picked = areProductsKnown
+    ? formData.product_ids.filter((id) => products.some((product) => product.id === id))
+    : formData.product_ids;
+  const areTheirsDeleted =
+    selectedOnly && !!configuration?.product_ids && picked.length === 0 &&
+    (areProductsKnown || configuration.product_ids.length === 0);
 
   const isEditing = !!configuration;
 
@@ -150,18 +164,21 @@ export function AlertConfigurationForm({
     const additionalErrors: AlertConfigFormErrors = {};
     if (formData.channels.includes('slack') && !formData.slack_webhook_url.trim()) {
       additionalErrors.slack_webhook_url = 'Slack webhook URL is required';
+    } else if (formData.channels.includes('slack') && !isSlackWebhookUrl(formData.slack_webhook_url)) {
+      additionalErrors.slack_webhook_url = 'This is not a Slack webhook. Its address begins with https://hooks.slack.com/';
     }
     if (formData.channels.includes('webhook') && !formData.webhook_url.trim()) {
       additionalErrors.webhook_url = 'Webhook URL is required';
     }
     // Saved with none picked, the alert would be for every product
-    if (selectedOnly && formData.product_ids.length === 0) {
+    if (selectedOnly && picked.length === 0) {
       additionalErrors.product_ids = 'Select at least one product';
     }
 
+    const form = { ...formData, product_ids: picked };
     const result = configuration
-      ? validateAndUpdateAlertConfig(formData, configuration.channel_settings)
-      : validateAndCreateAlertConfig(formData);
+      ? validateAndUpdateAlertConfig(form, configuration, sentBefore.current)
+      : validateAndCreateAlertConfig(form);
 
     // Handle validation failure
     if (!result.success) {
@@ -177,6 +194,7 @@ export function AlertConfigurationForm({
       return;
     }
 
+    sentBefore.current = Object.keys(result.data);
     onSubmit(result.data as Parameters<typeof onSubmit>[0]);
   };
 
@@ -362,10 +380,13 @@ export function AlertConfigurationForm({
               </div>
             ) : null}
             
-            {formData.product_ids.length > 0 && (
+            {picked.length > 0 && (
               <p className="text-xs text-blue-600">
-                {formData.product_ids.length} product{formData.product_ids.length !== 1 ? 's' : ''} selected
+                {picked.length} product{picked.length !== 1 ? 's' : ''} selected
               </p>
+            )}
+            {areTheirsDeleted && (
+              <p className="text-xs text-gray-700">The products of this alert were deleted. Choose others, or all products.</p>
             )}
             {errors.product_ids && <p className="text-red-500 text-xs">{errors.product_ids}</p>}
           </div>
@@ -483,6 +504,9 @@ export function AlertConfigurationForm({
               <p className="text-xs text-gray-500 mt-1">Daily alert limit</p>
               {errors.max_per_day && <p className="text-red-500 text-xs mt-1">{errors.max_per_day}</p>}
             </div>
+            {!alertTypeNeedsSocialData(formData.alert_type) && (
+              <p className="col-span-2 text-xs text-gray-500">What changes in between comes with the next alert.</p>
+            )}
           </div>
 
           {/* Active toggle */}

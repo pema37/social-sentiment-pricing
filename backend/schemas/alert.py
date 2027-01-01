@@ -16,6 +16,10 @@ says that there are none, and is stored as {} or []; the read schema reads a sto
 same way. An update stored the null, which the read schema refused: that request and then every
 list of the merchant's configurations answered 500. An update refuses a null for a setting that
 cannot be empty (its column refused it: a 503).
+
+CHANGED (2026-12-30): an address that Slack never takes is refused when it is written, no longer only at
+each alert, where nobody saw it. An empty list of products is refused too: null means every product, and
+an empty list is what is left of an alert whose products were deleted (services/notification/alert_scope.py).
 """
 
 import math
@@ -26,6 +30,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from models.alert import AlertChannel, AlertSeverity, AlertStatus, AlertType
+from services.notification.slack_service import is_slack_webhook_url
 
 # ============== AlertConfiguration Schemas ==============
 
@@ -68,9 +73,11 @@ def _check_conditions(conditions: dict[str, Any]) -> dict[str, Any]:
 
 
 def _check_channel_settings(channel_settings: dict[str, Any]) -> dict[str, Any]:
-    """No e-mail address: alert e-mails go to the account's own address."""
+    """No e-mail address (alert e-mails go to the account's own), and for Slack only a webhook of Slack."""
     if "email" in channel_settings:
         raise ValueError("alert e-mails go to the account's own address; channel_settings cannot name another")
+    if "slack_webhook_url" in channel_settings and not is_slack_webhook_url(channel_settings["slack_webhook_url"]):
+        raise ValueError("slack_webhook_url must be the address of a Slack webhook (https://hooks.slack.com/...)")
     return channel_settings
 
 
@@ -81,7 +88,7 @@ class AlertConfigurationCreate(BaseModel):
     description: str | None = None
     alert_type: AlertType
     is_active: bool = True
-    product_ids: list[UUID] | None = Field(default=None, fail_fast=True)
+    product_ids: list[UUID] | None = Field(default=None, min_length=1, fail_fast=True)
     conditions: dict[str, Any] = Field(default_factory=dict)
     channels: list[AlertChannel] = Field(default=[AlertChannel.IN_APP], fail_fast=True)
     channel_settings: dict[str, Any] = Field(default_factory=dict)
@@ -99,7 +106,7 @@ class AlertConfigurationUpdate(BaseModel):
     name: str | None = Field(None, max_length=255)
     description: str | None = None
     is_active: bool | None = None
-    product_ids: list[UUID] | None = Field(default=None, fail_fast=True)
+    product_ids: list[UUID] | None = Field(default=None, min_length=1, fail_fast=True)
     conditions: dict[str, Any] | None = None
     channels: list[AlertChannel] | None = Field(default=None, fail_fast=True)
     channel_settings: dict[str, Any] | None = None

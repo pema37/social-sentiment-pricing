@@ -13,7 +13,7 @@ import {
   AlertConfigurationCard,
   AlertConfigurationForm,
 } from '@/components/features/alerts';
-import type { AlertConfiguration, AlertConfigurationCreate } from '@/types';
+import type { AlertConfiguration, AlertConfigurationCreate, AlertConfigurationUpdate } from '@/types';
 
 export default function AlertSettingsPage() {
   const [showForm, setShowForm] = useState(false);
@@ -28,7 +28,7 @@ export default function AlertSettingsPage() {
     setShowForm(false);
   };
 
-  const handleUpdate = async (data: AlertConfigurationCreate) => {
+  const handleUpdate = async (data: AlertConfigurationUpdate) => {
     if (!editingConfig) return;
     await updateConfig.mutateAsync({ id: editingConfig.id, data });
     setEditingConfig(null);

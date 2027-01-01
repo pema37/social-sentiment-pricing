@@ -101,6 +101,15 @@ def _slack_webhook_url(url: object) -> str:
     return str(parsed)
 
 
+def is_slack_webhook_url(url: object) -> bool:
+    """Whether alerts can be sent to `url`: what it refuses is refused when it is saved (schemas/alert.py)."""
+    try:
+        _slack_webhook_url(url)
+    except _NotASlackWebhookUrlError:
+        return False
+    return True
+
+
 async def _slack_error_code(response: httpx.Response) -> str | None:
     """
     The error code a non-200 answer from Slack names, if it is one of SLACK_ERROR_CODES:
@@ -250,6 +259,14 @@ class SlackService:
         escaped = html.escape(text, quote=False)  # &, < and >, as Slack asks for
         return escaped if len(escaped) <= limit else html.escape(clip(text, limit // 5), quote=False)
 
+    @staticmethod
+    def _names_as_they_are(text: str) -> dict[str, Any]:
+        """
+        A mrkdwn text object in which Slack makes nothing of plain text: without "verbatim" an address
+        in a product's name becomes a link, and #general or @here may too. Our own *bold* stays.
+        """
+        return {"type": "mrkdwn", "text": text, "verbatim": True}
+
     def _build_payload(
         self,
         alert_title: str,
@@ -274,7 +291,7 @@ class SlackService:
 
         blocks = [
             {"type": "header", "text": {"type": "plain_text", "text": header, "emoji": True}},
-            {"type": "section", "text": {"type": "mrkdwn", "text": self._as_text(message, MAX_SLACK_SECTION_CHARS)}},
+            {"type": "section", "text": self._names_as_they_are(self._as_text(message, MAX_SLACK_SECTION_CHARS))},
             {
                 "type": "context",
                 "elements": [{"type": "mrkdwn", "text": f"*Severity:* {severity.upper()} | *Source:* ActualPrice"}],
@@ -284,7 +301,7 @@ class SlackService:
         # Add data fields if provided
         if alert_data:
             fields = [
-                {"type": "mrkdwn", "text": f"*{k}:*\n{self._as_text(str(v), MAX_SLACK_FIELD_CHARS)}"}
+                self._names_as_they_are(f"*{k}:*\n{self._as_text(str(v), MAX_SLACK_FIELD_CHARS)}")
                 for k, v in list(alert_data.items())[:10]  # Slack limit
             ]
             blocks.insert(2, {"type": "section", "fields": fields})

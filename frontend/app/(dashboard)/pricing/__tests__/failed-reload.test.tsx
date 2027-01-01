@@ -78,6 +78,8 @@ const alert = {
   alert_type: 'price_change',
   severity: 'medium',
   status: 'pending',
+  channels_sent: ['in_app'],
+  channels_failed: [],
   triggered_at: CREATED,
   created_at: CREATED,
 };

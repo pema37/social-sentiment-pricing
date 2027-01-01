@@ -11,8 +11,10 @@ announced on the merchant's dashboards and queued for its channels (notification
 
 Alerts are opt-in: a merchant without an active configuration gets none, and a configuration
 with no channel (both switches of a type off in the notification settings) makes none. The
-window starts the configuration's cooldown plus 10 minutes ago (at least an hour, at most a
-day), never before the configuration was created: no backfill (services/notification/alert_rules.py).
+window starts the configuration's cooldown plus 10 minutes ago (at least an hour, at most a day), or
+10 minutes before its last alert when that is earlier, at most eight days ago: the next alert reports
+what the cooldown or a daily maximum held back. Never before the configuration was created: no
+backfill (services/notification/alert_rules.py).
 
 Events, from committed rows:
   * competitor_price_change: competitor_price_history rows of the merchant's active products
@@ -32,7 +34,8 @@ after the last row read), skipping the events the configuration has reported alr
 at one event more than an alert reports (MAX_EVENTS_PER_ALERT + 1), at the end of the window, or
 after MAX_SCANNED_ROWS rows. With more new events than an alert reports, it reports the oldest
 and says there are more ("500+ ..."). The next alert, after the cooldown, reports those that are
-still in its window by then; the older ones are not reported.
+still in its window by then; the older ones are not reported, or a large shop's alerts would fall
+further and further behind.
 
 One configuration that fails is rolled back, logged by the type of the error and counted; the
 others go on. When all of them fail, the run has failed (BUG-940).
@@ -162,13 +165,13 @@ async def _evaluate_configuration(session: AsyncSession, config: AlertConfigurat
     if _in_cooldown(config, now):
         return None
     product_ids = _product_filter(config.product_ids)
-    if product_ids is not None and not product_ids:  # only products that cannot exist
+    if product_ids is not None and not product_ids:  # its products were deleted, or cannot exist
         return None
 
-    since = alert_rules.window_start(now, config.cooldown_minutes, config.created_at)
+    since = alert_rules.window_start(now, config.cooldown_minutes, config.created_at, config.last_triggered_at)
     thresholds = alert_rules.parse_thresholds(alert_type, config.conditions)
     generator = AlertGenerator(session)
-    reported = frozenset(await generator.reported_event_keys(config, now))
+    reported = frozenset(await generator.reported_event_keys(config, now, since))
     events = await producer(session, config.user_id, since, now, thresholds, product_ids, reported)
     if not events:
         return None
@@ -184,7 +187,7 @@ def _in_cooldown(config: AlertConfiguration, now: datetime) -> bool:
 
 def _product_filter(values: Iterable[Any] | None) -> frozenset[UUID] | None:
     """The products a configuration is limited to; None for every product."""
-    if not values:
+    if values is None:
         return None
     products = set()
     for value in values:

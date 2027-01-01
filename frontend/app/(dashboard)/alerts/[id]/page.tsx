@@ -4,24 +4,18 @@
 import { useParams } from 'next/navigation';
 import Link from 'next/link';
 import { ArrowLeft } from 'lucide-react';
+import { ApiError } from '@/lib/api/client';
 import { useAlert, useAcknowledgeAlert, useResolveAlert } from '@/lib/hooks/use-alerts';
+import { getAlertTypeLabel, notDeliveredText } from '@/lib/domain/alerts';
 import { formatTimeAgo, formatTimestamp, parseTimestamp } from '@/lib/domain/dates';
 import { AlertBadge, AlertStatusBadge } from '@/components/features/alerts';
-
-const alertTypeLabels: Record<string, string> = {
-  sentiment_drop: 'Sentiment Drop',
-  sentiment_spike: 'Sentiment Spike',
-  price_recommendation: 'Price Recommendation',
-  competitor_price_change: 'Competitor Price Change',
-  volume_surge: 'Volume Surge',
-  viral_mention: 'Viral Mention',
-};
 
 export default function AlertDetailPage() {
   const params = useParams();
   const alertId = params.id as string;
 
-  const { data: alert, isLoading, error } = useAlert(alertId);
+  const { data: alert, isLoading, error, isFetching, refetch } = useAlert(alertId);
+  const isGone = error instanceof ApiError && error.status === 404;
   const acknowledgeAlert = useAcknowledgeAlert();
   const resolveAlert = useResolveAlert();
 
@@ -48,7 +42,18 @@ export default function AlertDetailPage() {
     );
   }
 
-  if (!alert) {
+  const tryAgain = (
+    <button
+      type="button"
+      onClick={() => void refetch()}
+      disabled={isFetching}
+      className="font-medium text-blue-600 underline disabled:opacity-50"
+    >
+      Try again
+    </button>
+  );
+
+  if (!alert || isGone) {
     return (
       <div className="p-6 max-w-3xl mx-auto">
         <Link
@@ -59,10 +64,16 @@ export default function AlertDetailPage() {
           Back to Alerts
         </Link>
         <div className="bg-white rounded-lg border border-gray-200 p-8 text-center">
-          <p className="text-red-600 font-medium">Failed to load alert</p>
-          <p className="text-sm text-gray-500 mt-1">
-            {error?.message || 'Alert not found'}
-          </p>
+          {isGone ? (
+            <p className="text-gray-700 font-medium">This alert no longer exists.</p>
+          ) : (
+            <>
+              <p className="text-red-600 font-medium">Failed to load alert</p>
+              <p className="text-sm text-gray-500 mt-1">
+                {error?.message || 'Alert not found'} {tryAgain}
+              </p>
+            </>
+          )}
         </div>
       </div>
     );
@@ -84,6 +95,13 @@ export default function AlertDetailPage() {
         Back to Alerts
       </Link>
 
+      {/* A failed reload keeps what is there */}
+      {error && (
+        <p role="alert" className="mb-4 text-sm text-gray-700">
+          This page could not be updated, the alert may have changed. {tryAgain}
+        </p>
+      )}
+
       {/* Alert card */}
       <div className="bg-white rounded-lg border border-gray-200 overflow-hidden">
         {/* Header */}
@@ -94,7 +112,7 @@ export default function AlertDetailPage() {
                 <AlertBadge severity={alert.severity} />
                 <AlertStatusBadge status={alert.status} />
                 <span className="text-sm text-gray-500">
-                  {alertTypeLabels[alert.alert_type] || alert.alert_type}
+                  {getAlertTypeLabel(alert.alert_type)}
                 </span>
               </div>
               <h1 className="text-xl font-semibold text-gray-900">{alert.title}</h1>
@@ -159,6 +177,15 @@ export default function AlertDetailPage() {
                 <dd className="text-gray-900 mt-0.5">
                   {formatTimestamp(alert.resolved_at)}
                 </dd>
+              </div>
+            )}
+
+            {alert.channels_failed.length > 0 && (
+              <div className="col-span-2">
+                <dt className="text-gray-500">Not delivered</dt>
+                {alert.channels_failed.map((channel) => (
+                  <dd key={channel} className="text-gray-900 mt-0.5">{notDeliveredText(channel)}</dd>
+                ))}
               </div>
             )}
 

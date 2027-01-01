@@ -102,6 +102,9 @@ DEFAULT_COOLDOWN_MINUTES = 60
 LOOKBACK_EXTRA = timedelta(minutes=10)
 MIN_LOOKBACK = timedelta(minutes=60)
 MAX_LOOKBACK = timedelta(hours=24)
+# The longest window back to the last alert: the longest cooldown a configuration can have (a week,
+# schemas/alert.py) and a day that a daily maximum adds to it.
+MAX_WINDOW = timedelta(days=8)
 
 
 @dataclass(frozen=True)
@@ -416,11 +419,18 @@ def digest_title(alert_type: str, events: list[AlertEvent], *, more: bool = Fals
     return clip_title(_DIGEST_TITLES.get(alert_type, "{n} alerts").format(n=count))
 
 
+def _when(events: list[AlertEvent]) -> str:
+    """When the events happened, to the minute."""
+    times = [as_utc(event.occurred_at) for event in events]
+    first, last = (f"{time:%Y-%m-%d %H:%M}" for time in (min(times), max(times)))
+    return f"On {first} UTC." if first == last else f"From {first} to {last} UTC."
+
+
 def digest_message(alert_type: str, events: list[AlertEvent], *, more: bool = False) -> str:
     """
-    One line per event, for the first EVENTS_SHOWN, then how many more, and (more) that the
-    alert reports only the oldest of them; at most MESSAGE_MAX_CHARS. Cut, the event lines are
-    cut and the closing lines kept.
+    One line per event, for the first EVENTS_SHOWN, then how many more, (more) that the alert
+    reports only the oldest of them, and when they happened: an alert can come days later. At most
+    MESSAGE_MAX_CHARS. Cut, the event lines are cut and the closing lines kept.
     """
     lines = [event_line(event) for event in events[:EVENTS_SHOWN]]
     closing = []
@@ -428,6 +438,8 @@ def digest_message(alert_type: str, events: list[AlertEvent], *, more: bool = Fa
         closing.append(f"...and {len(events) - EVENTS_SHOWN} more.")
     if more:
         closing.append(f"More than {len(events)} in all: this alert reports the oldest {len(events)}.")
+    if alert_type not in SENTIMENT_ALERT_TYPES:  # those lines name their 24 h
+        closing.append(_when(events))
     if not closing:
         return clip_message("\n".join(lines))
     ending = "\n".join(closing)
@@ -481,12 +493,18 @@ def lookback(cooldown_minutes: object) -> timedelta:
     return min(max(timedelta(minutes=minutes) + LOOKBACK_EXTRA, MIN_LOOKBACK), MAX_LOOKBACK)
 
 
-def window_start(now: datetime, cooldown_minutes: object, created_at: datetime | None) -> datetime:
+def window_start(
+    now: datetime, cooldown_minutes: object, created_at: datetime | None, last_alert_at: datetime | None = None
+) -> datetime:
     """
-    Where an evaluation at `now` starts to look: the lookback before `now`, never before the
+    Where an evaluation at `now` starts to look: the lookback before `now`, or ten minutes before the
+    configuration's last alert (what was stored late counts now) when that is earlier, so that the next
+    alert reports what its cooldown or its daily maximum held back; at most MAX_WINDOW. Never before the
     configuration was created (no backfill).
     """
     start = now - lookback(cooldown_minutes)
+    if last_alert_at is not None:
+        start = max(min(start, as_utc(last_alert_at) - LOOKBACK_EXTRA), now - MAX_WINDOW)
     return max(start, as_utc(created_at)) if created_at is not None else start
 
 

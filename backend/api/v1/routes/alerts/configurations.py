@@ -129,8 +129,13 @@ async def update_alert_configuration(
     if "product_ids" in update_data:
         update_data["product_ids"] = _as_text(update_data["product_ids"])
 
+    was_on = config.is_active and config.channels
     for field, value in update_data.items():
         setattr(config, field, value)
+    if not was_on and config.is_active and config.channels:
+        # It looks back as far as its cooldown says, at most a day. Else its next alert would report what came
+        # since its last one (alert_rules.window_start): all that happened while it was off.
+        config.last_triggered_at = None
 
     config.updated_at = datetime.now(UTC)
     session.add(config)

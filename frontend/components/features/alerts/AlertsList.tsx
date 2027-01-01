@@ -28,7 +28,8 @@ export function AlertsList({ alerts, isLoading, error }: AlertsListProps) {
     );
   }
 
-  if (error) {
+  // A failed reload keeps the alerts that are there
+  if (error && alerts.length === 0) {
     return (
       <div className="p-8 text-center">
         <p className="text-red-600 font-medium">Failed to load alerts</p>

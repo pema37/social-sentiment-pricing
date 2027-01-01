@@ -14,7 +14,7 @@ export function NotificationBell() {
 
   // Existing query-based data
   const { data: unreadData } = useUnreadAlertCount();
-  const { data: alertsData, isLoading } = useAlerts({
+  const { data: alertsData, isLoading, isError, refetch } = useAlerts({
     page_size: 5,
     status: 'pending'
   });
@@ -115,8 +115,15 @@ export function NotificationBell() {
               </div>
             ) : alertsData?.items && alertsData.items.length > 0 ? (
               alertsData.items.map((alert) => (
-                <AlertItem key={alert.id} alert={alert} />
+                <AlertItem key={alert.id} alert={alert} onOpen={() => setIsOpen(false)} />
               ))
+            ) : isError && !alertsData ? (
+              <div role="alert" className="p-6 text-center text-sm text-gray-500">
+                Your alerts could not be loaded.{' '}
+                <button type="button" onClick={() => void refetch()} className="font-medium text-blue-600 underline">
+                  Try again
+                </button>
+              </div>
             ) : (
               <div className="p-6 text-center">
                 <Bell className="w-8 h-8 text-gray-300 mx-auto mb-2" />

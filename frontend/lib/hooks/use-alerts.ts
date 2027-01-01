@@ -1,19 +1,38 @@
 'use client';
 
 // Alert hooks
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useMutation, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { alertsApi } from '@/lib/api';
 import { toast } from '@/lib/hooks/use-toast';
-import { alertKeys } from '@/lib/api/query-keys';
+import { alertKeys, analyticsKeys } from '@/lib/api/query-keys';
 import type { 
+  Alert,
   AlertFilterParams, 
   AlertType,
+  AlertConfiguration,
   AlertConfigurationCreate,
   AlertConfigurationUpdate,
+  PaginatedAlerts,
 } from '@/types';
 
 // Re-export keys for backwards compatibility
 export { alertKeys };
+
+/** Loads again what shows alerts: the lists, the counts, and the dashboard's number of them. */
+export function refreshAlerts(queryClient: QueryClient) {
+  queryClient.invalidateQueries({ queryKey: alertKeys.all });
+  queryClient.invalidateQueries({ queryKey: analyticsKeys.dashboard() });
+}
+
+/** What is loaded shows the alert's new status at once, also when the reload fails. */
+function alertSaved(queryClient: QueryClient, saved: Alert) {
+  queryClient.setQueriesData({ queryKey: alertKeys.detail(saved.id) }, saved);
+  queryClient.setQueriesData<PaginatedAlerts>(
+    { queryKey: alertKeys.lists() },
+    (page) => page && { ...page, items: page.items.map((alert) => (alert.id === saved.id ? saved : alert)) }
+  );
+  refreshAlerts(queryClient);
+}
 
 // Get paginated alerts
 export function useAlerts(params?: AlertFilterParams) {
@@ -59,9 +78,8 @@ export function useAcknowledgeAlert() {
 
   return useMutation({
     mutationFn: (id: string) => alertsApi.acknowledge(id),
-    onSuccess: (_, id) => {
-      queryClient.invalidateQueries({ queryKey: alertKeys.detail(id) });
-      queryClient.invalidateQueries({ queryKey: alertKeys.all });
+    onSuccess: (alert) => {
+      alertSaved(queryClient, alert);
       toast.success('Alert acknowledged');
     },
     onError: (error: Error) => {
@@ -76,9 +94,8 @@ export function useResolveAlert() {
 
   return useMutation({
     mutationFn: (id: string) => alertsApi.resolve(id),
-    onSuccess: (_, id) => {
-      queryClient.invalidateQueries({ queryKey: alertKeys.detail(id) });
-      queryClient.invalidateQueries({ queryKey: alertKeys.all });
+    onSuccess: (alert) => {
+      alertSaved(queryClient, alert);
       toast.success('Alert resolved');
     },
     onError: (error: Error) => {
@@ -95,7 +112,7 @@ export function useAcknowledgeAllAlerts() {
     mutationFn: (params?: { severity?: string; alert_type?: string }) =>
       alertsApi.acknowledgeAll(params),
     onSuccess: ({ acknowledged_count: count }) => {
-      queryClient.invalidateQueries({ queryKey: alertKeys.all });
+      refreshAlerts(queryClient);
       toast.success(count === 1 ? '1 alert acknowledged' : `${count} alerts acknowledged`);
     },
     onError: (error: Error) => {
@@ -105,6 +122,21 @@ export function useAcknowledgeAllAlerts() {
 }
 
 // ============== Configuration Hooks ==============
+
+/**
+ * Changes the loaded lists of configurations at once and loads them again: the next edit starts from
+ * what was saved, also when that reload fails. Until 2026-12-30 it then put the old values back.
+ */
+function configurationsSaved(
+  queryClient: QueryClient,
+  change: (list: AlertConfiguration[]) => AlertConfiguration[]
+) {
+  queryClient.setQueriesData<AlertConfiguration[]>(
+    { queryKey: [...alertKeys.configurations(), 'list'] },
+    (list) => list && change(list)
+  );
+  queryClient.invalidateQueries({ queryKey: alertKeys.configurations() });
+}
 
 // Get all configurations
 export function useAlertConfigurations(params?: { alert_type?: AlertType; is_active?: boolean }) {
@@ -131,8 +163,8 @@ export function useCreateAlertConfiguration() {
 
   return useMutation({
     mutationFn: (data: AlertConfigurationCreate) => alertsApi.createConfiguration(data),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: alertKeys.configurations() });
+    onSuccess: (created) => {
+      configurationsSaved(queryClient, (list) => [created, ...list]); // the newest first, as the API lists them
       toast.success({ title: 'Configuration created', message: 'Alert configuration has been created' });
     },
     onError: (error: Error) => {
@@ -148,9 +180,9 @@ export function useUpdateAlertConfiguration() {
   return useMutation({
     mutationFn: ({ id, data }: { id: string; data: AlertConfigurationUpdate }) =>
       alertsApi.updateConfiguration(id, data),
-    onSuccess: (_, { id }) => {
-      queryClient.invalidateQueries({ queryKey: alertKeys.configurationDetail(id) });
-      queryClient.invalidateQueries({ queryKey: alertKeys.configurations() });
+    onSuccess: (saved) => {
+      queryClient.setQueriesData({ queryKey: alertKeys.configurationDetail(saved.id) }, saved);
+      configurationsSaved(queryClient, (list) => list.map((one) => (one.id === saved.id ? saved : one)));
       toast.success({ title: 'Configuration updated', message: 'Alert configuration has been updated' });
     },
     onError: (error: Error) => {
@@ -165,8 +197,8 @@ export function useDeleteAlertConfiguration() {
 
   return useMutation({
     mutationFn: (id: string) => alertsApi.deleteConfiguration(id),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: alertKeys.configurations() });
+    onSuccess: (_, id) => {
+      configurationsSaved(queryClient, (list) => list.filter((one) => one.id !== id));
       toast.success({ title: 'Configuration deleted', message: 'Alert configuration has been deleted' });
     },
     onError: (error: Error) => {

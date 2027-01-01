@@ -86,6 +86,36 @@ export function switchedEmail(channels: AlertChannel[], email: boolean): AlertCh
   return withInApp(email ? ['email', ...others] : others);
 }
 
+/** The hosts of Slack's webhooks, as backend/services/notification/slack_service.py has them. */
+const SLACK_WEBHOOK_HOSTS = ['hooks.slack.com', 'hooks.slack-gov.com'];
+
+/** Whether the backend sends to this address. Any other is refused: when it is saved, and at each alert. */
+export function isSlackWebhookUrl(address: unknown): boolean {
+  if (typeof address !== 'string') return false;
+  try {
+    const { protocol, hostname, port, username, password } = new URL(address.trim());
+    return protocol === 'https:' && SLACK_WEBHOOK_HOSTS.includes(hostname) && !port && !username && !password;
+  } catch {
+    return false;
+  }
+}
+
+const NOT_DELIVERED: Record<string, string> = {
+  email: 'Email: not sent. Check in Settings, Notifications that your address is confirmed.',
+  slack: 'Slack: not sent. Check the webhook address in Alert Settings.',
+  webhook: 'Webhook: not sent. Check in Alert Settings that the address is right, and that your server answers.',
+};
+
+/** What to look at when a channel did not take an alert (Alert.channels_failed). */
+export function notDeliveredText(channel: string): string {
+  return NOT_DELIVERED[channel] ?? `${channel}: not sent.`;
+}
+
+/** Whether every product the alert was for has been deleted: the backend switches it off and keeps the empty list. */
+export function lostItsProducts(alert: Pick<AlertConfiguration, 'product_ids'>): boolean {
+  return alert.product_ids?.length === 0;
+}
+
 /** Whether the alert is made. One without a channel is not; the notification settings could store that. */
 export function alertIsOn(alert: Pick<AlertConfiguration, 'is_active' | 'channels'>): boolean {
   return alert.is_active && alert.channels.length > 0;
@@ -289,7 +319,8 @@ export function alertConfigToFormData(config: Partial<AlertConfiguration>): Aler
     name: config.name ?? '',
     description: config.description ?? '',
     alert_type: config.alert_type ?? 'sentiment_drop',
-    is_active: config.is_active ?? true,
+    // Off without a channel, as alertIsOn has it
+    is_active: (config.is_active ?? true) && config.channels?.length !== 0,
     product_ids: config.product_ids ?? [],
     channels: (config.channels as AlertChannel[]) ?? ['in_app'],
     cooldown_minutes: config.cooldown_minutes?.toString() ?? '60',
@@ -388,6 +419,35 @@ export function formDataToUpdateAlertConfig(
   };
 }
 
+/**
+ * What an edit changes: where the form differs from the loaded alert. The API keeps the rest. Until
+ * 2026-12-30 a save sent the whole alert, and put back what had been changed elsewhere since.
+ *
+ * sentBefore: the fields that earlier saves of the form sent. A save that failed can be stored (its
+ * answer was lost), so they are sent again, also where the merchant put back what was loaded.
+ */
+export function alertConfigChanges(
+  form: AlertConfigFormData,
+  loaded: AlertConfiguration,
+  sentBefore: string[] = []
+): AlertConfigurationUpdate {
+  const before: AlertConfigurationUpdate = {
+    ...formDataToUpdateAlertConfig(alertConfigToFormData(loaded), loaded.channel_settings),
+    // As they are stored: the form shows an alert without a channel as off, and an empty list of
+    // products (they were deleted) is not every product.
+    is_active: loaded.is_active,
+    channels: loaded.channels,
+    product_ids: loaded.product_ids,
+  };
+  return Object.fromEntries(
+    Object.entries(formDataToUpdateAlertConfig(form, loaded.channel_settings)).filter(
+      ([field, value]) =>
+        sentBefore.includes(field) ||
+        JSON.stringify(value) !== JSON.stringify(before[field as keyof AlertConfigurationUpdate])
+    )
+  );
+}
+
 // ============================================
 // VALIDATION
 // ============================================
@@ -419,13 +479,17 @@ export function validateAndCreateAlertConfig(form: AlertConfigFormData):
 /**
  * Validate and transform for update
  */
-export function validateAndUpdateAlertConfig(form: AlertConfigFormData, saved?: Record<string, unknown>): 
+export function validateAndUpdateAlertConfig(
+  form: AlertConfigFormData,
+  loaded: AlertConfiguration,
+  sentBefore?: string[]
+):
   | { success: true; data: AlertConfigurationUpdate }
   | { success: false; errors: AlertConfigFormErrors } {
   
   const errors = validateAlertConfigForm(form);
   if (Object.keys(errors).length > 0) return { success: false, errors };
-  return { success: true, data: formDataToUpdateAlertConfig(form, saved) };
+  return { success: true, data: alertConfigChanges(form, loaded, sentBefore) };
 }
 
 // ============================================

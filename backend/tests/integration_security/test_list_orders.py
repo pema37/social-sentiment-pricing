@@ -1,7 +1,8 @@
 """
 A list that is read page after page has one order (BUG-658, 2026-12-23).
 
-The competitors and their products came in none, and pricing rules made in one moment in any.
+The competitors and their products came in none, and pricing rules made in one moment in any, as did
+the alerts of one run (2026-12-30).
 PostgreSQL may then put a row on two pages and another one on none, and what loads all pages would
 show the first twice and miss the second.
 """
@@ -16,6 +17,8 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import JSON
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlmodel import SQLModel
 
 pytestmark = pytest.mark.timeout(300)
@@ -48,11 +51,15 @@ def load(real_application_modules):
 
 @pytest_asyncio.fixture
 async def models(sqlite, tables):
+    alert = importlib.import_module("models.alert")
     found = SimpleNamespace(
+        AlertConfiguration=alert.AlertConfiguration,
+        Alert=alert.Alert,
         Competitor=importlib.import_module("models.competitor").Competitor,
         CompetitorProduct=importlib.import_module("models.competitor_product").CompetitorProduct,
         PricingRule=importlib.import_module("models.pricing_rule").PricingRule,
     )
+    sqlite.engine.dialect.colspecs = {**sqlite.engine.dialect.colspecs, ARRAY: JSON}
     async with sqlite.engine.begin() as connection:
         more = [model.__table__ for model in vars(found).values()]
         await connection.run_sync(SQLModel.metadata.create_all, tables=more)
@@ -84,9 +91,22 @@ def pricing_rule(models, **values):
     )
 
 
+def alert(models, **values):
+    return models.Alert(
+        user_id=MERCHANT,
+        alert_type="price_applied",
+        title="A price changed",
+        message="Mug: $10.00 to $11.00",
+        channels_sent=[],
+        channels_failed=[],
+        **values,
+    )
+
+
 @pytest.mark.parametrize(
     ("file", "path", "row"),
     [
+        ("alerts/management", "/", alert),
         ("competitors/crud", "/", competitor),
         ("competitors/products", "/products/", competitor_product),
         ("pricing/rules", "/rules", pricing_rule),

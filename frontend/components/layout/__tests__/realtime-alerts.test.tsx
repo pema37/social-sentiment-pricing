@@ -88,7 +88,7 @@ const NEW_ALERT = {
     alert_type: 'competitor_price_change',
     severity: 'high',
     title: 'Competitor cut the price of Desk Lamp',
-    message: 'LampCo now sells Desk Lamp for $49.00',
+    message: 'LampCo now sells Desk Lamp for $49.00\nLampCo now sells Floor Lamp for $89.00',
     created_at: '2026-12-10T09:00:00Z',
   },
 };
@@ -158,7 +158,7 @@ describe('DashboardShell real-time alerts', () => {
     expect(socket.sent.map((data) => JSON.parse(data))).toEqual([{ type: 'subscribe' }]);
   });
 
-  it('shows one toast per new alert, and both bells count it once (BUG-1154)', async () => {
+  it('shows one toast per new alert, with its first line, and both bells count it once (BUG-1154)', async () => {
     renderShell();
     // The socket is opened once its ticket has arrived.
     await waitFor(() => expect(FakeWebSocket.instances.length).toBeGreaterThan(0), { timeout: 4000 });
@@ -181,6 +181,10 @@ describe('DashboardShell real-time alerts', () => {
     await waitFor(() =>
       expect(screen.getAllByRole('button', { name: 'Notifications (2 unread)' })).toHaveLength(2)
     );
+
+    unreadOnTheServer = 0; // acknowledged elsewhere
+    act(() => sockets.forEach((socket) => socket.receive(NEW_ALERT)));
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Notifications' })).toHaveLength(2));
   });
 
   it('asks the alerts list for 5 alerts, with page_size (the API ignores limit)', async () => {

@@ -222,3 +222,67 @@ it('says beside the field why a cooldown is refused', () => {
   expect(save(FOR_THE_BOARD, () => type('Cooldown (minutes)', '20000'))).toBeUndefined();
   expect(screen.getByText('Must be between 1 and 10080 minutes (a week)')).toBeTruthy();
 });
+
+// Since 2026-12-30. The form counted a deleted product, showed no box for it and saved it again.
+describe('AlertConfigurationForm: products that were deleted', () => {
+  const FOR_A_DELETED_ONE = { ...FOR_THE_BOARD, product_ids: ['gone', 'p2'] };
+
+  it('leaves them out', () => {
+    expect(save(FOR_A_DELETED_ONE, () => expect(screen.getByText('1 product selected')).toBeTruthy()).product_ids)
+      .toEqual(['p2']);
+  });
+
+  it('keeps them while the list of products is not known', () => {
+    useProducts.mockReturnValue({ data: { items: PRODUCTS }, isLoading: false, isError: true });
+    expect(save(FOR_A_DELETED_ONE, () => type('Max Per Day', '5'))).toEqual({ max_per_day: 5 });
+  });
+
+  it.each([
+    ['none of its products exists', ['gone']],
+    ['the backend took the last one out', []],
+  ])('says so when %s, and does not take it for an alert on every product', (_case, product_ids) => {
+    const { save } = openForm({ ...FOR_THE_BOARD, is_active: false, product_ids });
+    expect(selectedOnly().checked).toBe(true);
+    expect(screen.getByText(/The products of this alert were deleted/)).toBeTruthy();
+
+    save();
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    fireEvent.click(allProducts());
+    expect(screen.queryByText(/The products of this alert were deleted/)).toBeNull();
+    save();
+    expect(onSubmit.mock.calls).toEqual([[{ product_ids: null }]]);
+  });
+});
+
+describe('AlertConfigurationForm: the address of a Slack webhook', () => {
+  const FOR_SLACK = { ...FOR_THE_BOARD, channels: ['in_app', 'slack'], channel_settings: {} } as AlertConfiguration;
+  const withAddress = (address: string) =>
+    save(FOR_SLACK, () =>
+      fireEvent.change(screen.getByPlaceholderText('https://hooks.slack.com/services/...'), { target: { value: address } })
+    );
+
+  it('refuses one that Slack never takes, beside the field', () => {
+    expect(withAddress('https://team.slack.com/archives/C0123')).toBeUndefined();
+    expect(screen.getByText(/This is not a Slack webhook/)).toBeTruthy();
+  });
+
+  it('takes a webhook', () => {
+    const slack_webhook_url = 'https://hooks.slack.com/services/T0/B0/made-up';
+    expect(withAddress(slack_webhook_url)).toEqual({ channel_settings: { slack_webhook_url } });
+  });
+});
+
+it('sends the fields of a save that failed again, also where the old value is back', () => {
+  const { save } = openForm(FOR_THE_BOARD);
+  type('Max Per Day', '5');
+  save(); // its answer was lost: it can be stored
+  type('Max Per Day', '10');
+  save();
+  expect(onSubmit.mock.calls).toEqual([[{ max_per_day: 5 }], [{ max_per_day: 10 }]]);
+});
+
+it('says what the pause and the daily limit do with a change, for the alerts that are sent today', () => {
+  openForm(FOR_THE_BOARD);
+  expect(screen.getByText('What changes in between comes with the next alert.')).toBeTruthy();
+});

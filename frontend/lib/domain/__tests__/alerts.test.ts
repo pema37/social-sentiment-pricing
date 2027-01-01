@@ -5,7 +5,10 @@ import {
   formDataToUpdateAlertConfig,
   validateAlertConfigForm,
   validateAndCreateAlertConfig,
+  alertConfigChanges,
   getAlertTypeLabel,
+  isSlackWebhookUrl,
+  notDeliveredText,
   getSeverityColor,
   getAlertStatusColor,
   getAlertStatusLabel,
@@ -208,6 +211,65 @@ describe('formDataToCreateAlertConfig', () => {
     const request = formDataToCreateAlertConfig(form);
     expect(request.channel_settings).toBeUndefined();
   });
+});
+
+describe('alertConfigChanges', () => {
+  const SAVED: AlertConfiguration = {
+    id: 'config-1',
+    user_id: 'user-1',
+    name: 'Competitor moves',
+    description: null,
+    alert_type: 'competitor_price_change',
+    is_active: true,
+    product_ids: ['p1'],
+    conditions: { threshold_percent: 15 },
+    channels: ['email', 'in_app'],
+    channel_settings: {},
+    cooldown_minutes: 60,
+    max_per_day: 10,
+    created_at: '2026-12-01T09:00:00Z',
+    updated_at: '2026-12-01T09:00:00Z',
+    last_triggered_at: null,
+  };
+  const edited = (change: Partial<AlertConfigFormData>, saved = SAVED) =>
+    alertConfigChanges({ ...alertConfigToFormData(saved), ...change }, saved);
+
+  it('is empty for a form that nobody touched, and else holds what was changed', () => {
+    expect(edited({})).toEqual({});
+    expect(edited({ name: ' Moves ' })).toEqual({ name: 'Moves' });
+    expect(edited({ threshold_value: '2' })).toEqual({ conditions: { threshold_value: 2, threshold_percent: 15 } });
+    expect(edited({ product_ids: [] })).toEqual({ product_ids: null });
+  });
+
+  // Stored so by the notification settings of old: the alert is off, whatever is_active says.
+  it('leaves an alert without a channel off, until the merchant switches it on', () => {
+    const silent = { ...SAVED, channels: [] };
+    expect(alertConfigToFormData(silent).is_active).toBe(false);
+    expect(edited({ name: 'Moves' }, silent)).toEqual({ name: 'Moves', is_active: false, channels: ['in_app'] });
+    expect(edited({ is_active: true }, silent)).toEqual({ channels: ['in_app'] });
+  });
+});
+
+it.each([
+  ['https://hooks.slack.com/services/T0/B0/made-up', true],
+  [' https://HOOKS.slack.com:443/services/T0/B0/made-up ', true],
+  ['https://hooks.slack-gov.com/services/T0/B0/made-up', true],
+  ['http://hooks.slack.com/services/T0/B0/made-up', false],
+  ['https://hooks.slack.com:8443/services/T0/B0/made-up', false],
+  ['https://someone@hooks.slack.com/services/T0/B0/made-up', false],
+  ['https://team.slack.com/archives/C0123', false],
+  ['https://hooks.slack.com.example.com/services/T0/B0/made-up', false],
+  ['hooks.slack.com/services/T0/B0/made-up', false],
+  ['', false],
+  [undefined, false],
+])('a Slack webhook is one the backend sends to: %s', (address, isOne) => {
+  // backend/tests/test_alert_slack_address.py asks the backend's own check about the same addresses.
+  expect(isSlackWebhookUrl(address)).toBe(isOne);
+});
+
+it('says what to look at when a channel did not take an alert', () => {
+  expect(notDeliveredText('slack')).toBe('Slack: not sent. Check the webhook address in Alert Settings.');
+  expect(notDeliveredText('sms')).toBe('sms: not sent.');
 });
 
 describe('formDataToUpdateAlertConfig', () => {

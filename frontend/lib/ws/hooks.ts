@@ -25,7 +25,8 @@ import {
   createPricesClient,
   createSentimentClient 
 } from './client';
-import { alertKeys, productKeys, sentimentKeys } from '@/lib/api/query-keys';
+import { productKeys, sentimentKeys } from '@/lib/api/query-keys';
+import { refreshAlerts } from '@/lib/hooks/use-alerts';
 import type { SentimentAnalyzer, SentimentLabel } from '@/types/sentiment';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -160,7 +161,7 @@ export function useRealtimeAlerts(
     // Connection handlers
     const unsubConnect = client.onConnect(() => {
       setIsConnected(true);
-      if (wasConnected) queryClient.invalidateQueries({ queryKey: alertKeys.all });
+      if (wasConnected) refreshAlerts(queryClient);
       wasConnected = true;
       callbacks.current.onConnect?.();
       
@@ -178,9 +179,7 @@ export function useRealtimeAlerts(
       const alertData = (data as AlertMessage).data;
       
       setLatestAlert(alertData);
-      
-      // Invalidate alerts query to refresh the list
-      queryClient.invalidateQueries({ queryKey: alertKeys.all });
+      refreshAlerts(queryClient);
       
       // Call custom handler
       callbacks.current.onNewAlert?.(alertData);

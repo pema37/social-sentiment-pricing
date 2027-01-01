@@ -1470,8 +1470,9 @@ class TestADeletedProduct:
     async def delete(self, sqlite, session_factory, user_id):
         service = importlib.import_module("services.products.product_service").ProductService
         related = importlib.import_module("services.products.cascade_delete").PRODUCT_DEPENDENCIES
+        models = [importlib.import_module("models.alert").AlertConfiguration, *(model for model, _, _ in related)]
         async with sqlite.engine.begin() as connection:
-            await connection.run_sync(SQLModel.metadata.create_all, tables=[model.__table__ for model, _, _ in related])
+            await connection.run_sync(SQLModel.metadata.create_all, tables=[model.__table__ for model in models])
 
         async def delete(product_id, sessions=session_factory):
             async with sessions() as session:

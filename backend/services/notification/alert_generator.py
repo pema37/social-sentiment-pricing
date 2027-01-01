@@ -10,7 +10,7 @@ CHANGED (2026-12-16, BUG-390): alerts are opt-in and limited, and sent once.
     it; without one, nothing is made (before, every event made an alert with no limit).
   * create_digest() turns the new events of a configuration into one alert; the scheduled
     evaluator (workers/tasks/alert_tasks.py) calls it. An event already reported by an alert
-    of the configuration in the last 24 h (its key in data["event_keys"]) is not reported again.
+    of the configuration (its key in data["event_keys"]) is not reported again.
   * Limits: the configuration's cooldown (counted from every alert made: last_triggered_at
     is set in the commit that stores the alert) and daily maximum, at most
     MAX_ALERTS_PER_CONFIG_PER_DAY a configuration and MAX_ALERTS_PER_USER_PER_DAY a merchant
@@ -60,8 +60,7 @@ _BROADCAST_TIMEOUT_SECONDS = 1.0
 MAX_ALERTS_PER_CONFIG_PER_DAY = 50
 MAX_ALERTS_PER_USER_PER_DAY = 100
 MAX_ALERT_EMAILS_PER_USER_PER_DAY = 20
-# How far back create_digest() looks for the events a configuration has reported already.
-# The evaluator looks back at most 24 h, and a sentiment event has one key a day.
+# How far back reported_event_keys() looks at least: a sentiment event has one key a day.
 REPORTED_EVENTS_WINDOW = timedelta(hours=24)
 # The most events one alert reports (the evaluator reads one more for a configuration, so that
 # the alert can say there are more).
@@ -627,7 +626,8 @@ class AlertGenerator:
         if not events or not await self._check_limits(config, now=now):
             return None
 
-        reported = await self.reported_event_keys(config, now)
+        oldest = min(alert_rules.as_utc(event.occurred_at) for event in events)
+        reported = await self.reported_event_keys(config, now, oldest)
         fresh: list[alert_rules.AlertEvent] = []
         for event in sorted(events, key=lambda event: alert_rules.as_utc(event.occurred_at)):
             if event.key not in reported:
@@ -675,16 +675,17 @@ class AlertGenerator:
 
         return alert
 
-    async def reported_event_keys(self, config: AlertConfiguration, now: datetime) -> set[str]:
+    async def reported_event_keys(self, config: AlertConfiguration, now: datetime, since: datetime) -> set[str]:
         """
-        The event keys the alerts of `config` reported in the last REPORTED_EVENTS_WINDOW (the
-        evaluator skips them when it reads events, and create_digest() drops them).
+        The event keys the alerts of `config` reported since `since`, and in any case in the last
+        REPORTED_EVENTS_WINDOW (the evaluator skips them when it reads events, and create_digest()
+        drops them). For events after `since` no older alert counts: none reports what came after it.
         """
         result = await self.session.execute(
             select(Alert.data).where(
                 Alert.user_id == config.user_id,
                 Alert.configuration_id == config.id,
-                Alert.created_at >= now - REPORTED_EVENTS_WINDOW,
+                Alert.created_at >= min(since, now - REPORTED_EVENTS_WINDOW),
             )
         )
         keys: set[str] = set()
@@ -721,10 +722,9 @@ class AlertGenerator:
         wanted = str(product_id) if product_id else None
         for_every_product = None
         for config in configs:
-            product_ids = [str(p) for p in config.product_ids or []]
-            if not product_ids:
+            if config.product_ids is None:
                 for_every_product = for_every_product or config
-            elif wanted is not None and wanted in product_ids:
+            elif wanted is not None and wanted in [str(p) for p in config.product_ids]:
                 return config
         return for_every_product
 

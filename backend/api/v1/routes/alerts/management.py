@@ -52,7 +52,7 @@ async def list_alerts(
     count_result = await session.execute(count_query)
     total = count_result.scalar() or 0
 
-    query = query.order_by(Alert.created_at.desc())
+    query = query.order_by(Alert.created_at.desc(), Alert.id)  # the alerts of one run have one time
     query = query.offset(pagination.offset).limit(pagination.page_size)
 
     result = await session.execute(query)

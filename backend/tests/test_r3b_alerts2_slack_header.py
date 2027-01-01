@@ -113,3 +113,14 @@ def test_a_text_that_grows_over_slacks_limit_is_cut_before_it_is_written_out():
     assert _message(payload) == "&amp;" * 599 + "…"
     assert payload["blocks"][2]["fields"][0]["text"] == "*product:*\n" + "&amp;" * 379 + "…"
     assert len(payload["text"]) <= 3000
+
+
+def test_slack_makes_nothing_of_the_words_of_a_name():
+    """
+    Without "verbatim" Slack turns an address in a text into a link, and #sale or @here may become a
+    channel or a call. A product's name comes from the store, a competitor's from its page.
+    """
+    payload = SlackService()._build_payload("Price alert", "sale.example #sale @here", "high", {"product": "@here"})
+
+    texts = [payload["blocks"][1]["text"], *payload["blocks"][2]["fields"]]
+    assert [(text["type"], text["verbatim"]) for text in texts] == [("mrkdwn", True)] * 2

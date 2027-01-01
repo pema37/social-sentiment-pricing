@@ -485,7 +485,7 @@ class TestCompetitorPriceChanges:
         assert alert.alert_type == AlertType.COMPETITOR_PRICE_CHANGE
         assert alert.data["event_keys"] == [f"cph:{large.id}"]
         assert alert.title == "Competitor price increase: Acme on Widget"
-        assert alert.message == "Acme on Widget: $20.60 to $22.25 (+8.0%)"
+        assert alert.message == "Acme on Widget: $20.60 to $22.25 (+8.0%)\nOn 2026-12-16 11:50 UTC."
         assert alert.product_id == shop.product.id
         assert alert.competitor_id == shop.competitor.id
         assert evaluator.queued == [str(alert.id)]
@@ -519,6 +519,22 @@ class TestCompetitorPriceChanges:
         [alert] = await alerts_of(db, shop.user)
         assert alert.data["event_keys"] == [f"cph:{watched.id}"]
 
+    async def test_an_alert_whose_products_were_deleted_is_not_for_every_product(self, db, evaluator):
+        """
+        Deleting its last product leaves an empty list (services/notification/alert_scope.py), which was
+        read as no limit. It is switched off by that, and says nothing if it is switched on without one.
+        """
+        shop = await merchant(db)
+        await add(
+            db,
+            configuration(shop.user, product_ids=[]),
+            competitor_change(shop.listing, 20, 24, NOW - timedelta(minutes=5)),
+        )
+
+        await evaluator.run(NOW)
+
+        assert await alerts_of(db, shop.user) == []
+
     async def test_many_changes_make_one_digest(self, db, evaluator):
         shop = await merchant(db)
         changes = [
@@ -533,7 +549,11 @@ class TestCompetitorPriceChanges:
         assert alert.data["count"] == 30
         assert alert.title == "30 competitor price changes"
         assert alert.product_id is None and alert.competitor_id is None
-        assert len(alert.message.split("\n")) == 21
+        *shown, more, when = alert.message.split("\n")
+        assert len(shown) == 20
+        assert more == "...and 10 more."
+        first, last = changes[0].observed_at, changes[-1].observed_at
+        assert when == f"From {first:%Y-%m-%d %H:%M} to {last:%Y-%m-%d %H:%M} UTC."
 
     async def test_a_second_run_reports_nothing_twice(self, db, evaluator):
         shop = await merchant(db)
@@ -657,6 +677,65 @@ class TestCompetitorPriceChanges:
         [alert] = await alerts_of(db, shop.user)
         assert summary["failed"] == 0
         assert alert.title == "Competitor price increase: Acme on Widget"
+
+
+class TestWhatWasHeldBack:
+    """
+    The next alert reports what came since the last one (2026-12-30). The window was the cooldown and ten
+    minutes, at most a day: with a cooldown of a week, the changes of six days were in no alert, and after
+    the daily maximum those of the rest of the day.
+    """
+
+    @pytest.mark.parametrize(
+        ("limits", "again_after"),
+        [
+            ({"cooldown_minutes": 10080}, timedelta(days=7)),
+            ({"cooldown_minutes": 2880}, timedelta(days=2)),
+            ({"cooldown_minutes": 1, "max_per_day": 1}, timedelta(hours=12)),  # the next day, UTC
+        ],
+        ids=["a week", "two days", "one alert a day"],
+    )
+    async def test_it_comes_with_the_next_alert(self, db, evaluator, limits, again_after):
+        shop = await merchant(db)
+        first, held_back, late = [
+            competitor_change(shop.listing, 20, 24, NOW + after)
+            for after in (timedelta(minutes=-5), timedelta(minutes=20), timedelta(minutes=-2))
+        ]
+        await add(db, configuration(shop.user, **limits), first)
+        await evaluator.run(NOW)
+        await add(db, held_back, late)  # one is from before the alert, and was stored after it
+
+        between = await evaluator.run(NOW + timedelta(minutes=30))
+        after = await evaluator.run(NOW + again_after)
+
+        assert (between["alerts"], after["alerts"]) == (0, 1)
+        keys = [alert.data["event_keys"] for alert in await alerts_of(db, shop.user)]
+        assert keys == [[f"cph:{first.id}"], [f"cph:{late.id}", f"cph:{held_back.id}"]]
+
+    async def test_nothing_is_reported_twice_by_alerts_days_apart(self, db, evaluator):
+        shop = await merchant(db)
+        await add(
+            db,
+            configuration(shop.user, cooldown_minutes=60),
+            competitor_change(shop.listing, 20, 24, NOW - timedelta(minutes=5)),
+        )
+        await evaluator.run(NOW)
+
+        later = [await evaluator.run(NOW + timedelta(days=days)) for days in (2, 5)]
+
+        assert [run["alerts"] for run in later] == [0, 0]
+
+    async def test_it_goes_back_eight_days_at_most(self, db, evaluator):
+        shop = await merchant(db)
+        long_ago = NOW - timedelta(days=30)
+        config = configuration(shop.user, created_at=long_ago - timedelta(days=1), last_triggered_at=long_ago)
+        changes = [competitor_change(shop.listing, 20, 24, NOW - timedelta(days=days)) for days in (9, 7)]
+        await add(db, config, *changes)
+
+        await evaluator.run(NOW)
+
+        [alert] = await alerts_of(db, shop.user)
+        assert alert.data["event_keys"] == [f"cph:{changes[1].id}"]
 
 
 class TestLimits:
@@ -828,7 +907,7 @@ class TestMoreEventsThanAnAlertHolds:
         assert first.data["count"] == 500
         assert first.data["more"] is True
         assert first.data["event_keys"] == [f"rec:{rec.id}" for rec in recommendations[:500]]
-        assert first.message.split("\n")[-1] == "More than 500 in all: this alert reports the oldest 500."
+        assert first.message.split("\n")[-2] == "More than 500 in all: this alert reports the oldest 500."
         assert second.title == "100 new price recommendations"
         assert second.data["event_keys"] == [f"rec:{rec.id}" for rec in recommendations[500:]]
         assert "more" not in second.data

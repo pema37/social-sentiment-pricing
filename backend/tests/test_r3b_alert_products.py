@@ -22,6 +22,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
 from models.alert import AlertConfiguration, AlertType
 
@@ -122,9 +123,18 @@ async def test_a_new_alert_stores_the_chosen_products_as_text(routes):
     assert row.product_ids == [str(product_id) for product_id in PRODUCTS]
 
 
-@pytest.mark.parametrize("chosen", [None, []])
-async def test_a_new_alert_for_every_product_stores_what_it_was_sent(routes, chosen):
-    assert (await _create(routes, product_ids=chosen)).product_ids == chosen
+async def test_a_new_alert_for_every_product_has_no_list(routes):
+    assert (await _create(routes, product_ids=None)).product_ids is None
+    assert (await _create(routes)).product_ids is None
+
+
+@pytest.mark.parametrize("request_model", ["AlertConfigurationCreate", "AlertConfigurationUpdate"])
+def test_an_empty_list_is_refused(routes, request_model):
+    """It stands for the deleted products of an alert (services/notification/alert_scope.py)."""
+    with pytest.raises(ValidationError) as refused:
+        getattr(routes, request_model)(name="Reviews", alert_type=AlertType.SENTIMENT_DROP, product_ids=[])
+
+    assert [error["loc"] for error in refused.value.errors()] == [("product_ids",)]
 
 
 async def test_a_changed_alert_stores_the_chosen_products_as_text(routes):
@@ -148,3 +158,35 @@ async def test_the_answer_gives_the_ids_back(routes):
     row.created_at = row.updated_at = datetime.now(UTC)
 
     assert routes.AlertConfigurationRead.model_validate(row).product_ids == PRODUCTS
+
+
+LAST_ALERT = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("before", "change", "last_alert"),
+    [
+        ({"is_active": False}, {"is_active": True}, None),
+        ({"channels": []}, {"channels": ["in_app"]}, None),
+        ({"is_active": False, "channels": []}, {"is_active": True}, LAST_ALERT),  # still off: no channel
+        ({"is_active": False}, {"name": "Reviews of the serum"}, LAST_ALERT),
+        ({}, {"is_active": False}, LAST_ALERT),
+        ({}, {"is_active": True, "channels": ["in_app", "email"]}, LAST_ALERT),
+    ],
+)
+async def test_an_alert_that_is_switched_on_starts_again(routes, before, change, last_alert):
+    """
+    Its next alert reports what came since its last one: for an alert that was off since December 1 that
+    would be all that happened while it was off.
+    """
+    row = AlertConfiguration(
+        user_id=USER.id,
+        alert_type=AlertType.PRICE_APPLIED,
+        last_triggered_at=LAST_ALERT,
+        **{"name": "Reviews", "is_active": True, "channels": ["in_app"], **before},
+    )
+    updates = routes.AlertConfigurationUpdate(**change)
+
+    await _undecorated(routes.update_alert_configuration)(None, row.id, updates, _Session(row), USER)
+
+    assert row.last_triggered_at == last_alert

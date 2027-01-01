@@ -32,18 +32,17 @@ const OFFLINE: AlertsRealtimeState = {
 
 const AlertsRealtimeContext = createContext<AlertsRealtimeState>(OFFLINE);
 
+/** The title and the first line: a digest has a line for each of up to 20 changes. */
 function showNewAlertToast(alert: NewAlert) {
   toast.info({
     title: alert.title || 'New Alert',
-    message: alert.message || 'You have a new notification',
+    message: alert.message?.split('\n')[0] || 'You have a new notification',
   });
 }
 
 export function AlertsRealtimeProvider({ children }: { children: ReactNode }) {
   // useRealtimeAlerts also refreshes the alert queries (unread count, lists) on each new alert.
-  const { isConnected, connect, disconnect, latestAlert } = useRealtimeAlerts({
-    onNewAlert: showNewAlertToast,
-  });
+  const { isConnected, connect, disconnect, latestAlert } = useRealtimeAlerts({ onNewAlert: showNewAlertToast });
 
   const value = useMemo<AlertsRealtimeState>(
     () => ({ isConnected, connect, disconnect, latestAlert }),

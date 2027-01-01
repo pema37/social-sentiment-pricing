@@ -1,6 +1,8 @@
 // Single alert item component
 'use client';
 
+import Link from 'next/link';
+import { getAlertTypeLabel } from '@/lib/domain/alerts';
 import { formatTimeAgo } from '@/lib/domain/dates';
 import { AlertBadge } from './AlertBadge';
 import { AlertStatusBadge } from './AlertStatusBadge';
@@ -10,18 +12,11 @@ import type { Alert } from '@/types';
 
 interface AlertItemProps {
   alert: Alert;
+  /** The merchant follows the title to the alert's own page: the bell closes. */
+  onOpen?: () => void;
 }
 
-const alertTypeLabels: Record<string, string> = {
-  sentiment_drop: 'Sentiment Drop',
-  sentiment_spike: 'Sentiment Spike',
-  price_recommendation: 'Price Recommendation',
-  competitor_price_change: 'Competitor Price Change',
-  volume_surge: 'Volume Surge',
-  viral_mention: 'Viral Mention',
-};
-
-export function AlertItem({ alert }: AlertItemProps) {
+export function AlertItem({ alert, onOpen }: AlertItemProps) {
   const acknowledgeAlert = useAcknowledgeAlert();
   const resolveAlert = useResolveAlert();
   const toast = useToast();
@@ -53,11 +48,16 @@ export function AlertItem({ alert }: AlertItemProps) {
             <AlertBadge severity={alert.severity} size="sm" />
             <AlertStatusBadge status={alert.status} size="sm" />
             <span className="text-xs text-gray-500">
-              {alertTypeLabels[alert.alert_type] || alert.alert_type}
+              {getAlertTypeLabel(alert.alert_type)}
             </span>
           </div>
           
-          <h4 className="font-medium text-gray-900 truncate">{alert.title}</h4>
+          {/* The message is cut to two lines here; the alert's own page shows all of it. */}
+          <h4 className="font-medium text-gray-900 truncate">
+            <Link href={`/alerts/${alert.id}`} onClick={onOpen} className="hover:underline">
+              {alert.title}
+            </Link>
+          </h4>
           <p className="text-sm text-gray-600 mt-1 line-clamp-2">{alert.message}</p>
           
           {/* A bad created_at must not throw: this also renders in the shell's NotificationBell (BUG-481). */}

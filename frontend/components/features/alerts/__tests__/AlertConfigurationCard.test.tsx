@@ -16,7 +16,14 @@ vi.mock('@/lib/hooks/use-alerts', () => ({
 import { AlertConfigurationCard } from '../AlertConfigurationCard';
 
 function show(channels: AlertChannel[], is_active = true) {
-  const configuration = { id: 'a', name: 'Moves', alert_type: 'price_applied', channels, is_active } as AlertConfiguration;
+  const configuration = {
+    id: 'a',
+    name: 'Moves',
+    alert_type: 'price_applied',
+    channels,
+    channel_settings: { slack_webhook_url: 'https://hooks.slack.com/services/T0/B0/made-up' },
+    is_active,
+  } as unknown as AlertConfiguration;
   render(<AlertConfigurationCard configuration={configuration} onEdit={vi.fn()} />);
 }
 const sent = () => update.mock.calls.map(([change]) => change);
@@ -45,4 +52,31 @@ it('says of every alert that it is in the app', () => {
   show(['email']);
   expect(screen.getByText('In-App')).toBeTruthy();
   expect(screen.getByText('Email')).toBeTruthy();
+});
+
+const showOne = (configuration: Partial<AlertConfiguration>) =>
+  render(
+    <AlertConfigurationCard
+      configuration={{ id: 'a', name: 'Moves', alert_type: 'price_applied', channels: ['in_app'], is_active: true, channel_settings: {}, ...configuration } as AlertConfiguration}
+      onEdit={vi.fn()}
+    />
+  );
+
+it('names the type of an alert about applied prices', () => {
+  showOne({});
+  expect(screen.getByText('Price Applied')).toBeTruthy();
+});
+
+it('says that its products were deleted, and cannot be switched on without one', () => {
+  showOne({ is_active: false, product_ids: [] });
+  expect(screen.getByText(/Its products were deleted/)).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Enable' }).disabled).toBe(true);
+});
+
+it.each([
+  ['https://team.slack.com/archives/C0123', true],
+  ['https://hooks.slack.com/services/T0/B0/made-up', false],
+])('says when Slack cannot take its alerts: %s', (slack_webhook_url, isRefused) => {
+  showOne({ channels: ['slack'], channel_settings: { slack_webhook_url } });
+  expect(screen.queryByText(/Slack gets nothing/) !== null).toBe(isRefused);
 });

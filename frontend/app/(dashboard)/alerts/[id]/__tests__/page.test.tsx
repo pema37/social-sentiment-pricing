@@ -9,7 +9,7 @@
 // Such a date now reads "Unknown" and the rest of the alert still shows.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { format } from 'date-fns';
 import type { Alert } from '@/types/alert';
 
@@ -18,6 +18,8 @@ type AlertFromApi = Omit<Alert, 'created_at'> & { created_at: string | null };
 
 const mocks = vi.hoisted(() => ({
   alert: undefined as unknown,
+  error: null as Error | null,
+  refetch: vi.fn(),
 }));
 
 vi.mock('next/navigation', () => ({
@@ -25,11 +27,12 @@ vi.mock('next/navigation', () => ({
 }));
 
 vi.mock('@/lib/hooks/use-alerts', () => ({
-  useAlert: () => ({ data: mocks.alert, isLoading: false, error: null }),
+  useAlert: () => ({ data: mocks.alert, isLoading: false, error: mocks.error, isFetching: false, refetch: mocks.refetch }),
   useAcknowledgeAlert: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useResolveAlert: () => ({ mutateAsync: vi.fn(), isPending: false }),
 }));
 
+import { ApiError } from '@/lib/api/client';
 import AlertDetailPage from '../page';
 
 const NOW = new Date('2026-12-11T18:00:00Z');
@@ -155,5 +158,41 @@ describe('AlertDetailPage with valid dates', () => {
     expect(detail('Created')).toBe(`${format(new Date(CREATED), 'PPp')}(1 day ago)`);
     expect(detail('Acknowledged')).toBeNull();
     expect(detail('Resolved')).toBeNull();
+  });
+});
+
+// Since 2026-12-30.
+describe('AlertDetailPage: what became of the alert', () => {
+  beforeEach(() => {
+    mocks.error = null;
+    mocks.refetch.mockReset();
+  });
+  afterEach(() => {
+    mocks.error = null;
+  });
+
+  it('names its type, and the channels that did not take it', () => {
+    mocks.alert = alertWith({ alert_type: 'price_applied', channels_failed: ['slack'] });
+    render(<AlertDetailPage />);
+    expect(screen.getByText('Price Applied')).toBeTruthy();
+    expect(detail('Not delivered')).toBe('Slack: not sent. Check the webhook address in Alert Settings.');
+  });
+
+  it('keeps the alert when a reload fails, says so and can try again', () => {
+    mocks.alert = alertWith({});
+    mocks.error = new ApiError(503, 'Service unavailable');
+    render(<AlertDetailPage />);
+    expectAlertShown();
+    expect(screen.getByRole('alert').textContent).toContain('This page could not be updated');
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(mocks.refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('says that a deleted alert is gone, and offers nothing for it', () => {
+    mocks.alert = alertWith({});
+    mocks.error = new ApiError(404, 'Alert not found');
+    render(<AlertDetailPage />);
+    expect(screen.getByText('This alert no longer exists.')).toBeTruthy();
+    expect(screen.queryByRole('button')).toBeNull();
   });
 });
