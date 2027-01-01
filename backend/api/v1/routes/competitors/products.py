@@ -185,6 +185,12 @@ async def update_competitor_product(
         raise HTTPException(status_code=404, detail="Competitor product not found")
 
     update_data = product_in.model_dump(exclude_unset=True)
+    address = update_data.get("competitor_product_url")
+    old_address = cp.competitor_product_url
+    if address and address != old_address and (old_address or cp.last_price_update):
+        # The price and the stock are another page's, read there or found there by a search: they say nothing
+        # about this one, and are no measure for its first price (BUG-1144). One sent with the address is kept.
+        cp.current_price, cp.last_price_update, cp.price_available = None, None, True
     for field, value in update_data.items():
         setattr(cp, field, value)
 
