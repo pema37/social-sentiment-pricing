@@ -185,18 +185,30 @@ export function RuleFormConditions({ data, errors, onChange }: RuleFormSectionPr
 
           {data.rule_type === 'viral_detection' && (
             <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">
-                Reach Threshold <span className="text-red-500">*</span>
+              <label htmlFor="viral_threshold_engagement" className="block text-sm font-medium text-gray-700 mb-1">
+                Votes and Comments <span className="text-red-500">*</span>
               </label>
               <input
+                id="viral_threshold_engagement"
                 type="number"
-                value={data.viral_threshold_reach}
-                onChange={(e) => onChange('viral_threshold_reach', e.target.value)}
+                value={data.viral_threshold_engagement}
+                onChange={(e) => onChange('viral_threshold_engagement', e.target.value)}
                 min={1}
-                placeholder="10000"
-                className={inputClass('viral_threshold_reach')}
+                placeholder="1000"
+                className={inputClass('viral_threshold_engagement')}
               />
-              {errors.viral_threshold_reach && <p className="mt-1 text-sm text-red-600">{errors.viral_threshold_reach}</p>}
+              <p className="mt-1 text-xs text-gray-500">
+                Together, on the product&apos;s ten most active Reddit posts of the last 24 hours
+              </p>
+              {data.stored?.rule_type === 'viral_detection' && data.stored.viral_threshold_reach ? (
+                <p className="mt-1 text-xs text-amber-700">
+                  This rule waits for a reach of {data.stored.viral_threshold_reach.toLocaleString()}. Reddit does not
+                  tell how many people a post reaches, so the rule has never acted. With a number here it goes by that.
+                </p>
+              ) : null}
+              {errors.viral_threshold_engagement && (
+                <p className="mt-1 text-sm text-red-600">{errors.viral_threshold_engagement}</p>
+              )}
             </div>
           )}
         </div>

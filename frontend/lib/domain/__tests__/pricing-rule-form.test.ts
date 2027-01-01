@@ -80,6 +80,7 @@ const NO_CONDITION = {
   time_days: null,
   volume_threshold: null,
   viral_threshold_reach: null,
+  viral_threshold_engagement: null,
 };
 
 describe('what the form sends', () => {
@@ -124,7 +125,7 @@ describe('what the form sends', () => {
     ['competitor_relative', { competitor_id: 'c-1', price_position: 'above' }, { competitor_id: 'c-1', price_position: 'above' }],
     ['time_based', { time_days: 'friday,monday' }, { time_days: 'monday,friday' }],
     ['volume_surge', { volume_threshold: '300' }, { volume_threshold: 300 }],
-    ['viral_detection', { viral_threshold_reach: '5000' }, { viral_threshold_reach: 5000 }],
+    ['viral_detection', { viral_threshold_engagement: '5000' }, { viral_threshold_engagement: 5000 }],
   ])('empties the old condition when the rule becomes a %s rule', (rule_type, values, sent) => {
     const request = formDataToRequest(form({ rule_type: rule_type as RuleFormData['rule_type'], ...values }));
     expect(request).toMatchObject({ rule_type, ...NO_CONDITION, ...sent });
@@ -140,7 +141,7 @@ describe('what the form sends', () => {
 
   it('leaves what the form does not show as it is', () => {
     const request = formDataToRequest(form());
-    for (const field of ['time_start', 'time_end', 'volume_window_hours', 'viral_threshold_engagement', 'viral_sentiment_min']) {
+    for (const field of ['time_start', 'time_end', 'volume_window_hours', 'viral_sentiment_min']) {
       expect(request).not.toHaveProperty(field);
     }
   });
@@ -218,6 +219,7 @@ describe('what an edit sends', () => {
     ['a sentiment, without a direction', { sentiment_direction: null }],
     ['a volume, without a threshold', { ...NO_THRESHOLD, rule_type: 'volume_surge' }],
     ['a viral post, with a reach of 0', { ...NO_THRESHOLD, rule_type: 'viral_detection', viral_threshold_reach: 0 }],
+    ['a viral post, with 0 votes and comments', { ...NO_THRESHOLD, rule_type: 'viral_detection', viral_threshold_engagement: 0 }],
     ['an undercut with a margin', { action: 'undercut_competitor', action_value: '2.00', competitor_margin_percent: '8.00' }],
     ['an undercut with a value and no margin', { action: 'undercut_competitor', action_value: '7.00' }],
     ['an undercut with a margin and a value of 0', { action: 'undercut_competitor', action_value: '0.00', competitor_margin_percent: '8.00' }],
@@ -297,9 +299,9 @@ describe('the conditions the form has no field for', () => {
     ],
     ['the hours of a surge', { rule_type: 'volume_surge', volume_threshold: 300, volume_window_hours: 48 }, { volume_window_hours: 48 }],
     [
-      'the engagement and the sentiment of a viral post',
-      { rule_type: 'viral_detection', viral_threshold_reach: 5000, viral_threshold_engagement: 900, viral_sentiment_min: '0.00' },
-      { viral_threshold_reach: 5000, viral_threshold_engagement: 900, viral_sentiment_min: '0.00' },
+      'the sentiment of a viral post',
+      { rule_type: 'viral_detection', viral_threshold_engagement: 900, viral_sentiment_min: '0.00' },
+      { viral_threshold_engagement: 900, viral_sentiment_min: '0.00' },
     ],
   ])('go into a copy of the rule: %s', (_what, conditions, sent) => {
     // As the page for a copy fills the form (app/(dashboard)/pricing/rules/new/page.tsx).
@@ -320,9 +322,9 @@ describe('the conditions the form has no field for', () => {
     ['hours of another form', { rule_type: 'time_based', time_start: '9:00', time_end: '17:00' }, ['time_start', 'time_end']],
     ['a window of 1000 hours', { rule_type: 'volume_surge', volume_threshold: 300, volume_window_hours: 1000 }, ['volume_window_hours']],
     [
-      'an engagement below 0 and a sentiment above 1',
-      { rule_type: 'viral_detection', viral_threshold_reach: 5000, viral_threshold_engagement: -1, viral_sentiment_min: '1.50' },
-      ['viral_threshold_engagement', 'viral_sentiment_min'],
+      'a sentiment above 1',
+      { rule_type: 'viral_detection', viral_threshold_engagement: 900, viral_sentiment_min: '1.50' },
+      ['viral_sentiment_min'],
     ],
   ])('stay out of the request when the API would refuse them: %s', (_what, conditions, fields) => {
     const result = validateAndTransform(ruleToFormData({ ...STORED, ...conditions }));
@@ -332,21 +334,34 @@ describe('the conditions the form has no field for', () => {
 });
 
 describe('a rule stored without the number its type goes by', () => {
-  const viral = (values: Partial<PricingRule>) =>
-    ruleToFormData({ ...STORED, rule_type: 'viral_detection', viral_threshold_engagement: 900, ...values });
+  const viral = (values: Partial<PricingRule>) => ruleToFormData({ ...STORED, rule_type: 'viral_detection', ...values });
 
-  it.each([null, 0])('can stay without a reach (%s), which counts any', (viral_threshold_reach) => {
-    const stored = viral({ viral_threshold_reach });
-    expect(stored.viral_threshold_reach).toBe('');
+  it.each([null, 0])('can stay without votes and comments (%s): it acts on what is viral for every product', (viral_threshold_engagement) => {
+    const stored = viral({ viral_threshold_engagement });
+    expect(stored.viral_threshold_engagement).toBe('');
     expect(validateAndTransform({ ...stored, name: 'New name' })).toMatchObject({
       success: true,
-      data: { name: 'New name', viral_threshold_reach: null, viral_threshold_engagement: 900 },
+      data: { name: 'New name', viral_threshold_reach: null, viral_threshold_engagement: null },
     });
-    expect(validateRuleForm({ ...stored, viral_threshold_reach: '0' })).toHaveProperty('viral_threshold_reach');
+    expect(validateRuleForm({ ...stored, viral_threshold_engagement: '0' })).toHaveProperty('viral_threshold_engagement');
   });
 
-  it('cannot lose the reach it has', () => {
-    expect(validateRuleForm({ ...viral({ viral_threshold_reach: 5000 }), viral_threshold_reach: '' })).toHaveProperty('viral_threshold_reach');
+  it('cannot lose the votes and comments it has', () => {
+    const stored = viral({ viral_threshold_engagement: 900 });
+    expect(stored.viral_threshold_engagement).toBe('900');
+    expect(validateRuleForm({ ...stored, viral_threshold_engagement: '' })).toHaveProperty('viral_threshold_engagement');
+  });
+
+  // BUG-735: the form asked for a reach only, which Reddit does not tell. No such rule ever acted.
+  it('has to go by votes and comments when it waited for a reach', () => {
+    const waiting = viral({ viral_threshold_reach: 5000 });
+    expect(validateRuleForm({ ...waiting, name: 'New name' })).toEqual({ viral_threshold_engagement: 'Enter a whole number above 0' });
+    expect(formDataToChanges(change(waiting, { viral_threshold_engagement: '300' }))).toMatchObject({
+      rule_type: 'viral_detection', viral_threshold_reach: null, viral_threshold_engagement: 300,
+    });
+
+    const both = viral({ viral_threshold_reach: 5000, viral_threshold_engagement: 900 }); // only the API could make one
+    expect(formDataToChanges(both)).toMatchObject({ viral_threshold_reach: null, viral_threshold_engagement: 900 });
   });
 
   it.each([null, 0])('shows the 200% the backend takes for a volume threshold of %s', (volume_threshold) => {
@@ -393,7 +408,7 @@ describe('what the form refuses', () => {
   it.each<[keyof RuleFormData, Partial<RuleFormData>, string[], string[]]>([
     ['sentiment_threshold', {}, ['', '1.5', '-2', '0,5'], ['-1', '0', '1']],
     ['volume_threshold', { rule_type: 'volume_surge' }, ['', '50', '100', '150.5', '100001'], ['101', '200']],
-    ['viral_threshold_reach', { rule_type: 'viral_detection' }, ['', '0', '2147483648', '1e4'], ['1', '10000']],
+    ['viral_threshold_engagement', { rule_type: 'viral_detection' }, ['', '0', '2147483648', '1e4'], ['1', '10000']],
     ['time_days', { rule_type: 'time_based' }, ['', 'someday'], ['monday']],
     ['max_change_percent', {}, ['0', '101', 'x'], ['', '0.5', '100']],
     ['min_price', {}, ['0', '-1', '$5'], ['', '0.01']],
@@ -522,7 +537,9 @@ describe('what a rule card says', () => {
     [{ rule_type: 'volume_surge', volume_threshold: 150 }, ['150% of the usual mentions']],
     [{ rule_type: 'volume_surge', volume_threshold: 0 }, ['200% of the usual mentions']], // the backend's
     [{ rule_type: 'volume_surge', volume_threshold: null }, ['200% of the usual mentions']],
-    [{ rule_type: 'viral_detection', viral_threshold_reach: 5000, viral_sentiment_min: '0.00' }, [`Reach: ${(5000).toLocaleString()}`, 'Min sentiment: 0']],
+    [{ rule_type: 'viral_detection', viral_threshold_engagement: 900, viral_sentiment_min: '0.00' }, ['At least 900 votes and comments in 24 hours', 'Min sentiment: 0']],
+    [{ rule_type: 'viral_detection', viral_threshold_reach: 5000 }, [`Waits for a reach of ${(5000).toLocaleString()}, which Reddit does not tell: never acts`]],
+    [{ rule_type: 'viral_detection' }, ['More than 1,000 votes and comments in 24 hours']], // the backend's
   ])('of the conditions of %o', (values, texts) => {
     expect(ruleConditionTexts({ ...STORED, ...values })).toEqual(texts);
   });

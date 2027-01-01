@@ -183,9 +183,9 @@ describe('an edit of a rule', () => {
     ['priority', { priority: 77 }, () => screen.getByDisplayValue('77'), '101', 'Enter a whole number from 0 to 100'],
     ['threshold', {}, () => screen.getByDisplayValue('0.55'), '1.5', 'Enter a number from -1 to 1'],
     [
-      'reach',
-      { rule_type: 'viral_detection', viral_threshold_reach: 5000 },
-      () => screen.getByDisplayValue('5000'),
+      'votes and comments',
+      { rule_type: 'viral_detection', viral_threshold_engagement: 900 },
+      () => screen.getByLabelText(/^Votes and Comments/),
       '',
       'Enter a whole number above 0',
     ],
@@ -196,6 +196,26 @@ describe('an edit of a rule', () => {
     save();
     expect(within(field.parentElement!).getByText(text)).toBeTruthy();
     expect(sent).toEqual([]);
+  });
+
+  // BUG-735
+  it('says why a rule that waits for a reach never acted, and sends votes and comments in its place', async () => {
+    edit({ rule_type: 'viral_detection', sentiment_threshold: null, viral_threshold_reach: 5000 });
+    expect(screen.getByText(new RegExp(`waits for a reach of ${(5000).toLocaleString()}\\. Reddit does not\\s+tell`))).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText(/^Votes and Comments/), { target: { value: '300' } });
+    save();
+
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({ viral_threshold_reach: null, viral_threshold_engagement: 300 });
+  });
+
+  // An edit left out what belonged to the old type until 2026-12-24, so a rule can hold a reach that never held it back.
+  it('does not say it of a rule of another type that still has a reach', () => {
+    edit({ viral_threshold_reach: 5000 });
+    click(/^Viral Detection/);
+    expect(screen.getByLabelText(/^Votes and Comments/)).toBeTruthy();
+    expect(screen.queryByText(/waits for a reach/)).toBeNull();
   });
 
   it('asks for a day when the last one was taken out', () => {

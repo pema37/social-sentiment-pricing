@@ -108,7 +108,7 @@ const MATCH_DETAILS: Labels = [
   ['surge_ratio', 'Surge', times],
   ['threshold_ratio', 'Surge threshold', times],
   ['viral_reach', 'Reach', count],
-  ['viral_engagement', 'Engagement', count],
+  ['viral_engagement', 'Votes and comments in 24 hours', count],
   ['viral_sentiment', 'Sentiment score (-1 to 1)', score],
   ['current_time', 'Checked at', timestamp],
   ['time_days', 'Days', text],

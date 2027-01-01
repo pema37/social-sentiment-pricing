@@ -8,7 +8,7 @@ from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import func, select
+from sqlmodel import and_, func, select
 
 from models.competitor import Competitor
 from models.competitor_product import CompetitorProduct
@@ -65,38 +65,38 @@ class SignalProcessor:
         )
 
     async def _get_sentiment_signals(self, product_id: UUID) -> tuple[Decimal | None, Decimal | None]:
-        """Get current sentiment and 24h change."""
-
+        """The mood of the posts written in the last 24 hours, and its change against those of the 24 before."""
         now = datetime.now(UTC)
-        last_24h = now - timedelta(hours=24)
-        last_48h = now - timedelta(hours=48)
+        day = timedelta(hours=24)
 
-        # Current sentiment (last 24h average)
-        current_stmt = select(func.avg(Sentiment.compound_score)).where(
-            Sentiment.product_id == product_id, Sentiment.analyzed_at >= last_24h
-        )
-        result = await self.db.execute(current_stmt)
-        current_avg = result.scalar()
-
-        if current_avg is None:
+        current = await self._average_score(product_id, now - day, now)
+        if current is None:
             return None, None
+        previous = await self._average_score(product_id, now - 2 * day, now - day)
+        return current, None if previous is None else current - previous
 
-        current_score = Decimal(str(current_avg)).quantize(Decimal("0.001"))
+    async def _average_score(self, product_id: UUID, start: datetime, end: datetime) -> Decimal | None:
+        """
+        The average score of the product's posts written from `start` to `end`, None without one.
 
-        # Previous 24h sentiment
-        prev_stmt = select(func.avg(Sentiment.compound_score)).where(
-            Sentiment.product_id == product_id, Sentiment.analyzed_at >= last_48h, Sentiment.analyzed_at < last_24h
+        A score has only the time it was made (Sentiment.analyzed_at), which can be months after the post was
+        written: a new product's first fetch takes the newest posts there are, however old. They counted as
+        today's mood (BUG-736). So the time is that of the stored post with the score's link. A score without
+        such a post (a text the merchant had analysed) counts from the time it was made.
+        """
+        written_at = func.coalesce(SocialMention.published_at, Sentiment.analyzed_at)
+        stmt = (
+            select(func.avg(Sentiment.compound_score))
+            .outerjoin(SocialMention, and_(SocialMention.product_id == product_id, SocialMention.url == Sentiment.url))
+            .where(
+                Sentiment.product_id == product_id,
+                Sentiment.analyzed_at >= start,  # no post is scored before it is written
+                written_at >= start,
+                written_at < end,
+            )
         )
-        result = await self.db.execute(prev_stmt)
-        prev_avg = result.scalar()
-
-        if prev_avg is None:
-            return current_score, None
-
-        prev_score = Decimal(str(prev_avg)).quantize(Decimal("0.001"))
-        change = current_score - prev_score
-
-        return current_score, change.quantize(Decimal("0.001"))
+        average = (await self.db.execute(stmt)).scalar()
+        return None if average is None else Decimal(str(average)).quantize(Decimal("0.001"))
 
     def calculate_price_impact(self, signals: MarketSignals, product: Product) -> dict:
         """Calculate price impact factors from signals."""
@@ -150,7 +150,13 @@ class SignalProcessor:
         return count_24h, baseline
 
     async def _get_viral_signals(self, product_id: UUID) -> tuple[bool, int, int, Decimal | None]:
-        """Detect viral content."""
+        """
+        How much attention the product's posts of the last 24 hours get: (viral, reach, engagement, mood).
+
+        The ten with the most votes and comments (engagement) count. The reach is how many followers their
+        authors have, which Reddit does not tell: 0 for its posts. A pricing rule with a number of its own goes
+        by that one, not by `viral`, which is the same for every product (RuleEvaluator).
+        """
 
         now = datetime.now(UTC)
         last_24h = now - timedelta(hours=24)
@@ -175,21 +181,24 @@ class SignalProcessor:
         # Viral threshold: reach > 10000 or engagement > 1000
         viral_detected = total_reach > 10000 or total_engagement > 1000
 
-        # Get sentiment of viral posts
-        viral_sentiment = None
-        if viral_detected and top_posts:
-            sent_stmt = (
-                select(Sentiment)
-                .where(Sentiment.product_id == product_id)
-                .order_by(Sentiment.analyzed_at.desc())
-                .limit(1)
-            )
-            result = await self.db.execute(sent_stmt)
-            sent = result.scalars().first()
-            if sent:
-                viral_sentiment = sent.compound_score
+        return viral_detected, total_reach, total_engagement, await self._mood_of(product_id, top_posts)
 
-        return viral_detected, total_reach, total_engagement, viral_sentiment
+    async def _mood_of(self, product_id: UUID, posts: list[SocialMention]) -> Decimal | None:
+        """
+        The average score of these posts, each counted by its votes and comments; None while none is scored.
+        Until 2026-12-31 it was the score of whichever post of the product was scored last.
+        """
+        weights = {post.url: max(post.engagement_count or 0, 1) for post in posts if post.url}
+        if not weights:
+            return None
+        stmt = select(Sentiment.url, Sentiment.compound_score).where(
+            Sentiment.product_id == product_id, Sentiment.url.in_(list(weights))
+        )
+        scores = (await self.db.execute(stmt)).all()
+        if not scores:
+            return None
+        weighted = sum(score * weights[url] for url, score in scores)
+        return (weighted / sum(weights[url] for url, _score in scores)).quantize(Decimal("0.001"))
 
     async def _get_competitor_prices(self, product_id: UUID) -> dict[UUID, Decimal]:
         """
@@ -286,27 +295,12 @@ class SignalProcessor:
         return list(reversed(counts))
 
     async def _get_daily_sentiment(self, product_id: UUID, days: int = 7) -> list[Decimal | None]:
-        """Get average sentiment for each of the last N days."""
-
+        """The mood of the posts written on each of the last `days` days, the oldest day first."""
         now = datetime.now(UTC)
-        sentiments = []
-
-        for i in range(days):
-            day_end = now - timedelta(days=i)
-            day_start = now - timedelta(days=i + 1)
-
-            stmt = select(func.avg(Sentiment.compound_score)).where(
-                Sentiment.product_id == product_id, Sentiment.analyzed_at >= day_start, Sentiment.analyzed_at < day_end
-            )
-            result = await self.db.execute(stmt)
-            avg = result.scalar()
-
-            if avg is not None:
-                sentiments.append(Decimal(str(avg)).quantize(Decimal("0.001")))
-            else:
-                sentiments.append(None)
-
-        return list(reversed(sentiments))
+        return [
+            await self._average_score(product_id, now - timedelta(days=age + 1), now - timedelta(days=age))
+            for age in reversed(range(days))
+        ]
 
     def _calculate_growth_rate(self, daily_counts: list[int]) -> Decimal:
         """

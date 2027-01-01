@@ -93,8 +93,8 @@ class Session:
             self.added.extend(SocialMention(**row) for row in rows)
             return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [row["id"] for row in rows]))
         if any(column.get("name") == "source_id" for column in statement.column_descriptions):
-            # fetch_for_product's look for posts stored already (2026-12-11): none is.
-            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+            # fetch_for_product's looks for posts stored already (2026-12-11): none is.
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []), all=lambda: [])
         return SimpleNamespace(
             scalar_one_or_none=lambda: self.rows,
             scalars=lambda: SimpleNamespace(all=lambda: self.rows),

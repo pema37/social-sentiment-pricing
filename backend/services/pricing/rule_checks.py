@@ -12,12 +12,14 @@ from typing import Any
 from models.pricing_rule import RuleAction, RuleType
 from schemas.product import MAX_PRICE
 
-# The values rule_problem() reads.
+# The values rule_problem() reads, and the votes of a viral rule: beside a stored reach they would change nothing.
 CHECKED_TOGETHER = (
     "rule_type",
     "sentiment_threshold",
     "time_start",
     "time_end",
+    "viral_threshold_reach",
+    "viral_threshold_engagement",
     "action",
     "action_value",
     "competitor_margin_percent",
@@ -34,6 +36,13 @@ def rule_problem(values: Mapping[str, Any]) -> str | None:
     """
     if values["rule_type"] == RuleType.SENTIMENT_THRESHOLD and values["sentiment_threshold"] is None:
         return "A sentiment rule needs a sentiment threshold."
+
+    if values["rule_type"] == RuleType.VIRAL_DETECTION and values["viral_threshold_reach"]:
+        # Such a rule never acts (RuleEvaluator, BUG-735).
+        return (
+            "Reddit does not tell how many people a post reaches. "
+            "Leave the reach empty and enter a number of votes and comments instead."
+        )
 
     # The evaluator looks at the hours only when it has both.
     if bool(values["time_start"]) != bool(values["time_end"]):

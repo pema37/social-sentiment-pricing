@@ -97,6 +97,7 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from uuid import UUID
 
+from sqlalchemy import update
 from sqlalchemy.dialects.postgresql import insert
 from sqlmodel import select
 
@@ -641,6 +642,37 @@ async def _new_mentions(session, product_id, collected: list) -> list:
     return [item for key, item in fresh.items() if key not in stored]
 
 
+async def _update_engagement(session, product_id, collected: list) -> bool:
+    """
+    Notes the votes and comments that posts stored already have by now, and returns whether any changed. A post
+    is stored soon after it was written, with the few it has then, and a viral one is known by them (BUG-735).
+    Only what the fetch found again: a post that newer ones have pushed out of its searches keeps its last number.
+    """
+    from models.social_mention import SocialMention
+
+    counts = {(item.source.value, item.source_id): item.engagement_count for item in collected}
+    changed = []
+    for source in {source for source, _source_id in counts}:
+        stored = await session.execute(
+            select(SocialMention.id, SocialMention.source_id, SocialMention.engagement_count).where(
+                SocialMention.product_id == product_id,
+                SocialMention.source == source,
+                SocialMention.source_id.in_([source_id for s, source_id in counts if s == source]),
+            )
+        )
+        changed += [
+            {"id": id_, "engagement_count": counts[source, source_id]}
+            for id_, source_id, count in stored.all()
+            if count != counts[source, source_id]
+        ]
+    if changed:
+        changed.sort(key=lambda row: row["id"])  # two fetches of the product change them in one order
+        # With a WHERE beside the ids, a row deleted in the meantime is no error.
+        ours = update(SocialMention).where(SocialMention.product_id == product_id)
+        await session.execute(ours.execution_options(synchronize_session=None), changed)
+    return bool(changed)
+
+
 async def _store_mentions(session, mentions: list) -> list:
     """
     Stores `mentions` and returns those it stored. A post that another fetch of the product stored
@@ -752,6 +784,10 @@ async def _fetch_for_product(task_self, product_id: str):
 
         if mentions:
             mentions = await _store_mentions(session, mentions)
+        # After them: a new post takes the product's row first, as the product's deletion does. With posts locked before
+        # it, a fetch and a deletion could each wait for the other.
+        updated = await _update_engagement(session, product.id, collected)
+        if mentions or updated:
             await session.commit()
         if mentions:
             await _broadcast_new_mentions(product, mentions)

@@ -114,7 +114,7 @@ describe('what triggered it', () => {
     ).toEqual([
       ['Rule type', 'Viral Detection'],
       ['Reach', '12,000'],
-      ['Engagement', '1'],
+      ['Votes and comments in 24 hours', '1'],
     ]);
   });
 

@@ -502,6 +502,7 @@ TOGETHER = [
     ({"min_price": "50", "max_price": "40"}, "minimum price"),
     ({"sentiment_threshold": None}, "sentiment threshold"),
     ({"time_start": "09:00"}, "start and an end time"),
+    ({"rule_type": "viral_detection", "viral_threshold_reach": 5000}, "votes and comments"),  # BUG-735
 ]
 
 
@@ -525,6 +526,21 @@ async def test_a_stored_rule_that_cannot_work_can_be_renamed_and_switched_off_bu
     assert "percentage above 0" in refused.json()["detail"]
     rule = await stored(session_factory, rule_id)
     assert (rule.name, rule.is_active) == ("Broken", False)
+
+
+async def test_a_rule_that_asks_for_a_reach_is_told_to_leave_it_empty(api, session_factory):
+    """BUG-735: votes and comments beside the stored reach would be stored, and the rule would still never act."""
+    rule_id = await a_stored_rule(
+        session_factory, api.user_id, rule_type=RuleType.VIRAL_DETECTION, viral_threshold_reach=5000
+    )
+
+    refused = await change(api, rule_id, viral_threshold_engagement=300)
+    assert (refused.status_code, "Leave the reach empty" in refused.json()["detail"]) == (422, True)
+
+    accepted = await change(api, rule_id, viral_threshold_engagement=300, viral_threshold_reach=None)
+    assert accepted.status_code == 200, accepted.text
+    rule = await stored(session_factory, rule_id)
+    assert (rule.viral_threshold_reach, rule.viral_threshold_engagement) == (None, 300)
 
 
 @pytest.mark.parametrize("hour", ["time_start", "time_end"])

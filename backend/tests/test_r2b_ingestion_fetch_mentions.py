@@ -37,6 +37,7 @@ from uuid import uuid4
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import event
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.ext.compiler import compiles
@@ -424,6 +425,43 @@ class TestTheMentionsFound:
         assert len(await store.mentions()) == 1
         assert (again["status"], again["mentions_saved"], again["mentions_skipped"]) == ("success", 0, 1)
         store.broadcast.assert_awaited_once()  # the first run's
+
+    async def test_the_votes_of_a_post_stored_already_follow_what_a_fetch_finds(self, store, reddit, credentials):
+        """BUG-735: a post is stored within the half hour, with the few votes it has then, and kept that number."""
+        blue, red = store.product(), store.product(name="Red Widget")
+        reddit.answers["blue widget"] = [Submission("p1", "Blue Widget arrived", score=1), Submission("p2", "Broke")]
+        await fetch(blue)
+        store.products.reverse()  # the product query now finds `red`, which gets copies of its own
+        await fetch(red)
+        reddit.answers["blue widget"][0].score = 2400
+        reddit.answers["blue widget"][0].title = "Another title"
+
+        again = await fetch(red)
+
+        votes = {(m.product_id, m.source_id): m.engagement_count for m in await store.mentions()}
+        assert votes == {(blue.id, "p1"): 3, (blue.id, "p2"): 42, (red.id, "p1"): 2402, (red.id, "p2"): 42}
+        assert {m.content for m in await store.mentions()} == {"Blue Widget arrived", "Broke"}
+        assert (again["status"], again["mentions_saved"], again["mentions_skipped"]) == ("success", 0, 2)
+        assert store.broadcast.await_count == 2  # the first run of each
+
+    async def test_new_posts_are_stored_before_the_votes_are_noted(self, store, reddit, credentials):
+        """
+        A new post takes its product's row, and so does the product's deletion, before it takes the posts. A fetch that
+        had locked a post before it stored a new one could wait for the deletion while that waits for the fetch.
+        """
+        product = store.product()
+        reddit.answers["blue widget"] = [Submission("p1", "Blue Widget arrived", score=1)]
+        await fetch(product)
+        reddit.answers["blue widget"] = [Submission("p1", "Blue Widget arrived", score=9), Submission("p2", "Broke")]
+        written = []
+
+        def note(_connection, _cursor, statement, *_rest):
+            written.extend(word for word in ("INSERT", "UPDATE") if statement.startswith(word))
+
+        event.listen(store.engine.sync_engine, "before_cursor_execute", note)
+        await fetch(product)
+
+        assert written == ["INSERT", "UPDATE"]
 
     async def test_a_post_another_fetch_stores_at_the_same_moment_is_passed_over(
         self, store, reddit, credentials, monkeypatch

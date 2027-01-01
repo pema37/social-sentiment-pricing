@@ -41,7 +41,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
+from sqlmodel import and_, func, select
 
 from .rule_evaluator import MarketSignals
 
@@ -469,9 +469,10 @@ class ConfidenceCalculator:
             return Decimal("0.5")
 
         elif rule_type == "viral_detection":
-            if signals.viral_reach >= 100000:
+            # Ten times what counts as viral, or five times (SignalProcessor). Reddit tells no reach.
+            if signals.viral_reach >= 100000 or signals.viral_engagement >= 10000:
                 return Decimal("0.9")
-            elif signals.viral_reach >= 50000:
+            elif signals.viral_reach >= 50000 or signals.viral_engagement >= 5000:
                 return Decimal("0.75")
             return Decimal("0.6")
 
@@ -580,19 +581,23 @@ class ConfidenceCalculator:
     async def _calculate_sentiment_volatility(self, product_id: UUID, days: int = 7) -> Decimal | None:
         """
         Sentiment volatility: half the standard deviation of the compound scores of the
-        product's 100 latest analysed posts of the last `days` (scores run from -1 to 1), capped
+        product's 100 latest scored posts written in the last `days` (scores run from -1 to 1), capped
         at 0.5, to the hundredth. None with fewer than 5 posts (until 2026-12-16: 0.05, "stable").
         It is the spread of the posts' scores, not a change over time. Fetches the scores only,
         not the posts' texts (every generation reads them).
         """
         from models.sentiment import Sentiment
+        from models.social_mention import SocialMention
 
         cutoff = datetime.now(UTC) - timedelta(days=days)
+        # As SignalProcessor._average_score (BUG-736): the time of the post, not that of its scoring.
+        written_at = func.coalesce(SocialMention.published_at, Sentiment.analyzed_at)
 
         result = await self.db.execute(
             select(Sentiment.compound_score)
-            .where(Sentiment.product_id == product_id, Sentiment.analyzed_at >= cutoff)
-            .order_by(Sentiment.analyzed_at.desc())
+            .outerjoin(SocialMention, and_(SocialMention.product_id == product_id, SocialMention.url == Sentiment.url))
+            .where(Sentiment.product_id == product_id, Sentiment.analyzed_at >= cutoff, written_at >= cutoff)
+            .order_by(written_at.desc())
             .limit(100)
         )
         scores = list(result.scalars().all())

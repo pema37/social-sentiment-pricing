@@ -509,24 +509,29 @@ class RuleEvaluator:
         return None
 
     def _eval_viral_detection(self, rule: PricingRule, signals: MarketSignals) -> dict | None:
-        """Evaluate viral detection rule."""
+        """
+        Evaluate viral detection rule: by the rule's own numbers, else by what counts as viral for every product.
 
-        if not signals.viral_detected:
+        Reddit does not tell how many people a post reaches, so a rule that asks for a reach never acts. The form
+        asked for nothing else until 2026-12-31 (BUG-735); now it asks for votes and comments, and the API
+        refuses a reach (rule_checks.py).
+        """
+        reach, engagement = rule.viral_threshold_reach or 0, rule.viral_threshold_engagement or 0
+        if reach or engagement:
+            viral = signals.viral_reach >= reach and signals.viral_engagement >= engagement
+        else:
+            viral = signals.viral_detected
+        if not viral:
             return None
 
-        reach_ok = signals.viral_reach >= (rule.viral_threshold_reach or 0)
-        engagement_ok = signals.viral_engagement >= (rule.viral_threshold_engagement or 0)
+        # A rule that asks for a mood waits until one of the posts is scored.
+        mood, wanted = signals.viral_sentiment, rule.viral_sentiment_min
+        if wanted is not None and (mood is None or mood < wanted):
+            return None
 
-        sentiment_ok = True
-        if rule.viral_sentiment_min is not None and signals.viral_sentiment is not None:
-            sentiment_ok = signals.viral_sentiment >= rule.viral_sentiment_min
-
-        if reach_ok and engagement_ok and sentiment_ok:
-            return {
-                "rule_type": "viral_detection",
-                "viral_reach": signals.viral_reach,
-                "viral_engagement": signals.viral_engagement,
-                "viral_sentiment": None if signals.viral_sentiment is None else float(signals.viral_sentiment),
-            }
-
-        return None
+        return {
+            "rule_type": "viral_detection",
+            "viral_reach": signals.viral_reach or None,  # None: nobody tells it
+            "viral_engagement": signals.viral_engagement,
+            "viral_sentiment": None if mood is None else float(mood),
+        }

@@ -315,5 +315,8 @@ class ReasoningGenerator:
 
     @staticmethod
     def _viral_detail(details: dict) -> str:
-        reach = details.get("viral_reach", 0)
-        return f"Viral content detected (reach: {reach:,})."
+        engagement, reach = details.get("viral_engagement") or 0, details.get("viral_reach") or 0
+        found = [f"{engagement:,} votes and comments in 24 hours"] if engagement else []
+        if reach:
+            found.append(f"reach: {reach:,}")
+        return f"Viral content detected ({', '.join(found)})." if found else "Viral content detected."

@@ -16,6 +16,7 @@ import pytest
 from sqlalchemy import delete
 
 from models.price_recommendation import PriceRecommendation
+from models.pricing_rule import RuleType
 from models.pricing_settings import PricingSettings
 from tests.test_r3b_gen_a_pricing_routes import (  # noqa: F401  fixtures and helpers
     TABLES,
@@ -169,6 +170,24 @@ async def test_the_diagnosis_says_why_nothing_is_recommended(api, session_factor
 
     assert (body["recommendations"], body["summary"]["can_generate"]) == ([], False)
     assert named(body, "NO_RECOMMENDATION_GENERATED") == [f"NO_RECOMMENDATION_GENERATED: {why}"]
+
+
+async def test_a_viral_rule_that_asks_for_a_reach_is_named(api, session_factory):  # noqa: F811
+    """It never acts (BUG-735), and looked like one whose time has not come."""
+    api.user_id = await a_merchant(session_factory)
+    product_id = await a_product(session_factory, api.user_id)
+    viral = {"product_id": product_id, "rule_type": RuleType.VIRAL_DETECTION}
+    await a_rule(session_factory, api.user_id, "Old", viral_threshold_reach=5000, **viral)
+    await a_rule(session_factory, api.user_id, "New", viral_threshold_engagement=300, **viral)
+    await a_rule(session_factory, api.user_id, "Off", viral_threshold_reach=5000, is_active=False, **viral)
+
+    body = await diagnose(api, product_id)
+
+    assert named(body, "RULE_WAITS_FOR_REACH") == [
+        "RULE_WAITS_FOR_REACH: Rule 'Old' asks for a reach, which Reddit does not tell, so it never acts. Give it a "
+        "number of votes and comments instead"
+    ]
+    assert (body["signals"]["viral_engagement"], body["signals"]["viral_sentiment"]) == (0, None)
 
 
 async def test_a_sold_out_page_is_named_when_another_page_counts_instead(api, session_factory):  # noqa: F811

@@ -56,6 +56,7 @@ from models.pricing_rule import PricingRule
 from models.product import Product
 from models.recommendation_outcome import OutcomeLabel, RecommendationOutcome
 from models.sentiment import Sentiment
+from models.social_mention import SocialMention
 from models.user import User
 
 pytest.importorskip(
@@ -65,7 +66,16 @@ pytest.importorskip(
 
 TABLES = [
     model.__table__
-    for model in (User, Product, PricingRule, PriceRecommendation, PriceHistory, Sentiment, RecommendationOutcome)
+    for model in (
+        User,
+        Product,
+        PricingRule,
+        PriceRecommendation,
+        PriceHistory,
+        Sentiment,
+        SocialMention,
+        RecommendationOutcome,
+    )
 ]
 
 NEUTRAL = Decimal("0.5")

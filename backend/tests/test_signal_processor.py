@@ -290,60 +290,22 @@ class TestGatherSignals:
 
 
 class TestGetSentimentSignals:
-    @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    @patch(f"{SERVICE_PATH}.func")
-    async def test_returns_none_when_no_data(self, mock_func, mock_select):
-        mock_select.return_value.where.return_value = MagicMock()
-        db = make_mock_db()
-        mock_result = MagicMock()
-        mock_result.scalar.return_value = None
-        db.execute.return_value = mock_result
-
-        sp = SignalProcessor(db)
-        score, change = await sp._get_sentiment_signals(PRODUCT_ID)
-        assert score is None
-        assert change is None
+    """Which posts count for which day is tested on a database, in test_mood_of_the_posts.py."""
 
     @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    @patch(f"{SERVICE_PATH}.func")
-    async def test_returns_score_with_no_previous(self, mock_func, mock_select):
-        mock_select.return_value.where.return_value = MagicMock()
-        db = make_mock_db()
+    @pytest.mark.parametrize(
+        ("today", "yesterday", "expected"),
+        [
+            pytest.param(None, Decimal("0.600"), (None, None), id="no post today"),
+            pytest.param(Decimal("0.750"), None, (Decimal("0.750"), None), id="no post yesterday"),
+            pytest.param(Decimal("0.750"), Decimal("0.600"), (Decimal("0.750"), Decimal("0.150")), id="both"),
+        ],
+    )
+    async def test_the_score_and_its_change(self, today, yesterday, expected):
+        sp = SignalProcessor(make_mock_db())
+        sp._average_score = AsyncMock(side_effect=[today, yesterday])
 
-        # First call: current avg
-        result1 = MagicMock()
-        result1.scalar.return_value = 0.75
-        # Second call: previous avg = None
-        result2 = MagicMock()
-        result2.scalar.return_value = None
-
-        db.execute.side_effect = [result1, result2]
-
-        sp = SignalProcessor(db)
-        score, change = await sp._get_sentiment_signals(PRODUCT_ID)
-        assert score == Decimal("0.750")
-        assert change is None
-
-    @pytest.mark.asyncio
-    @patch(f"{SERVICE_PATH}.select")
-    @patch(f"{SERVICE_PATH}.func")
-    async def test_returns_score_and_change(self, mock_func, mock_select):
-        mock_select.return_value.where.return_value = MagicMock()
-        db = make_mock_db()
-
-        result1 = MagicMock()
-        result1.scalar.return_value = 0.75
-        result2 = MagicMock()
-        result2.scalar.return_value = 0.60
-
-        db.execute.side_effect = [result1, result2]
-
-        sp = SignalProcessor(db)
-        score, change = await sp._get_sentiment_signals(PRODUCT_ID)
-        assert score == Decimal("0.750")
-        assert change == Decimal("0.150")
+        assert await sp._get_sentiment_signals(PRODUCT_ID) == expected
 
 
 # ============================================================
@@ -449,23 +411,23 @@ class TestGetViralSignals:
         db = make_mock_db()
 
         # Top posts with high engagement
-        post1 = MagicMock(author_followers=5000, engagement_count=800)
-        post2 = MagicMock(author_followers=8000, engagement_count=600)
+        post1 = MagicMock(author_followers=5000, engagement_count=800, url="https://reddit.com/1")
+        post2 = MagicMock(author_followers=8000, engagement_count=600, url="https://reddit.com/2")
         top_posts_result = MagicMock()
         top_posts_result.scalars.return_value.all.return_value = [post1, post2]
 
-        # Sentiment query for viral posts
-        sent_mock = MagicMock(compound_score=Decimal("0.8"))
-        sent_result = MagicMock()
-        sent_result.scalars.return_value.first.return_value = sent_mock
+        # The scores of these posts
+        scores = MagicMock()
+        scores.all.return_value = [(post1.url, Decimal("0.8")), (post2.url, Decimal("-0.2"))]
 
-        db.execute.side_effect = [top_posts_result, sent_result, sent_result]
+        db.execute.side_effect = [top_posts_result, scores]
 
         sp = SignalProcessor(db)
-        viral, reach, engagement, _sentiment = await sp._get_viral_signals(PRODUCT_ID)
+        viral, reach, engagement, sentiment = await sp._get_viral_signals(PRODUCT_ID)
         assert viral is True  # reach=13000 > 10000
         assert reach == 13000
         assert engagement == 1400
+        assert sentiment == Decimal("0.371")  # (0.8 x 800 - 0.2 x 600) / 1400
 
     @pytest.mark.asyncio
     @patch(f"{SERVICE_PATH}.select")
@@ -478,7 +440,7 @@ class TestGetViralSignals:
 
         db = make_mock_db()
 
-        post = MagicMock(author_followers=100, engagement_count=50)
+        post = MagicMock(author_followers=100, engagement_count=50, url=None)
         result_mock = MagicMock()
         result_mock.scalars.return_value.all.return_value = [post]
         db.execute.return_value = result_mock

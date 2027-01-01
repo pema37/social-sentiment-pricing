@@ -130,7 +130,7 @@ export const ruleFormSchema = z.object({
   price_position: z.string(),
   time_days: z.string(),
   volume_threshold: z.string(),
-  viral_threshold_reach: z.string(),
+  viral_threshold_engagement: z.string(),
   action: z.enum(ruleActions),
   action_value: z.string(),
   max_change_percent: z.string(),
@@ -182,11 +182,15 @@ export const ruleFormSchema = z.object({
       }
       break;
     case 'viral_detection': {
-      // A rule stored without a reach counts any, and can stay so.
-      const canBeEmpty = data.stored?.rule_type === 'viral_detection' && !data.stored.viral_threshold_reach;
-      const reach = data.viral_threshold_reach.trim();
-      if ((reach || !canBeEmpty) && !isInField(reach, { min: 1, max: MAX_WHOLE_NUMBER, whole: true, message: '' })) {
-        refuse('viral_threshold_reach', 'Enter a whole number above 0');
+      // A rule stored without a number goes by what is viral for every product, and can stay so.
+      const { rule_type, viral_threshold_reach, viral_threshold_engagement } = data.stored ?? {};
+      const canBeEmpty = rule_type === 'viral_detection' && !viral_threshold_reach && !viral_threshold_engagement;
+      const engagement = data.viral_threshold_engagement.trim();
+      if (
+        (engagement || !canBeEmpty) &&
+        !isInField(engagement, { min: 1, max: MAX_WHOLE_NUMBER, whole: true, message: '' })
+      ) {
+        refuse('viral_threshold_engagement', 'Enter a whole number above 0');
       }
       break;
     }
@@ -310,7 +314,7 @@ export const DEFAULT_FORM_DATA: RuleFormData = {
   price_position: '',
   time_days: '',
   volume_threshold: '',
-  viral_threshold_reach: '',
+  viral_threshold_engagement: '',
   action: 'increase_percent',
   action_value: '',
   max_change_percent: '',
@@ -348,7 +352,7 @@ export function ruleToFormData(rule: Partial<PricingRule>): RuleFormData {
       rule.volume_threshold || (rule.rule_type === 'volume_surge' ? DEFAULT_VOLUME_PERCENT : null)
     ),
     // 0 is none, too.
-    viral_threshold_reach: decimalToFormString(rule.viral_threshold_reach || null),
+    viral_threshold_engagement: decimalToFormString(rule.viral_threshold_engagement || null),
     action: rule.action ?? 'increase_percent',
     action_value: rule.action === 'undercut_competitor' ? undercutPercent(rule) : decimalToFormString(rule.action_value),
     max_change_percent: decimalToFormString(rule.max_change_percent),
@@ -393,9 +397,9 @@ const isHour = (time: string | null | undefined) => /^([01]\d|2[0-3]):[0-5]\d$/.
 function conditionsWithoutField({ stored, rule_type }: RuleFormData): Partial<CreatePricingRuleRequest> {
   if (!stored) return {};
   if (stored.rule_type !== rule_type) {
-    return { time_start: null, time_end: null, viral_threshold_engagement: null, viral_sentiment_min: null };
+    return { time_start: null, time_end: null, viral_sentiment_min: null };
   }
-  const { time_start, time_end, volume_window_hours, viral_threshold_engagement, viral_sentiment_min } = stored;
+  const { time_start, time_end, volume_window_hours, viral_sentiment_min } = stored;
   const fits = (value: string | number | null | undefined, field: Omit<NumberField, 'message'>) =>
     isInField(decimalToFormString(value), { ...field, message: '' });
   switch (rule_type) {
@@ -404,10 +408,7 @@ function conditionsWithoutField({ stored, rule_type }: RuleFormData): Partial<Cr
     case 'volume_surge':
       return fits(volume_window_hours, { min: 1, max: 720, whole: true }) ? { volume_window_hours } : {};
     case 'viral_detection':
-      return {
-        ...(fits(viral_threshold_engagement, { min: 0, max: MAX_WHOLE_NUMBER, whole: true }) && { viral_threshold_engagement }),
-        ...(fits(viral_sentiment_min, { min: -1, max: 1 }) && { viral_sentiment_min }),
-      };
+      return fits(viral_sentiment_min, { min: -1, max: 1 }) ? { viral_sentiment_min } : {};
     default:
       return {};
   }
@@ -447,7 +448,9 @@ export function formDataToRequest(form: RuleFormData): CreatePricingRuleRequest 
     price_position: forType('competitor_relative', asksForPosition ? form.price_position || null : null),
     time_days: forType('time_based', parseWeekdays(form.time_days).join(',') || null),
     volume_threshold: forType('volume_surge', parseInteger(form.volume_threshold) ?? null),
-    viral_threshold_reach: forType('viral_detection', parseInteger(form.viral_threshold_reach) ?? null),
+    // A rule with a reach never acts: Reddit does not tell one. The form asked for it until 2026-12-31 (BUG-735).
+    viral_threshold_reach: null,
+    viral_threshold_engagement: forType('viral_detection', parseInteger(form.viral_threshold_engagement) ?? null),
     ...conditionsWithoutField(form),
 
     action: form.action,
@@ -494,6 +497,8 @@ export function formDataToChanges(form: RuleFormData, sentBefore: string[] = [])
   if (stored?.action === 'undercut_competitor' && !Number(stored.competitor_margin_percent) && !Number(stored.action_value)) {
     delete loaded.action_value;
   }
+  // The form says that the rule waits for a reach and will go by the votes and comments: also when it has some already.
+  if (stored?.rule_type === 'viral_detection' && stored.viral_threshold_reach) delete loaded.viral_threshold_reach;
   const changed = Object.entries(request)
     .filter(([field, value]) => sentBefore.includes(field) || JSON.stringify(value) !== JSON.stringify(loaded[field]))
     .flatMap(([field]) => FIELDS_TOGETHER.find((fields) => fields.includes(field)) ?? [field]);
@@ -826,14 +831,15 @@ export function ruleConditionTexts(rule: PricingRule): string[] {
       ];
     case 'volume_surge':
       return [`${rule.volume_threshold || DEFAULT_VOLUME_PERCENT}% of the usual mentions`];
-    case 'viral_detection':
+    case 'viral_detection': {
+      const { viral_threshold_reach: reach, viral_threshold_engagement: engagement } = rule;
       return [
-        ...(rule.viral_threshold_reach ? [`Reach: ${rule.viral_threshold_reach.toLocaleString()}`] : []),
-        ...(rule.viral_threshold_engagement
-          ? [`Engagement: ${rule.viral_threshold_engagement.toLocaleString()}`]
-          : []),
+        ...(reach ? [`Waits for a reach of ${reach.toLocaleString()}, which Reddit does not tell: never acts`] : []),
+        ...(engagement ? [`At least ${engagement.toLocaleString()} votes and comments in 24 hours`] : []),
+        ...(!reach && !engagement ? ['More than 1,000 votes and comments in 24 hours'] : []), // the backend's
         ...(rule.viral_sentiment_min !== null ? [`Min sentiment: ${plain(rule.viral_sentiment_min)}`] : []),
       ];
+    }
     default:
       return [];
   }

@@ -100,9 +100,11 @@ class _RuleValues(StoredNumbers):
         default=None, ge=1, le=100_000, description="Percent of the usual mentions a day: 200 is twice as many"
     )
 
+    # Refused above 0 (services/pricing/rule_checks.py): Reddit does not tell the reach of a post.
     viral_threshold_reach: int | None = Field(default=None, ge=0, le=MAX_INTEGER)
+    # Votes and comments of the product's ten most active posts of the last 24 hours, together. None: over 1,000.
     viral_threshold_engagement: int | None = Field(default=None, ge=0, le=MAX_INTEGER)
-    viral_sentiment_min: Decimal | None = Field(default=None, ge=-1, le=1)
+    viral_sentiment_min: Decimal | None = Field(default=None, ge=-1, le=1)  # of those posts
 
     min_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)
     max_price: Decimal | None = Field(default=None, gt=0, le=MAX_PRICE)

@@ -838,8 +838,8 @@ class TestEvalViralDetection:
         result = self.evaluator._eval_viral_detection(rule, signals)
         assert result is not None
 
-    def test_sentiment_min_with_no_viral_sentiment(self):
-        """When viral_sentiment is None, sentiment check passes."""
+    def test_a_wanted_mood_that_nobody_knows_yet_is_not_met(self):
+        """BUG-735: a viral post that no one had scored yet passed for one in the mood the merchant wants."""
         rule = make_rule(
             viral_threshold_reach=0,
             viral_threshold_engagement=0,
@@ -851,9 +851,26 @@ class TestEvalViralDetection:
             viral_engagement=100,
             viral_sentiment=None,
         )
+        assert self.evaluator._eval_viral_detection(rule, signals) is None
+
+    @pytest.mark.parametrize(("votes", "matches"), [(299, False), (300, True), (5000, True)])
+    def test_a_rules_own_number_decides_and_not_the_bound_of_every_product(self, votes, matches):
+        """BUG-735: a rule for 300 votes and comments waited for the 1,000 that make any product viral."""
+        rule = make_rule(viral_threshold_engagement=300)
+        signals = make_signals(viral_detected=votes > 1000, viral_reach=0, viral_engagement=votes)
+
         result = self.evaluator._eval_viral_detection(rule, signals)
-        # sentiment_ok defaults to True when viral_sentiment is None
-        assert result is not None
+
+        assert (result is not None) is matches
+        if matches:
+            assert (result["viral_engagement"], result["viral_reach"]) == (votes, None)  # nobody tells the reach
+
+    def test_a_rule_that_waits_for_a_reach_does_not_act_on_reddit_posts(self):
+        """Reddit does not tell the reach. Such a rule is an old one: a new one is refused (rule_checks.py)."""
+        rule = make_rule(viral_threshold_reach=5000)
+        signals = make_signals(viral_detected=True, viral_reach=0, viral_engagement=90000)
+
+        assert self.evaluator._eval_viral_detection(rule, signals) is None
 
     def test_result_contains_viral_sentiment(self):
         rule = make_rule(viral_threshold_reach=0, viral_threshold_engagement=0)

@@ -289,6 +289,11 @@ async def diagnose_product_recommendations(
                         f"COMPETITOR_NOT_LINKED: Rule '{rule.name}' references competitor "
                         f"{rule.competitor_id} but no CompetitorProduct links that competitor to this product"
                     )
+        elif rule_type_value == "viral_detection" and rule.is_active and rule.viral_threshold_reach:
+            diagnosis["issues"].append(
+                f"RULE_WAITS_FOR_REACH: Rule '{rule.name}' asks for a reach, which Reddit does not tell, so it never "
+                "acts. Give it a number of votes and comments instead"
+            )
 
         diagnosis["rules"].append(rule_info)
 
@@ -309,6 +314,8 @@ async def diagnose_product_recommendations(
             "mention_baseline": signals.mention_baseline,
             "viral_detected": signals.viral_detected,
             "viral_reach": signals.viral_reach,
+            "viral_engagement": signals.viral_engagement,
+            "viral_sentiment": None if signals.viral_sentiment is None else float(signals.viral_sentiment),
             "competitor_prices": {str(k): float(v) for k, v in signals.competitor_prices.items()},
             "is_trending": signals.is_trending,
             "trend_direction": signals.trend_direction,

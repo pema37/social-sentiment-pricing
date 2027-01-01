@@ -429,7 +429,8 @@ class Session:
             return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [row["id"] for row in rows]))
         if any(column.get("name") == "source_id" for column in statement.column_descriptions):
             stored = [mention.source_id for mention in self.world.stored]
-            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: stored))
+            posts = [(mention.id, mention.source_id, mention.engagement_count) for mention in self.world.stored]
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: stored), all=lambda: posts)
         products, wanted = list(self.world.products), self.world.wanted
         return SimpleNamespace(
             scalar_one_or_none=lambda: wanted,
