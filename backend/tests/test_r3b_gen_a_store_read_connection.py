@@ -11,6 +11,7 @@ Only the request to the store is a stand-in.
 """
 
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -61,11 +62,13 @@ async def test_no_connection_is_kept_while_the_store_is_asked(
         return Decimal("44.00")
 
     with patch.object(app.price_sync.PriceSyncService, "_fetch_from_platform", fetch_from_platform):
-        await ask(api, method, path.format(product_id=products[0]))
+        answer = await ask(api, method, path.format(product_id=products[0]))
 
     assert kept == [False] * count
-    # What was read before the wait still counts after it: 5 % more than the store's price.
     recommended = await stored(session_factory, PriceRecommendation)
-    assert [(rec.current_price, rec.recommended_price) for rec in recommended] == [
-        (Decimal("44.00"), Decimal("46.20"))
-    ] * count
+    if asked_for == "the diagnosis":  # stores nothing (BUG-1039), and answers what it would recommend
+        assert recommended == []
+        recommended = [SimpleNamespace(**found) for found in answer["recommendations"]]
+    # What was read before the wait still counts after it: 5 % more than the store's price.
+    prices = [(Decimal(rec.current_price), Decimal(rec.recommended_price)) for rec in recommended]
+    assert prices == [(Decimal("44.00"), Decimal("46.20"))] * count
