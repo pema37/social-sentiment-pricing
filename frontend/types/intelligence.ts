@@ -10,11 +10,7 @@ export type ExperimentArmStatus = components['schemas']['ExperimentArmStatus'];
 export type ExperimentStatus = components['schemas']['ExperimentStatus'];
 export type CalibrationReport = components['schemas']['CalibrationReport'];
 export type DriftAlert = components['schemas']['DriftAlert'];
-// acceptance_rate is null since 2026-12-16 (the category benchmark holds no merchant decisions);
-// api-generated.ts still has it as a number until it is regenerated from the new OpenAPI schema.
-export type CategoryPerformance = Omit<components['schemas']['CategoryPerformance'], 'acceptance_rate'> & {
-  acceptance_rate?: number | null;
-};
+export type CategoryPerformance = components['schemas']['CategoryPerformance'];
 export type IEHealthStatus = components['schemas']['IEHealthStatus'];
 export type IEDashboard = components['schemas']['IEDashboard'];
 

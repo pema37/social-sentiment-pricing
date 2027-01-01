@@ -3115,12 +3115,13 @@ export interface paths {
          *     Confirms the subscription is ACTIVE via GraphQL and updates
          *     the local Subscription record.
          *
-         *     status "declined" only for a charge Shopify reported not active. A charge that could not
-         *     be verified is status "error" with a fixed text (BUG-507; it was "declined", which the
-         *     billing page shows as "Subscription Not Approved"): reconnect the store when its stored
-         *     access token cannot be used or its integration is in ERROR, name the store when the account
-         *     has several (BUG-825), try again when Shopify could not be asked or its answer could not be
-         *     read.
+         *     status "declined" for a charge Shopify reported not active or does not know in that store and,
+         *     without asking Shopify, for a charge id that cannot be read and for a named store that the account
+         *     has not connected, or has disconnected. A charge that could not be verified is status "error" with
+         *     a fixed text (BUG-507; it was "declined", which the billing page shows as "Subscription Not
+         *     Approved"): reconnect the store when its stored access token cannot be used or its integration is
+         *     in ERROR, name the store when the account has several (BUG-825) or none that is connected, try
+         *     again when Shopify could not be asked or its answer could not be read.
          */
         post: operations["verify_shopify_charge_api_v1_integrations_shopify_billing_verify_post"];
         delete?: never;

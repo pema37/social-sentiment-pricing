@@ -134,8 +134,7 @@ class WebhookRegistrationService:
         callback_url = self._get_callback_url(integration.platform, integration_id)
 
         # WooCommerce signs with the secret each webhook is given. Shopify signs with the app's
-        # client secret and must have none stored: its webhook route would verify with the
-        # stored one instead and refuse every delivery.
+        # client secret (its webhook route verifies with that alone), so none is made for it.
         signing = {}
         if integration.platform == EcommercePlatform.WOOCOMMERCE:
             signing["secret"] = await self._webhook_secret(integration)

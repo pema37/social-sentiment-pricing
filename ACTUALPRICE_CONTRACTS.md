@@ -126,8 +126,8 @@
 | Method | Path | Request | Response | Notes |
 |--------|------|---------|----------|-------|
 | POST | /oauth/init | `{ platform, store_url }` | `{ authorization_url, state }` | Signed-in start of a connect or reconnect (oauth.py). Shopify only: `store_url` must name a shop; WooCommerce gets a 400 (it connects with keys, next rows) |
-| GET | /shopify/install | `?shop, hmac, timestamp` (Shopify also sends `host`: signed, covered by the HMAC check, not read) | Redirect | App Store install entry (shopify_install.py): checks the HMAC over the whole query, then redirects to Shopify's OAuth screen |
-| GET | /oauth/callback | `?code, shop, state, hmac, timestamp, host` | Redirect | Shopify's redirect_uri (`{BACKEND_URL}/api/v1/integrations/oauth/callback`, shopify.app.toml `redirect_urls`); HMAC-checked, then redirects to the frontend's /integrations (or /login → /integrations/claim) |
+| GET | /shopify/install | `?shop, hmac, timestamp`, inside the Shopify admin also `embedded=1` and `host` (the HMAC covers the whole query) | Redirect | App URL and App Store install entry (shopify_install.py): checks the HMAC, then redirects to Shopify's OAuth screen; inside the admin (`embedded=1`) to the frontend's /dashboard, with `host` |
+| GET | /oauth/callback | `?code, shop, state, hmac, timestamp, host` | Redirect | Shopify's redirect_uri (`{BACKEND_URL}/api/v1/integrations/oauth/callback`, shopify.app.toml `redirect_urls`); HMAC-checked. A connection started in the app ends on the frontend's /integrations (or /login → /integrations/claim), one that Shopify started in the app inside the Shopify admin |
 | POST | /woocommerce/connect | `{ store_url, consumer_key, consumer_secret }` | `Integration` | Direct credentials. Updates the user's integration of the same store if there is one: the same host, port and path (the scheme and a trailing slash do not count) |
 
 ### Analytics (`/api/v1/analytics`)
