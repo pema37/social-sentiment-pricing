@@ -527,6 +527,63 @@ class TestCheckAvailability:
         soup = self._make_soup("<html><body><p>Currently unavailable</p></body></html>")
         assert self.svc._check_availability(soup, {}) is False
 
+    # As on every product page of Shopify's own themes: the badge is there, and hidden until it is true (BUG-682)
+    BADGE = '<span class="badge price__badge-sold-out">Sold out</span>'
+
+    @staticmethod
+    def _offers(*stated, group=False):
+        offers = [{"@type": "Offer", "price": f"{10 + at}.00", "availability": word} for at, word in enumerate(stated)]
+        product = {"@type": "Product", "offers": offers}
+        if group:
+            product = {"@type": "ProductGroup", "hasVariant": [{"@type": "Product", "offers": one} for one in offers]}
+        return f'<script type="application/ld+json">{json.dumps(product)}</script>'
+
+    @pytest.mark.parametrize("group", [False, True])
+    @pytest.mark.parametrize(
+        ("stated", "available"),
+        [
+            (["http://schema.org/InStock"], True),
+            (["https://schema.org/OutOfStock"], False),
+            (["OutOfStock", "InStock"], True),  # one of the variants can be bought
+            (["SoldOut", "https://schema.org/Discontinued"], False),
+            (["PreOrder"], True),
+            (["OutOfStock", None], False),
+        ],
+    )
+    def test_the_pages_data_decides_and_not_its_words(self, stated, available, group):
+        words = self.BADGE if available else "<p>Buy now!</p>"
+        soup = self._make_soup(self._offers(*stated, group=group) + words)
+        assert self.svc._check_availability(soup, {}) is available
+
+    @pytest.mark.parametrize(
+        ("data", "available"),
+        [
+            ('<link itemprop="availability" href="https://schema.org/InStock">', True),
+            ('<meta itemprop="availability" content="http://schema.org/OutOfStock">', False),
+            ('<span itemprop="availability">In stock</span>', True),
+            ('<meta property="product:availability" content="in stock">', True),
+            ('<meta property="product:availability" content="oos">', False),
+            ('<meta property="og:availability" content="instock">', True),
+        ],
+    )
+    def test_data_in_other_places(self, data, available):
+        words = self.BADGE if available else "<p>Buy now!</p>"
+        assert self.svc._check_availability(self._make_soup(data + words), {}) is available
+
+    @pytest.mark.parametrize("stated", [None, "", "https://schema.org/", "ask us", 7, ["InStock"], {"@id": "InStock"}])
+    def test_data_that_says_neither_leaves_it_to_the_words(self, stated):
+        data = self._offers(stated) + '<meta property="product:availability" content="pending">'
+        assert self.svc._check_availability(self._make_soup(data), {}) is True
+        assert self.svc._check_availability(self._make_soup(data + self.BADGE), {}) is False
+
+    def test_a_related_product_that_is_sold_out_says_nothing_of_this_one(self):
+        soup = self._make_soup(self._offers("InStock") + self._offers("OutOfStock"))
+        assert self.svc._check_availability(soup, {}) is True
+
+    def test_the_configured_selector_decides_before_the_data(self):
+        soup = self._make_soup(self._offers("InStock") + self.BADGE)
+        assert self.svc._check_availability(soup, {"out_of_stock_selector": ".price__badge-sold-out"}) is False
+
 
 # ============================================================
 # 6. _extract_from_meta

@@ -1461,6 +1461,41 @@ def _currency_of_offer(offer: dict) -> str | None:
     return next(filter(None, (currency_code(node.get("priceCurrency")) for node in nodes)), None)
 
 
+# Whether a product can be ordered now: schema.org's ItemAvailability and the words of the meta tags, letters only
+_CAN_BE_ORDERED = {
+    "instock": True,
+    "instoreonly": True,
+    "limitedavailability": True,
+    "onlineonly": True,
+    "preorder": True,
+    "presale": True,
+    "backorder": True,
+    "madetoorder": True,
+    "availablefororder": True,
+    "outofstock": False,
+    "oos": False,
+    "soldout": False,
+    "discontinued": False,
+    "reserved": False,
+}
+
+
+def _can_be_ordered(availability: object) -> bool | None:
+    """What "https://schema.org/InStock", "InStock" or "in stock" says; None for a value that says neither."""
+    if not isinstance(availability, str):
+        return None
+    return _CAN_BE_ORDERED.get(re.sub(r"[^a-z]", "", availability.rpartition("/")[2].lower()))
+
+
+class _Offered(NamedTuple):
+    """An offer in a page's JSON-LD that has a price."""
+
+    price: Decimal
+    raw_text: str
+    currency: str | None
+    can_be_ordered: bool | None  # None when it does not say
+
+
 def _meta(soup: BeautifulSoup, name: str) -> str | None:
     meta = soup.find("meta", property=name) or soup.find("meta", attrs={"name": name})
     return meta.get("content") if meta else None
@@ -1908,9 +1943,9 @@ class CompetitorScraperService:
         offers = [offer for product in self._json_ld_offers(soup) for offer in product]
         microdata = soup.find(itemprop="priceCurrency")
         for declared in (
-            {currency for offered, _text, currency in offers if offered == price},
+            {offer.currency for offer in offers if offer.price == price},
             {currency_code(_meta(soup, "og:price:currency") or _meta(soup, "product:price:currency"))},
-            {currency for _offered, _text, currency in offers},
+            {offer.currency for offer in offers},
             {currency_code(microdata.get("content") or microdata.get_text())} if microdata else set(),
         ):
             declared.discard(None)
@@ -1923,15 +1958,14 @@ class CompetitorScraperService:
         for found in self._json_ld_offers(soup):
             # The LOWEST of several offers (most likely the single product, not a bundle)
             logger.debug("JSON-LD had %d offers, using the lowest", len(found))
-            price, text, _currency = min(found, key=lambda offered: offered[0])
-            return price, text
+            lowest = min(found, key=lambda offer: offer.price)
+            return lowest.price, lowest.raw_text
         return None, None
 
-    def _json_ld_offers(self, soup: BeautifulSoup) -> Iterator[list[tuple[Decimal, str, str | None]]]:
+    def _json_ld_offers(self, soup: BeautifulSoup) -> Iterator[list[_Offered]]:
         """
-        The offers with a price of each product in the page's JSON-LD: the price, its text there and
-        its currency. A script that is not a usable Product is skipped, and so is one that would
-        take the scripts read past MAX_JSON_LD_CHARS.
+        The offers with a price of each product in the page's JSON-LD. A script that is not a usable
+        Product is skipped, and so is one that would take the scripts read past MAX_JSON_LD_CHARS.
         """
         scripts = soup.find_all("script", type="application/ld+json")
         unread = MAX_JSON_LD_CHARS
@@ -1953,12 +1987,14 @@ class CompetitorScraperService:
             except (ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError):
                 continue
 
-    def _price_of_offer(self, offer: dict) -> tuple[Decimal, str, str | None] | None:
-        """The price of a JSON-LD offer, with its text there and its currency; None when it has none above 0."""
+    def _price_of_offer(self, offer: dict) -> _Offered | None:
+        """What a JSON-LD offer says; None when it has no price above 0."""
         for value in _offered_at(offer):
             price = self._parse_price(str(value), data=True) if value else None
             if price:
-                return price, str(value), _currency_of_offer(offer)
+                return _Offered(
+                    price, str(value), _currency_of_offer(offer), _can_be_ordered(offer.get("availability"))
+                )
         return None
 
     def _extract_from_meta(self, soup: BeautifulSoup) -> tuple[Decimal | None, str | None]:
@@ -1988,10 +2024,18 @@ class CompetitorScraperService:
         return price_in_data(text) if data else price_in_label(text)
 
     def _check_availability(self, soup: BeautifulSoup, config: dict) -> bool:
-        """Check if product is in stock."""
+        """
+        Whether the product can be bought: by the configured selector, else as the page's data says it, else by the
+        words on the page. Those are the last resort: "Sold out" stands on every page of many Shopify themes, hidden
+        until it is true, or it is said of another product (BUG-682).
+        """
         # Check configured selector
         if config.get("out_of_stock_selector") and _select_configured(soup, config["out_of_stock_selector"]):
             return False
+
+        stated = self._stated_availability(soup)
+        if stated is not None:
+            return stated
 
         # Common out of stock indicators
         out_of_stock_indicators = [
@@ -2004,6 +2048,22 @@ class CompetitorScraperService:
 
         page_text = soup.get_text().lower()
         return all(indicator not in page_text for indicator in out_of_stock_indicators)
+
+    def _stated_availability(self, soup: BeautifulSoup) -> bool | None:
+        """What the page's data says; None when it says nothing. Of several variants, one that can be bought is enough."""
+        offers = next(self._json_ld_offers(soup), [])  # of the product whose price is read
+        microdata = soup.find(itemprop="availability")
+        for stated in (
+            {offer.can_be_ordered for offer in offers},
+            {_can_be_ordered(microdata.get("href") or microdata.get("content") or microdata.get_text())}
+            if microdata
+            else set(),
+            {_can_be_ordered(_meta(soup, "product:availability") or _meta(soup, "og:availability"))},
+        ):
+            stated.discard(None)
+            if stated:
+                return True in stated
+        return None
 
     @staticmethod
     def _can_follow(entry: CompetitorPriceHistory, listing: CompetitorProduct, currency: str | None) -> bool:
