@@ -683,6 +683,20 @@ async def test_an_unexpected_error_is_reported_with_a_fixed_text(session_factory
     assert after.rejection_reason == f"Auto-approval failed: {NOT_APPLIED_BECAUSE_OF_AN_ERROR}"
 
 
+@pytest.mark.parametrize("path", AUTOMATIC_PATHS)
+async def test_an_unexpected_error_leaves_its_note_on_every_automatic_path(session_factory, store, path):
+    seeded = await seed(session_factory)
+    push_module = importlib.import_module("services.pricing.ecommerce_push_service")
+    crash = AsyncMock(side_effect=RuntimeError("UPDATE products SET current_price=... [parameters: secret]"))
+
+    with patch.object(push_module.EcommercePushService, "push_price", crash):
+        await apply_automatically(path, session_factory, seeded)
+
+    after = await stored(session_factory, seeded)
+    assert (after.status, after.applied_at, after.price) == (RecommendationStatus.PENDING, None, Decimal("40.00"))
+    assert after.rejection_reason == f"Auto-approval failed: {NOT_APPLIED_BECAUSE_OF_AN_ERROR}"
+
+
 NOT_RECORDED = "The store took the new price, but ActualPrice could not record the push. Try again."
 
 

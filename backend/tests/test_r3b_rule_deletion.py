@@ -671,6 +671,7 @@ async def test_a_deleted_product_leaves_the_alerts(app, session_factory):
     lists = {
         "both": [deleted, other],
         "it alone": [deleted],
+        "it in two spellings": [deleted, deleted.upper()],
         "it and one deleted earlier": [earlier, deleted],
         "the other": [other],
         "every product": None,
@@ -684,6 +685,7 @@ async def test_a_deleted_product_leaves_the_alerts(app, session_factory):
     assert await alerts_for(session_factory, owner) == {
         alerts["both"]: ([other], True),
         alerts["it alone"]: ([], False),
+        alerts["it in two spellings"]: ([], False),
         alerts["it and one deleted earlier"]: ([], False),
         alerts["the other"]: ([other], True),
         alerts["every product"]: (None, True),
