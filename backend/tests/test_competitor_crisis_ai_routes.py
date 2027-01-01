@@ -288,11 +288,13 @@ def _crisis_session(products=1):
     ids = [PRODUCT_ID, *(uuid.uuid4() for _ in range(products - 1))]
     recent, previous = [], []
     for product_id in ids:
+        # Ten in each period: with fewer the scan gives no verdict and asks no model.
         recent += [
             SimpleNamespace(product_id=product_id, compound_score=Decimal("-0.700"), raw_text="Broke in a day"),
             SimpleNamespace(product_id=product_id, compound_score=Decimal("-0.500"), raw_text="Support never replied"),
-        ]
-        previous.append(SimpleNamespace(product_id=product_id, compound_score=Decimal("0.400"), raw_text="Love it"))
+        ] * 5
+        liked = SimpleNamespace(product_id=product_id, compound_score=Decimal("0.400"), raw_text="Love it")
+        previous += [liked] * 10
     return _Session([SimpleNamespace(id=product_id, name="Widget Pro") for product_id in ids], recent, previous)
 
 
@@ -315,7 +317,7 @@ class TestCrisisDetection:
             ["Reply to reviews", "Check the batch"],
             True,
         )
-        assert (alert.severity, alert.sentiment_drop, alert.negative_mentions) == ("critical", 100.0, 2)
+        assert (alert.severity, alert.sentiment_drop, alert.negative_mentions) == ("critical", 100.0, 10)
         prompt = gemini.aio.models.generate_content.await_args.kwargs["contents"]
         assert prompt.startswith("You are a PR crisis management expert. Be specific and actionable.\n\n---\n\n")
         assert '- "Broke in a day"' in prompt
@@ -341,7 +343,7 @@ class TestCrisisDetection:
         )
 
         alert = response.alerts[0]
-        summary, actions = routes.crisis._generate_basic_crisis_summary("Widget Pro", "critical", 1.0, 2)
+        summary, actions = routes.crisis._generate_basic_crisis_summary("Widget Pro", "critical", 1.0, 10)
         assert (alert.ai_summary, alert.recommended_actions, alert.ai_powered) == (summary, actions, False)
 
     @pytest.mark.parametrize(
@@ -426,5 +428,5 @@ class TestCrisisDetection:
         )
 
         alert = response.alerts[0]
-        summary, actions = routes.crisis._generate_basic_crisis_summary("Widget Pro", "critical", 1.0, 2)
+        summary, actions = routes.crisis._generate_basic_crisis_summary("Widget Pro", "critical", 1.0, 10)
         assert (alert.ai_summary, alert.recommended_actions, alert.ai_powered) == (summary, actions, False)

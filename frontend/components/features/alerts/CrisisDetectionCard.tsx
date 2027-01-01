@@ -28,6 +28,8 @@ interface CrisisAlert {
   ai_summary: string;
   recommended_actions: string[];
   ai_powered: boolean;
+  /** Listed without a verdict: not counted in crises_detected, and its drop says nothing. */
+  too_few_mentions?: boolean;
 }
 
 interface CrisisDetectionResponse {
@@ -87,7 +89,7 @@ function CrisisAlertItem({ alert }: { alert: CrisisAlert }) {
             </div>
             <p className="text-sm text-gray-600 mt-1">{alert.ai_summary}</p>
             <div className="flex items-center gap-4 mt-2 text-xs text-gray-500">
-              <span>Drop: {alert.sentiment_drop}%</span>
+              {!alert.too_few_mentions && <span>Drop: {alert.sentiment_drop}%</span>}
               <span>Mentions: {alert.negative_mentions}</span>
               <span>Period: {alert.period_hours}h</span>
             </div>
@@ -281,7 +283,7 @@ export function CrisisDetectionCard() {
             </div>
           )}
 
-          {data.crises_detected === 0 && (
+          {data.alerts.length === 0 && (
             <p className="text-center text-gray-500 text-sm py-4">
               All products have stable sentiment. Great news! 🎉
             </p>

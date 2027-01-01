@@ -632,7 +632,9 @@ class HybridSentimentAnalyzer:
                         raise gemini_rate_limit from None
                     raise
                 except Exception as e2:
-                    logger.error("OpenAI also failed: %s", error_summary(e2))
+                    # One error line in ten minutes: while Gemini is paused, OpenAI is asked for every post.
+                    logger.warning("OpenAI also failed: %s", error_summary(e2))
+                    log_no_provider_left("sentiment.mention", e2)
 
             if gemini_rate_limit is not None and "openai" not in results:
                 # Gemini is paused and OpenAI is not configured or did not answer.
@@ -654,7 +656,8 @@ class HybridSentimentAnalyzer:
                 log_no_provider_left("sentiment.mention", e.__cause__ or e)
                 raise
             except Exception as e:
-                logger.error("OpenAI analysis failed: %s", error_summary(e))
+                logger.warning("OpenAI analysis failed: %s", error_summary(e))
+                log_no_provider_left("sentiment.mention", e)
 
         # NEW: 4. Apply Trust Scoring
         if apply_trust_scoring and self.trust_service and author_id:

@@ -641,6 +641,9 @@ class TestNoProviderIsLeft:
             pytest.param(TimeoutError(), None, "TimeoutError", id="gemini does not keep up, no OpenAI"),
             pytest.param(_gemini_429, _openai_429, "RateLimitError", id="429 from both"),
             pytest.param(None, _openai_429, "RateLimitError", id="no gemini, OpenAI 429"),
+            pytest.param(ValueError, RuntimeError, "RuntimeError", id="both fail"),
+            pytest.param(_gemini_429, RuntimeError, "RuntimeError", id="gemini 429, OpenAI fails for each post"),
+            pytest.param(None, RuntimeError, "RuntimeError", id="no gemini, OpenAI fails for each post"),
         ],
     )
     async def test_one_error_line_with_the_type_of_the_error(self, ai, caplog, gemini, openai, named):
@@ -653,11 +656,6 @@ class TestNoProviderIsLeft:
         assert await self._error_lines(caplog) == [
             f"No AI provider is left to answer: purpose=sentiment.mention error={named}"
         ]
-
-    async def test_a_failure_of_openai_that_has_a_line_gets_no_second_one(self, ai, caplog):
-        ai(gemini=_gemini(error=RuntimeError()), openai=_openai(error=RuntimeError()))
-
-        assert await self._error_lines(caplog, posts=1) == ["OpenAI also failed: RuntimeError"]
 
     async def test_no_line_while_a_provider_answers_or_none_is_asked(self, ai, caplog):
         ai(gemini=_gemini(error=_gemini_429()), openai=_openai())

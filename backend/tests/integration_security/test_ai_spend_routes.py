@@ -1612,12 +1612,13 @@ CRISIS_JSON = json.dumps({"summary": "Reports of breakage.", "actions": ["Reply 
 
 
 RECENT_SCORE = Decimal("-0.2")  # a negative mention (below -0.1), and no crisis on its own (not below -0.3)
+MENTIONS = 10  # in each of the two periods: with fewer the scan gives no verdict
 
 
 def _scan_session(drops: list[float], without_texts: tuple[int, ...] = ()):
     """
-    One product per drop, "Product 1" first: one recent mention at RECENT_SCORE, with a text
-    unless the product's number is in `without_texts`, and one mention of the period before,
+    One product per drop, "Product 1" first: MENTIONS recent ones at RECENT_SCORE, with a text
+    unless the product's number is in `without_texts`, and as many of the period before,
     higher by the drop. A drop of 0.4 or more is critical, of 0.25 or more a warning, of
     0.2 or more a watch (the scan's threshold in these tests), and less is no alert.
     """
@@ -1625,9 +1626,9 @@ def _scan_session(drops: list[float], without_texts: tuple[int, ...] = ()):
     recent, previous = [], []
     for number, (product, drop) in enumerate(zip(products, drops, strict=True), start=1):
         text = None if number in without_texts else f"Complaint about product {number}"
-        recent.append(SimpleNamespace(product_id=product.id, compound_score=RECENT_SCORE, raw_text=text))
+        recent += [SimpleNamespace(product_id=product.id, compound_score=RECENT_SCORE, raw_text=text)] * MENTIONS
         before = RECENT_SCORE + Decimal(str(drop))
-        previous.append(SimpleNamespace(product_id=product.id, compound_score=before, raw_text="Fine"))
+        previous += [SimpleNamespace(product_id=product.id, compound_score=before, raw_text="Fine")] * MENTIONS
     return _Session(products, recent, previous)
 
 
@@ -1667,9 +1668,9 @@ async def test_a_scan_asks_the_model_for_the_five_most_severe_alerts_only(routes
     assert response.alerts[0].ai_summary == "Reports of breakage."
     # The others carry the summary a scan gives without a provider.
     last = response.alerts[-1]
-    assert (last.severity, last.negative_mentions) == ("watch", 1)
+    assert (last.severity, last.negative_mentions) == ("watch", MENTIONS)
     assert (last.ai_summary, last.recommended_actions) == routes.alerts._generate_basic_crisis_summary(
-        "Product 1", "watch", 0.22, 1
+        "Product 1", "watch", 0.22, MENTIONS
     )
     assert model_calls_left(rate_limit, user.id) == MODEL_CALLS - 5
 
@@ -1738,8 +1739,8 @@ async def test_a_model_answer_of_another_shape_leaves_the_alert_as_it_is(routes,
 
     (alert,) = response.alerts
     assert alert.ai_powered is False
-    assert (alert.severity, alert.negative_mentions) == ("critical", 1)
+    assert (alert.severity, alert.negative_mentions) == ("critical", MENTIONS)
     assert (alert.ai_summary, alert.recommended_actions) == routes.alerts._generate_basic_crisis_summary(
-        "Product 1", "critical", 0.9, 1
+        "Product 1", "critical", 0.9, MENTIONS
     )
     assert ai.text.await_count == 1

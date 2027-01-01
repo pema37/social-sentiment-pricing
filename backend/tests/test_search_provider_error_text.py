@@ -25,7 +25,8 @@ from services.competitor_matching.providers.base import SEARCH_FAILED, BaseSearc
 from services.competitor_matching.providers.duckduckgo import DuckDuckGoProvider
 from services.competitor_matching.providers.google_custom import GoogleCustomSearchProvider
 from services.competitor_matching.providers.serpapi import SerpAPIProvider
-from services.competitor_matching.schemas import MatchSearchRequest, SearchProvider
+from services.competitor_matching.schemas import MatchSearchRequest, MatchStatus, SearchProvider
+from services.competitor_matching.service import CompetitorMatchingService
 
 SECRET = "SECRET-IN-THE-ERROR"
 KEY = "test-serpapi-key-0123456789"
@@ -116,6 +117,59 @@ class TestAnUnexpectedFailure:
 
     def test_the_fixed_text(self):
         assert SEARCH_FAILED == "Search failed"
+
+
+class TestAnAnswerThatHoldsAnError:
+    """Status 200 with an "error" inside: its text is the provider's, not one for the merchant (2026-12-30)."""
+
+    @staticmethod
+    async def _search(monkeypatch, provider, answer):
+        """What the matching service makes of a provider that answers this."""
+        client = httpx.AsyncClient
+        wire = httpx.MockTransport(lambda _request: httpx.Response(200, json=answer))
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **options: client(transport=wire))
+        request = MatchSearchRequest(product_name="Widget Pro")
+        result = await provider.search(request)
+        return CompetitorMatchingService.__new__(CompetitorMatchingService)._aggregate_results([result], request)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("build", "error"),
+        [
+            pytest.param(PROVIDERS[0].values[1], f"Your plan ends: {SECRET}", id="serpapi"),
+            pytest.param(PROVIDERS[1].values[1], {"code": 400, "message": SECRET}, id="google_custom"),
+            pytest.param(PROVIDERS[1].values[1], SECRET, id="google_custom, a bare text"),
+        ],
+    )
+    async def test_the_merchant_reads_the_fixed_text_and_the_log_says_what_failed(self, monkeypatch, log, build, error):
+        provider = build()
+
+        answer = await self._search(monkeypatch, provider, {"error": error})
+
+        assert answer.status == MatchStatus.FAILED
+        assert answer.providers_failed == [f"{provider.provider_name.value}: {SEARCH_FAILED}"]
+        log.warning.assert_called_once_with(
+            f"[{provider.provider_name.value}] Search failed: the answer holds an error"
+        )
+        assert SECRET not in _logged_text(log)
+
+    @pytest.mark.asyncio
+    async def test_a_search_that_found_nothing_is_no_failure(self, monkeypatch, log):
+        nothing = {"error": "Google hasn't returned any results for this query."}
+
+        answer = await self._search(monkeypatch, SerpAPIProvider(api_key=KEY), nothing)
+
+        assert (answer.status, answer.products, answer.providers_failed) == (MatchStatus.SUCCESS, [], [])
+        assert answer.providers_used == [SearchProvider.SERPAPI_GOOGLE_SHOPPING]
+        log.warning.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_spent_quota_is_still_named(self, monkeypatch, log):
+        spent = {"error": {"code": 429, "message": SECRET}}
+
+        answer = await self._search(monkeypatch, PROVIDERS[1].values[1](), spent)
+
+        assert answer.providers_failed == ["google_custom_search: Daily quota exceeded (100 free searches)"]
 
 
 class TestSerpApiAccountCheck:

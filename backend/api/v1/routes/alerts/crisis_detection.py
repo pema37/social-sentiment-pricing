@@ -34,6 +34,7 @@ from db.session import get_session
 from models.product import Product
 from models.sentiment import Sentiment
 from models.user import User
+from services.notification.alert_rules import SENTIMENT_MIN_SAMPLES
 from services.prompt_data import as_data
 
 router = APIRouter()
@@ -65,6 +66,7 @@ class CrisisAlert(BaseModel):
     ai_summary: str
     recommended_actions: list[str]
     ai_powered: bool = True
+    too_few_mentions: bool = False  # no verdict: "watch" only, and no crisis counted
 
 
 class CrisisDetectionResponse(BaseModel):
@@ -105,6 +107,18 @@ def _generate_basic_crisis_summary(name: str, severity: str, drop: float, count:
             "Review recent reviews and mentions",
         ]
     return summary, actions
+
+
+def _too_few_mentions(name: str, hours: int, recent: int, previous: int) -> tuple:
+    """The summary of a product that no level is given for."""
+    summary = (
+        f"Too few mentions to judge {name}: {recent} in the last {hours} hours, {previous} in the {hours} hours "
+        f"before. At least {SENTIMENT_MIN_SAMPLES} in each are needed."
+    )
+    return summary, [
+        "Read the mentions",
+        "Scan a longer period, or scan again when there are more mentions",
+    ]
 
 
 async def _generate_crisis_summary(ai_generator, name: str, severity: str, drop: float, texts: list) -> dict:
@@ -156,6 +170,9 @@ async def detect_sentiment_crises(
 
     Scans all products for significant sentiment drops and provides
     AI-generated analysis of potential PR crises.
+
+    A product with fewer mentions than the scheduled sentiment alert needs, in the period or in
+    the one before, is listed without a verdict (too_few_mentions).
     """
     from services.ai_generator import ai_generator, no_ai_answer
 
@@ -214,9 +231,12 @@ async def detect_sentiment_crises(
             # Gather negative mentions
             negative_mentions = [s for s in recent_sentiments if float(s.compound_score) < -0.1]
             sample_texts = [s.raw_text[:200] for s in negative_mentions[:5] if s.raw_text]
+            too_few = min(len(recent_sentiments), len(previous_sentiments)) < SENTIMENT_MIN_SAMPLES
 
             # Determine severity
-            if sentiment_drop >= 0.4 or current_avg < -0.5:
+            if too_few:
+                severity = "watch"
+            elif sentiment_drop >= 0.4 or current_avg < -0.5:
                 severity = "critical"
             elif sentiment_drop >= 0.25 or current_avg < -0.3:
                 severity = "warning"
@@ -224,9 +244,14 @@ async def detect_sentiment_crises(
                 severity = "watch"
 
             # The non-AI summary. The model's replaces it below, for the most severe alerts.
-            summary, actions = _generate_basic_crisis_summary(
-                product.name, severity, sentiment_drop, len(negative_mentions)
-            )
+            if too_few:
+                summary, actions = _too_few_mentions(
+                    product.name, hours, len(recent_sentiments), len(previous_sentiments)
+                )
+            else:
+                summary, actions = _generate_basic_crisis_summary(
+                    product.name, severity, sentiment_drop, len(negative_mentions)
+                )
 
             crises.append(
                 CrisisAlert(
@@ -242,17 +267,20 @@ async def detect_sentiment_crises(
                     ai_summary=summary,
                     recommended_actions=actions,
                     ai_powered=False,
+                    too_few_mentions=too_few,
                 )
             )
 
     # Sort by severity
-    crises.sort(key=lambda x: (_SEVERITY_ORDER.get(x.severity, 3), -x.sentiment_drop))
+    crises.sort(key=lambda x: (_SEVERITY_ORDER.get(x.severity, 3), x.too_few_mentions, -x.sentiment_drop))
 
     # AI summaries, most severe alerts first: at most AI_SUMMARIES_MAX a scan, and no more
     # than the caller's AI call budget grants. An alert without sample texts has nothing for
-    # the model to read.
+    # the model to read, one with too few mentions nothing to judge.
     if ai_generator.is_available():
-        to_summarize = [index for index, alert in enumerate(crises) if alert.sample_texts][:AI_SUMMARIES_MAX]
+        to_summarize = [
+            index for index, alert in enumerate(crises) if alert.sample_texts and not alert.too_few_mentions
+        ][:AI_SUMMARIES_MAX]
         await session.commit()  # the connection goes back to the pool while the model works (BUG-722)
         for index in to_summarize:
             if not grant_ai_calls(current_user.id):
@@ -282,7 +310,7 @@ async def detect_sentiment_crises(
                     break
 
     return CrisisDetectionResponse(
-        crises_detected=len(crises),
+        crises_detected=sum(not alert.too_few_mentions for alert in crises),
         alerts=crises,
         scan_period_hours=hours,
         ai_powered=any(alert.ai_powered for alert in crises),

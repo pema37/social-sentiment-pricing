@@ -206,6 +206,12 @@ class TestTheLengthOfAPause:
         assert cb.seconds_left() == 0
         assert cb.is_available() is True
 
+    def test_a_clock_that_is_set_back_makes_no_pause_longer(self):
+        cb = CircuitBreaker(name="x")
+        cb.record_failure("429", is_rate_limit=True, retry_after=600)
+        self._let_pass(cb, -3600)
+        assert cb.seconds_left() == 600
+
     def test_a_success_ends_an_hours_pause_for_good(self):
         mgr = RateLimitManager()
         mgr.record_rate_limit("gemini", retry_after=3600)

@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from schemas.common import StoredNumbers
 from schemas.product import MAX_PRICE  # competitor_products.current_price is NUMERIC(10, 2) too
 
 # ============================================================
@@ -90,7 +91,7 @@ class CompetitorProductBase(BaseModel):
     is_active: bool = True
 
 
-class CompetitorProductCreate(CompetitorProductBase):
+class CompetitorProductCreate(CompetitorProductBase, StoredNumbers):
     """Schema for creating a competitor product mapping."""
 
     product_id: uuid.UUID  # Your product
@@ -98,7 +99,7 @@ class CompetitorProductCreate(CompetitorProductBase):
     current_price: Decimal | None = Field(None, ge=0, le=MAX_PRICE, description="Current competitor price")
 
 
-class CompetitorProductUpdate(BaseModel):
+class CompetitorProductUpdate(StoredNumbers):
     """Schema for updating a competitor product mapping."""
 
     competitor_product_name: str | None = Field(None, min_length=1, max_length=500)

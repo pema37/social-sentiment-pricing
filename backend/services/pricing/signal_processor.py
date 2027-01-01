@@ -209,7 +209,11 @@ class SignalProcessor:
         rows = (await self.db.execute(stmt)).all()
         # Entries of one name are one competitor, as in RuleEvaluator._match_competitor_by_name.
         names = {cp.id: name.lower().strip() for cp, name in rows}
-        listings = [cp for cp in await comparable_prices(self.db, [cp for cp, _ in rows]) if cp.current_price]
+        listings = [
+            cp
+            for cp in await comparable_prices(self.db, [cp for cp, _ in rows])
+            if cp.current_price and cp.current_price.is_finite()  # PostgreSQL's numeric can hold NaN
+        ]
         on_sale = {names[cp.id] for cp in listings if cp.price_available}
 
         prices = {}

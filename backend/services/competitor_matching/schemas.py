@@ -103,7 +103,7 @@ class ProviderResult:
     response_time_ms: int = 0
     rate_limited: bool = False
     credits_used: int = 0  # For paid APIs
-    logged_as: str = ""  # What the log says instead of `error`, when that is the provider's own text (BUG-711)
+    logged_as: str = ""  # What the log says instead of `error`, when that is only the fixed text for the merchant
 
     @property
     def product_count(self) -> int:

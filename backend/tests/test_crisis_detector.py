@@ -502,11 +502,20 @@ class TestAssessSeverity:
         result = detector._assess_severity({})
         assert result == CrisisSeverity.NONE
 
-    def test_positive_sentiment_change_uses_abs(self):
-        """_assess_severity uses abs(), so positive changes also count."""
-        detector = CrisisDetector()
-        result = detector._assess_severity({"sentiment_change": 0.7, "volume_change": 0})
-        assert result == CrisisSeverity.CRITICAL
+    @pytest.mark.parametrize(
+        ("change", "volume", "mood", "severity"),
+        [
+            (0.7, 0, -0.1, CrisisSeverity.NONE),  # it used abs(): a crisis, because the mood got better
+            (0.7, 6, 0.6, CrisisSeverity.NONE),
+            (-0.05, 6, 0.6, CrisisSeverity.NONE),
+            (0.0, 6, 0.05, CrisisSeverity.NONE),
+            (0.7, 6, 0.04, CrisisSeverity.CRITICAL),  # many mentions, and their mood is not good
+            (-0.25, 6, 0.6, CrisisSeverity.MEDIUM),  # the fall counts, the mentions do not
+        ],
+    )
+    def test_a_good_mood_is_no_crisis(self, change, volume, mood, severity):
+        figures = {"sentiment_change": change, "volume_change": volume, "current_sentiment": mood}
+        assert CrisisDetector()._assess_severity(figures) == severity
 
     def test_boundary_critical_at_0_6(self):
         detector = CrisisDetector()
@@ -618,6 +627,29 @@ class TestAnalyze:
         assert CrisisAgentRole.MONITOR in agents_seen
         assert CrisisAgentRole.INVESTIGATOR not in agents_seen
         assert CrisisAgentRole.RESPONSE not in agents_seen
+
+    async def test_many_mentions_in_a_good_mood_get_no_response_plan(self):
+        """A product that goes viral: nothing asks for a crisis plan, and no AI is asked for one."""
+        data = [_make_data_point(score=0.5, volume=10, hours_ago=20 - i) for i in range(10)]
+        data += [_make_data_point(score=0.6, volume=100, hours_ago=10 - i) for i in range(10)]
+
+        with _ai_answering("Many people like it."):
+            messages = [message async for message in CrisisDetector().analyze(data, "Mug")]
+
+        assert "ANOMALY DETECTED" in "".join(message.content for message in messages)
+        assert CrisisAgentRole.RESPONSE not in {message.agent for message in messages}
+        assert messages[-1].is_final
+        assert messages[-1].metadata["status"] == "all_clear"
+        assert messages[-1].content.endswith("This is no crisis.")
+
+    async def test_a_fall_gets_one(self):
+        data = [_make_data_point(score=0.8, volume=10, hours_ago=20 - i) for i in range(10)]
+        data += [_make_data_point(score=-0.5, volume=10, hours_ago=10 - i) for i in range(10)]
+
+        with _ai_answering(PLAN):
+            messages = [message async for message in CrisisDetector().analyze(data, "Mug")]
+
+        assert messages[-1].agent == CrisisAgentRole.RESPONSE
 
     @pytest.mark.asyncio
     async def test_exactly_minimum_mentions_proceeds(self):

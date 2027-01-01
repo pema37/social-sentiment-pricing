@@ -169,6 +169,34 @@ async def test_a_refusal_during_the_search_is_named_too(route, deployment_withou
     assert deployment_without_paid_providers.is_blocked()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "status", "failed"),
+    [
+        ("WORDS OF THE PROVIDER", "failed", ["serpapi_google_shopping: Search failed"]),
+        ("Google hasn't returned any results for this query.", "success", []),
+    ],
+)
+async def test_an_error_inside_the_providers_answer_is_not_passed_on(
+    route, no_network, deployment_without_paid_providers, monkeypatch, error, status, failed
+):
+    """SerpAPI answers 200 with an "error": its words reached the page, also when it only found nothing (2026-12-30)."""
+    duckduckgo = deployment_without_paid_providers
+    monkeypatch.setattr(duckduckgo, "_blocked_until", time.monotonic() + duckduckgo.BLOCK_COOLDOWN_SECONDS)
+    serpapi = route.providers.provider_registry.get(route.schemas.SearchProvider.SERPAPI_GOOGLE_SHOPPING)
+    monkeypatch.setattr(serpapi, "is_available", lambda: True)
+    client = httpx.AsyncClient
+    wire = httpx.MockTransport(lambda _request: httpx.Response(200, json={"error": error}))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **options: client(**{"transport": wire, **options}))
+
+    response = await post(route, "/api/v1/competitors/match/search", {"product_name": "Blue Widget"})
+
+    body = response.json()
+    assert (response.status_code, body["status"], body["products"]) == (200, status, [])
+    assert body["providers_failed"] == failed
+    assert "WORDS OF THE PROVIDER" not in response.text
+
+
 # ───────────────────── The search budget (BUG-715) ──────────────────
 
 SEARCH = "/api/v1/competitors/match/search"

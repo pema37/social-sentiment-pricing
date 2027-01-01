@@ -20,9 +20,10 @@ from ..schemas import (
 
 logger = logging.getLogger(__name__)
 
-# ProviderResult.error for a failure no branch expected. CompetitorMatchingService puts `error`
-# into providers_failed, which the matching route returns and the page shows, so it is never an
-# exception's text; the log has the exception's type (2026-12-21).
+# ProviderResult.error for a failure no branch expected, and for an answer that holds an error.
+# CompetitorMatchingService puts `error` into providers_failed, which the matching route returns and
+# the page shows, so it is never an exception's text (2026-12-21) nor the provider's own; the log
+# has the exception's type, or `logged_as`.
 SEARCH_FAILED = "Search failed"
 
 

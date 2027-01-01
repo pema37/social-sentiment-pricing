@@ -184,7 +184,7 @@ async def merchant(engine, tables, account):
                 neutral_score=Decimal("0.4"),
                 analyzed_at=now - timedelta(hours=hours),
             )
-            for hours in range(12)  # the crisis detector needs mentions in 10 different hours
+            for hours in range(36)  # the crisis detector needs mentions in 10 hours, the scan 10 in each of two days
         )
         await db.commit()
     return own

@@ -84,6 +84,10 @@ class CrisisAlert:
     sources: list[str] = field(default_factory=list)
 
 
+# From this score on the API calls a mood "positive".
+GOOD_MOOD = 0.05
+
+
 class CrisisDetector:
     """
     Orchestrates multi-agent crisis detection and analysis.
@@ -425,17 +429,21 @@ End with a JSON block:
         return [source for source, scores in source_scores.items() if sum(scores) / len(scores) < 0]
 
     def _assess_severity(self, monitoring_result: dict) -> CrisisSeverity:
-        """Assess crisis severity based on metrics."""
-        sentiment_change = abs(monitoring_result.get("sentiment_change", 0))
-        volume_change = monitoring_result.get("volume_change", 0)
+        """
+        Assess crisis severity based on metrics: how far the mood fell, and how many more mentions there
+        are. A mood that got better is no crisis, nor are many mentions in a good mood.
+        """
+        fall = -monitoring_result.get("sentiment_change", 0)
+        good_mood = monitoring_result.get("current_sentiment", 0) >= GOOD_MOOD
+        volume_change = 0 if good_mood else monitoring_result.get("volume_change", 0)
 
-        if sentiment_change > 0.6 or volume_change > 5:
+        if fall > 0.6 or volume_change > 5:
             return CrisisSeverity.CRITICAL
-        elif sentiment_change > 0.4 or volume_change > 3:
+        elif fall > 0.4 or volume_change > 3:
             return CrisisSeverity.HIGH
-        elif sentiment_change > 0.2 or volume_change > 1.5:
+        elif fall > 0.2 or volume_change > 1.5:
             return CrisisSeverity.MEDIUM
-        elif sentiment_change > 0.1 or volume_change > 0.5:
+        elif fall > 0.1 or volume_change > 0.5:
             return CrisisSeverity.LOW
         else:
             return CrisisSeverity.NONE
@@ -507,6 +515,17 @@ End with a JSON block:
             yield msg
             if msg.is_final and msg.metadata.get("investigation_result"):
                 investigation_result = msg.metadata["investigation_result"]
+
+        # More mentions than usual, in a good mood: nothing to respond to
+        if investigation_result.get("severity") == CrisisSeverity.NONE:
+            yield CrisisAgentMessage(
+                agent=CrisisAgentRole.INVESTIGATOR,
+                thought_type=ThoughtType.DECISION,
+                content="✅ There are more mentions than usual, but their mood is good. This is no crisis.",
+                is_final=True,
+                metadata={"status": "all_clear", "monitoring_result": monitoring_result},
+            )
+            return
 
         # Phase 3: Response Agent
         async for msg in self.run_response_agent(product_name, monitoring_result, investigation_result):

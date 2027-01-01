@@ -162,10 +162,9 @@ class GoogleCustomSearchProvider(BaseSearchProvider):
             # Check for errors
             if "error" in data:
                 error_info = data["error"]
-                error_msg = error_info.get("message", "Unknown error")
 
                 # Check for quota exceeded
-                if error_info.get("code") == 429:
+                if isinstance(error_info, dict) and error_info.get("code") == 429:
                     return ProviderResult(
                         provider=self.provider_name,
                         success=False,
@@ -176,7 +175,7 @@ class GoogleCustomSearchProvider(BaseSearchProvider):
                 return ProviderResult(
                     provider=self.provider_name,
                     success=False,
-                    error=error_msg,
+                    error=SEARCH_FAILED,
                     logged_as="the answer holds an error",
                 )
 

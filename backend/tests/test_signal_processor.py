@@ -515,15 +515,16 @@ class TestGetCompetitorPrices:
         assert prices[COMP_ID_B] == Decimal("110")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("no_price", [None, Decimal("0"), Decimal("NaN"), Decimal("Infinity")])
     @patch(f"{SERVICE_PATH}.select")
-    async def test_skips_null_prices(self, mock_select):
+    async def test_skips_what_is_no_price(self, mock_select, no_price):
         mock_chain = MagicMock()
         mock_chain.where.return_value = mock_chain
         mock_select.return_value = mock_chain
 
         db = make_mock_db()
         cp1 = MagicMock(competitor_id=COMP_ID_A, current_price=Decimal("95"))
-        cp2 = MagicMock(competitor_id=COMP_ID_B, current_price=None)
+        cp2 = MagicMock(competitor_id=COMP_ID_B, current_price=no_price)
         result_mock = MagicMock()
         result_mock.all.return_value = [(cp1, "Rival"), (cp2, "Other")]
         db.execute.return_value = result_mock

@@ -76,8 +76,8 @@ class CircuitBreaker:
         """Whole seconds (rounded up) until requests are allowed again; 0 when they are now."""
         if self.state != CircuitState.OPEN or not self.opened_at:
             return 0
-        elapsed = (datetime.now(UTC) - self.opened_at).total_seconds()
-        return max(0, math.ceil(self.cooldown_seconds - elapsed))
+        elapsed = (datetime.now(UTC) - self.opened_at).total_seconds()  # below 0 once the clock was set back
+        return min(self.cooldown_seconds, max(0, math.ceil(self.cooldown_seconds - elapsed)))
 
     def record_success(self):
         """Record a successful API call."""

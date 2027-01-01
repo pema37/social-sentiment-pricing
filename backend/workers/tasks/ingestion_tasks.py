@@ -1062,7 +1062,7 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
             if not left or pause is remembered.get(name):
                 continue
             if pause.overloaded:
-                logger.warning(f"{name} does not keep up: it gets no request for {left} s more")
+                logger.warning(f"{name} does not keep up: this run stopped asking it")
                 rate_manager.record_failure(name, _DOES_NOT_KEEP_UP)
             else:
                 record_api_rate_limit(name, left, pause.used_up)

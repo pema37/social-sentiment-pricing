@@ -590,6 +590,27 @@ def test_a_batch_begins_with_what_the_circuits_remember(job):
     assert job.circuits.get_circuit("gemini").seconds_left() == 3600 - 100 - 2
 
 
+@pytest.mark.parametrize(
+    ("overloaded", "said"),
+    [(False, "OpenAI rate limited too (retry after 3600s)"), (True, "OpenAI did not answer in time either")],
+    ids=["a rate limit", "an overload"],
+)
+def test_a_pause_of_an_earlier_run_is_told_as_what_it_was(job, caplog, overloaded, said):
+    if overloaded:
+        for _ in range(2):
+            job.circuits.record_failure("openai", DOES_NOT_KEEP_UP)
+    else:
+        job.circuits.record_rate_limit("openai", 3600)
+    job.gemini.answers = [_refusal(429)]
+    job.provider("openai", 1)
+    job.add(1)
+
+    with caplog.at_level("WARNING"):
+        job.run()
+
+    assert said in caplog.text
+
+
 # ---------------------------------------------------------------------------
 # What the answers may cost (BUG-709)
 # ---------------------------------------------------------------------------
@@ -661,6 +682,17 @@ def test_a_mention_deleted_while_a_model_works_leaves_nothing(job):
     assert set(job.scored()) == {mentions[0], mentions[2]}
     assert (result.processed_count, result.error_count) == (2, 1)
     assert job.events == [2]
+
+
+def test_a_mention_that_was_not_stored_is_not_counted_as_degraded(job):
+    """Gemini fails, the word list scores the mention, and it is gone."""
+    mentions = job.add(2)
+    job.gemini.answers = [RuntimeError(), 1]
+    job.gemini.on_request = lambda name: job.delete(name) if name == mentions[0] else None
+
+    result = job.run()
+
+    assert (result.processed_count, result.degraded_count, result.error_count) == (1, 0, 1)
 
 
 def test_a_mention_deleted_before_its_turn_is_skipped(job):

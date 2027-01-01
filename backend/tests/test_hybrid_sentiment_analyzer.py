@@ -1276,6 +1276,17 @@ class TestAProviderThatDoesNotKeepUp:
         assert paused == [0, 0, 0, 0, 0, 60, 60, 0, 0]  # after a pause the next failure is enough
 
     @pytest.mark.asyncio
+    async def test_each_provider_has_a_count_of_its_own(self, ai):
+        """Both are late for the first post, each for the first time."""
+        ai(gemini=_gemini(error=_never), openai=_openai(error=_never))
+        analyzer = _bare_analyzer()
+
+        for paused in (set(), {"gemini", "openai"}):
+            with pytest.raises(RateLimitError):
+                await self._in_time(analyzer.analyze("test"))
+            assert set(analyzer.pauses) == paused
+
+    @pytest.mark.asyncio
     async def test_a_rate_limit_is_still_called_one(self, ai):
         ai(gemini=_gemini(error=_gemini_error(429, "RESOURCE_EXHAUSTED", "Quota.")))
         analyzer = _bare_analyzer()

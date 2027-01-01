@@ -137,15 +137,14 @@ class SerpAPIProvider(BaseSearchProvider):
 
             self._requests_made += 1
 
-            # Check for API errors
-            if "error" in data:
-                # A search without results is an error here too: "Google hasn't returned any results ..."
-                empty = "returned any results" in str(data["error"])
+            # A search without results holds an error too ("Google hasn't returned any results ..."):
+            # it is a search that found nothing, no failure.
+            if "error" in data and "returned any results" not in str(data["error"]):
                 return ProviderResult(
                     provider=self.provider_name,
                     success=False,
-                    error=data["error"],
-                    logged_as="no results" if empty else "the answer holds an error",
+                    error=SEARCH_FAILED,
+                    logged_as="the answer holds an error",
                 )
 
             # Parse shopping results

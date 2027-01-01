@@ -91,8 +91,7 @@ from typing import NamedTuple
 
 import soupsieve
 from bs4 import BeautifulSoup, NavigableString, ParserRejectedMarkup, Tag
-from bs4.builder import HTMLParserTreeBuilder
-from bs4.builder._htmlparser import BeautifulSoupHTMLParser
+from bs4.builder._htmlparser import BeautifulSoupHTMLParser, HTMLParserTreeBuilder
 
 from core import safe_fetch
 from models.competitor import Competitor
