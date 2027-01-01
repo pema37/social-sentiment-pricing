@@ -16,9 +16,11 @@ On the databases of tests/test_price_kept_once_the_stores_have_it.py.
 import importlib
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 
+from models.integration import EcommercePlatform, Integration, IntegrationStatus, ProductIntegrationLink
 from models.price_recommendation import RecommendationStatus
 from models.pricing_rule import PricingRule
 from models.recommendation_outcome import OutcomeLabel, RecommendationOutcome
@@ -26,6 +28,7 @@ from tests.test_price_kept_once_the_stores_have_it import (  # noqa: F401  fixtu
     _mock_core_config,
     _mock_core_logging,
     a_shop,
+    another_product,
     app,
     database,
     no_store_reads,
@@ -50,7 +53,6 @@ async def outcomes(shop, *results, rule_id=None, revenue="10.00", **fields):
                 RecommendationOutcome(
                     recommendation_id=recommendation_id,
                     user_id=shop.user_id,
-                    product_id=shop.product_id,
                     rule_id=rule.id,
                     rule_type=rule.rule_type.value,
                     price_before=Decimal("40.00"),
@@ -60,7 +62,7 @@ async def outcomes(shop, *results, rule_id=None, revenue="10.00", **fields):
                     outcome_label=label,
                     outcome_score=Decimal(score),
                     original_confidence=Decimal("0.80"),
-                    **{"price_applied_at": datetime.now(UTC), **fields},
+                    **{"product_id": shop.product_id, "price_applied_at": datetime.now(UTC), **fields},
                 )
             )
             await db.commit()
@@ -177,3 +179,42 @@ async def test_there_is_no_revenue_impact_while_nothing_is_measured(app, session
 
     assert revenue((stats, rule)) == [(None, None)] * 2
     assert stats["by_rule_type"]["time_based"]["revenue_impact"] == 0
+
+
+async def sells_in(shop, product_id, currency):
+    """Link the product to a store of its own that sells in the currency."""
+    now, store_id = datetime.now(UTC), uuid4()
+    await shop.add(
+        Integration(
+            id=store_id,
+            user_id=shop.user_id,
+            platform=EcommercePlatform.WOOCOMMERCE,
+            store_url=f"https://{store_id.hex}.example",
+            status=IntegrationStatus.ACTIVE,
+            access_token_encrypted=b"fake-encrypted-token",
+            settings={"store_currency": currency},
+            created_at=now,
+            updated_at=now,
+        ),
+        ProductIntegrationLink(
+            product_id=product_id, integration_id=store_id, external_product_id="9", created_at=now, updated_at=now
+        ),
+    )
+
+
+@pytest.mark.parametrize(("other", "total"), [("EUR", None), ("USD", Decimal("60.00"))])
+async def test_dollars_and_euros_have_no_sum(app, sessions, other, total):
+    """Two products, each in a store of its own (BUG-1164). The average in percent needs no currency."""
+    shop = await a_shop(sessions)
+    await shop.rule()
+    second = await another_product(shop)
+    await sells_in(shop, shop.product_id, "USD")
+    await sells_in(shop, second, other)
+    await measured(shop, "100.00", "130.00")
+    await outcomes(shop, NO_RESULT, revenue="0", measurement_window_hours=0, product_id=second)  # not measured yet
+
+    assert revenue(await figures(app, shop)) == [(Decimal("30.00"), Decimal("30.00"))] * 2
+
+    await measured(shop, "100.00", "130.00", product_id=second)
+
+    assert revenue(await figures(app, shop)) == [(total, Decimal("30.00"))] * 2

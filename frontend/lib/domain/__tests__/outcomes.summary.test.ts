@@ -102,7 +102,7 @@ describe('formatRevenueImpact', () => {
   });
 
   it('is a dash, not "0.00", while no outcome is measured (BUG-1158)', () => {
-    expect(formatRevenueImpact(null)).toEqual({ text: '—', srText: 'No revenue change measured for the prices applied in this period' });
+    expect(formatRevenueImpact(null)).toEqual({ text: '—', srText: 'No sum: no revenue change measured in this period, or sales in different currencies' });
   });
 });
 

@@ -363,11 +363,11 @@ export function formatAverageScore(
  *
  * No currency symbol: the API does not say the currency. The revenue is the store's own sales, in
  * the store's currency, and nothing in the outcome, the product or this response records which it
- * is; the outcomes of stores in different currencies would even be summed together. The card's
- * label says "store currency" instead.
+ * is. The card's label says "store currency" instead. For products that sell in different
+ * currencies the API sends null (BUG-1164): it added euros to dollars.
  */
 export function formatRevenueImpact(value: unknown): SummaryFigure {
-  if (value === null) return dashFigure('No revenue change measured for the prices applied in this period');
+  if (value === null) return dashFigure('No sum: no revenue change measured in this period, or sales in different currencies');
   const amount = decimalOf(value);
   if (amount === null) return dashFigure('Revenue impact not recorded');
   const magnitude = twoDecimals(Math.abs(amount));
