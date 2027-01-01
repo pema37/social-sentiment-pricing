@@ -14,7 +14,8 @@ from typing import Any
 from fastapi import HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from sqlalchemy.orm.exc import StaleDataError
+from sqlalchemy.exc import InvalidRequestError
+from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 
 from core.alerting import alert_critical, alert_error
 from core.config import settings
@@ -34,7 +35,22 @@ TEXT_NOT_STORABLE = "A text is too long, or it has a character that cannot be sa
 
 # Two requests met: one needs a row that the other has just deleted (23503), or each waited for the other (40P01).
 _MET_ANOTHER_REQUEST = frozenset({"23503", "40P01"})
+# What SQLAlchemy says when refresh() finds no row any more. It has no exception of its own for that.
+_ROW_IS_GONE = "Could not refresh instance"
 CHANGED_MEANWHILE = "Something this needs was changed or deleted at the same moment. Reload the page and try again."
+
+
+def _lost_against_another(exc: Exception) -> bool:
+    """
+    Whether another request has changed or deleted what this one needs. Also after this one's own commit: most
+    routes read what they have stored once more before they answer, and a deletion that waited for the commit can
+    be quicker.
+    """
+    if isinstance(exc, (StaleDataError, ObjectDeletedError)):
+        return True
+    if isinstance(exc, InvalidRequestError):
+        return str(exc).startswith(_ROW_IS_GONE)
+    return getattr(getattr(exc, "orig", None), "sqlstate", None) in _MET_ANOTHER_REQUEST
 
 
 def _sendable(value: object) -> str:
@@ -168,7 +184,7 @@ async def database_exception_handler(request: Request, exc: Exception):
             content={"detail": TEXT_NOT_STORABLE, "error": TEXT_NOT_STORABLE, "correlation_id": correlation_id},
         )
 
-    if isinstance(exc, StaleDataError) or getattr(getattr(exc, "orig", None), "sqlstate", None) in _MET_ANOTHER_REQUEST:
+    if _lost_against_another(exc):
         logger.warning("Lost against another request", error=describe_exception(exc), path=request.url.path)
         capture_exception(exc, path=request.url.path, correlation_id=correlation_id)
         return JSONResponse(

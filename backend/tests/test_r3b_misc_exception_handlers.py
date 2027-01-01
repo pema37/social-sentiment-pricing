@@ -26,8 +26,11 @@ import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy import create_engine, delete
+from sqlalchemy.exc import DBAPIError, InvalidRequestError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from sqlalchemy.pool import StaticPool
 
 from tests.test_r3_mail_a_alerting_logs import Provider
 from tests.test_r3b_misc_alerting import _Httpx
@@ -196,6 +199,99 @@ def test_a_text_the_database_cannot_store_is_no_outage(api, sqlstate):
     assert told(event)[-1] == ("DBAPIError", "")
     assert_no_secret_in(line)
     assert_no_secret(api.sentry)
+
+
+# ---------------------------------------------------------------------------
+# A request that lost against another one (BUG-1059)
+# ---------------------------------------------------------------------------
+
+
+class _Table(DeclarativeBase):
+    pass
+
+
+class _Note(_Table):
+    __tablename__ = "notes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    words: Mapped[str]
+
+
+def _stored_and_deleted_meanwhile(**settings) -> tuple[Session, _Note]:
+    """A note that a session has stored, and that another request has deleted since."""
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    _Table.metadata.create_all(engine)
+    session, note = Session(engine, **settings), _Note(id=1, words=SECRET)
+    session.add(note)
+    session.commit()
+    with engine.begin() as another:
+        another.execute(delete(_Note))
+    return session, note
+
+
+def reads_it_again():
+    session, note = _stored_and_deleted_meanwhile()
+    session.refresh(note)
+
+
+def reads_a_value_of_it():
+    _, note = _stored_and_deleted_meanwhile()
+    return note.words
+
+
+def writes_it_again():
+    session, note = _stored_and_deleted_meanwhile(expire_on_commit=False)
+    note.words = "others"
+    session.commit()
+
+
+def names_a_row_that_is_gone():
+    raise DBAPIError("INSERT INTO rules", {"name": SECRET}, type("E", (Exception,), {"sqlstate": "23503"})(SECRET))
+
+
+def waits_in_a_circle():
+    raise DBAPIError("UPDATE rules", {"name": SECRET}, type("E", (Exception,), {"sqlstate": "40P01"})(SECRET))
+
+
+@pytest.mark.parametrize(
+    ("fails", "type_name"),
+    [
+        (reads_it_again, "InvalidRequestError"),
+        (reads_a_value_of_it, "ObjectDeletedError"),
+        (writes_it_again, "StaleDataError"),
+        (names_a_row_that_is_gone, "DBAPIError"),
+        (waits_in_a_circle, "DBAPIError"),
+    ],
+)
+def test_a_request_that_lost_against_another_is_no_outage(api, fails, type_name):
+    def list_products():
+        fails()
+
+    response = api.ask(list_products)
+
+    text = "Something this needs was changed or deleted at the same moment. Reload the page and try again."
+    assert response.status_code == 409
+    assert response.json() == {"detail": text, "error": text, "correlation_id": REQUEST_ID}
+    line = api.lines.of("Lost against another request")
+    assert (line["error"], line["path"]) == (type_name, "/api/v1/products")
+    assert api.alerts() == []
+    assert_no_secret_in(line)
+    assert_no_secret(api.sentry)
+
+
+def test_a_mistake_in_the_use_of_the_library_is_not_taken_for_one(api):
+    """SQLAlchemy has the same exception for it: only what refresh() says of a missing row is a lost race."""
+
+    def list_products():
+        session, note = _stored_and_deleted_meanwhile()
+        session.expunge(note)
+        session.refresh(note)  # "Instance ... is not persistent within this Session"
+
+    response = api.ask(list_products)
+
+    assert response.status_code == 503
+    assert api.lines.of("Database error")["error"] == InvalidRequestError.__name__
+    [alert] = api.alerts()
+    assert alert["title"].endswith("Database Error")
 
 
 # ---------------------------------------------------------------------------

@@ -86,18 +86,31 @@ def database():
     asyncio.run(database.drop())
 
 
+COMMIT = "COMMIT"
+
+
 class Request:
-    """One of the two: what it does with a session, and the statement after which it stops."""
+    """One of the two: what it does with a session, and the statement after which it stops (or its first COMMIT of a change)."""
 
     def __init__(self, database: Database, name: str, work, stop: str = "never", **settings: str):
         self.name, self.work, self.stop = name, work, stop
         self.stopped, self.goes_on, self.errors = asyncio.Event(), asyncio.Event(), []
+        self.has_written = False
         self.engine = database.engine(name, **{"deadlock_timeout": "300ms", **settings})
         event.listen(self.engine.sync_engine, "after_cursor_execute", self._after)
         event.listen(self.engine.sync_engine, "handle_error", self._failed)
 
     def _after(self, connection, cursor, statement, parameters, context, executemany) -> None:
-        if not self.stopped.is_set() and re.search(self.stop, " ".join(statement.split())):
+        self.has_written = self.has_written or statement.startswith(("INSERT", "UPDATE", "DELETE"))
+        if re.search(self.stop, " ".join(statement.split())):
+            self._stop_here()
+
+    def _after_commit(self, session) -> None:
+        if self.stop == COMMIT and self.has_written:
+            self._stop_here()
+
+    def _stop_here(self) -> None:
+        if not self.stopped.is_set():
             self.stopped.set()
             await_only(self.goes_on.wait())
 
@@ -106,6 +119,7 @@ class Request:
 
     async def run(self):
         async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            event.listen(db.sync_session, "after_commit", self._after_commit)
             try:
                 return await self.work(db)
             except Exception as error:
@@ -262,7 +276,7 @@ OTHERS = {
         [RULE, r"^UPDATE price_recommendations", r"^UPDATE recommendation_outcomes"],
         {"done", 404},
     ),
-    a_rule_is_renamed: (PENDING, ANY, [RULE, r"^UPDATE pricing_rules"], {"done", 404}),
+    a_rule_is_renamed: (PENDING, ANY, [RULE, r"^UPDATE pricing_rules"], {"done", 404, 409}),
     another_rule_moves_to_it: (PENDING, ("it",), [RULE, r"^UPDATE pricing_rules"], {"done", 404, 409}),
     a_new_recommendation: (
         EXPIRED,
@@ -270,8 +284,8 @@ OTHERS = {
         [r"^UPDATE pricing_rules", r"^INSERT INTO price_recommendations"],
         {"done", 404, 409},
     ),
-    an_approval: (PENDING, ("it",), [r"^UPDATE price_recommendations"], {"done", 404}),
-    a_rejection: (PENDING, ("it",), [r"^UPDATE price_recommendations", KEPT_RULE, KEPT, OUTCOME], {"done", 404}),
+    an_approval: (PENDING, ("it",), [r"^UPDATE price_recommendations"], {"done", 404, 409}),
+    a_rejection: (PENDING, ("it",), [r"^UPDATE price_recommendations", KEPT_RULE, KEPT, OUTCOME], {"done", 404, 409}),
     what_ran_out: (
         EXPIRED,
         ("it",),
@@ -337,6 +351,28 @@ async def test_one_waits_for_the_other(app, database, how, other, rule_for, firs
     assert await as_an_answer(app, given) in may_end
     if other is what_ran_out:
         assert another.errors == []
+    assert await left_of(sessions, ids.product) == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("how", DELETIONS)
+@pytest.mark.parametrize("other", OTHERS, ids=lambda other: other.__name__)
+async def test_the_deletion_is_through_before_the_other_reads_what_it_has_stored(app, database, how, other):
+    """
+    The other one has committed, and its row is gone when it reads it again for the answer. On GitHub's busy
+    machines that happened by itself (2027-01-01): "Database error", 503 and, in production, a critical alert.
+    """
+    status, rules_for, _, _ = OTHERS[other]
+    sessions = async_sessionmaker(database.engine(), class_=AsyncSession, expire_on_commit=False)
+    ids = await a_product_with(sessions, rules_for[0], status)
+    another = Request(database, "_other", lambda db: other(db, app, ids), COMMIT)
+    deletion = Request(database, "_deletion", lambda db: DELETIONS[how](db, ids))
+
+    given, deleted = await meet(database, another, deletion)
+
+    assert another.stopped.is_set()
+    assert (deleted, deletion.errors, another.errors) == (True, [], [])
+    reads_nothing_again = other in (a_rule_is_deleted, what_ran_out)
+    assert await as_an_answer(app, given) == ("done" if reads_nothing_again else 409)
     assert await left_of(sessions, ids.product) == [0, 0, 0, 0]
 
 
