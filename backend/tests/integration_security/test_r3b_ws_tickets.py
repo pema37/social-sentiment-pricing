@@ -34,7 +34,6 @@ import re
 from types import SimpleNamespace
 from uuid import uuid4
 
-import httpx
 import pytest
 import redis.exceptions
 from fastapi import FastAPI, HTTPException
@@ -43,7 +42,7 @@ from slowapi.errors import RateLimitExceeded
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel
-from starlette.testclient import TestClient
+from starlette.testclient import TestClient, httpx  # the client's own: httpx2
 from starlette.websockets import WebSocketDisconnect
 
 pytestmark = pytest.mark.timeout(120)

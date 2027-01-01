@@ -22,10 +22,9 @@ import importlib
 import json
 from uuid import uuid4
 
-import httpx
 import pytest
 from fastapi import FastAPI, WebSocket
-from starlette.testclient import TestClient
+from starlette.testclient import TestClient, httpx  # the client's own: httpx2
 from starlette.websockets import WebSocketDisconnect
 
 FRONTEND = "https://app.actualprice.test"  # conftest.FRONTEND_URL

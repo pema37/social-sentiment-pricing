@@ -3,8 +3,8 @@ A page of another site cannot make a signed-in merchant's browser act as the mer
 
 The session cookie (ssp_access_token) is SameSite=None: the frontend calls this API from
 another site. So a browser also attaches it to requests that a page of any site makes it
-send, and an HTML form, or fetch() with a body that has no content type (FastAPI reads such
-a body as JSON), needs no CORS preflight. The request is made and acted on; CORS only
+send, and an HTML form, or fetch() with a body that has no content type (FastAPI read such
+a body as JSON until 0.132), needs no CORS preflight. The request is made and acted on; CORS only
 keeps the answer from the page. The security verifier's probe C: one visit to such a page
 cancelled the merchant's Shopify plan (appSubscriptionCancel sent to the merchant's shop
 with the merchant's token, the local subscription downgraded).

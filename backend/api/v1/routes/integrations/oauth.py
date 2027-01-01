@@ -79,7 +79,7 @@ session cookie, and that cookie is SameSite=None: a page of any site could make 
 signed-in merchant's browser claim an integration of the page owner's shop into the
 merchant's account (a plain HTML form; the claim needs no body) or empty the merchant's
 stored token through /oauth/init (fetch() with a body that has no content type, which
-FastAPI reads as JSON, needs no CORS preflight). Now such a request must come from one of
+FastAPI read as JSON until 0.132, needs no CORS preflight). Now such a request must come from one of
 the frontend origins: core.deps.get_current_user refuses it otherwise.
 
 SECURITY (2026-12-01): the claim page claimed whatever integration its link named, on load.

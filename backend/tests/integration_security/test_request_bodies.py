@@ -429,11 +429,12 @@ class TestAForm:
         "the boundary with something behind it": (FORM, PART + b"\r\n\r\n" + b"\r\n--xy" * 1000 + b"\r\n--x--\r\n"),
     }
 
-    # What comes in pieces is parsed as it comes, and these the parser refuses before their 4 KiB are full: it takes
-    # eight headers for a part.
-    BY_THE_PARSER = dict.fromkeys(
-        ["short headers", "headers that do not end"], (400, "There was an error parsing the body")
-    )
+    # What comes in pieces is parsed as it comes, and these the parsers refuse before their 4 KiB are full:
+    # python-multipart takes eight headers for a part, and Starlette a thousand fields.
+    BY_THE_PARSER = {
+        **dict.fromkeys(["short headers", "headers that do not end"], (400, "There was an error parsing the body")),
+        **dict.fromkeys(["names", "nothing"], (400, "Too many fields. Maximum number of fields is 1000.")),
+    }
 
     @pytest.mark.parametrize("path", [LOGIN_FORM, WITH_IMAGE])
     @pytest.mark.parametrize("made_of", MADE_OF)

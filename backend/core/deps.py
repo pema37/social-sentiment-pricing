@@ -13,7 +13,7 @@ until 2026-12-15; see below.)
 SECURITY (2026-11-30): requests sent by pages of other sites. The session cookies are
 SameSite=None (the frontend calls this API from another site), so a browser attaches them
 to requests that a page of any site makes it send. An HTML form, or fetch() with a body
-that has no content type (which FastAPI reads as JSON), needs no CORS preflight: the
+that has no content type (which FastAPI read as JSON until 0.132), needs no CORS preflight: the
 request is made and acted on, CORS only keeps the answer from the page. One visit to such
 a page could make a signed-in merchant's browser cancel the merchant's Shopify plan,
 restart OAuth for the merchant's shop, or claim another shop into the merchant's account.

@@ -322,8 +322,8 @@ def credentials(person) -> dict[str, str]:
 def untyped(document) -> bytes:
     """
     A JSON document sent without a Content-Type: what fetch() sends for a Blob or an
-    ArrayBuffer body. Such a request needs no CORS preflight, and FastAPI reads a body
-    without a Content-Type as JSON.
+    ArrayBuffer body. Such a request needs no CORS preflight, and FastAPI read a body
+    without a Content-Type as JSON until 0.132.
     """
     return json.dumps(document).encode()
 
@@ -857,7 +857,7 @@ class TestTheAdminRoutesOfUsers:
 
 
 # ---------------------------------------------------------------------------
-# What a page on another site can send to the JSON login (FastAPI 0.128)
+# What a page on another site can send to the JSON login (FastAPI 0.136)
 # ---------------------------------------------------------------------------
 
 
@@ -883,19 +883,18 @@ class TestWhatACrossSiteRequestCanSendToTheJsonLogin:
         assert response.status_code == 422
         assert response.headers.get_list("set-cookie") == []
 
-    async def test_a_body_without_a_content_type_is_read_as_json(self, site, people):
+    async def test_a_body_without_a_content_type_cannot_sign_in(self, site, people):
         """
-        fetch() from any page, with a Blob or ArrayBuffer body and mode 'no-cors', sends
-        no Content-Type and needs no preflight, and FastAPI reads such a body as JSON: the
-        content type does not keep other sites out of POST /login. The Origin check does
-        (TestOtherSitesCannotSetTheSession::test_login[untyped-...]).
+        fetch() from any page, with a Blob or ArrayBuffer body and mode 'no-cors', sends no
+        Content-Type and needs no preflight. FastAPI read such a body as JSON until 0.132, and
+        only the Origin check kept other sites out of POST /login.
         """
         browser = site.browser()
 
         response = await browser.post(LOGIN, content=untyped(credentials(people.attacker)))
 
-        assert response.status_code == 200, response.text
-        assert set(set_cookies(response)) == SESSION_COOKIES | {BROWSER_COOKIE}
+        assert response.status_code == 422
+        assert response.headers.get_list("set-cookie") == []
 
 
 # ---------------------------------------------------------------------------
@@ -915,7 +914,7 @@ class TestOtherSitesCannotActWithTheSession:
         that shop (its owner uninstalls the app or cancels the plan) then downgraded the
         merchant;
       * restart OAuth for the merchant's own shop through /oauth/init (fetch() with a body
-        that has no content type, read as JSON, no preflight), which empties the token the
+        that has no content type, read as JSON until FastAPI 0.132, no preflight), which empties the token the
         merchant's integration holds.
     The browser attaches the session cookie to those requests (SameSite=None).
     """
