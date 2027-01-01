@@ -145,6 +145,9 @@ class StandInRedis:
         if command == "EXPIRE":
             self.expiries[key] = int(arguments[1])
             return b":1\r\n"
+        if command == "LPOP":  # the newest entry of a moving window
+            self.counts[key] -= 1
+            return b"$1\r\n0\r\n"
         return b"-ERR unknown command '%b'\r\n" % command.encode()
 
     def fails(self, how: str) -> None:
@@ -408,6 +411,20 @@ def test_the_quota_of_reset_mails_is_kept_in_memory(rate_limit, redis, failure):
     redis.fails(failure)
 
     assert [rate_limit.reset_mail_quota_ok("merchant@example.com") for _ in range(4)] == [True] * 3 + [False]
+
+
+@pytest.mark.usefixtures("limiter")
+@pytest.mark.parametrize("failure", ["", *FAILURES])
+def test_a_confirmation_mail_that_never_left_is_taken_back(rate_limit, redis, failure):
+    """Where it was counted: in Redis, or in memory while that fails (BUG-840)."""
+    redis.fails(failure)
+    account_id, address = uuid4(), "merchant@example.com"
+
+    for _ in range(4):  # one more than an hour allows
+        assert rate_limit.confirmation_mail_quota_ok(account_id, address, "203.0.113.7")
+        rate_limit.take_back_confirmation_mail(account_id, address)
+
+    assert sorted(redis.counts.values()) == ([] if failure else [0, 0, 0, 0, 0, 4])  # the last: the visitor's
 
 
 # ---------------------------------------------------------------------------

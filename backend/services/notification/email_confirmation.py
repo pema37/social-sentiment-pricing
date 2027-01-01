@@ -200,7 +200,7 @@ async def remind_to_confirm(account_id: UUID, address: str) -> None:
     account, however many are held back. Never raises.
 
     Counted before it is sent, so that two alerts at once send one. One that did not go out does not
-    count: the next alert tries again.
+    count: the next alert tries again, ten times a day at most (core/rate_limit.py).
     """
     if not confirmation_reminder_ok(account_id):
         return

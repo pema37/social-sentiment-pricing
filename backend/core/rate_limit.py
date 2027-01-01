@@ -187,6 +187,9 @@ class RedisOrMemoryStorage(Storage, MovingWindowSupport):
     def clear(self, key: str) -> None:
         self._on_either(lambda storage: storage.clear(key))
 
+    def take_back_newest(self, key: str) -> None:
+        self._on_either(lambda storage: _take_back_newest(storage, key))
+
     def reset(self) -> int | None:
         return self._on_either(lambda storage: storage.reset())
 
@@ -336,8 +339,7 @@ def reset_mail_quota_ok(email: str) -> bool:
 
 # ───────────────────── E-mails that confirm an address (BUG-914) ───────────────────── #
 
-# What a confirmation e-mail is counted against, in this order: what one limit refuses does not use up
-# the ones after it.
+# What a confirmation e-mail is counted against.
 CONFIRMATION_MAIL_LIMIT: str = "3/hour;5/day"  # one account to one mailbox: nobody else can use these up
 CONFIRMATION_MAILBOX_LIMIT: str = "10/day"  # to one mailbox, whoever asks
 CONFIRMATION_ACCOUNT_LIMIT: str = "10/day"  # of one account, whatever addresses it takes
@@ -345,8 +347,10 @@ CONFIRMATION_CLIENT_LIMIT: str = "10/hour"  # at the request of one client
 # All together. The SendGrid plan sends 100 e-mails a day (services/notification/email_service.py), and
 # password resets and alerts need room too. To be raised with the plan.
 CONFIRMATION_MAILS_PER_DAY: str = "60/day"
-# Per account: the confirmation e-mail that goes out in place of an alert e-mail.
+# Per account: the confirmation e-mail that goes out in place of an alert e-mail, and how often it is tried
+# while none goes out.
 CONFIRMATION_REMINDER_LIMIT: str = "1 per 7 day"
+CONFIRMATION_REMINDER_TRIES: str = "10/day"
 # The notice to the old address after a change: to one address, and of one account.
 CHANGE_NOTICE_LIMIT: str = "3/hour;5/day"
 CHANGE_NOTICE_ACCOUNT_LIMIT: str = "5/day"
@@ -372,14 +376,38 @@ def _mail_key(purpose: bytes, address: str) -> str:
 
 
 def _count_mail(*counts: tuple[str, str, str]) -> bool:
-    """Count one e-mail under each (limits, scope, key), up to the first that has no room for it."""
-    counter = _budget_counter()
-    return all(counter.hit(window, scope, key) for limits, scope, key in counts for window in parse_limits(limits))
+    """Count one e-mail under each (limits, scope, key); under none when one of them has no room for it (BUG-840)."""
+    counter, counted = _budget_counter(), []
+    for limits, scope, key in counts:
+        for window in parse_limits(limits):
+            if not counter.hit(window, scope, key):
+                for entry in counted:
+                    _take_back_newest(counter.storage, entry)
+                return False
+            counted.append(window.key_for(scope, key))
+    return True
 
 
-def _account_and_mailbox(account_id: UUID, address: str) -> tuple[str, str]:
-    """The scope and the key of CONFIRMATION_MAIL_LIMIT."""
-    return _CONFIRMATION_MAIL_SCOPE, f"{account_id}-{_mail_key(b'confirmation-mail', mailbox_of(address))}"
+def _take_back_newest(storage: Storage, key: str) -> None:
+    """Remove the newest entry of a moving window. The limits package can only clear a window."""
+    if isinstance(storage, RedisOrMemoryStorage):
+        storage.take_back_newest(key)
+    elif isinstance(storage, RedisStorage):
+        storage.storage.lpop(storage.prefixed_key(key))
+    elif isinstance(storage, MemoryStorage):
+        with storage.locks[key]:
+            del storage.events.get(key, [])[:1]
+
+
+def _confirmation_mail_counts(account_id: UUID, address: str) -> tuple[tuple[str, str, str], ...]:
+    """What a confirmation e-mail is counted under, whoever asks for it: (limits, scope, key) of each."""
+    mailbox = _mail_key(b"confirmation-mail", mailbox_of(address))
+    return (
+        (CONFIRMATION_MAIL_LIMIT, _CONFIRMATION_MAIL_SCOPE, f"{account_id}-{mailbox}"),
+        (CONFIRMATION_MAILBOX_LIMIT, f"{_CONFIRMATION_MAIL_SCOPE}-mailbox", mailbox),
+        (CONFIRMATION_ACCOUNT_LIMIT, f"{_CONFIRMATION_MAIL_SCOPE}-account", str(account_id)),
+        (CONFIRMATION_MAILS_PER_DAY, f"{_CONFIRMATION_MAIL_SCOPE}-all", "all"),
+    )
 
 
 def confirmation_mail_quota_ok(account_id: UUID, address: str, client: str | None = None) -> bool:
@@ -391,13 +419,9 @@ def confirmation_mail_quota_ok(account_id: UUID, address: str, client: str | Non
     the AI budgets: a fixed hour lets three out at its end and three more at the start of the next.
     """
     try:
-        mailbox = _mail_key(b"confirmation-mail", mailbox_of(address))
         return _count_mail(
-            (CONFIRMATION_MAIL_LIMIT, *_account_and_mailbox(account_id, address)),
-            (CONFIRMATION_MAILBOX_LIMIT, f"{_CONFIRMATION_MAIL_SCOPE}-mailbox", mailbox),
-            (CONFIRMATION_ACCOUNT_LIMIT, f"{_CONFIRMATION_MAIL_SCOPE}-account", str(account_id)),
+            *_confirmation_mail_counts(account_id, address),
             *([(CONFIRMATION_CLIENT_LIMIT, f"{_CONFIRMATION_MAIL_SCOPE}-client", client)] if client else []),
-            (CONFIRMATION_MAILS_PER_DAY, f"{_CONFIRMATION_MAIL_SCOPE}-all", "all"),
         )
     except Exception as exc:
         logger.warning("Confirmation e-mail quota could not be checked (%s): no e-mail is sent", type(exc).__name__)
@@ -405,10 +429,18 @@ def confirmation_mail_quota_ok(account_id: UUID, address: str, client: str | Non
 
 
 def take_back_confirmation_mail(account_id: UUID, address: str) -> None:
-    """The e-mail counted last never left: the account may ask for one to this mailbox again."""
+    """
+    The e-mail counted last never left: the limits have room for another one (BUG-840).
+
+    SendGrid refuses some addresses for good, and nobody can have it asked about one without end: the e-mail
+    stays counted for the visitor who asked for it, and a reminder, for which nobody asked, under
+    CONFIRMATION_REMINDER_TRIES. When the counting has moved between Redis and memory since, the entry that goes
+    is another e-mail's, and one more can leave than the limits say.
+    """
     try:
-        for window in parse_limits(CONFIRMATION_MAIL_LIMIT):
-            _budget_counter().clear(window, *_account_and_mailbox(account_id, address))
+        for limits, scope, key in _confirmation_mail_counts(account_id, address):
+            for window in parse_limits(limits):
+                _take_back_newest(_budget_counter().storage, window.key_for(scope, key))
     except Exception as exc:
         logger.warning("Confirmation e-mail could not be taken back (%s)", type(exc).__name__)
 
@@ -432,17 +464,19 @@ def change_notice_quota_ok(account_id: UUID, old_address: str) -> bool:
 
 
 def confirmation_reminder_ok(account_id: UUID) -> bool:
-    """Count one reminder for the account and say whether it is within CONFIRMATION_REMINDER_LIMIT. Fails closed."""
+    """Count one reminder for the account and say whether it is within the two limits of reminders. Fails closed."""
     try:
-        limit = parse_limit(CONFIRMATION_REMINDER_LIMIT)
-        return _budget_counter().hit(limit, _CONFIRMATION_REMINDER_SCOPE, str(account_id))
+        return _count_mail(
+            (CONFIRMATION_REMINDER_LIMIT, _CONFIRMATION_REMINDER_SCOPE, str(account_id)),
+            (CONFIRMATION_REMINDER_TRIES, f"{_CONFIRMATION_REMINDER_SCOPE}-tries", str(account_id)),
+        )
     except Exception as exc:
         logger.warning("Confirmation reminder could not be counted (%s): none is sent", type(exc).__name__)
         return False
 
 
 def take_back_confirmation_reminder(account_id: UUID) -> None:
-    """The reminder counted last was not sent: the account may get one again."""
+    """The reminder counted last was not sent: the account may get one again. The try stays counted."""
     try:
         limit = parse_limit(CONFIRMATION_REMINDER_LIMIT)
         _budget_counter().clear(limit, _CONFIRMATION_REMINDER_SCOPE, str(account_id))

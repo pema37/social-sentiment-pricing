@@ -499,13 +499,18 @@ class TestOnRequest:
 
     @pytest.mark.parametrize("failure", [refused, no_connection, no_connection_in_time])
     async def test_one_that_never_left_does_not_count(self, confirmation, outbox, failure):
+        """The others do: it took them back too (BUG-840)."""
+        account_id, sending = uuid4(), confirmation.Sending
+
+        async def outcomes(times):
+            return [await confirmation.send_confirmation_email(account_id, OLD) for _ in range(times)]
+
+        assert await outcomes(1) == [sending.SENT]
         good, outbox.answer = outbox.answer, failure
-        account_id = uuid4()
-        for _ in range(4):
-            assert (await confirmation.send_confirmation_email(account_id, OLD)) is confirmation.Sending.REFUSED
+        assert await outcomes(4) == [sending.REFUSED] * 4
         outbox.answer = good
 
-        assert (await confirmation.send_confirmation_email(account_id, OLD)) is confirmation.Sending.SENT
+        assert await outcomes(3) == [sending.SENT, sending.SENT, sending.TOO_MANY]
 
     async def test_one_that_may_have_gone_out_does(self, confirmation, outbox):
         outbox.answer = timed_out
@@ -674,21 +679,56 @@ class TestTheLimits:
         assert [rate_limit.reset_mail_quota_ok(OLD) for _ in range(4)] == [True, True, True, False]
         assert [rate_limit.confirmation_mail_quota_ok(account_id, OLD) for _ in range(4)] == [True, True, True, False]
 
+    @staticmethod
+    def _who_asks(same):
+        """who(number): the account, the address and the visitor of an e-mail; `same` is the same for all of them."""
+        account_id = uuid4()
+        return lambda number: (
+            account_id if same == "account" else uuid4(),
+            f"victim+{number}@example.com" if same == "mailbox" else f"person{number}@example.com",
+            "203.0.113.7" if same == "client" else f"198.51.100.{number}",
+        )
+
     @pytest.mark.parametrize(
         ("same", "allowed"), [("mailbox", 10), ("account", 10), ("client", 10), ("nothing", 60)], ids=str
     )
     def test_what_one_mailbox_one_account_one_client_and_all_get(self, rate_limit, same, allowed):
         """No limit is of one address only: a stranger got 180 e-mails an hour at other spellings of theirs."""
+        who = self._who_asks(same)
+
+        answers = [rate_limit.confirmation_mail_quota_ok(*who(number)) for number in range(allowed + 3)]
+
+        assert answers == [True] * allowed + [False] * 3
+
+    @pytest.mark.parametrize(
+        ("same", "allowed"), [("mailbox", 70), ("account", 70), ("client", 10), ("nothing", 70)], ids=str
+    )
+    def test_one_that_never_left_counts_for_the_visitor_only(self, rate_limit, same, allowed):
+        """While SendGrid refused every e-mail, the tries used up the 60 of all accounts (BUG-840)."""
+        who = self._who_asks(same)
+
+        def never_leaves(number):
+            account_id, address, client = who(number)
+            allowed = rate_limit.confirmation_mail_quota_ok(account_id, address, client)
+            if allowed:
+                rate_limit.take_back_confirmation_mail(account_id, address)
+            return allowed
+
+        assert [never_leaves(number) for number in range(70)] == [True] * allowed + [False] * (70 - allowed)
+
+    def test_one_that_a_limit_refuses_uses_up_no_other(self, rate_limit, clock):
+        """Once the 60 of a day were sent, three tries used up an account's hour and five its day (BUG-840)."""
+        for number in range(60):
+            assert rate_limit.confirmation_mail_quota_ok(uuid4(), f"person{number}@example.com")
         account_id = uuid4()
 
-        def ask(number):
-            return rate_limit.confirmation_mail_quota_ok(
-                account_id if same == "account" else uuid4(),
-                f"victim+{number}@example.com" if same == "mailbox" else f"person{number}@example.com",
-                "203.0.113.7" if same == "client" else f"198.51.100.{number}",
-            )
+        def allowed(times):
+            return [rate_limit.confirmation_mail_quota_ok(account_id, OLD, "203.0.113.7") for _ in range(times)]
 
-        assert [ask(number) for number in range(allowed + 3)] == [True] * allowed + [False] * 3
+        clock.now = T0 + DAY - 10 * MINUTE
+        assert allowed(12) == [False] * 12
+        clock.now = T0 + DAY + 1
+        assert allowed(4) == [True, True, True, False]
 
     def test_another_account_cannot_use_up_an_addresss_emails(self, rate_limit, clock):
         stranger, owner = uuid4(), uuid4()
@@ -762,6 +802,20 @@ class TestTheLimits:
         assert [due(first), due(first)] == [True, False]
         rate_limit.take_back_confirmation_reminder(first)
         assert [due(first), due(first), due(second)] == [True, False, True]
+
+    def test_reminders_that_never_leave_are_tried_ten_times_a_day(self, rate_limit, clock):
+        """Nobody asks for one, so no visitor's limit holds for them."""
+        account_id = uuid4()
+
+        def due():
+            allowed = rate_limit.confirmation_reminder_ok(account_id)
+            if allowed:
+                rate_limit.take_back_confirmation_reminder(account_id)
+            return allowed
+
+        assert [due() for _ in range(12)] == [True] * 10 + [False] * 2
+        clock.now = T0 + DAY + 1
+        assert due() is True
 
     def test_no_reminder_when_the_counter_fails(self, rate_limit, monkeypatch, caplog):
         def broken(*_args, **_kwargs):
@@ -847,6 +901,14 @@ class TestAlerts:
         await one_more_alert()
 
         assert len(outbox.messages) == 2
+
+    async def test_sendgrid_is_not_asked_without_end_about_an_address_it_refuses(self, one_more_alert, outbox):
+        outbox.answer = refused
+
+        for _ in range(12):
+            assert (await one_more_alert())["errors"] == {"email": NOT_CONFIRMED}
+
+        assert len(outbox.messages) == 10
 
     async def test_and_so_is_one_over_the_limit_of_its_address(self, one_more_alert, merchant, outbox, clock):
         rate_limit = importlib.import_module("core.rate_limit")

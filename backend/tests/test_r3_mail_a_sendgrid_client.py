@@ -252,14 +252,17 @@ async def test_success_without_a_message_id(configured, provider):
     assert result == sendgrid_client.SendResult(success=True, message_id=None, status_code=202)
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 429, 500, 502, 503])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 429, 500, 502, 503, 504])
 async def test_an_error_answer_is_a_failure_that_names_the_status_only(configured, provider, logs, status):
     provider.answer = lambda request: httpx.Response(status, text=PROVIDER_BODY)
 
     result = await _send()
 
     assert result == sendgrid_client.SendResult(
-        success=False, error=f"Email provider returned HTTP {status}", status_code=status
+        success=False,
+        error=f"Email provider returned HTTP {status}",
+        status_code=status,
+        may_have_gone_out=status in (502, 504),  # a gateway between: SendGrid may have it
     )
     logged = logs.text()
     assert f"HTTP {status}" in logged  # the failure is logged ...

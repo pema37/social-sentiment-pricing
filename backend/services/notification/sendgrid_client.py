@@ -227,4 +227,5 @@ async def send_mail(
         success=False,
         error=f"Email provider returned HTTP {response.status_code}",
         status_code=response.status_code,
+        may_have_gone_out=response.status_code in (502, 504),  # a gateway's: the message may have got through it
     )
