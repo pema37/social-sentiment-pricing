@@ -23,10 +23,11 @@ an amount names the assumed sales, BUG-738):
 """
 
 import uuid as uuid_lib
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
-from sqlalchemy import Date, and_, cast, func
+from sqlalchemy import and_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -42,7 +43,7 @@ from schemas.retrospective_audit import (
     RetrospectiveAuditResponse,
     SKUAuditResult,
 )
-from services.integration.store_currency import comparable_prices
+from services.integration.store_currency import can_be_compared, comparable_prices
 
 # ── Constants ─────────────────────────────────────────────────
 ALIGNMENT_THRESHOLD = Decimal("0.02")  # ±2% = aligned
@@ -171,8 +172,6 @@ class RetrospectiveAuditService:
         if not comp_products:
             return None
 
-        cp_ids = [cp.id for cp in comp_products]
-
         # Get competitor names
         competitor_ids = list({cp.competitor_id for cp in comp_products})
         comp_result = await self.session.execute(
@@ -181,9 +180,8 @@ class RetrospectiveAuditService:
         competitor_name_map: dict[uuid_lib.UUID, str] = {row.id: row.name for row in comp_result.all()}
         competitor_names = list(competitor_name_map.values())
 
-        # Get competitor price history grouped by day
         daily_competitor_prices = await self._get_daily_competitor_prices(
-            competitor_product_ids=cp_ids,
+            listings=comp_products,
             period_start=period_start,
             period_end=period_end,
         )
@@ -322,45 +320,51 @@ class RetrospectiveAuditService:
 
     async def _get_daily_competitor_prices(
         self,
-        competitor_product_ids: list[uuid_lib.UUID],
+        listings: list[CompetitorProduct],
         period_start: datetime,
         period_end: datetime,
     ) -> dict[str, Decimal]:
         """
-        Get average competitor price per day across all competitor product links.
-        Returns {date_string: avg_price}.
+        The average price of the linked competitor products on each day, {"2026-12-31": Decimal("41.50")}. Empty when
+        no price is known.
+
+        The history has an entry only where a page showed another price than before. So each product keeps the price of
+        its last entry until the next one, and counts every day. Until 2026-12-31 a day's average was that of the
+        products with an entry on it alone, and without any entry in the period there was no audit (BUG-681).
         """
-        query = (
-            select(
-                cast(CompetitorPriceHistory.observed_at, Date).label("obs_date"),
-                func.avg(CompetitorPriceHistory.new_price).label("avg_price"),
-            )
+        entry = CompetitorPriceHistory
+        rows = await self.session.execute(
+            select(entry.competitor_product_id, entry.observed_at, entry.old_price, entry.new_price, entry.currency)
             .where(
                 and_(
-                    CompetitorPriceHistory.competitor_product_id.in_(competitor_product_ids),
-                    CompetitorPriceHistory.observed_at >= period_start,
-                    CompetitorPriceHistory.observed_at <= period_end,
-                    CompetitorPriceHistory.is_available,
+                    entry.competitor_product_id.in_([listing.id for listing in listings]),
+                    entry.observed_at <= period_end,
+                    entry.is_available,
                 )
             )
-            .group_by("obs_date")
-            .order_by("obs_date")
+            .order_by(entry.observed_at, entry.id)
         )
-
-        result = await self.session.execute(query)
-        rows = result.all()
-
-        daily_prices: dict[str, Decimal] = {}
+        history: dict[uuid_lib.UUID, list] = {listing.id: [] for listing in listings}
         for row in rows:
-            date_key = row.obs_date.strftime("%Y-%m-%d") if hasattr(row.obs_date, "strftime") else str(row.obs_date)
-            daily_prices[date_key] = Decimal(str(row.avg_price))
+            history[row.competitor_product_id].append(row)
 
-        # Fill gaps: if we don't have data for a day, use last known price
-        if daily_prices:
-            filled = self._forward_fill_prices(daily_prices, period_start, period_end)
-            return filled
+        prices_of: dict[str, list[Decimal]] = {}
+        current = period_start
+        while current <= period_end:
+            prices_of[current.strftime("%Y-%m-%d")] = []
+            current += timedelta(days=1)
 
-        return daily_prices
+        for listing in listings:
+            changes = deque(row for row in history[listing.id] if can_be_compared(row.currency, listing.currency))
+            # Before its first entry: the price that changed then, or the first one its page showed
+            price = (changes[0].old_price or changes[0].new_price) if changes else listing.current_price
+            for day, prices in prices_of.items():
+                while changes and changes[0].observed_at.strftime("%Y-%m-%d") <= day:
+                    price = changes.popleft().new_price
+                if price and price.is_finite() and price > 0:  # PostgreSQL's numeric can hold NaN
+                    prices.append(price)
+
+        return {day: sum(prices) / len(prices) for day, prices in prices_of.items() if prices}
 
     async def _get_merchant_daily_prices(
         self,
@@ -421,32 +425,6 @@ class RetrospectiveAuditService:
     # ══════════════════════════════════════════════════════════
     # UTILITY
     # ══════════════════════════════════════════════════════════
-
-    @staticmethod
-    def _forward_fill_prices(
-        daily_prices: dict[str, Decimal],
-        period_start: datetime,
-        period_end: datetime,
-    ) -> dict[str, Decimal]:
-        """Forward-fill missing days with last known price."""
-        filled: dict[str, Decimal] = {}
-        last_known: Decimal | None = None
-
-        # Find the earliest known price to seed
-        sorted_keys = sorted(daily_prices.keys())
-        if sorted_keys:
-            last_known = daily_prices[sorted_keys[0]]
-
-        current = period_start
-        while current <= period_end:
-            day_str = current.strftime("%Y-%m-%d")
-            if day_str in daily_prices:
-                last_known = daily_prices[day_str]
-            if last_known is not None:
-                filled[day_str] = last_known
-            current += timedelta(days=1)
-
-        return filled
 
     def _build_summary(
         self,

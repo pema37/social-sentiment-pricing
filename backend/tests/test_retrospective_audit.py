@@ -7,7 +7,8 @@ Covers:
   - Single product with underpriced days
   - Mixed overpriced/underpriced/aligned
   - Summary aggregation math
-  - Forward-fill logic for missing price days
+
+The competitors' prices of each day: tests/integration_security/test_audit_daily_average.py
 """
 
 import uuid
@@ -67,30 +68,6 @@ def _make_comp_product(product_id, competitor_id, current_price=Decimal("45.00")
 
 
 # ── Tests ─────────────────────────────────────────────────────
-
-
-class TestForwardFill:
-    """Test the static forward-fill utility."""
-
-    def test_fills_gaps(self):
-        start = datetime(2026, 1, 1, tzinfo=UTC)
-        end = datetime(2026, 1, 5, tzinfo=UTC)
-        sparse = {
-            "2026-01-01": Decimal("10.00"),
-            "2026-01-03": Decimal("12.00"),
-        }
-        filled = RetrospectiveAuditService._forward_fill_prices(sparse, start, end)
-        assert filled["2026-01-01"] == Decimal("10.00")
-        assert filled["2026-01-02"] == Decimal("10.00")  # forward-filled
-        assert filled["2026-01-03"] == Decimal("12.00")
-        assert filled["2026-01-04"] == Decimal("12.00")  # forward-filled
-        assert filled["2026-01-05"] == Decimal("12.00")  # forward-filled
-
-    def test_empty_returns_empty(self):
-        start = datetime(2026, 1, 1, tzinfo=UTC)
-        end = datetime(2026, 1, 3, tzinfo=UTC)
-        filled = RetrospectiveAuditService._forward_fill_prices({}, start, end)
-        assert filled == {}
 
 
 class TestBuildSummary:
