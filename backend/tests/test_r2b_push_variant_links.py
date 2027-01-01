@@ -9,8 +9,9 @@ Pushing a product's price to a product with several store links (fixed 2026-12-1
   pricing-r3-2   Every push sent the product's one price to all of its variant links, so a
   (audit-r2-1)   variant with another price was overwritten (1 kg at 10.00 and 5 kg at 40.00
                  both became 11.00). When a product has more than one active, sync-enabled link
-                 and their store prices differ by more than 0.01, or one of them is unknown,
-                 nothing is pushed: VARIANT_PRICES_DIFFER. The same rule holds in
+                 and their store prices differ by more than 0.01, nothing is pushed:
+                 VARIANT_PRICES_DIFFER. Nor when one of them is unknown: VARIANT_PRICE_UNKNOWN
+                 (BUG-674; until then the same code). The same rule holds in
                  PricePushService.push_all_pending_prices, for the product's links in that store.
   pricing-r3-10  A store token that cannot be decrypted (Bug 313.01) was reported as
                  ALL_PLATFORMS_FAILED (HTTP 400). It is a credentials failure now: the per-link
@@ -64,6 +65,11 @@ TABLES = (User, Product, PriceHistory, Integration, ProductIntegrationLink)
 VARIANTS_DIFFER_TEXT = (
     "This product's variants have different prices in your store, so ActualPrice can't apply one price "
     "to all of them. Change these prices in your store."
+)
+PRICE_UNKNOWN_TEXT = (
+    "ActualPrice does not know yet what this product or one of its variants costs in your store, so it can't "
+    "apply the new price. Sync the store under Integrations, then try again. If it has no price in your store, "
+    "set one there first."
 )
 STORED_CIPHERTEXT = b"gAAAAABn-the-stored-ciphertext-of-the-merchants-token"
 STORE_TOKEN = "shpua_the_merchants_access_token"
@@ -413,8 +419,8 @@ class TestVariantsWithDifferentPrices:
 
         assert (result["success"], result["error_code"], result["error"]) == (
             False,
-            "VARIANT_PRICES_DIFFER",
-            VARIANTS_DIFFER_TEXT,
+            "VARIANT_PRICE_UNKNOWN",
+            PRICE_UNKNOWN_TEXT,
         )
         assert push.sent == []
 
@@ -497,35 +503,37 @@ class TestTokenThatCannotBeDecrypted:
         assert STORE_TOKEN not in caplog.text
 
 
-class TestVariantPricesDiffer:
-    """The rule itself (variant_prices_differ), on the store prices of a product's links."""
+class TestOnePriceRefusal:
+    """The rule itself (one_price_refusal), on the store prices of a product's links."""
 
     @pytest.mark.parametrize(
-        ("store_prices", "differ"),
+        ("store_prices", "refusal"),
         [
-            ([], False),
-            ([10.0], False),
-            ([None], False),  # one link never differs
-            ([10.0, 10.0], False),
-            ([10.0, 10.01], False),  # a cent apart: one price
-            ([10.01, 10.0, 10.0], False),
-            ([Decimal("10.00"), 10.0], False),
-            ([10.0, 10.02], True),
-            ([10.0, 40.0], True),
-            ([10.0, None], True),  # unknown
-            ([10.0, float("nan")], True),
-            ([10.0, float("inf")], True),
+            ([], None),
+            ([10.0], None),
+            ([None], None),  # one link takes any price
+            ([10.0, 10.0], None),
+            ([10.0, 10.01], None),  # a cent apart: one price
+            ([10.01, 10.0, 10.0], None),
+            ([Decimal("10.00"), 10.0], None),
+            ([10.0, 10.02], "VARIANT_PRICES_DIFFER"),
+            ([10.0, 40.0], "VARIANT_PRICES_DIFFER"),
+            ([10.0, None], "VARIANT_PRICE_UNKNOWN"),
+            ([None, None], "VARIANT_PRICE_UNKNOWN"),
+            ([10.0, float("nan")], "VARIANT_PRICE_UNKNOWN"),
+            ([10.0, float("inf")], "VARIANT_PRICE_UNKNOWN"),
+            ([None, 10.0, 40.0], "VARIANT_PRICES_DIFFER"),  # the known ones differ: a sync would not help
         ],
     )
-    def test_store_prices(self, fresh, store_prices, differ):
+    def test_store_prices(self, fresh, store_prices, refusal):
         module = fresh("services.pricing.ecommerce_push_service")
 
-        assert module.variant_prices_differ(store_prices) is differ
+        assert module.one_price_refusal(store_prices) == refusal
 
     def test_takes_any_iterable(self, fresh):
         module = fresh("services.pricing.ecommerce_push_service")
 
-        assert module.variant_prices_differ(price for price in (10.0, 40.0)) is True
+        assert module.one_price_refusal(price for price in (10.0, 40.0)) == "VARIANT_PRICES_DIFFER"
 
 
 # ---------------------------------------------------------------------------
@@ -665,7 +673,8 @@ class TestPushAllPendingPrices:
         assert push_pending.sent == []
         # The link already at the product's price has nothing to push; the other is refused.
         assert (summary["pushed"], summary["failed"], summary["skipped"]) == (0, 1, 1)
-        assert [error["error_code"] for error in summary["errors"]] == ["VARIANT_PRICES_DIFFER"]
+        [error] = summary["errors"]
+        assert (error["error_code"], error["error"]) == ("VARIANT_PRICE_UNKNOWN", PRICE_UNKNOWN_TEXT)
 
     async def test_another_stores_price_does_not_count(self, sessions, push_pending):
         """The push goes to one store. The other keeps its price: an applied one goes to both, and is refused."""

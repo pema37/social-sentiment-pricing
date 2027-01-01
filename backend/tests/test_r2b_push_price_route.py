@@ -12,7 +12,8 @@ Now:
   * a link whose price sync is off is refused (422);
   * the price goes to every active link of the product (all its variants, in every store), by
     EcommercePushService.push_price, with its rule for several links: when their store prices
-    differ, or one is unknown, nothing is pushed (409, VARIANT_PRICES_DIFFER's text);
+    differ, or one is unknown, nothing is pushed (409, VARIANT_PRICES_DIFFER's text or
+    VARIANT_PRICE_UNKNOWN's);
   * when every store took the price, current_price is the new price, committed with its MANUAL
     PriceHistory row, and the price_update event is sent;
   * a failure changes nothing in ActualPrice and is answered with a fixed text (success false);
@@ -78,6 +79,11 @@ STORE_TOKEN = "shpua_the_merchants_access_token"
 VARIANTS_DIFFER_TEXT = (
     "This product's variants have different prices in your store, so ActualPrice can't apply one price "
     "to all of them. Change these prices in your store."
+)
+PRICE_UNKNOWN_TEXT = (
+    "ActualPrice does not know yet what this product or one of its variants costs in your store, so it can't "
+    "apply the new price. Sync the store under Integrations, then try again. If it has no price in your store, "
+    "set one there first."
 )
 SYNC_OFF_TEXT = "Price sync is turned off for this product link. Turn it on to push prices to it."
 PUSH_FAILED_TEXT = "The price could not be updated in every linked store. Check your store and try again."
@@ -495,16 +501,23 @@ async def test_the_compare_at_price_is_sent_with_the_price(api, session_factory,
 # ---------------------------------------------------------------------------
 
 
-async def test_variants_at_different_prices_answer_409_and_nothing_changes(api, session_factory, stores):
-    seeded = await seed(session_factory, [Variant("shopify", 10.0), Variant("shopify", 40.0)])
+@pytest.mark.parametrize(
+    ("other_price", "text"),
+    [(40.0, VARIANTS_DIFFER_TEXT), (None, PRICE_UNKNOWN_TEXT)],
+    ids=["differ", "one is unknown"],
+)
+async def test_variants_at_different_prices_answer_409_and_nothing_changes(
+    api, session_factory, stores, other_price, text
+):
+    seeded = await seed(session_factory, [Variant("shopify", 10.0), Variant("shopify", other_price)])
     api.user_id = seeded.user_id
 
     response = await push(api, seeded, link=0, new_price="12.00")
 
     assert response.status_code == 409, response.text
-    assert response.json()["detail"] == VARIANTS_DIFFER_TEXT
+    assert response.json()["detail"] == text
     assert stores.sent == []
-    await assert_nothing_changed(session_factory, seeded, stores, [10.0, 40.0])
+    await assert_nothing_changed(session_factory, seeded, stores, [10.0, other_price])
 
 
 @pytest.mark.parametrize(

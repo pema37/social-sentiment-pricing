@@ -106,6 +106,11 @@ VARIANTS_DIFFER = (
     "This product's variants have different prices in your store, so ActualPrice can't apply one price "
     "to all of them. Change these prices in your store."
 )
+PRICE_UNKNOWN = (
+    "ActualPrice does not know yet what this product or one of its variants costs in your store, so it can't "
+    "apply the new price. Sync the store under Integrations, then try again. If it has no price in your store, "
+    "set one there first."
+)
 NOT_RECORDED = "The store took the new price, but ActualPrice could not record the push. Try again."
 GENERIC = "This recommendation could not be processed. Please try again."
 
@@ -608,6 +613,7 @@ PUSH_FAILURES = {
     "EXCEPTION": ("Unexpected error while pushing the price to the store", PUSH_FAILED),
     "STORE_RATE_LIMITED": (RATE_LIMITED, RATE_LIMITED),
     "VARIANT_PRICES_DIFFER": (VARIANTS_DIFFER, VARIANTS_DIFFER),
+    "VARIANT_PRICE_UNKNOWN": (PRICE_UNKNOWN, PRICE_UNKNOWN),
     "METADATA_FLUSH_FAILED": (NOT_RECORDED, NOT_RECORDED),
     # A code the texts do not know (none today): one generic text, never the push's error.
     "SOMETHING_NEW": (f"Platform push failed: shopify: {STORE_TEXT}", GENERIC),

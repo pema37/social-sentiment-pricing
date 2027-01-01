@@ -103,6 +103,11 @@ WAITS = [
     ("GET", "/api/v1/integrations/{integration_id}/health", {}),
     ("PATCH", "/api/v1/integrations/{integration_id}", {"json": KEYS}),
     ("DELETE", "/api/v1/integrations/{integration_id}", {}),
+    (
+        "POST",
+        "/api/v1/integrations/{integration_id}/links",
+        {"json": {"product_id": str(UNLINKED), "external_product_id": "77"}},
+    ),
     ("POST", "/api/v1/integrations/woocommerce/connect", {"json": {"store_url": NEW_STORE, **KEYS}}),
     ("GET", "/api/v1/integrations/oauth/callback", {}),
     ("POST", "/api/v1/integrations/{integration_id}/claim", {}),
@@ -176,7 +181,7 @@ _ASKS_OUTSIDE = re.compile(
     r"|ShopifyBillingService|_activate_an_approved_charge|get_mnee_service|clean_up_stores|send_audit_pdf"
     r"|PriceSyncService|generate_recommendation\w*|push_product_to_store|bulk_push_products|store_turn"
     r"|auto_approve_and_apply|apply_price|process_auto_approvals|confirm_payment|exchange_code"
-    r"|send_confirmation_email)\("
+    r"|send_confirmation_email|read_item_prices)\("
 )
 
 
@@ -440,6 +445,8 @@ async def merchant(engine, tables, account, api, signed_by_shopify):
             ids["integration_id"] = UNCLAIMED
         elif path.endswith("/products/{product_id}/sync"):
             ids["product_id"] = UNLINKED
+        elif path.endswith("/links"):  # nothing is linked to the item yet
+            await change(tables.ProductIntegrationLink, link.id, external_product_id="76")
         elif path.endswith("/oauth/callback"):
             params = {"code": "a-code", "shop": SHOP, "state": "a-state", "timestamp": str(int(time.time()))}
             sent["params"] = signed_by_shopify(params)

@@ -9,10 +9,13 @@ The routes, the services and the database (SQLite) are real; the store is a stan
 client.
 """
 
+import asyncio
 import importlib
 import importlib.util
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -20,7 +23,9 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 from slowapi.errors import RateLimitExceeded
-from sqlalchemy import event
+from sqlalchemy import delete, event
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import SQLModel, select
 
@@ -30,6 +35,8 @@ pytestmark = pytest.mark.timeout(300)
 
 ROUTES = Path(__file__).resolve().parents[2] / "api" / "v1" / "routes"
 SHIRT = "632910392"
+WOO_MUG = "https://shop.example/wp-json/wc/v3/products/77"
+NOT_IN_THE_STORE = "Your store does not have this item any more, so it can't be linked."
 
 # The class itself, kept before any fixture replaces httpx.AsyncClient.
 _REAL_ASYNC_CLIENT = httpx.AsyncClient
@@ -242,6 +249,34 @@ class Shop:
                 integration.settings = new
                 await session.commit()
             return integration.settings
+
+    def answers(self, product) -> list:
+        """
+        What the store answers from now on when it is asked for one product: an item, None (it has none), what
+        its client raises, or a function that gives one of these, run while the store answers. Returns the
+        list of the products it is asked for.
+        """
+        asked = []
+
+        class Store:
+            async def fetch_single_product(self, *, store_url, access_token, external_product_id, raise_on_failure):
+                assert raise_on_failure  # None would also be a store that could not be asked
+                asked.append(external_product_id)
+                answer = await product() if callable(product) else product
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+
+        self._monkeypatch.setitem(self._modules.sync.SyncService._services, self.platform, Store())
+        return asked
+
+    async def link_again(self, variant, item_id=SHIRT) -> httpx.Response:
+        """The merchant clicks "Link again" on the page of the one product there is."""
+        [product_id] = await self.product_ids()
+        return await self._api.post(
+            f"/api/v1/integrations/{self.id}/links",
+            json={"product_id": str(product_id), "external_product_id": item_id, "external_variant_id": variant},
+        )
 
 
 @pytest_asyncio.fixture
@@ -574,6 +609,7 @@ class TestLinkedAgain:
         await shopify.unlink("M")
         [item] = (await shopify.status())["unlinked_items"]
         [product_id] = await shopify.product_ids()
+        shopify.answers(shopify.item(prices=NOW))
 
         response = await api.post(
             f"/api/v1/integrations/{item['integration_id']}/links",
@@ -770,6 +806,297 @@ class TestThePageIsTold:
         await db.commit()
 
         assert (await shopify.status())["unlinked_items"] == []
+
+
+class TestAnItemLinkedByHand:
+    """
+    BUG-674: its link had no price until the next sync, and a product with several links takes no new
+    price while the price of one is not known. So the store is asked for the item before it is linked.
+    """
+
+    async def test_has_the_price_of_its_variant_at_once(self, shopify, db, tables):
+        await shopify.unlink("M")
+        [product_id] = await shopify.product_ids()
+        item = shopify.item(prices=NOW, sku="TEE")
+        item.title, item.variants[1].compare_at_price = "Tee", 25.0
+        asked, before = shopify.answers(item), datetime.now(UTC)
+
+        response = await shopify.link_again("M")
+
+        assert (response.status_code, asked) == (200, [SHIRT])
+        assert response.json()["external_price"] == 21.0
+        # Everything else is left to the next sync
+        assert await shopify.links() == {(SHIRT, "S"): 10.0, (SHIRT, "M"): 21.0, (SHIRT, "L"): 12.0}
+        link = await db.get(tables.ProductIntegrationLink, await shopify.link_id("M"))
+        assert (link.external_compare_at_price, link.sync_enabled) == (25.0, True)
+        assert before <= link.last_price_pull_at <= datetime.now(UTC)
+        product = await db.get(tables.Product, product_id)
+        assert (product.name, product.sku, product.current_price) == ("Shirt", "SHIRT-S", 10)
+
+    async def test_does_not_keep_a_new_price_from_the_product(self, connect):
+        shop = await connect("shopify")
+        item = shop.item(prices={"S": 10.0, "M": 10.0})
+        await shop.full_sync([item])
+        await shop.unlink("M")
+        shop.answers(item)
+
+        await shop.link_again("M")
+
+        push = importlib.import_module("services.pricing.ecommerce_push_service")
+        prices = (await shop.links()).values()
+        assert (len(prices), push.one_price_refusal(prices)) == (2, None)
+
+    @pytest.mark.parametrize(
+        "variant", [None, "", "77"], ids=["as a sync links it", "an empty text", "as a migration wrote it"]
+    )
+    async def test_in_woocommerce(self, woo, variant):
+        await woo.unlink(None, item_id="77")
+        asked = woo.answers(woo.item("77", price=12.5))
+
+        response = await woo.link_again(variant, "77")
+
+        assert response.status_code == 200, response.text
+        assert asked == ["77"]
+        assert await woo.links() == {("77", None): 12.5}
+
+    async def test_a_woocommerce_variation_is_read_at_its_own_address(self, woo, network):
+        network.resolve("shop.example")
+        variation = {"id": 88, "price": "25", "regular_price": "30", "sale_price": "25"}
+        network.answer("GET", f"{WOO_MUG}/variations/88", httpx.Response(200, json=variation))
+
+        response = await woo.link_again("88", "77")
+
+        assert response.status_code == 200, response.text
+        assert (response.json()["external_price"], response.json()["external_compare_at_price"]) == (25.0, 30.0)
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            httpx.Response(429),
+            httpx.Response(503),
+            httpx.Response(401),
+            httpx.Response(200, html="<html></html>"),
+            httpx.ConnectError("no answer"),
+        ],
+        ids=["busy", "broken", "refuses the keys", "cannot be read", "down"],
+    )
+    async def test_has_no_price_when_the_store_cannot_be_asked(self, woo, network, answer):
+        await woo.unlink(None, item_id="77")
+        network.resolve("shop.example")
+        network.answer("GET", WOO_MUG, answer)
+
+        await self._assert_linked_without_a_price(woo, None, "77")
+
+    @pytest.mark.parametrize("why", ["the circuit is open", "no new token now", "no answer in time"])
+    async def test_nor_when_its_client_gives_up(self, shopify, modules, monkeypatch, why):
+        await shopify.unlink("M")
+        if why == "no new token now":
+            unavailable = importlib.import_module("services.integration.token_manager").TokenRefreshUnavailableError
+            monkeypatch.setattr(modules.sync, "get_access_token", AsyncMock(side_effect=unavailable("a store")))
+        elif why == "no answer in time":
+            monkeypatch.setattr(modules.sync.SyncService, "ITEM_TIMEOUT_SECONDS", 0.01)
+        shopify.answers(modules.sync.CircuitOpenError("open") if "circuit" in why else asyncio.Event().wait)
+
+        await self._assert_linked_without_a_price(shopify, "M", SHIRT)
+
+    async def test_nor_when_the_saved_credentials_cannot_be_read(self, shopify, db, tables):
+        await shopify.unlink("M")
+        store = await db.get(tables.Integration, shopify.id)
+        store.access_token_encrypted = b"written with another key"
+        await db.commit()
+        asked = shopify.answers(shopify.item(prices=NOW))
+
+        await self._assert_linked_without_a_price(shopify, "M", SHIRT)
+
+        await db.refresh(store)
+        assert (asked, store.status) == ([], tables.IntegrationStatus.ERROR)  # as one to reconnect
+
+    @pytest.mark.parametrize("state", ["error", "paused", "disconnected"])
+    async def test_nor_is_a_store_asked_that_is_not_active(self, shopify, db, tables, state):
+        await shopify.unlink("M")
+        (await db.get(tables.Integration, shopify.id)).status = tables.IntegrationStatus(state)
+        await db.commit()
+        asked = shopify.answers(shopify.item(prices=NOW))
+
+        await self._assert_linked_without_a_price(shopify, "M", SHIRT)
+
+        assert asked == []
+
+    @staticmethod
+    async def _assert_linked_without_a_price(shop, variant, item_id):
+        response = await shop.link_again(variant, item_id)
+
+        assert response.status_code == 200, response.text
+        assert (response.json()["external_price"], response.json()["last_price_pull_at"]) == (None, None)
+        assert (await shop.links())[item_id, variant] is None
+
+    async def test_is_refused_and_forgotten_when_shopify_has_deleted_it(self, shopify):
+        """Its row would stay on the product's page for good."""
+        await shopify.unlink("M")
+        other = ["77", "one", str(uuid4())]
+        await shopify.settings({"unlinked_items": [*(await shopify.settings())["unlinked_items"], other]})
+        shopify.answers(None)
+
+        response = await shopify.link_again("M")
+
+        assert (response.status_code, response.json()["detail"]) == (404, NOT_IN_THE_STORE)
+        assert (SHIRT, "M") not in await shopify.links()
+        assert await shopify.settings() == {"unlinked_items": [other]}
+
+    async def test_so_is_a_size_the_item_no_longer_has(self, shopify):
+        await shopify.unlink("M", "L")
+        shopify.answers(shopify.item(prices={"S": 20.0, "L": 22.0}))
+
+        response = await shopify.link_again("M")
+
+        assert (response.status_code, response.json()["detail"]) == (404, NOT_IN_THE_STORE)
+        assert await shopify.links() == {(SHIRT, "S"): 10.0}
+        assert [variant for _, variant, _ in (await shopify.settings())["unlinked_items"]] == ["L"]
+
+    async def test_but_not_a_size_that_the_answer_may_lack(self, shopify):
+        await shopify.unlink("M")
+        noted = await shopify.settings()
+        item = shopify.item(prices={"S": 20.0, "L": 22.0})
+        item.variants_complete = False
+        shopify.answers(item)
+
+        await self._assert_linked_without_a_price(shopify, "M", SHIRT)
+
+        assert await shopify.settings() == noted
+
+    async def test_is_refused_but_not_forgotten_when_it_is_gone_from_woocommerce(self, woo):
+        """The merchant can take it out of the store's trash again."""
+        await woo.unlink(None, item_id="77")
+        noted = await woo.settings()
+        woo.answers(None)
+
+        response = await woo.link_again(None, "77")
+
+        assert (response.status_code, response.json()["detail"]) == (404, NOT_IN_THE_STORE)
+        assert (await woo.links(), await woo.settings()) == ({}, noted)
+
+    @pytest.mark.parametrize("item", [("gid://shopify/Product/77", None), ("77", "88/../../../orders/5")])
+    async def test_is_refused_when_its_id_is_not_one_a_store_gives(self, woo, item):
+        asked = woo.answers(woo.item("77"))
+        item_id, variant = item
+
+        response = await woo.link_again(variant, item_id)
+
+        assert (response.status_code, response.json()["detail"], asked) == (404, NOT_IN_THE_STORE, [])
+
+    @pytest.mark.parametrize("gone", ["Product", "Integration"])
+    async def test_is_refused_when_product_or_store_is_deleted_while_the_store_answers(self, shopify, db, tables, gone):
+        await shopify.unlink("M")
+        [product_id] = await shopify.product_ids()
+
+        async def deleted_meanwhile():
+            table = getattr(tables, gone)
+            await db.execute(delete(table).where(table.id == (product_id if gone == "Product" else shopify.id)))
+            await db.commit()
+            return shopify.item(prices=NOW)
+
+        shopify.answers(deleted_meanwhile)
+        response = await shopify.link_again("M")
+
+        assert (response.status_code, response.json()["detail"]) == (404, f"{gone} not found")
+        assert (SHIRT, "M") not in await shopify.links()
+
+    async def test_is_refused_when_a_sync_links_it_while_the_store_answers(self, shopify):
+        await shopify.unlink("M")
+        item = shopify.item(prices=NOW)
+
+        async def linked_meanwhile():
+            await shopify.full_sync([item], relink=True)
+            return item
+
+        shopify.answers(linked_meanwhile)
+        response = await shopify.link_again("M")
+
+        refusal = "This external product variant is already linked"
+        assert (response.status_code, response.json()["detail"]) == (400, refusal)
+        assert await shopify.link_id("M")  # one link, not two
+
+    @pytest.mark.parametrize(("linked", "asked_for"), [(None, "77"), (None, ""), ("77", None), ("77", "")])
+    async def test_is_not_linked_twice_in_the_two_forms(self, woo, db, tables, linked, asked_for):
+        link = (await db.execute(select(tables.ProductIntegrationLink))).scalars().one()
+        link.external_variant_id = linked
+        await db.commit()
+        asked = woo.answers(woo.item("77"))
+
+        response = await woo.link_again(asked_for, "77")
+
+        assert (response.status_code, asked) == (400, [])
+        assert await woo.links() == {("77", linked): 10.0}
+
+    @pytest.mark.parametrize("theirs", ["Product", "Integration"])
+    async def test_no_store_is_asked_for_another_merchants_product_or_store(self, shopify, db, tables, theirs):
+        await shopify.unlink("M")
+        [product_id] = await shopify.product_ids()
+        row = await db.get(getattr(tables, theirs), product_id if theirs == "Product" else shopify.id)
+        row.user_id = uuid4()
+        await db.commit()
+        asked = shopify.answers(shopify.item(prices=NOW))
+
+        response = await shopify.link_again("M")
+
+        assert (response.status_code, response.json()["detail"], asked) == (404, f"{theirs} not found", [])
+
+    @pytest.mark.parametrize(
+        ("error", "status"),
+        [(None, 400), ("40P01", 400), ("57P01", 500)],
+        ids=["linked", "a deadlock with it", "another error"],
+    )
+    async def test_is_refused_when_a_sync_links_it_at_the_same_moment(
+        self, shopify, modules, tables, monkeypatch, error, status
+    ):
+        """After the second look, and before its link is stored."""
+        await shopify.unlink("M")
+        shopify.answers(shopify.item(prices=NOW))
+        look = modules.links._store_to_link
+
+        async def linked_after_the_second_look(db, user_id, store_id, product_id, item, *, lock=False):
+            store = await look(db, user_id, store_id, product_id, item, lock=lock)
+            if lock and error:
+                failed = DBAPIError("COMMIT", {}, SimpleNamespace(sqlstate=error))
+                monkeypatch.setattr(db, "commit", AsyncMock(side_effect=failed))
+            elif lock:
+                ids = {"external_product_id": item[0], "external_variant_id": item[1]}
+                db.add(tables.ProductIntegrationLink(product_id=product_id, integration_id=store_id, **ids))
+                await db.flush()
+            return store
+
+        monkeypatch.setattr(modules.links, "_store_to_link", linked_after_the_second_look)
+        response = await shopify.link_again("M")
+
+        assert response.status_code == status
+        if status == 400:
+            assert response.json()["detail"] == "This external product variant is already linked"
+
+    async def test_product_and_store_are_locked_while_it_is_linked(self, shopify, sqlite):
+        """
+        SQLite has no row locks: this reads the statements as Postgres gets them. The first one makes two requests
+        for the item wait for each other. The others keep product and store from being deleted. They are what
+        inserting a link takes itself, so no sync waits for more than that: one that has linked the same item, and
+        then changes the store's row, would wait for this request, and this request for its link.
+        """
+        await shopify.unlink("M")
+        shopify.answers(shopify.item(prices=NOW))
+        locks = []
+
+        def remember(_connection, statement, _multiparams, _params, _options):
+            sql = " ".join(str(statement.compile(dialect=postgresql.dialect())).split())
+            if " FOR " in sql:
+                locks.append((sql.partition(" FROM ")[2].split()[0], sql.partition(" FOR ")[2]))
+            elif "pg_advisory_xact_lock" in sql:
+                locks.append("the item")
+
+        event.listen(sqlite.engine.sync_engine, "before_execute", remember)
+        try:
+            assert (await shopify.link_again("M")).status_code == 200
+        finally:
+            event.remove(sqlite.engine.sync_engine, "before_execute", remember)
+
+        assert locks == ["the item", ("products", "KEY SHARE"), ("integrations", "KEY SHARE")]
 
 
 class TestADeletedProduct:

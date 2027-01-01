@@ -444,7 +444,8 @@ export interface LinkItemAgainParams {
  * Hook to link a store item the merchant unlinked to the product again (BUG-575).
  *
  * POST /integrations/{id}/links only makes a new link. useLinkProduct's route may turn a link the
- * product has to that store into this one.
+ * product has to that store into this one. The new link has the item's price in the store (BUG-674):
+ * without one, and with last_price_pull_at null, when the store could not be asked.
  */
 export function useLinkItemAgain() {
   const queryClient = useQueryClient();
@@ -456,8 +457,13 @@ export function useLinkItemAgain() {
         external_product_id: item.external_product_id,
         external_variant_id: item.external_variant_id,
       }),
-    onSuccess: () => {
-      toast.success('Product linked again');
+    onSuccess: (link) => {
+      toast.success('Product linked again', {
+        // The text its row has then (ProductStoreSync)
+        description: link.last_price_pull_at
+          ? undefined
+          : 'Its price in the store is not known yet: sync the store before you apply a new one'
+      });
     },
     onError: (error: ApiError) => {
       toast.error('Failed to link product', {

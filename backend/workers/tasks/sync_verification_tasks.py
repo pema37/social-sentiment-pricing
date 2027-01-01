@@ -65,7 +65,7 @@ from services.integration.stored_credentials import (
 )
 from services.integration.token_manager import TokenRefreshUnavailableError, get_access_token
 from services.integration.woocommerce_service import WooCommerceService
-from services.pricing.ecommerce_push_service import VARIANT_PRICES_DIFFER, variant_prices_differ
+from services.pricing.ecommerce_push_service import one_price_refusal
 from workers.celery_app import celery_app
 from workers.event_loop import run_async
 from workers.task_database import get_task_session_maker
@@ -141,8 +141,8 @@ async def _verify_all_price_syncs() -> dict:
     Each mismatch says whether the product's stores share one price ("variants_differ", BUG-556):
     if they do not, the product's one price is not what every link should have. Decided from the
     prices just read; a link whose price could not be read, also one the run did not get to or one
-    to a store in ERROR, which is not asked, counts as another price, as it does for a push
-    (variant_prices_differ).
+    to a store in ERROR, which is not asked, counts as another price, as it does for a push. Why is
+    in "error_code", the one such a push has (one_price_refusal).
 
     Returns:
         Dict with verification results and any mismatches found
@@ -299,9 +299,11 @@ async def _verify_all_price_syncs() -> dict:
                 results["error_details"].extend({**named, "error": type(e).__name__} for _ in range(unsettled))
                 logger.error(f"Error checking product {named['product_id']}: {type(e).__name__}")
 
-    differing = {product_id for product_id, prices in store_prices.items() if variant_prices_differ(prices.values())}
     for mismatch in results["mismatches"]:
-        mismatch["variants_differ"] = UUID(mismatch["product_id"]) in differing
+        error_code = one_price_refusal(store_prices[UUID(mismatch["product_id"])].values())
+        mismatch["variants_differ"] = error_code is not None
+        if error_code:
+            mismatch["error_code"] = error_code
 
     logger.info(
         f"Sync verification complete: "
@@ -405,7 +407,8 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
     the store that matched and never to the one that did not.
 
     A product whose stores (or variants) do not share one price is skipped, as an applied price
-    is refused (VARIANT_PRICES_DIFFER): its one price would overwrite those of the others (BUG-556).
+    is refused (VARIANT_PRICES_DIFFER, or VARIANT_PRICE_UNKNOWN when a price could not be read):
+    its one price would overwrite those of the others (BUG-556).
     A store whose token cannot be had is asked for nothing; each of its products counts as failed and
     has a detail with the reason (TOKEN_REFRESH_UNAVAILABLE or CREDENTIALS_INVALID).
 
@@ -442,7 +445,7 @@ async def _auto_fix_price_mismatches(dry_run: bool = True) -> dict:
         for mismatch in mismatches:
             if mismatch.get("variants_differ"):
                 results["skipped"] += 1
-                results["details"].append({**mismatch, "error_code": VARIANT_PRICES_DIFFER})
+                results["details"].append(mismatch)  # with its error_code
                 continue
 
             product_id = UUID(mismatch["product_id"])

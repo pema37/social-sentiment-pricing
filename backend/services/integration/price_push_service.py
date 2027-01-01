@@ -22,7 +22,7 @@ PATCHED (2026-12-11):
 - pricing-r3-2 / audit-r2-1: push_all_pending_prices pushed the product's one price to every
   variant link whose store price differed, overwriting variants that have another price. A
   product whose items in the store do not share one price is now pushed to none of them
-  (VARIANT_PRICES_DIFFER).
+  (VARIANT_PRICES_DIFFER; VARIANT_PRICE_UNKNOWN when only a price is not known, BUG-674).
 - push_all_pending_prices no longer returns an exception's text; a decrypt failure logs only
   the exception's type.
 - A store that did not take the price is answered with a fixed text per error_code
@@ -82,12 +82,12 @@ def _same_price(price: Decimal | float | None, store_price: float | None) -> boo
     return abs(Decimal(str(price or 0)) - Decimal(str(store_price or 0))) < Decimal("0.01")
 
 
-def _variants_differ_answer() -> dict:
+def _variants_differ_answer(error_code: str) -> dict:
     """The answer for each link of a product whose active links do not share one store price."""
     # Deferred import: importing this module stays free of services.pricing.
-    from services.pricing.ecommerce_push_service import VARIANT_PRICES_DIFFER, VARIANT_PRICES_DIFFER_MESSAGE
+    from services.pricing.ecommerce_push_service import ONE_PRICE_REFUSALS
 
-    return {"success": False, "error": VARIANT_PRICES_DIFFER_MESSAGE, "error_code": VARIANT_PRICES_DIFFER}
+    return {"success": False, "error": ONE_PRICE_REFUSALS[error_code], "error_code": error_code}
 
 
 def _no_price_answer() -> dict:
@@ -448,8 +448,8 @@ class PricePushService:
 
         pricing-r3-2 (2026-12-11): a product whose items in this store do not share one
         price is pushed to none of them: its links that need a push are counted as failed,
-        with error_code VARIANT_PRICES_DIFFER. Its price in another store does not count
-        (BUG-837): this push does not go there.
+        with error_code VARIANT_PRICES_DIFFER or VARIANT_PRICE_UNKNOWN. Its price in another
+        store does not count (BUG-837): this push does not go there.
 
         What is read at the start only says which products to look at: each is read again, locked,
         when it comes to it (_push_pending_links).
@@ -491,7 +491,7 @@ class PricePushService:
             pending = [link.id for link in links if not _same_price(link.current_price, link.external_price)]
             answers: dict[UUID, dict] = {}  # none for a link that has nothing to push
             if product_id in variants_differ:
-                answers = dict.fromkeys(pending, _variants_differ_answer())
+                answers = dict.fromkeys(pending, _variants_differ_answer(variants_differ[product_id]))
             elif reconnect:
                 answers = dict.fromkeys(pending, reconnect)
             elif pending:
@@ -557,8 +557,10 @@ class PricePushService:
             ]
             if product and price <= 0:
                 return dict.fromkeys(pending, _no_price_answer())
-            if pending and await self._products_whose_variant_prices_differ(integration_id, product_id):
-                return dict.fromkeys(pending, _variants_differ_answer())
+            if pending:
+                variants_differ = await self._products_whose_variant_prices_differ(integration_id, product_id)
+                if variants_differ:
+                    return dict.fromkeys(pending, _variants_differ_answer(variants_differ[product_id]))
 
             answer: dict = {}
             for link_id in pending:
@@ -579,11 +581,12 @@ class PricePushService:
 
     async def _products_whose_variant_prices_differ(
         self, integration_id: UUID, only_product: UUID | None = None
-    ) -> set[UUID]:
+    ) -> dict[UUID, str]:
         """
         pricing-r3-2 / audit-r2-1: the products whose items in this store (the links with the sync
         on: those push_all_pending_prices pushes) do not share one store price, or have one that is
-        unknown. One price pushed to all of them would overwrite the variants that have another.
+        unknown, each with its error_code (one_price_refusal). One price pushed to all of them would
+        overwrite the variants that have another.
 
         Only this store's items: the push goes to no other. With those of the product's other stores
         counted, the store that got a new price first kept it from the next (BUG-837). An applied
@@ -593,7 +596,7 @@ class PricePushService:
         on them (asyncpg takes at most 32767).
         """
         # Deferred import: importing this module stays free of services.pricing.
-        from services.pricing.ecommerce_push_service import variant_prices_differ
+        from services.pricing.ecommerce_push_service import one_price_refusal
 
         stmt = (
             select(ProductIntegrationLink.product_id, ProductIntegrationLink.external_price)
@@ -606,7 +609,8 @@ class PricePushService:
         store_prices: dict[UUID, list] = {}
         for product_id, external_price in result.all():
             store_prices.setdefault(product_id, []).append(external_price)
-        return {product_id for product_id, prices in store_prices.items() if variant_prices_differ(prices)}
+        refusals = {product_id: one_price_refusal(prices) for product_id, prices in store_prices.items()}
+        return {product_id: error_code for product_id, error_code in refusals.items() if error_code}
 
     async def check_product_can_push(
         self,

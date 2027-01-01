@@ -676,7 +676,8 @@ async def test_nothing_is_pushed_to_an_item_whose_link_is_gone_by_then(sessions,
     assert len(stores.took) == 1
 
 
-async def test_a_product_whose_items_have_two_prices_by_then_is_not_pushed(sessions, stores, price_push):
+@pytest.mark.parametrize(("read", "code"), [(50.0, "VARIANT_PRICES_DIFFER"), (None, "VARIANT_PRICE_UNKNOWN")])
+async def test_a_product_whose_items_have_two_prices_by_then_is_not_pushed(sessions, stores, price_push, read, code):
     """The merchant changed one of them in the store, and a sync read it: the push would overwrite it."""
     shop = await a_shop(sessions)
     products = [(SECOND, THIRD), (FOURTH, FIFTH)]
@@ -692,12 +693,12 @@ async def test_a_product_whose_items_have_two_prices_by_then_is_not_pushed(sessi
     async def one_item_of_the_other_product_changes():
         stores.then = None
         [other] = [items for items in products if stores.took[0] not in items]
-        await a_sync_reads({other[1]: 50.0})
+        await a_sync_reads({other[1]: read})
 
     await a_sync_reads({FIRST: 40.0})  # nothing to push there
     stores.then = one_item_of_the_other_product_changes
 
-    assert await push_all(price_push, shop) == ((2, 2, 1), ["VARIANT_PRICES_DIFFER"] * 2)
+    assert await push_all(price_push, shop) == ((2, 2, 1), [code] * 2)
     assert tuple(sorted(stores.took)) in products
 
 

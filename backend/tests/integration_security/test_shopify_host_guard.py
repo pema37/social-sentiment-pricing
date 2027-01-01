@@ -159,6 +159,11 @@ class TestNotAShopSendsNothing:
     async def test_fetch_single_product(self, svc, store_url):
         assert await svc.fetch_single_product(store_url, TOKEN, "123") is None
 
+    async def test_fetch_single_product_for_a_caller_that_has_to_know(self, svc, shopify, store_url):
+        """None says that the shop does not have the product: no link is made by hand then (BUG-674)."""
+        with pytest.raises(shopify.exceptions.ProductFetchError):
+            await svc.fetch_single_product(store_url, TOKEN, "123", raise_on_failure=True)
+
     async def test_update_price(self, svc, shopify, store_url):
         request = shopify.schemas.PriceUpdateRequest(external_product_id="123", new_price=19.99)
 

@@ -244,7 +244,7 @@ async def test_variations_named_by_id_only_keep_their_prices(task, network, db, 
 
 @pytest.mark.parametrize("other", ["has our price", "cannot be read", "is in error"])
 async def test_a_store_keeps_its_price_when_another_has_or_may_have_a_different_one(task, network, db, tables, other):
-    """A product linked to two stores. A price that is not known counts as another one, as for a push."""
+    """A product linked to two stores. A price that is not known stops the fix too, as it stops a push."""
     network.resolve("store-a.example")
     network.resolve("store-b.example")
     FakeStore(network, STORE_A, {"101": {"price": "25.00"}})
@@ -261,6 +261,8 @@ async def test_a_store_keeps_its_price_when_another_has_or_may_have_a_different_
     results = await task._auto_fix_price_mismatches(dry_run=False)
 
     assert counts(results) == {"found": 1, "fixed": 0, "failed": 0, "skipped": 1}
+    [detail] = results["details"]
+    assert detail["error_code"] == ("VARIANT_PRICES_DIFFER" if other == "has our price" else "VARIANT_PRICE_UNKNOWN")
     assert pushes(network) == []
     if other == "is in error":
         assert {str(request.url.host) for request in network.requests} == {"store-a.example"}

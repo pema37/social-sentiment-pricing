@@ -253,7 +253,7 @@ export function ProductStoreSync({ productId, offersCreation = false }: ProductS
   // A store the merchant paused or disconnected keeps its links, and so does one that refuses its credentials.
   const idleLinks = enabledLinks.filter((link) => (link.integration_status ?? 'active') !== 'active');
   const idleStoreCount = new Set(idleLinks.map((link) => link.integration_id)).size;
-  // A link made by hand ("Link again"): no sync has read the item yet, so its price is not known.
+  // Linked by hand ("Link again") while the store could not be asked: its price is not known until a sync.
   const isUnread = (link: SyncLink) => link.sync_enabled && !link.last_synced_at;
   // "Fix Now" leaves a product alone that is linked to another store, a disconnected one too.
   const isInAnotherStore = enabledLinks.length > 0; // for a store the product is not linked to

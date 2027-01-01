@@ -244,6 +244,32 @@ async def test_the_diagnostic_knows_that_different_prices_are_not_overwritten(
     assert (await merchant.push())["error_code"] == "VARIANT_PRICES_DIFFER"
 
 
+async def test_the_diagnostic_knows_that_a_store_price_is_not_known(
+    merchant, push_status, panel, session_factory, tables
+):
+    """BUG-674: of a link whose store could not be asked it said that the prices differ."""
+    stores = [await merchant.store(FIRST), await merchant.store(SECOND)]
+    async with session_factory() as session:
+        links = select(tables.ProductIntegrationLink).where(
+            tables.ProductIntegrationLink.integration_id == stores[1].id
+        )
+        (await session.execute(links)).scalar_one().external_price = None
+        await session.commit()
+
+    said, (targets, advice) = await push_status(), await panel()
+
+    assert (said["would_succeed"], said["push_targets"], targets) == (False, [], 0)
+    assert sorted(said["diagnosis"]["skip_reasons"]) == [
+        f"The store price of {whose} link is not known yet, and a price goes to every store or to none"
+        for whose in ("another", "this")
+    ]
+    assert advice == [
+        "The price of one of the store items this product is linked to is not known yet, so a new price goes to none "
+        "of them. Sync the store on the Integrations page. If the item has no price in the store, set one there first."
+    ]
+    assert (await merchant.push())["error_code"] == "VARIANT_PRICE_UNKNOWN"
+
+
 async def test_a_renewal_token_that_cannot_be_read(merchant, approve, row):
     store = await merchant.store(FIRST)
     await row(store, **expiring(UNREADABLE["revoked"]))

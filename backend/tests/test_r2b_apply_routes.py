@@ -103,6 +103,11 @@ VARIANTS_DIFFER = (
     "This product's variants have different prices in your store, so ActualPrice can't apply one price "
     "to all of them. Change these prices in your store."
 )
+PRICE_UNKNOWN = (
+    "ActualPrice does not know yet what this product or one of its variants costs in your store, so it can't "
+    "apply the new price. Sync the store under Integrations, then try again. If it has no price in your store, "
+    "set one there first."
+)
 RECONNECT = "Your store refused ActualPrice's credentials. Reconnect your store under Integrations."
 PUSH_FAILED = "Failed to update price in your store. Please try again."
 
@@ -379,6 +384,7 @@ async def seed(session_factory, *, store_prices=(40.00,), automatic=False) -> Se
             id="reconnect: the store's longer text does not replace it",
         ),
         pytest.param("VARIANT_PRICES_DIFFER", VARIANTS_DIFFER, 409, VARIANTS_DIFFER, id="variant prices differ"),
+        pytest.param("VARIANT_PRICE_UNKNOWN", PRICE_UNKNOWN, 409, PRICE_UNKNOWN, id="a variant price is unknown"),
         pytest.param(
             "ALL_PLATFORMS_FAILED",
             "Platform push failed: shopify: HTTP 500 from test-store.myshopify.com (request id 7f3a)",
@@ -456,14 +462,23 @@ def test_the_daily_limit_answer_names_no_plan(app, raw):
 # ---------------------------------------------------------------------------
 
 
-async def test_approving_a_product_whose_variants_differ_in_price_answers_409(api, session_factory, store):
-    seeded = await seed(session_factory, store_prices=(40.00, 44.00))
+@pytest.mark.parametrize(
+    ("other_price", "message", "code"),
+    [
+        pytest.param(44.00, VARIANTS_DIFFER, "VARIANT_PRICES_DIFFER", id="differ"),
+        pytest.param(None, PRICE_UNKNOWN, "VARIANT_PRICE_UNKNOWN", id="one is unknown"),
+    ],
+)
+async def test_approving_a_product_whose_variants_differ_in_price_answers_409(
+    api, session_factory, store, other_price, message, code
+):
+    seeded = await seed(session_factory, store_prices=(40.00, other_price))
     api.user_id = seeded.user_id
 
     response = await api.client.post(f"/api/v1/pricing/recommendations/{seeded.rec_id}/approve")
 
     assert response.status_code == 409, response.text
-    assert response.json()["detail"] == {"message": VARIANTS_DIFFER, "error_code": "VARIANT_PRICES_DIFFER"}
+    assert response.json()["detail"] == {"message": message, "error_code": code}
     assert store.pushed == []
     async with session_factory() as db:
         recommendation = await db.get(PriceRecommendation, seeded.rec_id)

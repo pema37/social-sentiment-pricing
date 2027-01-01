@@ -70,6 +70,8 @@ FIXED (2026-12-29): BUG-012 — no store is called when the access token of a li
   can reconnect it. Any other failure to get a token no longer asks for a reconnect.
 FIXED (2026-12-24): BUG-913 — the detail of each link that took the price names its store (store_url), and
   name_stores_that_took_the_price() puts those that took the price into every failure's text.
+FIXED (2026-12-30): BUG-674 — a link whose store price is not known counted as one with another price, and
+  the merchant was told to change prices that can be the same. It is VARIANT_PRICE_UNKNOWN now.
 """
 
 import contextlib
@@ -148,6 +150,19 @@ VARIANT_PRICES_DIFFER_MESSAGE = (
     "This product's variants have different prices in your store, so ActualPrice can't apply one price "
     "to all of them. Change these prices in your store."
 )
+# BUG-674: the answer when the prices that are known agree, but one is not: a link made by hand while
+# its store could not be asked, or an item without a price.
+VARIANT_PRICE_UNKNOWN = "VARIANT_PRICE_UNKNOWN"
+VARIANT_PRICE_UNKNOWN_MESSAGE = (
+    "ActualPrice does not know yet what this product or one of its variants costs in your store, so it can't "
+    "apply the new price. Sync the store under Integrations, then try again. If it has no price in your store, "
+    "set one there first."
+)
+# What the merchant is told, for each error_code of one_price_refusal().
+ONE_PRICE_REFUSALS = {
+    VARIANT_PRICES_DIFFER: VARIANT_PRICES_DIFFER_MESSAGE,
+    VARIANT_PRICE_UNKNOWN: VARIANT_PRICE_UNKNOWN_MESSAGE,
+}
 # BUG-930: every store took the price, but the transaction that records it is lost.
 METADATA_FLUSH_FAILED = "METADATA_FLUSH_FAILED"
 METADATA_FLUSH_FAILED_MESSAGE = "The store took the new price, but ActualPrice could not record the push. Try again."
@@ -171,18 +186,20 @@ def _store_price(value) -> Decimal | None:
     return price if price.is_finite() else None
 
 
-def variant_prices_differ(store_prices: Iterable) -> bool:
+def one_price_refusal(store_prices: Iterable) -> str | None:
     """
-    Whether one price cannot be pushed to all of a product's store links: there is more than one
-    link, and their store prices (ProductIntegrationLink.external_price) are more than 0.01 apart,
-    or one of them is unknown. One link never differs.
+    Why one price cannot be pushed to all of a product's store links, as an error_code: of their
+    store prices (ProductIntegrationLink.external_price), those that are known are more than 0.01
+    apart (VARIANT_PRICES_DIFFER), or else one is unknown (VARIANT_PRICE_UNKNOWN). None when it can;
+    one link takes any price.
     """
     prices = [_store_price(price) for price in store_prices]
     if len(prices) <= 1:
-        return False
-    if any(price is None for price in prices):
-        return True
-    return max(prices) - min(prices) > _SAME_PRICE_TOLERANCE
+        return None
+    known = [price for price in prices if price is not None]
+    if known and max(known) - min(known) > _SAME_PRICE_TOLERANCE:
+        return VARIANT_PRICES_DIFFER
+    return VARIANT_PRICE_UNKNOWN if len(known) < len(prices) else None
 
 
 def _products_by_store(links: list[ProductIntegrationLink]) -> dict[str, list[str]]:
@@ -303,8 +320,8 @@ class EcommercePushService:
         every linked platform confirmed the price change.
 
         pricing-r3-2: when the product has more than one link to push and their store
-        prices differ by more than 0.01, or one is unknown, no store is called and the
-        result is VARIANT_PRICES_DIFFER.
+        prices differ by more than 0.01, no store is called and the result is
+        VARIANT_PRICES_DIFFER; VARIANT_PRICE_UNKNOWN when only a price is not known (BUG-674).
 
         BUG-824: no store is called either when the connection of a linked store is in ERROR
         (INTEGRATION_NOT_ACTIVE): its last check failed, so it may well refuse the price. A store
@@ -402,15 +419,17 @@ class EcommercePushService:
 
             # pricing-r3-2 / audit-r2-1: the product's one price would overwrite the variants
             # (or stores) that have another. Decided before any store is called.
-            if variant_prices_differ(link.external_price for link in links):
+            refusal = one_price_refusal(link.external_price for link in links)
+            if refusal:
                 logger.warning(
-                    f"Product {product_id}: its {len(links)} store links do not share one price; nothing pushed"
+                    f"Product {product_id}: its {len(links)} store links do not share one price ({refusal}); "
+                    f"nothing pushed"
                 )
                 return {
                     "platform": None,
                     "success": False,
-                    "error": VARIANT_PRICES_DIFFER_MESSAGE,
-                    "error_code": VARIANT_PRICES_DIFFER,
+                    "error": ONE_PRICE_REFUSALS[refusal],
+                    "error_code": refusal,
                     "platforms_pushed": 0,
                     "platforms_failed": 0,
                 }

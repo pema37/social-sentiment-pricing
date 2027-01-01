@@ -790,7 +790,7 @@ describe('useLinkItemAgain', () => {
   ];
 
   it("links the item to the product, and refreshes the product's stores and the store's links", async () => {
-    mockApi.post.mockResolvedValue({ id: 'l-9' });
+    mockApi.post.mockResolvedValue({ id: 'l-9', external_price: 12.5, last_price_pull_at: '2026-12-30T10:00:00Z' });
     const { wrapper, invalidate } = setup();
     const { result } = renderHook(() => useLinkItemAgain(), { wrapper });
 
@@ -805,7 +805,21 @@ describe('useLinkItemAgain', () => {
       external_variant_id: null,
     });
     expect(invalidate.mock.calls).toEqual(REFRESHED);
-    expect(mockToast.success).toHaveBeenCalledWith('Product linked again');
+    expect(mockToast.success).toHaveBeenCalledWith('Product linked again', { description: undefined });
+  });
+
+  it('says that the price is not known yet when the store could not be asked for it (BUG-674)', async () => {
+    mockApi.post.mockResolvedValue({ id: 'l-9', external_price: null, last_price_pull_at: null });
+    const { wrapper } = setup();
+    const { result } = renderHook(() => useLinkItemAgain(), { wrapper });
+
+    await act(async () => {
+      await result.current.mutateAsync({ productId: 'p-1', item: ITEM });
+    });
+
+    expect(mockToast.success).toHaveBeenCalledWith('Product linked again', {
+      description: 'Its price in the store is not known yet: sync the store before you apply a new one',
+    });
   });
 
   it('shows why the backend refused, and refreshes both all the same', async () => {

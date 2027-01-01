@@ -81,10 +81,9 @@ from services.pricing.ecommerce_push_service import (
     INTEGRATION_NOT_ACTIVE_MESSAGE,
     METADATA_FLUSH_FAILED,
     METADATA_FLUSH_FAILED_MESSAGE,
+    ONE_PRICE_REFUSALS,
     STORE_RATE_LIMITED,
     STORE_RATE_LIMITED_MESSAGE,
-    VARIANT_PRICES_DIFFER,
-    VARIANT_PRICES_DIFFER_MESSAGE,
     EcommercePushService,
     name_stores_that_took_the_price,
     record_links_after_commit,
@@ -138,7 +137,7 @@ async def push_price(
     audit-r2-5 (2026-12-11): the product has one price, so the new price goes to every active
     link of the product (its variants, in every connected store) through
     EcommercePushService.push_price, as an applied recommendation's does; when their store
-    prices differ, nothing is pushed (409). When every store took the price, the product's
+    prices differ, or one is not known, nothing is pushed (409). When every store took the price, the product's
     current_price is the new price, committed with its MANUAL PriceHistory row. Refused first:
     a price outside the product's min/max bounds (422) and a link whose price sync is off (422).
     A failed push changes nothing in ActualPrice and answers success false with a fixed text,
@@ -243,8 +242,8 @@ async def _push_price_in_turn(
             f"Price push failed for product link {link_id} (product {product_id}): {error_code}; "
             f"{push.get('platforms_pushed') or 0} store link(s) took the new price"
         )
-        if error_code == VARIANT_PRICES_DIFFER:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=VARIANT_PRICES_DIFFER_MESSAGE)
+        if error_code in ONE_PRICE_REFUSALS:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=ONE_PRICE_REFUSALS[error_code])
         return PricePushResponse(
             success=False,
             product_link_id=link_id,

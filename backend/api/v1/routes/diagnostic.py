@@ -28,7 +28,11 @@ from services.integration.stored_credentials import credential_reader, record_re
 from services.integration.token_manager import get_access_token
 from services.integration.unlinked_items import items_left_out, store_item
 from services.integration.woocommerce_service import WooCommerceService
-from services.pricing.ecommerce_push_service import variant_prices_differ
+from services.pricing.ecommerce_push_service import (
+    VARIANT_PRICE_UNKNOWN,
+    VARIANT_PRICES_DIFFER,
+    one_price_refusal,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -83,15 +87,19 @@ PRICES_DIFFER_SUGGESTION = (
     "The stores or variants this product is linked to have different prices, so a new price goes to none of "
     "them: it would overwrite the others. Change these prices in your store."
 )
+PRICE_UNKNOWN_SUGGESTION = (
+    "The price of one of the store items this product is linked to is not known yet, so a new price goes to none "
+    "of them. Sync the store on the Integrations page. If the item has no price in the store, set one there first."
+)
 
 # What keeps a price from every store of a product (_what_stops_a_push), and the advice for each.
 _STORE_IN_ERROR = "STORE_IN_ERROR"
 _NO_TOKEN_NOW = "NO_TOKEN_NOW"
-_PRICES_DIFFER = "PRICES_DIFFER"
 _SUGGESTIONS = {
     _STORE_IN_ERROR: STORE_IN_ERROR_SUGGESTION,
     _NO_TOKEN_NOW: NO_TOKEN_NOW_SUGGESTION,
-    _PRICES_DIFFER: PRICES_DIFFER_SUGGESTION,
+    VARIANT_PRICES_DIFFER: PRICES_DIFFER_SUGGESTION,
+    VARIANT_PRICE_UNKNOWN: PRICE_UNKNOWN_SUGGESTION,
 }
 
 
@@ -446,8 +454,11 @@ async def check_product_push_status(
             skip_reason = (
                 f"The access token of {whose} cannot be renewed just now, and a price goes to every store or to none"
             )
-        elif obstacle == _PRICES_DIFFER:
+        elif obstacle == VARIANT_PRICES_DIFFER:
             skip_reason = "The linked stores or variants have different prices, and one price would overwrite them"
+        elif obstacle == VARIANT_PRICE_UNKNOWN:
+            whose = "this link" if link.external_price is None else "another link"
+            skip_reason = f"The store price of {whose} is not known yet, and a price goes to every store or to none"
 
         platform_name = "unknown"
         int_status = "unknown"
@@ -531,8 +542,8 @@ def _what_stops_a_push(
     What keeps a new price from every store of a product with these links, although one is active;
     None when nothing does. push_price() sends a price to every linked store or to none: to none
     while the connection of one is in error (BUG-824), when the access token of one cannot be had now
-    (the stores `without_token`; BUG-012), or when the prices in them differ (BUG-1137), in this
-    order. A link whose sync is off does not count, as in a push.
+    (the stores `without_token`; BUG-012), or when the prices in them differ (BUG-1137) or one is not
+    known (BUG-674), in this order. A link whose sync is off does not count, as in a push.
     """
     status = {store.id: store.status for store in integrations}
     synced = [link for link in links if link.sync_enabled]
@@ -541,9 +552,7 @@ def _what_stops_a_push(
     active = [link for link in synced if status.get(link.integration_id) == IntegrationStatus.ACTIVE]
     if any(link.integration_id in without_token for link in active):
         return _NO_TOKEN_NOW
-    if variant_prices_differ(link.external_price for link in active):
-        return _PRICES_DIFFER
-    return None
+    return one_price_refusal(link.external_price for link in active)
 
 
 async def _check_saved_credentials(db: AsyncSession, integration: Integration) -> bool:

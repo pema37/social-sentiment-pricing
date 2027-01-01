@@ -121,7 +121,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 from core.config import settings
 
 from .base import EcommerceService
-from .exceptions import CredentialsInvalidError, RateLimitedError
+from .exceptions import CredentialsInvalidError, ProductFetchError, RateLimitedError
 from .http_client import RetryableClient, retry_after_seconds
 from .rate_limit import DEFAULT_BACKOFF_SECONDS, graphql_cost_wait_seconds, rate_limit_tracker
 from .retry import RetryConfig, execute_with_retry
@@ -1097,6 +1097,8 @@ class ShopifyService(
         raise_on_failure: bool = False,
     ) -> "ExternalProduct | None":
         if not self._is_shop(store_url, "fetch_single_product"):
+            if raise_on_failure:  # nothing was asked: not a product that is gone (BUG-674)
+                raise ProductFetchError(InvalidShopDomainError())
             return None
         return await super().fetch_single_product(
             store_url, access_token, external_product_id, raise_on_failure=raise_on_failure

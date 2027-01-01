@@ -13,7 +13,8 @@ message names the price and the bounds. The daily-limit texts name no plan (the 
 is the merchant's own setting). The codes of a price push answer as such:
 VARIANT_PRICES_DIFFER 409 with the push service's text, ALL_PLATFORMS_FAILED /
 METADATA_FLUSH_FAILED / EXCEPTION 502 (until now 400 with the store's text), and
-APPLY_CONFLICT (the recommendation changed during its apply) 409.
+APPLY_CONFLICT (the recommendation changed during its apply) 409. VARIANT_PRICE_UNKNOWN answers
+as VARIANT_PRICES_DIFFER does, with a text of its own (BUG-674).
 
 FIX (2026-12-16, push-a): STORE_RATE_LIMITED (every store link refused the push for its rate
 limit, so no store changed anything) answers 429 with the push service's fixed text, which says
@@ -43,7 +44,11 @@ from models.price_recommendation import PriceRecommendation, RecommendationStatu
 from models.product import Product
 from services.pricing.approval_messages import APPROVAL_ERROR_MESSAGES, GENERIC_MESSAGE, approval_error_message
 from services.pricing.approval_service import ApprovalError
-from services.pricing.ecommerce_push_service import STORE_RATE_LIMITED, VARIANT_PRICES_DIFFER
+from services.pricing.ecommerce_push_service import (
+    STORE_RATE_LIMITED,
+    VARIANT_PRICE_UNKNOWN,
+    VARIANT_PRICES_DIFFER,
+)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # EXCEPTION CLASSES (for route-level validation)
@@ -176,6 +181,7 @@ ERROR_CODE_TO_STATUS = {
     "APPLY_CONFLICT": 409,
     "REQUIRES_REVIEW": 409,
     VARIANT_PRICES_DIFFER: 409,
+    VARIANT_PRICE_UNKNOWN: 409,
     # Expired -> 410
     "RECOMMENDATION_EXPIRED": 410,
     "EXPIRED": 410,

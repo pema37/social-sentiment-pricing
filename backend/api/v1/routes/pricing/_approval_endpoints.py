@@ -53,6 +53,7 @@ async def approve_recommendation(
     - NO_ACTIVE_INTEGRATION_LINK: Product not linked to any store
     - INTEGRATION_NOT_ACTIVE (422): The connection of a linked store is in error; nothing pushed
     - VARIANT_PRICES_DIFFER (409): The product's variants have different store prices; nothing pushed
+    - VARIANT_PRICE_UNKNOWN (409): The store price of one variant is not known yet; nothing pushed
     - PLATFORM_PUSH_FAILED / ALL_PLATFORMS_FAILED / EXCEPTION (502): The store did not take the price
     - STORE_RATE_LIMITED (429): The store refused the price for its rate limit; try again later
     - METADATA_FLUSH_FAILED (502): The store took the price, but it could not be recorded

@@ -48,6 +48,7 @@ ProductSyncHandler, as the full sync does. It had a copy of that code from befor
 
 import asyncio
 import logging
+import re
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -112,6 +113,10 @@ class SyncNotQueuedError(SyncError):
     """The queue did not take the sync's task: no sync runs (start_integration_sync recorded it as failed)."""
 
 
+class StoreItemGoneError(SyncError):
+    """The store answered that it does not have this item (any more)."""
+
+
 # What run_sync stores and raises for a failure that is not the sync's own (R8-G, 2026-12-16):
 # integration.error_message is shown on the integration card, the log's error_details in the
 # sync history. It used to be str(e), whose text can carry SQL, hosts, URLs or a store's answer;
@@ -145,6 +150,7 @@ class SyncService:
 
     _services: dict[EcommercePlatform, EcommerceService] = {}
     SYNC_TIMEOUT_SECONDS = 300
+    ITEM_TIMEOUT_SECONDS = 30  # For one item, while a merchant waits (read_item_prices)
     STUCK_SYNC_TIMEOUT_MINUTES = 15  # If syncing for longer than this, it's stuck
 
     def __init__(self, db: AsyncSession):
@@ -387,16 +393,8 @@ class SyncService:
         failed deliveries in a row, so only what may pass (SyncTemporarilyUnavailable) is an error
         to it. Saved credentials that cannot be read set the store to ERROR, as one to reconnect.
         """
-        await self.db.commit()  # the connection goes back to the pool while the store answers (BUG-726)
         try:
-            product = await self.get_service(integration.platform).fetch_single_product(
-                store_url=integration.store_url,
-                access_token=await get_access_token(
-                    self.db, integration, decrypt=credential_reader(integration, decrypt_token)
-                ),
-                external_product_id=external_product_id,
-                raise_on_failure=True,
-            )
+            product = await self._read_single_product(integration, external_product_id)
         except (ProductFetchError, TokenRefreshUnavailableError, CredentialsInvalidError, ValueError) as exc:
             if isinstance(exc, TokenRefreshUnavailableError) or getattr(exc, "temporary", False):
                 raise SyncTemporarilyUnavailable(SERVICE_UNAVAILABLE_MESSAGE) from exc
@@ -406,15 +404,93 @@ class SyncService:
                 integration.id,
                 exc if isinstance(exc, ProductFetchError) else type(exc).__name__,
             )
-            if isinstance(exc, CredentialsInvalidError):
-                await record_reconnect_required(self.db, integration)
-                await self.db.commit()
             return None
         if product is None:
             logger.warning(
                 f"Product {external_product_id} not found on {integration.platform} for integration {integration.id}"
             )
         return product
+
+    async def _read_single_product(
+        self, integration: Integration, external_product_id: str, *, timeout: float | None = None
+    ) -> ExternalProduct | None:
+        """
+        One request for the product, with the store's saved credentials. None when the store does not
+        have it. Anything else is raised: ProductFetchError, what get_access_token raises, TimeoutError
+        after `timeout` seconds. Credentials that cannot be read set the store to ERROR first.
+        """
+        await self.db.commit()  # the connection goes back to the pool while the store answers (BUG-726)
+        try:
+            async with asyncio.timeout(timeout):
+                return await self.get_service(integration.platform).fetch_single_product(
+                    store_url=integration.store_url,
+                    access_token=await get_access_token(
+                        self.db, integration, decrypt=credential_reader(integration, decrypt_token)
+                    ),
+                    external_product_id=external_product_id,
+                    raise_on_failure=True,
+                )
+        except CredentialsInvalidError:
+            await record_reconnect_required(self.db, integration)
+            await self.db.commit()
+            raise
+
+    async def read_item_prices(
+        self, integration: Integration, external_product_id: str, external_variant_id: str | None
+    ) -> tuple[float | None, float | None] | None:
+        """
+        The price and the compare-at price of one store item, for a link the merchant makes by hand
+        (BUG-674). None when they are not to be had now: the store is not active, or it cannot be asked,
+        or does not answer in time. The next sync reads them then.
+
+        Raises:
+            StoreItemGoneError: the store does not have the item, or the item not this variant. Shopify
+                deletes for good, so the merchant's note about the item goes too (unlinked_items);
+                WooCommerce can restore it from its trash
+        """
+        if integration.status != IntegrationStatus.ACTIVE:
+            return None
+        item = (external_product_id, external_variant_id)
+        on_shopify = integration.platform == EcommercePlatform.SHOPIFY
+        # Shopify answers with all of a product's variants, WooCommerce has a variation at its own address
+        asked_for = external_product_id if on_shopify else WooCommerceService._priced_item(*item)
+        try:
+            product = None
+            if re.fullmatch(r"\d+(/variations/\d+)?", asked_for, re.ASCII):  # else no store has it: ids are numbers
+                product = await self._read_single_product(integration, asked_for, timeout=self.ITEM_TIMEOUT_SECONDS)
+        except (
+            ProductFetchError,
+            TokenRefreshUnavailableError,
+            CredentialsInvalidError,
+            CircuitOpenError,
+            TimeoutError,
+            ValueError,
+        ) as exc:
+            logger.warning(
+                "No price now for product %s of integration %s (%s)",
+                external_product_id,
+                integration.id,
+                exc if isinstance(exc, ProductFetchError) else type(exc).__name__,
+            )
+            return None
+
+        priced = product
+        if product is not None and on_shopify and external_variant_id is not None:
+            priced = next((variant for variant in product.variants or [] if variant.id == external_variant_id), None)
+            if priced is None and not (product.variants and product.variants_complete):
+                return None  # the answer may lack variants
+        if priced is not None:
+            return priced.price, priced.compare_at_price
+
+        if on_shopify:
+            from .unlinked_items import forget_items, forget_store_product  # not at the top: see start_integration_sync
+
+            if product is None:
+                await forget_store_product(self.db, integration.id, external_product_id)
+            else:
+                await forget_items(self.db, integration.id, lambda noted: noted[:2] == item)
+            await self.db.commit()
+        raise StoreItemGoneError(f"product {external_product_id} is not in the store of integration {integration.id}")
 
     async def _store_single_product(self, integration: Integration, product: ExternalProduct) -> bool:
         """

@@ -227,7 +227,8 @@ describe('ProductStoreSync: sync', () => {
 });
 
 describe('ProductStoreSync: a link no sync has read yet', () => {
-  // "Link again" makes one. A new price for a product with several variants is refused until all prices are known.
+  // "Link again" makes one when the store cannot be asked for the price. A new price for a product with
+  // several variants is refused until all prices are known.
   const NOT_KNOWN = 'Its price in the store is not known yet: sync the store before you apply a new one';
 
   it('is not called synced, and its row says what to do', async () => {
@@ -898,12 +899,14 @@ describe('ProductStoreSync: items the merchant unlinked', () => {
 
   it('links the item of its row to the product again', async () => {
     mockApi.get.mockResolvedValueOnce(syncStatus({ unlinked_items: [UNLINKED_VARIANT] })).mockResolvedValue(syncStatus());
-    mockApi.post.mockResolvedValue({ id: 'l-9' });
+    mockApi.post.mockResolvedValue({ id: 'l-9', external_price: 12.5, last_price_pull_at: '2026-12-30T10:00:00Z' });
     renderCard();
 
     fireEvent.click(await screen.findByRole('button', { name: LINK_AGAIN }));
 
-    await waitFor(() => expect(mockToast.success).toHaveBeenCalledWith('Product linked again'));
+    await waitFor(() =>
+      expect(mockToast.success).toHaveBeenCalledWith('Product linked again', { description: undefined })
+    );
     expect(mockApi.post).toHaveBeenCalledTimes(1);
     expect(mockApi.post).toHaveBeenCalledWith('/api/v1/integrations/int-1/links', {
       product_id: 'p-1',

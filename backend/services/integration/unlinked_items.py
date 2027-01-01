@@ -181,9 +181,9 @@ async def forget_deleted_products(db: AsyncSession, integration_id: UUID) -> Non
 
 async def forget_items(db: AsyncSession, integration_id: UUID, gone: Callable[[UnlinkedItem], bool]) -> None:
     """
-    For the merchant's relink: take away the notes about items the store turned out not to have (`gone`).
-    Nothing can link such an item, and it would be counted as left out for good. After the links are
-    flushed. Does not commit.
+    For the merchant's relink, or a link they make by hand: take away the notes about items the store
+    turned out not to have (`gone`). Nothing can link such an item, and it would be counted as left out for
+    good. After the links are flushed. Does not commit.
     """
     if any(map(gone, await unlinked_store_items(db, integration_id))):
         await _change_notes(db, integration_id, lambda item: not gone(item))
