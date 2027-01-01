@@ -39,7 +39,11 @@ const FREE: SubscriptionPlan = { ...STARTER, id: 'free', name: 'Free', monthly_p
 
 vi.mock('@/lib/hooks/use-payments', () => ({
   usePlans: () => ({ data: { plans: [FREE, STARTER] }, isLoading: false }),
-  useSubscription: () => ({ data: { tier: mocks.tier, ...mocks.billing }, isLoading: false, refetch: mocks.refetch }),
+  useSubscription: () => ({
+    data: mocks.tier ? { tier: mocks.tier, ...mocks.billing } : undefined,
+    isLoading: false,
+    refetch: mocks.refetch,
+  }),
   useSubscribe: () => ({ mutateAsync: mocks.subscribe, isPending: false }),
   useDowngradeToFree: () => ({ mutateAsync: mocks.downgrade, isPending: false }),
 }));
@@ -132,6 +136,29 @@ describe('SubscriptionPlans payment request', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Upgrade to Starter' }));
 
     expect(await screen.findByText('Ethereum payments are not configured. Please contact support.')).toBeTruthy();
+  });
+});
+
+describe('SubscriptionPlans when the current plan cannot be loaded (BUG-1156)', () => {
+  beforeEach(() => {
+    mocks.tier = '';
+  });
+  afterEach(() => {
+    mocks.tier = 'free';
+  });
+
+  it('offers no plan, and does not call it Free: the merchant may pay for one', () => {
+    render(<SubscriptionPlans />);
+
+    const buttons = screen.getAllByRole<HTMLButtonElement>('button', { name: 'Unavailable' });
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) {
+      expect(button.disabled).toBe(true);
+      expect(document.getElementById(button.getAttribute('aria-describedby') ?? '')?.textContent).toBe(
+        'Your current plan could not be loaded, so no plan can be chosen now.'
+      );
+    }
+    expect(document.body.textContent).not.toMatch(/CURRENT PLAN|Upgrade to|MNEE/);
   });
 });
 

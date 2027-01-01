@@ -7,6 +7,7 @@ import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { BilledByShopify } from './BilledByShopify';
 import { PayWithMNEE } from './PayWithMNEE';
+import { PlanNotLoaded } from './PlanNotLoaded';
 import { SentPaymentPanel } from './SentPaymentPanel';
 import { usePlans, useSubscription, useSubscribe, useDowngradeToFree } from '@/lib/hooks/use-payments';
 import { useToast } from '@/lib/hooks/use-toast';
@@ -40,12 +41,13 @@ const TIER_COLORS: Record<SubscriptionTier, string> = {
 
 interface PlanCardProps {
   plan: SubscriptionPlan;
-  currentTier: SubscriptionTier;
+  /** Undefined when it could not be loaded. */
+  currentTier: SubscriptionTier | undefined;
   onSelect: (tier: SubscriptionTier) => void;
   isLoading: boolean;
   /** No plan can be chosen meanwhile (a payment is being sent or checked). */
   disabled?: boolean;
-  /** Shopify bills the account's plan, so this one cannot be chosen: the id of the text that says so. */
+  /** This plan cannot be chosen (Shopify bills the account's, or it is not known): the id of the text that says so. */
   lockedBy?: string;
 }
 
@@ -62,7 +64,7 @@ function PlanCard({ plan, currentTier, onSelect, isLoading, disabled = false, lo
   
   // Determine if this is a lower paid tier (not free, but below current)
   const tierOrder: SubscriptionTier[] = ['free', 'starter', 'professional', 'enterprise'];
-  const currentIndex = tierOrder.indexOf(currentTier);
+  const currentIndex = currentTier ? tierOrder.indexOf(currentTier) : -1;
   const planIndex = tierOrder.indexOf(plan.id);
   const isLowerPaidTier = plan.id !== 'free' && planIndex < currentIndex;
 
@@ -375,12 +377,18 @@ export function SubscriptionPlans() {
   const isLoading = plansLoading || subLoading;
   const isChoosing = subscribeMutation.isPending || downgradeToFreeMutation.isPending;
   const plans = plansData?.plans || [];
-  const currentTier = subscription?.tier || 'free';
   const billedByShopifyId = useId();
+  const planNotLoadedId = useId();
+  /** The text that says why this plan cannot be chosen. A plan that could not be loaded is not Free (BUG-1156). */
+  const lockedBy = (tier: SubscriptionTier) => {
+    if (!subscription) return planNotLoadedId;
+    return lockedByShopify(subscription, tier) ? billedByShopifyId : undefined;
+  };
 
   return (
     <div className="space-y-6">
       <BilledByShopify subscription={subscription} id={billedByShopifyId} />
+      {!isLoading && !subscription && <PlanNotLoaded id={planNotLoadedId} />}
 
       {/* Plan Cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
@@ -395,11 +403,11 @@ export function SubscriptionPlans() {
           <PlanCard
             key={plan.id}
             plan={plan}
-            currentTier={currentTier}
+            currentTier={subscription?.tier}
             onSelect={handleSelectPlan}
             isLoading={isChoosing && selectedTier === plan.id}
             disabled={isChoosing || isSending || sentPayment !== undefined}
-            lockedBy={lockedByShopify(subscription, plan.id) ? billedByShopifyId : undefined}
+            lockedBy={lockedBy(plan.id)}
           />
         ))}
       </div>

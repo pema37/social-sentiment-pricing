@@ -24,7 +24,7 @@ import {
 import { useSubscription, usePlans, paymentKeys } from '@/lib/hooks/use-payments';
 import { useQueryClient } from '@tanstack/react-query';
 import Link from 'next/link';
-import type { SubscriptionTier, PlansResponse, ShopifyBillingTier } from '@/types/payment';
+import type { PlansResponse, ShopifyBillingTier } from '@/types/payment';
 import { useShopifyEmbedded } from '@/lib/context/shopify-embedded';
 
 // Shopify billing (new)
@@ -46,6 +46,7 @@ import {
   type PlanChangeAnswer,
 } from '@/lib/domain/shopify-billing';
 import { BilledByShopify, PlanOnHold } from '@/components/features/payments/BilledByShopify';
+import { PlanNotLoaded } from '@/components/features/payments/PlanNotLoaded';
 import { ManagedByShopify } from '@/components/features/settings/ManagedByShopify';
 import { ShopifyBillingStatusAlert, PLANS_NEED_STATUS_TEXT } from '@/components/features/settings/ShopifyBillingStatusAlert';
 import { ShopifyCancelCard } from '@/components/features/settings/ShopifyCancelCard';
@@ -474,10 +475,12 @@ function MneeBillingPage() {
   };
 
   const isLoading = subLoading || plansLoading;
-  const currentTier: SubscriptionTier = subscription?.tier || 'free';
+  // Undefined until the plan is read, and when it cannot be: that is not Free (BUG-1156).
+  const currentTier = subscription?.tier;
   const isActive = subscription?.status === 'active' && !subscription.on_hold_tier;
   const plans = (plansData as PlansResponse)?.plans || [];
   const billedByShopifyId = useId();
+  const planNotLoadedId = useId();
 
   const formatPrice = (price: string | undefined | null) => {
     if (!price) return '$0';
@@ -499,6 +502,8 @@ function MneeBillingPage() {
             <CardTitle>Current Plan</CardTitle>
             {isLoading ? (
               <div className="h-4 bg-gray-200 rounded w-48 mt-2 animate-pulse" />
+            ) : !currentTier ? (
+              <p className="text-sm text-gray-500 mt-1">Your current plan could not be loaded.</p>
             ) : (
               <p className="text-sm text-gray-500 mt-1">
                 You are currently on the{' '}
@@ -523,7 +528,7 @@ function MneeBillingPage() {
           </div>
         </div>
 
-        {!isLoading && (
+        {!isLoading && currentTier && (
           <div className="mt-6 p-4 bg-gray-50 rounded-lg">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-3">
@@ -557,7 +562,7 @@ function MneeBillingPage() {
               <Calendar className="w-4 h-4" />
               <span>Renews {formatRenewalDate(subscription.current_period_end)}</span>
             </div>
-          ) : (
+          ) : subscription && (
             <div className="flex items-center gap-1">
               <Calendar className="w-4 h-4" />
               <span>No renewal date</span>
@@ -583,6 +588,7 @@ function MneeBillingPage() {
         </div>
 
         <BilledByShopify subscription={subscription} id={billedByShopifyId} className="mt-4" />
+        {!isLoading && !subscription && <PlanNotLoaded id={planNotLoadedId} className="mt-4" />}
 
         <div className="mt-6 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           {plans.map((plan) => {
@@ -639,9 +645,15 @@ function MneeBillingPage() {
                   <Button variant="secondary" size="sm" className="w-full" disabled>
                     Current Plan
                   </Button>
-                ) : lockedByShopify(subscription, planTier) ? (
-                  <Button variant="secondary" size="sm" className="w-full" disabled aria-describedby={billedByShopifyId}>
-                    Unavailable
+                ) : !subscription || lockedByShopify(subscription, planTier) ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="w-full"
+                    disabled
+                    aria-describedby={subscription ? billedByShopifyId : planNotLoadedId}
+                  >
+                    {isLoading ? 'Loading...' : 'Unavailable'}
                   </Button>
                 ) : (
                   <Link href="/payments" className="block">
@@ -657,7 +669,7 @@ function MneeBillingPage() {
       </Card>
 
       {!isLoading && subscription?.billed_through === 'store' && <ManagedByShopify />}
-      {!isLoading && !subscription?.billed_through && <MneePaymentMethod />}
+      {!isLoading && subscription && !subscription.billed_through && <MneePaymentMethod />}
     </div>
   );
 }

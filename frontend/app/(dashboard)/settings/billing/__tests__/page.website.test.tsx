@@ -32,11 +32,17 @@ type WhoBills = Pick<Subscription, 'billed_through' | 'on_hold_tier'>;
 
 /** The page once the plans are shown, for a merchant on `tier`. */
 async function renderPage(tier: string, billing: WhoBills) {
+  await renderPageFor(
+    () => HttpResponse.json({ tier, status: 'active', product_limit: 5, products_used: 0, ...billing }),
+    /^You are currently on the/,
+  );
+}
+
+/** The page once it shows `text`, when GET /payments/subscription answers `subscription`. */
+async function renderPageFor(subscription: () => Response, text: RegExp | string) {
   server.use(
     http.get(`${API}/api/v1/payments/plans`, () => HttpResponse.json(PLANS)),
-    http.get(`${API}/api/v1/payments/subscription`, () =>
-      HttpResponse.json({ tier, status: 'active', product_limit: 5, products_used: 0, ...billing }),
-    ),
+    http.get(`${API}/api/v1/payments/subscription`, subscription),
   );
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })}>
@@ -44,7 +50,7 @@ async function renderPage(tier: string, billing: WhoBills) {
     </QueryClientProvider>,
   );
   expect(screen.queryByText('Payment via MNEE stablecoin')).toBeNull(); // not known yet
-  await screen.findByText(/^You are currently on the/, undefined, { timeout: 10_000 });
+  await screen.findByText(text, undefined, { timeout: 10_000 });
 }
 
 /** What a plan's button reads, and where it leads (null: nowhere, it is disabled). */
@@ -103,6 +109,25 @@ describe('Billing page on the website', () => {
     ]);
     expect(screen.queryByText(/^Billing is managed through your Shopify account/)).toBeNull();
     expect(screen.queryByText('Payment via MNEE stablecoin')).toBeNull();
+  });
+
+  // BUG-1156: a merchant who pays read "You are currently on the free plan", "forever" and "Upgrade".
+  it('does not take a plan that could not be loaded for Free, and offers no other', async () => {
+    await renderPageFor(
+      () => HttpResponse.json({ detail: 'No' }, { status: 500 }),
+      'Your current plan could not be loaded.',
+    );
+
+    const why = screen.getByText('Your current plan could not be loaded, so no plan can be chosen now.');
+    expect(PLANS.map(({ name }) => planButton(name))).toEqual([
+      ['Unavailable', null],
+      ['Unavailable', null],
+      ['Unavailable', null],
+    ]);
+    for (const locked of screen.getAllByRole('button', { name: 'Unavailable' })) {
+      expect(locked.getAttribute('aria-describedby')).toBe(why.id);
+    }
+    expect(document.body.textContent).not.toMatch(/You are currently on|No renewal date|MNEE/);
   });
 
   it.each<[string, WhoBills]>([
