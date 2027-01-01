@@ -1507,6 +1507,18 @@ async def test_the_largest_bulk_request_is_fifty_texts(app_for, rate_limit, merc
     assert analyzers.model.await_count == MODEL_CALLS
 
 
+async def test_ten_bulk_requests_a_minute_whatever_the_product(app_for, analyzers, serum):
+    """Each product's address had a limit of its own, so an account with many products had many at work (BUG-677)."""
+    client = app_for("sentiment")
+    products = [serum, *(uuid4() for _ in range(10))]
+
+    answers = [await client.post(f"/api/v1/sentiment/analyze/{product}/bulk", json=_bulk(1)) for product in products]
+
+    assert [answer.status_code for answer in answers] == [200] + [404] * 9 + [429]
+    assert answers[-1].json() == {"detail": RATE_LIMITED}
+    assert answers[-1].headers["Retry-After"] == "60"
+
+
 # ---------------------------------------------------------------------------
 # Competitor analysis and the crisis scan: called as the existing tests call them
 # ---------------------------------------------------------------------------

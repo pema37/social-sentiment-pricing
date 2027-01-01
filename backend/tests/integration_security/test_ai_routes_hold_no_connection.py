@@ -15,6 +15,7 @@ file behind a pool of db/session.py's class and size. Only the AI providers' cli
     agent needs the answer, like the autonomous one, ends there: its later calls are not made.)
   * The WebSocket that asks a model takes no session at all.
   * With as many runs open as the pool has connections, another request is answered.
+  * A text that is scored without a model holds none while it waits for its turn (BUG-677).
   * A bulk sentiment request still saves all of its texts or none.
   * On the same routes a model that does not answer in time is no error of ours: the merchant is told
     that there is no AI answer, by a 503 or in the words of the page (BUG-1110, 2026-12-29).
@@ -329,6 +330,25 @@ async def test_open_runs_leave_the_connections_to_other_requests(api, engine, ac
 
     assert response.status_code == 200, response.text
     assert response.json()["id"] == str(someone_else.id)
+
+
+@pytest.mark.parametrize("path", ["", f"/{PRODUCT}"], ids=["not saved", "saved"])
+async def test_no_connection_is_held_while_a_text_waits_for_its_turn(path, api, engine, merchant):
+    """Fifteen texts that wait for those of ten bulk requests would keep all there are."""
+    place = importlib.import_module("api.v1.routes.sentiment.analysis")._ONE_TEXT
+    place.acquire_on_behalf_of_nowait("somebody else's text")
+    waits = asyncio.create_task(api.post(f"/api/v1/sentiment/analyze{path}", headers=merchant.headers, json=TEXT))
+    try:
+        async with asyncio.timeout(60):
+            while not place.statistics().tasks_waiting:
+                await asyncio.sleep(0.01)
+        held = engine.pool.checkedout()
+    finally:
+        place.release_on_behalf_of("somebody else's text")
+    response = await waits
+
+    assert response.status_code == 200, response.text
+    assert held == 0
 
 
 @pytest.mark.parametrize(("fails_on", "status", "saved"), [(None, 200, 3), ("third", 500, 0)], ids=["all", "none"])

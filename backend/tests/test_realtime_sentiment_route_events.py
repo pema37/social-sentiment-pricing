@@ -23,6 +23,7 @@ import asyncio
 import contextlib
 import importlib
 import importlib.util
+import itertools
 import json
 import sys
 import time
@@ -171,10 +172,13 @@ def sent(route, log):
 
 @pytest.fixture
 async def post(route, owner, log):
-    """post(path, body, product, analyses) -> (response, Session): POST to the analysis routes as `owner`."""
+    """
+    post(path, body, product, analyses) -> (response, Session): POST to the analysis routes as `owner`. Without
+    `analyses` the texts are analyzed for real.
+    """
     clients = []
 
-    async def call(path, body, product, analyses):
+    async def call(path, body, product, analyses=None):
         session = Session(product, log)
         app = FastAPI()
         app.state.limiter = route.rate_limit.limiter
@@ -187,7 +191,10 @@ async def post(route, owner, log):
             transport=httpx.ASGITransport(app=app, raise_app_exceptions=False), base_url="https://api.actualprice.test"
         )
         clients.append(client)
-        with patch.object(route.analysis, "get_sentiment_result", AsyncMock(side_effect=analyses)):
+        prepared = contextlib.nullcontext()
+        if analyses is not None:
+            prepared = patch.object(route.analysis, "get_sentiment_result", AsyncMock(side_effect=analyses))
+        with prepared:
             response = await client.post(path, json=body)
         return response, session
 
@@ -234,7 +241,7 @@ async def test_a_saved_analysis_sends_one_sentiment_update_to_the_owner_after_th
         )
     ]
     assert json.loads(json.dumps(sent[0])) == sent[0]
-    assert log == ["commit", "publish"]
+    assert log == ["commit", "commit", "publish"]  # the first gives the connection back before the analysis
     assert row.source == "reddit"  # the row keeps where the text came from
     assert (row.sentiment_label, row.confidence, row.analyzer) == ("positive", 0.9, "vader")
 
@@ -298,8 +305,15 @@ async def test_a_bulk_request_keeps_no_connection_while_it_analyzes(post, sent, 
     assert log == ["commit", "Love it", "Hate it", "commit", "publish"]
 
 
-async def test_everybody_else_has_a_turn_between_two_texts_of_a_bulk_request(post, sent, product):
-    """Without the model nothing in the loop waits, so all others waited for the last of 50 texts (BUG-672)."""
+@pytest.mark.parametrize("query", ["", "?use_ai=true"], ids=["no-ai", "no-provider"])
+@pytest.mark.parametrize("requests", [1, 10])
+async def test_everybody_else_has_a_turn_between_two_texts_of_a_bulk_request(
+    route, post, sent, product, requests, query
+):
+    """
+    Nothing waits while a text is scored without a model, so all others waited for the last of 50 (BUG-672). With ten
+    requests at once they waited for a text of each before every turn they had (BUG-677).
+    """
     turns = 0
     at_each_text = []
 
@@ -309,20 +323,63 @@ async def test_everybody_else_has_a_turn_between_two_texts_of_a_bulk_request(pos
             turns += 1
             await asyncio.sleep(0)
 
-    def analyses(_text, _use_ai):
+    def polarity_scores(_text):
         at_each_text.append(turns)
-        return LOVE_IT
+        return {"compound": 0.8, "pos": 0.7, "neg": 0.0, "neu": 0.3}
 
+    path, body = f"/api/v1/sentiment/analyze/{product.id}/bulk{query}", {"items": [{"text": "Love it"}] * 5}
     other = asyncio.create_task(somebody_else())
     try:
-        response, _session = await post(
-            f"/api/v1/sentiment/analyze/{product.id}/bulk", {"items": [{"text": "Love it"}] * 5}, product, analyses
-        )
+        with (
+            patch.object(route.analysis.sentiment_analyzer.analyzer, "polarity_scores", polarity_scores),
+            patch.object(route.analysis.hybrid_sentiment_analyzer, "_ai_providers", lambda: (False, False)),
+        ):
+            answers = await asyncio.gather(*(post(path, body, product) for _ in range(requests)))
     finally:
         other.cancel()
 
-    assert response.status_code == 200
-    assert len(set(at_each_text)) == 5
+    assert [response.status_code for response, _session in answers] == [200] * requests
+    assert len(at_each_text) == 5 * requests
+    # One turn while the place goes to the next text, and one by the sleep
+    assert min(after - before for before, after in itertools.pairwise(at_each_text)) >= 2
+
+
+async def test_a_slow_model_holds_up_no_other_text(route):
+    """A text gives its place back before its model is asked, and gets it again when the model refuses (BUG-677)."""
+    asked, refuses = asyncio.Event(), asyncio.Event()
+
+    async def analyze(_text, use_ai):
+        asked.set()
+        await refuses.wait()
+        raise route.analysis.RateLimitError("gemini")
+
+    with patch.object(route.analysis.hybrid_sentiment_analyzer, "analyze", analyze):
+        slow = asyncio.create_task(route.analysis.get_sentiment_result("Love it", use_ai=True))
+        async with asyncio.timeout(30):
+            await asked.wait()
+            other = await route.analysis.get_sentiment_result("Hate it")
+            refuses.set()
+            result = await slow
+
+    assert (other["label"], result["label"]) == ("very_negative", "very_positive")
+
+
+async def test_a_request_that_is_gone_gives_its_place_back(route):
+    """Cancelled while its text waits for its turn or has it, whenever that is: the next text is scored all the same."""
+    place = route.analysis._ONE_TEXT
+    had_its_turn = set()
+
+    for rounds in range(8):
+        first, gone, last = (asyncio.create_task(route.analysis.get_sentiment_result("Love it")) for _ in range(3))
+        for _ in range(rounds):
+            await asyncio.sleep(0)
+        had_its_turn.add(gone in place.statistics().borrowers)
+        gone.cancel()
+        async with asyncio.timeout(30):
+            assert [(await text)["label"] for text in (first, last)] == ["very_positive"] * 2
+
+    assert had_its_turn == {False, True}
+    assert place.statistics().borrowed_tokens == 0
 
 
 async def test_a_text_is_analyzed_without_reading_the_word_list_again(route):
@@ -360,7 +417,7 @@ async def test_a_failing_redis_does_not_fail_the_request(route, post, product, s
 
     publish.assert_awaited_once()
     assert response.status_code == 200
-    assert session.commits == (2 if suffix else 1)
+    assert session.commits == 2
 
 
 async def test_a_hung_redis_holds_the_request_up_for_the_bound_at_most(route, post, product):
@@ -378,5 +435,5 @@ async def test_a_hung_redis_holds_the_request_up_for_the_bound_at_most(route, po
         elapsed = time.monotonic() - started
 
     assert response.status_code == 200
-    assert session.commits == 1
+    assert session.commits == 2
     assert elapsed < 1.0

@@ -3,7 +3,7 @@
 Sentiment analysis endpoints.
 
 FIX (2026-12-15): use_ai=true had no limit per account. The slowapi limits of these routes
-count per client address and per URL path, so every product id had a counter of its own,
+counted per client address and per URL path, so every product id had a counter of its own,
 and one bulk request made one model call per text for as many texts as it carried. Every
 model call is now taken from the signed-in user's AI budget (core.rate_limit.grant_ai_calls)
 as it is made, and a text the budget does not cover is analyzed without the model (VADER):
@@ -19,6 +19,7 @@ import logging
 from typing import Any
 from uuid import UUID
 
+from anyio import CapacityLimiter
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -47,6 +48,11 @@ router = APIRouter()
 # milliseconds; this bound keeps a hung or unreachable Redis from holding up the response
 # (core.websocket's helpers swallow Redis errors but set no timeout of their own).
 _BROADCAST_TIMEOUT_SECONDS = 1.0
+
+# Nobody else is served while VADER scores a text. So the texts of all requests take turns, and everybody else has
+# one in between: ten bulk requests at once had one text each scored in a row, and kept the others waiting for
+# seconds (BUG-677).
+_ONE_TEXT = CapacityLimiter(1)
 
 
 async def _broadcast_sentiment_saved(
@@ -109,7 +115,9 @@ def _ai_granted(use_ai: bool, user_id: UUID) -> bool:
 
 async def _rule_based_result(text: str) -> dict[str, Any]:
     """The analysis of a text by VADER alone: no model is asked."""
-    result = await sentiment_analyzer.analyze(text)
+    async with _ONE_TEXT:
+        await asyncio.sleep(0)  # the turn of everybody else: the scoring itself never waits
+        result = await sentiment_analyzer.analyze(text)
     return {
         "score": result.score,
         "label": result.label,
@@ -128,6 +136,10 @@ async def get_sentiment_result(text: str, use_ai: bool = False):
         # VADER-only for speed (no AI)
         return await _rule_based_result(text)
 
+    # The hybrid analyzer begins with VADER, so this text needs a turn, too. The place is given back before that: a
+    # slow model must not hold up other texts, and the next one runs only when VADER is done with this one.
+    async with _ONE_TEXT:
+        await asyncio.sleep(0)
     # Use hybrid analyzer: Gemini (primary) → OpenAI (fallback) → VADER (baseline)
     try:
         result = await hybrid_sentiment_analyzer.analyze(text, use_ai=True)
@@ -169,8 +181,8 @@ async def analyze_text(
     Set use_ai=true to use AI-powered analysis (Gemini primary, OpenAI fallback)
     including sarcasm detection, topic extraction, and nuanced understanding.
     """
-    if use_ai:
-        await session.commit()  # the connection goes back to the pool while the model works (BUG-722)
+    # The connection goes back to the pool while the text waits for its turn, or for the model (BUG-722)
+    await session.commit()
     result = await get_sentiment_result(payload.text, _ai_granted(use_ai, current_user.id))
 
     return SentimentResponse(
@@ -201,8 +213,8 @@ async def analyze_and_save(
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
 
-    if use_ai:
-        await session.commit()  # the connection goes back to the pool while the model works (BUG-722)
+    # The connection goes back to the pool while the text waits for its turn, or for the model (BUG-722)
+    await session.commit()
     analysis = await get_sentiment_result(payload.text, _ai_granted(use_ai, current_user.id))
     analyzer = _analyzer_name(analysis)
 
@@ -249,7 +261,7 @@ async def analyze_and_save(
 
 
 @router.post("/analyze/{product_id}/bulk")
-@limiter.limit(BULK_RATE_LIMIT)
+@limiter.shared_limit(BULK_RATE_LIMIT, scope="sentiment-bulk")  # all products together, not each by itself
 async def analyze_bulk(
     request: Request,
     product_id: UUID,
@@ -274,7 +286,6 @@ async def analyze_bulk(
     # the rest of the request is analyzed without the model.
     ask_model = use_ai
     for item in payload.items:
-        await asyncio.sleep(0)  # the turn of everybody else: without the model, nothing here waits (BUG-672)
         ask_model = _ai_granted(ask_model, current_user.id)
         analysis = await get_sentiment_result(item.text, ask_model)
         if analysis.get(_PROVIDER_RATE_LIMITED):
