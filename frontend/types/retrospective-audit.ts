@@ -36,6 +36,8 @@ export interface SKUAuditResult {
   category: string | null;
 
   current_price: string;
+  /** Of its amounts, ISO 4217; null when it is not known. */
+  currency?: string | null;
   current_competitor_avg: string | null;
   current_gap_percent: string | null;
 
@@ -68,6 +70,11 @@ export interface AuditSummary {
 
   /** Sales a day of every product that the amounts assume; not its real sales. */
   assumed_daily_units: number;
+
+  /** Of every amount here, ISO 4217; null when it is not known. */
+  currency?: string | null;
+  /** Products that sell in another currency: none of the figures here counts them, sku_results has them. */
+  products_in_other_currencies?: number;
 
   total_estimated_impact: string;
   total_lost_revenue: string;

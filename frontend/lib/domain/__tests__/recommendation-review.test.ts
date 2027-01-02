@@ -154,6 +154,9 @@ describe('why a pending recommendation waits for the merchant (BUG-906, BUG-907)
     expect(reasonsForReview(waiting(), settings({ require_approval_above_price: '20.00' }))).toEqual([
       'Current price above your limit for automatic changes ($20.00)',
     ]);
+    expect(reasonsForReview(waiting({ currency: 'EUR' }), settings({ require_approval_above_price: '20.00' }))).toEqual([
+      'Current price above your limit for automatic changes (€20.00)',
+    ]);
     expect(
       reasonsForReview(waiting({ confidence_score: '0.7049' }), settings({ auto_approve_min_confidence: '0.705' }))
     ).toEqual(['Confidence below your minimum for automatic changes (70.5%)']);

@@ -26,7 +26,7 @@ import {
 } from '@/lib/hooks/use-integrations';
 import { getPlatformConfig, UNKNOWN_PLATFORM_NAME } from '@/lib/domain/integrations';
 import { integrationErrorText } from '@/lib/domain/integration-errors';
-import { formatRelativeTime } from '@/lib/utils';
+import { formatCurrency, formatRelativeTime } from '@/lib/utils';
 
 // ==================== Main Component ====================
 
@@ -310,7 +310,7 @@ export default function IntegrationDetailPage() {
                     </td>
                     <td className="whitespace-nowrap px-3 py-2 text-sm text-gray-600">
                       {link.external_price != null
-                        ? `$${(Number(link.external_price ?? 0)).toFixed(2)}`
+                        ? formatCurrency(link.external_price, integration.currency)
                         : '-'}
                     </td>
                     <td className="whitespace-nowrap px-3 py-2 text-sm text-gray-500">

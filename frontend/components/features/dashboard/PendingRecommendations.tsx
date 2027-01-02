@@ -4,6 +4,7 @@
 import Link from 'next/link';
 import { DollarSign, ArrowRight, Clock } from 'lucide-react';
 import { formatTimeAgo } from '@/lib/domain/dates';
+import { formatCurrency } from '@/lib/utils';
 import type { PriceRecommendation } from '@/types/pricing';
 
 interface PendingRecommendationsProps {
@@ -15,10 +16,6 @@ interface PendingRecommendationsProps {
 function RecommendationRow({ recommendation }: { recommendation: PriceRecommendation }) {
   const changePercent = Number(recommendation.change_percent ?? 0);
   const isIncrease = changePercent > 0;
-  
-  // Safe price parsing - handles null, undefined, empty string, and NaN
-  const currentPrice = parseFloat(recommendation.current_price || '0') || 0;
-  const recommendedPrice = parseFloat(recommendation.recommended_price || '0') || 0;
 
   return (
     <Link
@@ -41,7 +38,7 @@ function RecommendationRow({ recommendation }: { recommendation: PriceRecommenda
         </p>
         <div className="flex items-center gap-2 mt-0.5">
           <span className="text-xs text-gray-500">
-            ${currentPrice.toFixed(2)}
+            {formatCurrency(recommendation.current_price, recommendation.currency)}
           </span>
           <ArrowRight className="w-3 h-3 text-gray-400" />
           <span
@@ -49,7 +46,7 @@ function RecommendationRow({ recommendation }: { recommendation: PriceRecommenda
               isIncrease ? 'text-green-600' : 'text-red-600'
             }`}
           >
-            ${recommendedPrice.toFixed(2)}
+            {formatCurrency(recommendation.recommended_price, recommendation.currency)}
           </span>
         </div>
       </div>

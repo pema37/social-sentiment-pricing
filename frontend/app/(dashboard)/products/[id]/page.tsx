@@ -167,11 +167,12 @@ export default function ProductDetailPage() {
         <PriceSuggestionCard
           productId={productId}
           currentPrice={product.current_price}
+          currency={product.currency}
           platformsLinked={product.platforms_linked}
         />
       </div>
 
-      <PriceHistoryCard productId={productId} />
+      <PriceHistoryCard productId={productId} currency={product.currency} />
 
       <ProductStoreSync productId={productId} />
 

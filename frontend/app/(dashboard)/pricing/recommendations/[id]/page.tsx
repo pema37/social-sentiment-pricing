@@ -213,7 +213,7 @@ export default function RecommendationDetailPage() {
                 Current Price
               </p>
               <p className="text-3xl font-bold text-gray-700">
-                {formatCurrency(parseFloat(recommendation.current_price))}
+                {formatCurrency(recommendation.current_price, recommendation.currency)}
               </p>
             </div>
 
@@ -240,7 +240,7 @@ export default function RecommendationDetailPage() {
                 Recommended Price
               </p>
               <p className="text-3xl font-bold text-gray-900">
-                {formatCurrency(parseFloat(recommendation.recommended_price))}
+                {formatCurrency(recommendation.recommended_price, recommendation.currency)}
               </p>
             </div>
           </div>

@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { useOutcomeCardPage, useAccuracyStats } from '@/lib/hooks/use-outcomes';
+import { formatCurrency } from '@/lib/utils';
 import {
   OUTCOME_WINDOWS,
   SUMMARY_REFRESH_FAILED,
@@ -84,10 +85,6 @@ const WINDOW_BAR_COLORS: Record<OutcomeWindowState, string> = {
 
 /** Keeps the focus on a region that stays in the page when a "Try again" button goes away. */
 const RETRY_REGION_CLASSES = 'rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500';
-
-function formatCurrency(val: number): string {
-  return `$${val.toFixed(2)}`;
-}
 
 /**
  * A value the outcome does not record (or one the card does not know, or one that was never
@@ -319,14 +316,14 @@ function OutcomeRow({ outcome }: { outcome: OutcomeCardData }) {
         <ResultBadge cell={outcomeResultCell(outcome.outcomeLabel, measurement.kind, measurement.anyWindowMeasured)} />
       </div>
 
-      {/* Price change arrow */}
-      <div className="flex items-center gap-1.5 w-44 shrink-0">
+      {/* Price change arrow; "CA$1,234.50" twice needs a second line */}
+      <div className="flex flex-wrap items-center gap-x-1.5 w-44 shrink-0">
         <span className="text-sm text-gray-700 font-mono">
-          {formatCurrency(outcome.priceChange.from)}
+          {formatCurrency(outcome.priceChange.from, outcome.currency)}
         </span>
         <ArrowRight className="w-3.5 h-3.5 text-gray-400" />
         <span className="text-sm font-semibold text-gray-900 font-mono">
-          {formatCurrency(outcome.priceChange.to)}
+          {formatCurrency(outcome.priceChange.to, outcome.currency)}
         </span>
         <span className={`text-xs ${outcome.priceChange.percent >= 0 ? 'text-green-600' : 'text-red-600'}`}>
           {outcome.priceChange.percent >= 0 ? '+' : ''}{outcome.priceChange.percent.toFixed(1)}%

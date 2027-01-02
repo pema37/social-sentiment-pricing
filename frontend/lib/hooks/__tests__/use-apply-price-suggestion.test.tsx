@@ -73,7 +73,7 @@ describe('useApplyPriceSuggestion', () => {
     const { queryClient, result } = setup();
 
     await act(async () => {
-      await result.current.mutateAsync({ id: 'p-1', price: 29.99 });
+      await result.current.mutateAsync({ id: 'p-1', price: 29.99, currency: 'CAD' });
     });
 
     expect(isInvalidated(queryClient, productKeys.priceHistory('p-1', { limit: 10 }))).toBe(true);
@@ -81,7 +81,7 @@ describe('useApplyPriceSuggestion', () => {
     expect(isInvalidated(queryClient, productKeys.priceHistory('p-2', { limit: 10 }))).toBe(false);
     expect(mockToast.success).toHaveBeenCalledWith({
       title: 'Price updated',
-      message: 'Price has been updated to $29.99',
+      message: 'Price has been updated to CA$29.99',
     });
   });
 
@@ -102,7 +102,7 @@ describe('useApplyPriceSuggestion', () => {
     const { queryClient, result } = setup();
 
     act(() => {
-      result.current.mutate({ id: 'p-1', price: 29.99 });
+      result.current.mutate({ id: 'p-1', price: 29.99, currency: undefined });
     });
 
     await waitFor(() => expect(mockToast.error).toHaveBeenCalled());

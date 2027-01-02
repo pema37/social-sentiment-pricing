@@ -8,6 +8,7 @@ import { productsApi } from '@/lib/api';
 import { allPages } from '@/lib/api/all-pages';
 import { toast } from '@/lib/hooks/use-toast';
 import { alertKeys, integrationKeys, pricingKeys, productKeys, trendAnalysisKeys } from '@/lib/api/query-keys';
+import { formatCurrency } from '@/lib/utils';
 import type { 
   Product,
   CreateProductRequest, 
@@ -279,7 +280,7 @@ export function useApplyPriceSuggestion() {
   const queryClient = useQueryClient();
 
   return useMutation({
-    mutationFn: ({ id, price }: { id: string; price: number }) => {
+    mutationFn: ({ id, price }: { id: string; price: number; currency: string | null | undefined }) => {
       if (price == null || isNaN(price)) {
         return Promise.reject(new Error('Invalid price value'));
       }
@@ -295,7 +296,7 @@ export function useApplyPriceSuggestion() {
       queryClient.invalidateQueries({ queryKey: productKeys.priceHistoryAll(variables.id) });
       toast.success({ 
         title: 'Price updated', 
-        message: `Price has been updated to $${(variables.price ?? 0).toFixed(2)}` 
+        message: `Price has been updated to ${formatCurrency(variables.price, variables.currency)}`,
       });
     },
     // The backend's message (lib/api/client.ts), e.g. the 409 for a product whose price comes

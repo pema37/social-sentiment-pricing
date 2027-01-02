@@ -36,7 +36,7 @@ import { getPlatformConfig, UNKNOWN_PLATFORM_NAME } from '@/lib/domain/integrati
 import { integrationErrorText, missingProductCount } from '@/lib/domain/integration-errors';
 import { getErrorMessage } from '@/lib/api/errors';
 import { Button } from '@/components/ui';
-import { formatRelativeTime } from '@/lib/utils';
+import { formatCurrency, formatRelativeTime } from '@/lib/utils';
 import { parseTimestamp } from '@/lib/domain/dates';
 import { UnlinkMissingProducts } from './UnlinkMissingProducts';
 import { WooCommerceConnectModal } from './WooCommerceConnectModal';
@@ -258,8 +258,8 @@ export function IntegrationCard({ integration }: IntegrationCardProps) {
           <p className="text-sm font-medium text-gray-900">
             {priceRange ? (
               priceRange.min === priceRange.max
-                ? `$${priceRange.min.toFixed(2)}`
-                : `$${priceRange.min.toFixed(2)} – $${priceRange.max.toFixed(2)}`
+                ? formatCurrency(priceRange.min, integration.currency)
+                : `${formatCurrency(priceRange.min, integration.currency)} – ${formatCurrency(priceRange.max, integration.currency)}`
             ) : (
               <span className="text-gray-400">—</span>
             )}

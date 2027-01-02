@@ -6,6 +6,7 @@ import { Card } from '@/components/ui/Card';
 import { usePriceHistory } from '@/lib/hooks/use-products';
 import { priceHistoryRows, type PriceHistoryRow } from '@/lib/domain/price-history';
 import { formatLocaleDate } from '@/lib/domain/dates';
+import { formatCurrency } from '@/lib/utils';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -13,18 +14,13 @@ import { formatLocaleDate } from '@/lib/domain/dates';
 
 interface PriceHistoryCardProps {
   productId: string;
+  /** The product's currency (Product.currency), undefined when it is not known. */
+  currency: string | null | undefined;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-function formatCurrency(value: number): string {
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency: 'USD',
-  }).format(value);
-}
 
 // BUG-505: through the shared reader of API timestamps; a date it cannot read shows as missing.
 function formatDate(dateString: string | null): string {
@@ -92,6 +88,7 @@ const MISSING_VALUE = '—';
 
 interface PriceHistoryItemProps {
   row: PriceHistoryRow;
+  currency: string | null | undefined;
 }
 
 /**
@@ -99,7 +96,7 @@ interface PriceHistoryItemProps {
  * FIXED (2026-12-11, audit-r2-3): a price that was missing or not a number read "$NaN"; it
  * reads "—" now, with no change next to it. A valid price is formatted as before.
  */
-function PriceHistoryItem({ row }: PriceHistoryItemProps) {
+function PriceHistoryItem({ row, currency }: PriceHistoryItemProps) {
   const change = row.changePercent ?? 0;
   
   const changeColorClass = change > 0
@@ -114,7 +111,7 @@ function PriceHistoryItem({ row }: PriceHistoryItemProps) {
         <ChangeIcon change={change} />
         <div>
           <p className="font-medium text-gray-900">
-            {row.price !== null ? formatCurrency(row.price) : MISSING_VALUE}
+            {row.price !== null ? formatCurrency(row.price, currency) : MISSING_VALUE}
           </p>
           <p className="text-xs text-gray-500">{formatDate(row.date)}</p>
         </div>
@@ -138,7 +135,7 @@ function PriceHistoryItem({ row }: PriceHistoryItemProps) {
 // Main Component
 // ─────────────────────────────────────────────────────────────────────────────
 
-export function PriceHistoryCard({ productId }: PriceHistoryCardProps) {
+export function PriceHistoryCard({ productId, currency }: PriceHistoryCardProps) {
   const { data, isLoading } = usePriceHistory(productId, { limit: 10 });
 
   if (isLoading) {
@@ -163,7 +160,7 @@ export function PriceHistoryCard({ productId }: PriceHistoryCardProps) {
 
       <div className="space-y-1">
         {history.map((row, index) => (
-          <PriceHistoryItem key={row.id ?? index} row={row} />
+          <PriceHistoryItem key={row.id ?? index} row={row} currency={currency} />
         ))}
       </div>
     </Card>

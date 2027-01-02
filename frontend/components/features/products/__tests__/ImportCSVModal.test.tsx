@@ -46,6 +46,7 @@ function choose(name: string, content: BlobPart) {
 describe('ImportCSVModal', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockApi.get.mockResolvedValue({ integrations: [], total: 0 }); // the stores, for the currency
     mockApi.post.mockResolvedValue({ created: 2, updated: 0, skipped: 0, failed: 0, errors: [] });
   });
 
@@ -89,7 +90,7 @@ describe('ImportCSVModal', () => {
     expect(await screen.findByText('2 products ready to import')).toBeTruthy();
     expect(screen.getByText('Größe M')).toBeTruthy();
     expect(screen.getByText('$29.99')).toBeTruthy();
-    expect(screen.getByText('$1299.00')).toBeTruthy();
+    expect(screen.getByText('$1,299.00')).toBeTruthy();
   });
 
   it('shows and sends the cost of a product', async () => {

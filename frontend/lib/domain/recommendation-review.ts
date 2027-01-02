@@ -85,7 +85,7 @@ export type AutomationSettings = Pick<
  * they are now. Its blackout hours are left out: they are about the time the price was made.
  */
 function limitsPassed(
-  { confidence_score, change_percent, current_price }: PriceRecommendation,
+  { confidence_score, change_percent, current_price, currency }: PriceRecommendation,
   settings: AutomationSettings
 ): string[] {
   const change = Number(change_percent);
@@ -100,7 +100,7 @@ function limitsPassed(
       `Confidence below your minimum for automatic changes (${Number((minimum * 100).toFixed(1))}%)`,
     change > 0 && change > increase && limit('Increase above', `${increase}%`),
     change < 0 && -change > decrease && limit('Decrease above', `${decrease}%`),
-    price > 0 && Number(current_price) > price && limit('Current price above', formatCurrency(price)),
+    price > 0 && Number(current_price) > price && limit('Current price above', formatCurrency(price, currency)),
   ].filter((text): text is string => typeof text === 'string');
 }
 

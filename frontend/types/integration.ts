@@ -75,6 +75,8 @@ export interface Integration {
   sync_status: SyncStatus;
   products_synced: number;
   settings: Record<string, unknown>;
+  /** The currency the store sells in, ISO 4217; null while it has not said it. */
+  currency?: string | null;
   created_at: string;
   updated_at: string;
 }

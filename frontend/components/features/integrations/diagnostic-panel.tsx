@@ -6,6 +6,7 @@ import { AlertCircle, CheckCircle, AlertTriangle, RefreshCw, ChevronDown, Chevro
 import { api } from "@/lib/api/client";
 import { getErrorMessage } from "@/lib/api/errors";
 import { integrationKeys } from "@/lib/api/query-keys";
+import { formatCurrency } from "@/lib/utils";
 
 // Types for diagnostic response
 interface IntegrationSummary {
@@ -24,6 +25,7 @@ interface PlatformLink {
   sync_enabled: boolean;
   external_product_id: string;
   external_price: number | null;
+  currency?: string | null;
   last_price_push_at: string | null;
   would_push: boolean;
 }
@@ -32,6 +34,7 @@ interface ProductMapping {
   product_name: string;
   sku: string | null;
   current_price: number | null;
+  currency?: string | null;
   platforms_linked: PlatformLink[];
   total_platforms: number;
   active_push_targets: number;
@@ -523,7 +526,7 @@ export function DiagnosticPanel() {
                         )}
                       </td>
                       <td className="px-3 py-2 font-medium text-gray-900">
-                        ${product.current_price?.toFixed(2) || "N/A"}
+                        {product.current_price != null ? formatCurrency(product.current_price, product.currency) : "N/A"}
                       </td>
                       <td className="px-3 py-2">
                         {product.platforms_linked.length === 0 ? (
@@ -550,7 +553,7 @@ export function DiagnosticPanel() {
                                   </span>
                                   <span className="font-medium text-gray-700">
                                     {link.external_price != null
-                                      ? `$${link.external_price.toFixed(2)}`
+                                      ? formatCurrency(link.external_price, link.currency)
                                       : "—"}
                                   </span>
                                   {hasDrift && (
@@ -558,7 +561,7 @@ export function DiagnosticPanel() {
                                       {link.external_price! > product.current_price!
                                         ? "+"
                                         : "−"}
-                                      ${drift!.toFixed(2)}
+                                      {formatCurrency(drift!, link.currency)}
                                     </span>
                                   )}
                                   {!hasDrift && link.external_price != null && (

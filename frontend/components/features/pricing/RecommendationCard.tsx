@@ -136,7 +136,7 @@ export function RecommendationCard({
             Current
           </p>
           <p className="text-lg font-semibold text-gray-700">
-            {formatCurrency(currentPriceNum)}
+            {formatCurrency(currentPriceNum, recommendation.currency)}
           </p>
         </div>
 
@@ -153,7 +153,7 @@ export function RecommendationCard({
             Recommended
           </p>
           <p className="text-lg font-semibold text-gray-900">
-            {formatCurrency(recommendedPriceNum)}
+            {formatCurrency(recommendedPriceNum, recommendation.currency)}
           </p>
         </div>
       </div>

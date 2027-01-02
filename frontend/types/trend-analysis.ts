@@ -83,6 +83,8 @@ export interface PricingOpportunity {
   product_name: string;
   current_price: string;
   suggested_price: string;
+  /** Of its prices, ISO 4217; null while none of your stores has said it. */
+  currency?: string | null;
   expected_impact: string;
   confidence: ConfidenceLevel;
   confidence_score: number;

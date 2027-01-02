@@ -18,6 +18,7 @@ import {
 } from '@/lib/hooks/use-products';
 import { confidenceLevel } from '@/lib/domain/confidence';
 import { STORE_PRICE_NOTICE, priceComesFromStore } from '@/lib/domain/product-store-link';
+import { formatCurrency } from '@/lib/utils';
 import type { Product } from '@/types';
 import Image from 'next/image';
 
@@ -33,12 +34,6 @@ interface PriceSuggestionModalProps {
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-function formatCurrency(value: number | string | null | undefined): string {
-  if (value == null) return '$0.00';
-  const num = Number(value);
-  return isNaN(num) ? '$0.00' : `$${num.toFixed(2)}`;
-}
 
 function safeNumber(value: unknown, defaultValue = 0): number {
   if (value == null) return defaultValue;
@@ -105,9 +100,10 @@ interface PriceComparisonProps {
   currentPrice: number;
   suggestedPrice: number;
   changePercent: number;
+  currency: string | null | undefined;
 }
 
-function PriceComparison({ currentPrice, suggestedPrice, changePercent }: PriceComparisonProps) {
+function PriceComparison({ currentPrice, suggestedPrice, changePercent, currency }: PriceComparisonProps) {
   const isPositive = changePercent > 0;
   const isNegative = changePercent < 0;
   const noChange = Math.abs(changePercent) < 0.01;
@@ -117,14 +113,14 @@ function PriceComparison({ currentPrice, suggestedPrice, changePercent }: PriceC
     <div className="grid grid-cols-2 gap-4">
       <div className="bg-gray-50 rounded-lg p-4">
         <p className="text-sm text-gray-500 mb-1">Current Price</p>
-        <p className="text-2xl font-bold">{formatCurrency(currentPrice)}</p>
+        <p className="text-2xl font-bold">{formatCurrency(currentPrice, currency)}</p>
       </div>
       <div className={`rounded-lg p-4 ${noChange ? 'bg-gray-50' : 'bg-blue-50'}`}>
         <p className={`text-sm mb-1 ${noChange ? 'text-gray-500' : 'text-blue-600'}`}>
           {noChange ? 'Recommended Price' : 'Suggested Price'}
         </p>
         <p className={`text-2xl font-bold ${noChange ? 'text-gray-700' : 'text-blue-600'}`}>
-          {formatCurrency(suggestedPrice)}
+          {formatCurrency(suggestedPrice, currency)}
         </p>
         {!noChange && (
           <div className="flex items-center gap-1 mt-1">
@@ -207,7 +203,7 @@ export function PriceSuggestionModal({ product, onClose }: PriceSuggestionModalP
     if (suggestion) {
       const price = safeNumber(suggestion.suggested_price);
       if (price > 0) {
-        applyPrice.mutateAsync({ id: product.id, price })
+        applyPrice.mutateAsync({ id: product.id, price, currency: product.currency })
           .then(() => onClose())
           .catch(() => {});
       }
@@ -264,6 +260,7 @@ export function PriceSuggestionModal({ product, onClose }: PriceSuggestionModalP
                 currentPrice={safeNumber(product.current_price)}
                 suggestedPrice={safeNumber(suggestion.suggested_price)}
                 changePercent={safeNumber(suggestion.change_percent)}
+                currency={product.currency}
               />
 
               <div className="flex items-center justify-between">

@@ -18,6 +18,7 @@ import {
 import { Badge } from '@/components/ui/Badge';
 import { Card } from '@/components/ui/Card';
 import { useToggleAutoPricing, type Product } from '@/lib/hooks/use-products';
+import { formatCurrency } from '@/lib/utils';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -27,11 +28,6 @@ function safeNumber(value: unknown, defaultValue = 0): number {
   if (value == null) return defaultValue;
   const num = Number(value);
   return isNaN(num) ? defaultValue : num;
-}
-
-function formatCurrency(value: number | string | null | undefined): string {
-  const num = safeNumber(value);
-  return `$${num.toFixed(2)}`;
 }
 
 function calculatePriceChange(current: number, base: number) {
@@ -145,12 +141,12 @@ export function ProductCard({ product, onPriceSuggestion, onDelete }: ProductCar
       <div className="mt-4 grid grid-cols-2 gap-4">
         <div>
           <p className="text-xs text-gray-500 uppercase">Base Price</p>
-          <p className="font-medium text-gray-700">{formatCurrency(basePrice)}</p>
+          <p className="font-medium text-gray-700">{formatCurrency(basePrice, product.currency)}</p>
         </div>
         <div>
           <p className="text-xs text-gray-500 uppercase">Current Price</p>
           <div className="flex items-center gap-1">
-            <span className="font-medium text-gray-900">{formatCurrency(currentPrice)}</span>
+            <span className="font-medium text-gray-900">{formatCurrency(currentPrice, product.currency)}</span>
             {change !== 0 && (
               <span className={`flex items-center text-xs ${change > 0 ? 'text-green-600' : 'text-red-600'}`}>
                 {change > 0 ? <TrendingUp className="w-3 h-3" /> : <TrendingDown className="w-3 h-3" />}

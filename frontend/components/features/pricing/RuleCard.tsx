@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
 import { DEFAULT_MAX_CHANGE_PERCENT, ruleActionText, ruleConditionTexts } from '@/lib/domain/pricing';
-import { cn } from '@/lib/utils';
+import { cn, formatCurrency } from '@/lib/utils';
 import type { PricingRule, RuleType } from '@/types';
 
 // ============================================
@@ -30,6 +30,8 @@ interface RuleCardProps {
   /** The names by id, undefined until they are loaded: an id that is not among them was deleted. */
   productNames?: Record<string, string>;
   competitorNames?: Record<string, string>;
+  /** Of the rule's own prices: the one all stores sell in, when there is one. */
+  currency?: string | null;
   onToggle?: (id: string, isActive: boolean) => void;
   onEdit?: (id: string) => void;
   onDelete?: (id: string) => void;
@@ -83,6 +85,7 @@ export function RuleCard({
   rule,
   productNames,
   competitorNames,
+  currency,
   onToggle,
   onEdit,
   onDelete,
@@ -141,8 +144,8 @@ export function RuleCard({
     }
 
     // Guardrails — show if set
-    if (min_price) details.push(`Floor: $${min_price}`);
-    if (max_price) details.push(`Ceiling: $${max_price}`);
+    if (min_price) details.push(`Floor: ${formatCurrency(min_price, currency)}`);
+    if (max_price) details.push(`Ceiling: ${formatCurrency(max_price, currency)}`);
     if (max_change_percent && Number(max_change_percent) !== Number(DEFAULT_MAX_CHANGE_PERCENT)) {
       details.push(`Max change: ${Number(max_change_percent)}%`);
     }

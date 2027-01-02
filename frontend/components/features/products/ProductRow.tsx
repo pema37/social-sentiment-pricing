@@ -19,6 +19,7 @@ import {
 import { Badge } from '@/components/ui/Badge';
 import { linkedStores, type LinkedStore } from '@/lib/domain/product-store-link';
 import { useToggleAutoPricing, type Product } from '@/lib/hooks/use-products';
+import { formatCurrency } from '@/lib/utils';
 import Image from 'next/image';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -39,11 +40,6 @@ function safeNumber(value: unknown, defaultValue = 0): number {
   if (value == null) return defaultValue;
   const num = Number(value);
   return isNaN(num) ? defaultValue : num;
-}
-
-function formatCurrency(value: number | string | null | undefined): string {
-  const num = safeNumber(value);
-  return `$${num.toFixed(2)}`;
 }
 
 function calculatePriceChange(current: number, base: number) {
@@ -181,14 +177,15 @@ function ProductInfoCell({ product }: ProductInfoCellProps) {
 interface PriceCellProps {
   currentPrice: number;
   basePrice: number;
+  currency: string | null | undefined;
 }
 
-function PriceCell({ currentPrice, basePrice }: PriceCellProps) {
+function PriceCell({ currentPrice, basePrice, currency }: PriceCellProps) {
   const { change, percent } = calculatePriceChange(currentPrice, basePrice);
 
   return (
     <div className="flex items-center gap-2">
-      <span className="font-medium">{formatCurrency(currentPrice)}</span>
+      <span className="font-medium">{formatCurrency(currentPrice, currency)}</span>
       {change !== 0 && (
         <div
           className={`flex items-center gap-1 text-sm ${
@@ -361,10 +358,10 @@ export function ProductRow({ product, onPriceSuggestion, onDelete }: ProductRowP
         )}
       </td>
 
-      <td className="px-6 py-4 text-gray-600">{formatCurrency(basePrice)}</td>
+      <td className="px-6 py-4 text-gray-600">{formatCurrency(basePrice, product.currency)}</td>
 
       <td className="px-6 py-4">
-        <PriceCell currentPrice={currentPrice} basePrice={basePrice} />
+        <PriceCell currentPrice={currentPrice} basePrice={basePrice} currency={product.currency} />
       </td>
 
       <td className="px-6 py-4">

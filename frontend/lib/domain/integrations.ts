@@ -320,6 +320,15 @@ export function getSyncStatusLabel(status: string): string {
 export const UNKNOWN_PLATFORM_NAME = 'Unknown platform';
 
 /**
+ * The currency of a price that belongs to no store yet: the one in which all the merchant's stores sell that are not
+ * disconnected. Null when they sell in different ones, or none has said its own.
+ */
+export function currencyOfStores(stores: readonly Pick<Integration, 'status' | 'currency'>[]): string | null {
+  const said = new Set(stores.flatMap(({ status, currency }) => (status !== 'disconnected' && currency) || []));
+  return said.size === 1 ? [...said][0] : null;
+}
+
+/**
  * True only for a platform PLATFORM_CONFIGS has an own entry for. The own-key check keeps out
  * inherited keys such as 'constructor', 'toString' and '__proto__'; the string check keeps out
  * values a property lookup would turn into a known key, such as ['shopify'].

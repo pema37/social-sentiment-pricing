@@ -91,7 +91,7 @@ function renderCard(platformsLinked?: Product['platforms_linked']) {
   });
   render(
     <QueryClientProvider client={queryClient}>
-      <PriceSuggestionCard productId="p-1" currentPrice="20.00" platformsLinked={platformsLinked} />
+      <PriceSuggestionCard productId="p-1" currentPrice="20.00" currency={undefined} platformsLinked={platformsLinked} />
     </QueryClientProvider>
   );
   return queryClient;

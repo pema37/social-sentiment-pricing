@@ -16,7 +16,7 @@ import { Card } from '@/components/ui/Card';
 import { Button } from '@/components/ui/Button';
 import { Badge } from '@/components/ui/Badge';
 import { MatchConfidenceBadge, ConfidenceBar } from './MatchConfidenceBadge';
-import { canBeCompared } from '@/lib/domain/currencies';
+import { canBeCompared, foundPriceText } from '@/lib/domain/currencies';
 import type { MatchedProduct } from '@/types';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -37,20 +37,6 @@ interface MatchedProductCardProps {
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-function formatPrice(price: string | null, currency: string): string {
-  if (!price) return 'Price N/A';
-  
-  const num = parseFloat(price);
-  if (isNaN(num)) return 'Price N/A';
-  // The search result does not say whose "$" it is.
-  if (!currency) return num.toFixed(2);
-
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency: currency,
-  }).format(num);
-}
 
 function getPriceDifference(
   competitorPrice: string | null,
@@ -197,7 +183,7 @@ export function MatchedProductCard({
             <div className="flex items-center gap-3">
               {/* Price */}
               <span className="text-lg font-semibold text-gray-900">
-                {formatPrice(product.price, product.currency)}
+                {foundPriceText(product.price, product.currency)}
               </span>
               
               {/* Price difference */}

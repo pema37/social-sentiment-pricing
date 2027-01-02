@@ -160,6 +160,8 @@ export interface PriceRecommendation {
   triggered_rule_id: string | null;
   current_price: string;
   recommended_price: string;
+  /** Of both prices, ISO 4217; null when no store had said it, and in a recommendation from before 2027. */
+  readonly currency: string | null;
   /** In percent of the current price, as text too ("-5.00"): read it with Number(). */
   change_percent: string;
   /** From 0 to 1: read it with lib/domain/confidence. */

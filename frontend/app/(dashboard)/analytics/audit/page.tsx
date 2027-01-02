@@ -25,17 +25,13 @@ import { SectionHeader } from '@/components/ui/SectionHeader';
 import { Download, Loader2, Mail, X, Send, CheckCircle } from 'lucide-react';
 import type { SKUAuditResult } from '@/types/retrospective-audit';
 import { formatLocaleDate } from '@/lib/domain/dates';
+import { formatCurrency } from '@/lib/utils';
 
 // ── Helpers ──────────────────────────────────────────────────
 
-function formatCurrency(value: string | number): string {
-  const num = typeof value === 'string' ? parseFloat(value) : value;
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency: 'USD',
-    minimumFractionDigits: 0,
-    maximumFractionDigits: 0,
-  }).format(num);
+/** An amount without decimals: what the audit says is an estimate. */
+function formatAmount(value: string | number, currency: string | null | undefined): string {
+  return formatCurrency(value, currency, { minimumFractionDigits: 0, maximumFractionDigits: 0 });
 }
 
 function formatPercent(value: string | number | null): string {
@@ -192,6 +188,8 @@ function HeadlineCard({
   productsAnalyzed,
   lookbackDays,
   assumedDailyUnits,
+  currency,
+  productsInOtherCurrencies,
 }: {
   totalImpact: string;
   lostRevenue: string;
@@ -201,6 +199,8 @@ function HeadlineCard({
   productsAnalyzed: number;
   lookbackDays: number;
   assumedDailyUnits: number;
+  currency: string | null | undefined;
+  productsInOtherCurrencies: number;
 }) {
   return (
     <Card className="bg-linear-to-br from-red-50 to-orange-50 border-red-200">
@@ -209,7 +209,7 @@ function HeadlineCard({
           Estimated Money Left on the Table
         </p>
         <p className="text-4xl font-black text-red-700 mt-2">
-          {formatCurrency(totalImpact)}
+          {formatAmount(totalImpact, currency)}
         </p>
         <p className="text-sm text-gray-600 mt-1">
           Over the last {lookbackDays} days across {productsAnalyzed} products
@@ -217,26 +217,31 @@ function HeadlineCard({
         <p className="text-sm text-gray-600">
           Assumes {assumedDailyUnits} sales a day of each product, not your real sales
         </p>
+        {productsInOtherCurrencies > 0 && (
+          <p className="text-sm text-gray-600">
+            Products sold in another currency, not counted: {productsInOtherCurrencies}
+          </p>
+        )}
 
         <div className="grid grid-cols-2 gap-4 mt-6">
           <div>
             <p className="text-xs text-gray-500 uppercase">Lost Revenue (Overpriced)</p>
-            <p className="text-lg font-bold text-red-600">{formatCurrency(lostRevenue)}</p>
+            <p className="text-lg font-bold text-red-600">{formatAmount(lostRevenue, currency)}</p>
           </div>
           <div>
             <p className="text-xs text-gray-500 uppercase">Missed Margin (Underpriced)</p>
-            <p className="text-lg font-bold text-orange-600">{formatCurrency(missedMargin)}</p>
+            <p className="text-lg font-bold text-orange-600">{formatAmount(missedMargin, currency)}</p>
           </div>
         </div>
 
         <div className="border-t border-red-200 mt-4 pt-4 flex gap-6">
           <div>
             <p className="text-xs text-gray-500">Monthly projection</p>
-            <p className="text-sm font-semibold text-red-700">{formatCurrency(monthlyLoss)}/mo</p>
+            <p className="text-sm font-semibold text-red-700">{formatAmount(monthlyLoss, currency)}/mo</p>
           </div>
           <div>
             <p className="text-xs text-gray-500">Annual projection</p>
-            <p className="text-sm font-semibold text-red-700">{formatCurrency(annualLoss)}/yr</p>
+            <p className="text-sm font-semibold text-red-700">{formatAmount(annualLoss, currency)}/yr</p>
           </div>
         </div>
       </div>
@@ -268,10 +273,10 @@ function SKURow({
         </div>
       </td>
       <td className="px-4 py-3 text-right font-mono text-sm">
-        {formatCurrency(sku.current_price)}
+        {formatAmount(sku.current_price, sku.currency)}
       </td>
       <td className="px-4 py-3 text-right font-mono text-sm">
-        {sku.current_competitor_avg ? formatCurrency(sku.current_competitor_avg) : '—'}
+        {sku.current_competitor_avg ? formatAmount(sku.current_competitor_avg, sku.currency) : '—'}
       </td>
       <td className="px-4 py-3 text-right">
         {sku.current_gap_percent !== null ? (
@@ -292,7 +297,7 @@ function SKURow({
         <span className="text-green-600">{sku.days_aligned}d</span>
       </td>
       <td className={`px-4 py-3 text-right font-mono text-sm font-bold ${isSignificant ? 'text-red-700' : 'text-gray-600'}`}>
-        {formatCurrency(sku.total_estimated_impact)}
+        {formatAmount(sku.total_estimated_impact, sku.currency)}
       </td>
     </tr>
   );
@@ -321,12 +326,12 @@ function SKUDetailPanel({
         <div className="grid grid-cols-3 gap-4 mt-4">
           <div className="p-3 bg-red-50 rounded-lg">
             <p className="text-xs text-red-600 uppercase">Lost Revenue</p>
-            <p className="text-xl font-bold text-red-700">{formatCurrency(sku.estimated_lost_revenue)}</p>
+            <p className="text-xl font-bold text-red-700">{formatAmount(sku.estimated_lost_revenue, sku.currency)}</p>
             <p className="text-xs text-gray-500">{sku.days_overpriced} days overpriced (avg {formatPercent(sku.avg_overpriced_gap_percent)})</p>
           </div>
           <div className="p-3 bg-orange-50 rounded-lg">
             <p className="text-xs text-orange-600 uppercase">Missed Margin</p>
-            <p className="text-xl font-bold text-orange-700">{formatCurrency(sku.estimated_missed_margin)}</p>
+            <p className="text-xl font-bold text-orange-700">{formatAmount(sku.estimated_missed_margin, sku.currency)}</p>
             <p className="text-xs text-gray-500">{sku.days_underpriced} days underpriced (avg {formatPercent(sku.avg_underpriced_gap_percent)})</p>
           </div>
           <div className="p-3 bg-green-50 rounded-lg">
@@ -488,6 +493,8 @@ export default function RetrospectiveAuditPage() {
         productsAnalyzed={summary.total_products_analyzed}
         lookbackDays={summary.lookback_days}
         assumedDailyUnits={summary.assumed_daily_units}
+        currency={summary.currency}
+        productsInOtherCurrencies={summary.products_in_other_currencies ?? 0}
       />
 
       {/* Top loss products callout */}

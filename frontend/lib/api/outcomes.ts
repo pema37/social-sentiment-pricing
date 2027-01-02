@@ -199,6 +199,7 @@ export function transformOutcomeToCard(outcome: RecommendationOutcome): OutcomeC
       to: parseFloat(outcome.price_after),
       percent: parseFloat(outcome.price_change_percent),
     },
+    currency: outcome.currency ?? null,
     confidence: parseFloat(outcome.original_confidence),
     confidenceBreakdown: {
       elasticity: outcome.confidence_elasticity ?? null,

@@ -53,6 +53,7 @@ const card = (product: Product) => (
   <PriceSuggestionCard
     productId={product.id}
     currentPrice={product.current_price}
+    currency={product.currency}
     platformsLinked={product.platforms_linked}
   />
 );

@@ -64,6 +64,7 @@ const mockRecommendation: PriceRecommendation = {
   triggered_rule_id: 'rule-1',
   current_price: '29.99',
   recommended_price: '31.49',
+  currency: null,
   change_percent: '5.00',
   confidence_score: '0.85',
   reasoning: 'Positive sentiment detected',

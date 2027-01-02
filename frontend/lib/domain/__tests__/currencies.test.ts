@@ -1,7 +1,7 @@
 // frontend/lib/domain/__tests__/currencies.test.ts
 
 import { describe, it, expect } from 'vitest';
-import { CURRENCY_CODES, canBeCompared } from '../currencies';
+import { CURRENCY_CODES, canBeCompared, foundPriceText } from '../currencies';
 
 describe('canBeCompared', () => {
   it.each([
@@ -23,4 +23,10 @@ describe('CURRENCY_CODES', () => {
       expect(new Intl.NumberFormat('en-US', { style: 'currency', currency }).format(1)).toContain('1');
     }
   });
+});
+
+it('foundPriceText has no sign while nobody knows whose "$" it is', () => {
+  expect(foundPriceText('1049.9', 'EUR')).toBe('€1,049.90');
+  expect(foundPriceText('49.99', '')).toBe('49.99');
+  for (const price of [null, '', 'n/a']) expect(foundPriceText(price, 'EUR')).toBe('Price N/A');
 });

@@ -42,7 +42,7 @@ function renderCard() {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={queryClient}>
-      <PriceHistoryCard productId="p-1" />
+      <PriceHistoryCard productId="p-1" currency={undefined} />
     </QueryClientProvider>
   );
 }

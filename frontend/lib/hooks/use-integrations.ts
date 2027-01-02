@@ -16,6 +16,7 @@ import { useEffect, useRef, useCallback, useState } from 'react';
 import * as integrationsApi from '@/lib/api/integrations';
 import { checkedShopifyAuthorizeUrl } from '@/lib/domain/embedded';
 import { integrationErrorText } from '@/lib/domain/integration-errors';
+import { currencyOfStores } from '@/lib/domain/integrations';
 import { integrationKeys, productKeys } from '@/lib/api/query-keys';
 import type {
   IntegrationUpdate,
@@ -57,6 +58,12 @@ export function useIntegrations() {
     queryFn: () => integrationsApi.getIntegrations(),
     staleTime: 30 * 1000,
   });
+}
+
+/** The currency in which all of the merchant's stores sell; null when they differ, or while it is not known. */
+export function useStoresCurrency(): string | null {
+  const { data } = useIntegrations();
+  return currencyOfStores(data?.integrations ?? []);
 }
 
 /**

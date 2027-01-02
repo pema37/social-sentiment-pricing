@@ -26,6 +26,7 @@ export function apiRecommendation(fields: Partial<ApiRecommendation> = {}): Pric
     triggered_rule_id: null,
     current_price: '24.99',
     recommended_price: '26.24',
+    currency: null,
     change_percent: '5.00',
     confidence_score: '0.72',
     reasoning: 'Competitors raised their prices.',

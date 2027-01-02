@@ -26,6 +26,7 @@ import type { AlertChannel, AlertType } from '@/types/alert';
 
 // Hooks
 import { useProducts } from '@/lib/hooks/use-products';
+import { formatCurrency } from '@/lib/utils';
 
 interface AlertConfigurationFormProps {
   configuration?: AlertConfiguration | null;
@@ -372,7 +373,7 @@ export function AlertConfigurationForm({
                             <p className="text-xs text-gray-500">SKU: {product.sku}</p>
                           )}
                         </div>
-                        <span className="text-sm text-gray-500">${product.current_price}</span>
+                        <span className="text-sm text-gray-500">{formatCurrency(product.current_price, product.currency)}</span>
                       </label>
                     ))}
                   </div>

@@ -61,6 +61,8 @@ export interface RecommendationOutcome {
   // Price data
   price_before: string;
   price_after: string;
+  /** Of its prices, ISO 4217; null while none of your stores has said it. */
+  currency?: string | null;
   price_change_percent: string;
 
   // Original single-window metrics
@@ -386,6 +388,8 @@ export interface OutcomeCardData {
   outcomeLabel: OutcomeLabel;
   outcomeScore: number;
   priceChange: { from: number; to: number; percent: number };
+  /** Of both prices, ISO 4217; null when it is not known. */
+  currency: string | null;
   confidence: number;
   confidenceBreakdown: {
     elasticity: number | null;

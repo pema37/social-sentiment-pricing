@@ -14,6 +14,7 @@ import {
   useUpdateProduct,
   useProducts,
 } from '@/lib/hooks/use-products';
+import { currencySign } from '@/lib/utils';
 import type { Product } from '@/types/product';
 
 // Domain layer - single source of truth for transformations
@@ -32,6 +33,8 @@ import {
 
 interface ProductFormProps {
   product?: Product;
+  /** Of the prices typed in. A product says its own (Product.currency). */
+  currency?: string | null;
   onSuccess?: () => void;
   onCancel?: () => void;
 }
@@ -113,17 +116,19 @@ interface PriceInputProps {
   error?: string;
   required?: boolean;
   hint?: string;
+  currency: string | null | undefined;
 }
 
-function PriceInput({ name, label, value, onChange, error, required, hint }: PriceInputProps) {
+function PriceInput({ name, label, value, onChange, error, required, hint, currency }: PriceInputProps) {
   const id = useId();
+  const sign = currencySign(currency);
   return (
     <div>
       <label htmlFor={id} className="block text-sm font-medium text-gray-700 mb-1">
         {label} {required && <span className="text-red-500">*</span>}
       </label>
       <div className="relative">
-        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">$</span>
+        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-500">{sign}</span>
         <Input
           id={id}
           name={name}
@@ -133,7 +138,7 @@ function PriceInput({ name, label, value, onChange, error, required, hint }: Pri
           value={value}
           onChange={onChange}
           placeholder="0.00"
-          className={`pl-7 ${error ? 'border-red-500' : ''}`}
+          className={`${sign.length > 1 ? 'pl-14' : 'pl-7'} ${error ? 'border-red-500' : ''}`}
         />
       </div>
       {error && <p className="text-red-500 text-sm mt-1">{error}</p>}
@@ -146,7 +151,7 @@ function PriceInput({ name, label, value, onChange, error, required, hint }: Pri
 // Main Component
 // ─────────────────────────────────────────────────────────────────────────────
 
-export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) {
+export function ProductForm({ product, currency = product?.currency, onSuccess, onCancel }: ProductFormProps) {
   const isEdit = !!product;
   
   const createProduct = useCreateProduct();
@@ -304,8 +309,9 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
           </h3>
           
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <PriceInput name="base_price" label="Base Price" value={formState.base_price} onChange={handleChange} error={errors.base_price} required />
+            <PriceInput currency={currency} name="base_price" label="Base Price" value={formState.base_price} onChange={handleChange} error={errors.base_price} required />
             <PriceInput
+              currency={currency}
               name="cost"
               label="Cost"
               value={formState.cost}
@@ -313,8 +319,8 @@ export function ProductForm({ product, onSuccess, onCancel }: ProductFormProps) 
               error={errors.cost}
               hint="Optional: what one costs you. It is never sent to your store. ActualPrice does not recommend lowering the price below this cost plus your minimum margin (see Pricing Settings)."
             />
-            <PriceInput name="min_price" label="Min Price" value={formState.min_price} onChange={handleChange} error={errors.min_price} />
-            <PriceInput name="max_price" label="Max Price" value={formState.max_price} onChange={handleChange} error={errors.max_price} />
+            <PriceInput currency={currency} name="min_price" label="Min Price" value={formState.min_price} onChange={handleChange} error={errors.min_price} />
+            <PriceInput currency={currency} name="max_price" label="Max Price" value={formState.max_price} onChange={handleChange} error={errors.max_price} />
           </div>
         </Card>
 

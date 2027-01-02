@@ -19,6 +19,8 @@ interface RulesListProps {
   rules: PricingRule[];
   /** Product ID to name mapping */
   productNames?: Record<string, string>;
+  /** Of the rules' own prices: the one all stores sell in, when there is one */
+  currency?: string | null;
   /** Current filter by rule type */
   filterType?: RuleType | 'all';
   /** Current filter by active status */
@@ -206,6 +208,7 @@ export function RulesList({
   rules,
   productNames,
   competitorNames,
+  currency,
   filterType = 'all',
   filterActive = 'all',
   onFilterTypeChange,
@@ -301,6 +304,7 @@ export function RulesList({
             <RuleCard
               productNames={productNames}
               competitorNames={competitorNames}
+              currency={currency}
               key={rule.id}
               rule={rule}
               onToggle={onToggle}

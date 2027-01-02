@@ -20,6 +20,7 @@ import {
   priceComesFromStore,
   type ProductStoreLinks,
 } from '@/lib/domain/product-store-link';
+import { formatCurrency } from '@/lib/utils';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -28,6 +29,8 @@ import {
 interface PriceSuggestionCardProps {
   productId: string;
   currentPrice: string | number;
+  /** The product's currency (Product.currency), undefined when it is not known. Not optional, as platformsLinked. */
+  currency: string | null | undefined;
   /**
    * The product's store links (Product.platforms_linked). BUG-527 (2026-12-21): with a link
    * that has sync on to a store that is not disconnected, the store owns the price and
@@ -49,13 +52,6 @@ interface ApiErrorDetails {
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-function formatCurrency(value: number): string {
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency: 'USD',
-  }).format(value);
-}
 
 function calculateChange(suggested: number, current: number): number {
   if (!current || current === 0) return 0;
@@ -273,7 +269,7 @@ function StorePriceNotice() {
 // Main Component
 // ─────────────────────────────────────────────────────────────────────────────
 
-export function PriceSuggestionCard({ productId, currentPrice, platformsLinked }: PriceSuggestionCardProps) {
+export function PriceSuggestionCard({ productId, currentPrice, currency, platformsLinked }: PriceSuggestionCardProps) {
   // Without the AI explanation (the hook's default since review B3 / C7): the reasoning shown
   // is the pricing engine's own.
   const {
@@ -335,6 +331,7 @@ export function PriceSuggestionCard({ productId, currentPrice, platformsLinked }
       {
         id: productId,
         price: suggestedPrice,
+        currency,
       },
       {
         // ========== PATCH: Handle apply errors with codes ==========
@@ -372,7 +369,7 @@ export function PriceSuggestionCard({ productId, currentPrice, platformsLinked }
         {/* Suggested Price */}
         <div>
           <p className="text-3xl font-bold text-blue-600">
-            {formatCurrency(suggestedPrice)}
+            {formatCurrency(suggestedPrice, currency)}
           </p>
           <PriceChangeIndicator change={change} />
         </div>
@@ -380,7 +377,7 @@ export function PriceSuggestionCard({ productId, currentPrice, platformsLinked }
         {competitorAverage > 0 && (
           <div className="flex items-center gap-2 text-xs text-gray-500 bg-gray-50 p-2 rounded">
             <Info className="h-3 w-3" />
-            <span>Average competitor price: {formatCurrency(competitorAverage)}</span>
+            <span>Average competitor price: {formatCurrency(competitorAverage, currency)}</span>
           </div>
         )}
 

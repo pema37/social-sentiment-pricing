@@ -30,6 +30,7 @@ import {
 import { toast } from 'sonner';
 import Link from 'next/link';
 import { formatLocaleDate } from '@/lib/domain/dates';
+import { formatCurrency } from '@/lib/utils';
 import type { IntegrationStatus } from '@/types/integration';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -396,7 +397,7 @@ export function ProductStoreSync({ productId, offersCreation = false }: ProductS
                         {`ID: ${link.external_product_id} • `}
                         {link.external_variant_id && `Variant: ${link.external_variant_id} • `}
                         {`Last sync: ${formatDate(link.last_synced_at)}`}
-                        {link.external_price != null && ` • Price: $${link.external_price.toFixed(2)}`}
+                        {link.external_price != null && ` • Price: ${formatCurrency(link.external_price, link.currency)}`}
                       </div>
                       {lostRows.has(link.link_id) && (
                         <p className="text-xs text-amber-700 mt-1">

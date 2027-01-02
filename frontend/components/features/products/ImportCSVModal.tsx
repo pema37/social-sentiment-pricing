@@ -4,8 +4,10 @@
 import { useState, useCallback, useRef } from 'react';
 import { Upload, X, FileText, AlertCircle, CheckCircle2, Info } from 'lucide-react';
 import { Button } from '@/components/ui/Button';
+import { useStoresCurrency } from '@/lib/hooks/use-integrations';
 import { useImportProducts } from '@/lib/hooks/use-products';
 import { decodeCsv, readProductFile, type ProductFile } from '@/lib/domain/product-csv';
+import { formatCurrency } from '@/lib/utils';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -29,6 +31,7 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
   const fileInputRef = useRef<HTMLInputElement>(null);
   
   const importProducts = useImportProducts();
+  const currency = useStoresCurrency();
 
   const processFile = useCallback(async (selectedFile: File) => {
     // By its name: Windows gives a .csv file the type of Excel.
@@ -353,10 +356,10 @@ export function ImportCSVModal({ isOpen, onClose, onSuccess }: ImportCSVModalPro
                           <tr key={i}>
                             <td className="px-3 py-2 text-gray-900">{product.name}</td>
                             <td className="px-3 py-2 text-gray-500">{product.sku || '-'}</td>
-                            <td className="px-3 py-2 text-gray-900">${(Number(product.base_price ?? 0)).toFixed(2)}</td>
+                            <td className="px-3 py-2 text-gray-900">{formatCurrency(product.base_price, currency)}</td>
                             {hasCosts && (
                               <td className="px-3 py-2 text-gray-500">
-                                {product.cost === undefined ? '-' : `$${product.cost.toFixed(2)}`}
+                                {product.cost === undefined ? '-' : formatCurrency(product.cost, currency)}
                               </td>
                             )}
                             <td className="px-3 py-2 text-gray-500">{product.category || '-'}</td>

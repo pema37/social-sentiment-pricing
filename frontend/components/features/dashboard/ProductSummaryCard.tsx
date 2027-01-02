@@ -3,6 +3,7 @@
 
 import Link from 'next/link';
 import { Bell } from 'lucide-react';
+import { formatCurrency } from '@/lib/utils';
 import type { ProductSummary } from '@/types/product';
 
 interface ProductSummaryCardProps {
@@ -14,8 +15,6 @@ export function ProductSummaryCard({ product }: ProductSummaryCardProps) {
   const priceChangePercent = product.price_change_percent ?? 0;
   // Safe fallback for sentiment_score
   const sentimentScore = product.sentiment_score ?? null;
-  // Safe parse for current_price
-  const currentPrice = parseFloat(product.current_price || '0') || 0;
 
   const priceChangeColor =
     priceChangePercent > 0
@@ -46,7 +45,7 @@ export function ProductSummaryCard({ product }: ProductSummaryCardProps) {
       <div className="mt-3 flex items-end justify-between">
         <div>
           <p className="text-lg font-semibold text-gray-900">
-            ${currentPrice.toFixed(2)}
+            {formatCurrency(product.current_price, product.currency)}
           </p>
           <p className={`text-sm ${priceChangeColor}`}>
             {priceChangePercent > 0 ? '+' : ''}

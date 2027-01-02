@@ -6087,6 +6087,17 @@ export interface components {
              * @description Sales a day assumed for every product; not its real sales
              */
             assumed_daily_units: number;
+            /**
+             * Currency
+             * @description Of every amount below, ISO 4217; null when not known
+             */
+            currency?: string | null;
+            /**
+             * Products In Other Currencies
+             * @description Products of sku_results that count in none of the figures here
+             * @default 0
+             */
+            products_in_other_currencies: number;
             /** Total Estimated Impact */
             total_estimated_impact: string;
             /** Total Lost Revenue */
@@ -7938,6 +7949,11 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+            /**
+             * Currency
+             * @description Of the store's prices, ISO 4217; null until a sync has asked the store
+             */
+            readonly currency: string | null;
         };
         /**
          * IntegrationStatus
@@ -8369,6 +8385,8 @@ export interface components {
             price_after: string;
             /** Price Change Percent */
             price_change_percent: string;
+            /** Currency */
+            currency?: string | null;
             /** Sales Count Before */
             sales_count_before: number;
             /** Units Sold Before */
@@ -8955,6 +8973,11 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /**
+             * Currency
+             * @description Of both prices, ISO 4217; null when no store had said it, and in a recommendation from before 2027
+             */
+            readonly currency: string | null;
         };
         /** PriceSuggestion */
         PriceSuggestion: {
@@ -9083,6 +9106,8 @@ export interface components {
             current_price: string;
             /** Suggested Price */
             suggested_price: string;
+            /** Currency */
+            currency?: string | null;
             /** Expected Impact */
             expected_impact: string;
             confidence: components["schemas"]["ConfidenceLevel"];
@@ -9652,6 +9677,8 @@ export interface components {
              * @default []
              */
             platforms_linked: components["schemas"]["PlatformLink"][];
+            /** Currency */
+            currency?: string | null;
         };
         /**
          * ProductSummary
@@ -9668,6 +9695,8 @@ export interface components {
             current_price: string;
             /** Base Price */
             base_price: string;
+            /** Currency */
+            currency?: string | null;
             /** Price Change Percent */
             price_change_percent: number;
             /** Sentiment Score */
@@ -9780,6 +9809,11 @@ export interface components {
             total_products_found: number;
             /** Products With Market Data */
             products_with_market_data: number;
+            /**
+             * Currency
+             * @description Of every amount here, ISO 4217; null when the store does not say, and for a list
+             */
+            currency?: string | null;
             /**
              * Estimated Monthly Impact
              * @description Projected monthly loss from pricing gaps
@@ -10257,6 +10291,11 @@ export interface components {
             sku?: string | null;
             /** Category */
             category?: string | null;
+            /**
+             * Currency
+             * @description Of its amounts, ISO 4217; null when not known
+             */
+            currency?: string | null;
             /** Current Price */
             current_price: string;
             /** Current Competitor Avg */
@@ -10918,6 +10957,11 @@ export interface components {
             last_synced_at?: string | null;
             /** External Price */
             external_price?: number | null;
+            /**
+             * Currency
+             * @description Of external_price, ISO 4217; null while the store has not said it
+             */
+            currency?: string | null;
         };
         /**
          * SyncLogResponse

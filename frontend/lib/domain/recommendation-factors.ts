@@ -7,11 +7,11 @@
  * percentage. The backend stores each factor in a unit of its own (services/pricing/:
  * recommendation_service.py, rule_evaluator.py, competitor_fallback.py, confidence_calculator.py),
  * so each is listed here with its unit:
- *   - price impacts: percent of the price, or dollars when a competitor's price alone made it;
- *   - match details: scores from -1 to 1, dollars, percent, counts, or times the usual;
+ *   - price impacts: percent of the price, or money when a competitor's price alone made it;
+ *   - match details: scores from -1 to 1, money, percent, counts, or times the usual;
  *   - confidence scores and volatilities: fractions, so times 100.
- * A number that is not listed is printed as it is. The engine's own records (evidence, shadow
- * scores, ids) are left out.
+ * Money is in the currency that the factors name (BUG-687). A number that is not listed is printed
+ * as it is. The engine's own records (evidence, shadow scores, ids) are left out.
  */
 
 import { formatCurrency, formatPercentage } from '@/lib/utils';
@@ -31,8 +31,10 @@ export interface FactorGroup {
 }
 
 type Fields = Record<string, unknown>;
+/** The currency of a recommendation's prices: an ISO 4217 code, as far as it is known. */
+type Currency = string | null | undefined;
 /** A factor's value as text; null when it is missing or not what the backend sends. */
-type Format = (value: unknown) => string | null;
+type Format = (value: unknown, currency?: Currency) => string | null;
 type Labels = readonly (readonly [key: string, label: string, format: Format])[];
 
 function fieldsOf(value: unknown): Fields {
@@ -40,9 +42,9 @@ function fieldsOf(value: unknown): Fields {
 }
 
 /** The rows of `labels` that `fields` has a value for. */
-function rowsOf(fields: Fields, labels: Labels): FactorRow[] {
+function rowsOf(fields: Fields, labels: Labels, currency?: Currency): FactorRow[] {
   return labels.flatMap(([key, label, format]) => {
-    const value = format(fields[key]);
+    const value = format(fields[key], currency);
     return value === null ? [] : [{ label, value }];
   });
 }
@@ -50,17 +52,17 @@ function rowsOf(fields: Fields, labels: Labels): FactorRow[] {
 // ─── Units ───
 
 const number =
-  (print: (value: number) => string): Format =>
-  (value) => {
+  (print: (value: number, currency?: Currency) => string): Format =>
+  (value, currency) => {
     const parsed = numberOf(value);
-    return parsed === null ? null : print(parsed);
+    return parsed === null ? null : print(parsed, currency);
   };
 
 const count = number((value) => value.toLocaleString('en-US'));
 const score = number((value) => value.toFixed(2));
 const times = number((value) => `${value.toFixed(1)} times the usual`);
-const money = number((value) => formatCurrency(value));
-const signedMoney = number((value) => `${value > 0 ? '+' : ''}${formatCurrency(value)}`);
+const money = number((value, currency) => formatCurrency(value, currency));
+const signedMoney = number((value, currency) => `${value > 0 ? '+' : ''}${formatCurrency(value, currency)}`);
 const percent = number((value) => `${value.toFixed(1)}%`);
 const signedPercent = number((value) => formatPercentage(value));
 /** 0.183 is 18.3%. */
@@ -86,10 +88,10 @@ const ruleType: Format = (value) =>
     : ((RULE_TYPE_LABELS as Record<string, string>)[String(value)] ?? text(value));
 
 /** The product's price in each of its stores, when they differ: {platforms: {shopify: 10}, diff_percent}. */
-const storePrices: Format = (value) => {
+const storePrices: Format = (value, currency) => {
   const { platforms, diff_percent } = fieldsOf(value);
   const prices = Object.entries(fieldsOf(platforms)).map(
-    ([platform, price]) => `${getPlatformConfig(platform)?.name ?? platform} ${money(price) ?? 'unknown'}`
+    ([platform, price]) => `${getPlatformConfig(platform)?.name ?? platform} ${money(price, currency) ?? 'unknown'}`
   );
   return prices.length > 0 ? `${prices.join(', ')} (${percent(diff_percent) ?? 'far'} apart)` : null;
 };
@@ -127,8 +129,13 @@ const IMPACT_LABELS: Record<string, string> = {
   competitor: 'Competitor',
 };
 
+/** The currency that the factors name; recommendations from before BUG-687 name none. */
+function currencyOf(factors: Fields): Currency {
+  return text(factors.currency);
+}
+
 function impactRows(factors: Fields): FactorRow[] {
-  // competitor_fallback.py stores the change itself, in dollars; a rule's impacts are percentages.
+  // competitor_fallback.py stores the change itself, as money; a rule's impacts are percentages.
   const competitorOnly =
     factors.data_source === 'competitor_only' ||
     fieldsOf(factors.match_details).rule_type === COMPETITOR_FALLBACK;
@@ -139,13 +146,14 @@ function impactRows(factors: Fields): FactorRow[] {
       key,
       IMPACT_LABELS[key] ?? labelOf(key),
       competitorOnly ? signedMoney : signedPercent,
-    ])
+    ]),
+    currencyOf(factors)
   );
 }
 
 // ─── Why it needs the merchant (manual_review_required) ───
 
-function reviewRow(reason: Fields): FactorRow {
+function reviewRow(reason: Fields, currency: Currency): FactorRow {
   const against = (value: string | null, limitName: string, limit: string | null) =>
     value === null || limit === null ? 'for manual review' : `${value} (${limitName} ${limit})`;
 
@@ -166,7 +174,7 @@ function reviewRow(reason: Fields): FactorRow {
         value: against(signedPercent(reason.change_percent), 'limit', percent(reason.max_change_percent)),
       };
     case 'total_change_exceeded': {
-      const [days, change, start] = [count(reason.days), signedPercent(reason.change_percent), money(reason.reference_price)];
+      const [days, change, start] = [count(reason.days), signedPercent(reason.change_percent), money(reason.reference_price, currency)];
       return {
         label: days === null ? 'Total change' : `Total change in ${days} days`,
         value: against(change && start && `${change} from ${start}`, 'limit', percent(reason.max_change_percent)),
@@ -178,15 +186,17 @@ function reviewRow(reason: Fields): FactorRow {
 }
 
 /** One row for the flag, and one for each further reason it carries (`also`). */
-function reviewRows(flag: unknown): FactorRow[] {
+function reviewRows(flag: unknown, currency: Currency): FactorRow[] {
   if (!flag) return [];
   const reason = fieldsOf(flag);
-  return [reviewRow(reason), ...(Array.isArray(reason.also) ? reason.also.flatMap(reviewRows) : [])];
+  const also = Array.isArray(reason.also) ? reason.also.flatMap((further) => reviewRows(further, currency)) : [];
+  return [reviewRow(reason, currency), ...also];
 }
 
 /** Why the engine left the price to the merchant, whatever their settings; none when it did not. */
 export function manualReviewRows(factors: unknown): FactorRow[] {
-  return reviewRows(fieldsOf(factors).manual_review_required);
+  const fields = fieldsOf(factors);
+  return reviewRows(fields.manual_review_required, currencyOf(fields));
 }
 
 // ─── The confidence and its parts (confidence_breakdown) ───
@@ -214,7 +224,7 @@ function confidenceRows(breakdown: Fields): FactorRow[] {
 
 // ─── All of them ───
 
-const LISTED_ABOVE = ['match_details', 'price_impacts', 'manual_review_required', 'confidence_breakdown'];
+const LISTED_ABOVE = ['match_details', 'price_impacts', 'manual_review_required', 'confidence_breakdown', 'currency'];
 const INTERNAL = /^(data_source|confidence_shadow|ie_.*|.*_evidence)$/;
 
 /** "sentiment_impact" as a label: "Sentiment impact". */
@@ -229,7 +239,7 @@ export function factorGroups(factors: unknown): FactorGroup[] {
   const others = Object.keys(fields).filter((key) => !LISTED_ABOVE.includes(key) && !INTERNAL.test(key));
 
   return [
-    { title: 'What triggered it', rows: rowsOf(fieldsOf(fields.match_details), MATCH_DETAILS) },
+    { title: 'What triggered it', rows: rowsOf(fieldsOf(fields.match_details), MATCH_DETAILS, currencyOf(fields)) },
     { title: 'Price impact', rows: impactRows(fields) },
     { title: 'Needs your review', rows: manualReviewRows(factors) },
     { title: 'Confidence', rows: confidenceRows(fieldsOf(fields.confidence_breakdown)) },

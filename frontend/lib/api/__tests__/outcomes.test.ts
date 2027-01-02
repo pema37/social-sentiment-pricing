@@ -603,7 +603,7 @@ describe('outcomesApi list route (BUG-478)', () => {
 
   describe('cards from a page of the list route', () => {
     it('turns each outcome on the page into a card', async () => {
-      backendAnswers(() => HttpResponse.json(pageOf([makeOutcome()])));
+      backendAnswers(() => HttpResponse.json(pageOf([makeOutcome({ currency: 'EUR' })])));
 
       const cards = (await outcomesApi.list({ days: 30, limit: 20 })).map(transformOutcomeToCard);
 
@@ -613,6 +613,7 @@ describe('outcomesApi list route (BUG-478)', () => {
         outcomeLabel: 'positive',
         outcomeScore: 0.75,
         priceChange: { from: 20, to: 22, percent: 10 },
+        currency: 'EUR',
         confidence: 0.82,
         confidenceBreakdown: { elasticity: 0.8, position: 0.5, urgency: 0.3, dataQuality: 0.9 },
         merchantDecision: 'accepted',

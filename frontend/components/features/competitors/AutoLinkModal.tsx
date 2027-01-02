@@ -15,6 +15,7 @@ import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
 import { MatchConfidenceBadge } from './MatchConfidenceBadge';
+import { foundPriceText } from '@/lib/domain/currencies';
 import type { MatchedProduct } from '@/types';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -66,7 +67,7 @@ function LinkPreview({ products, threshold }: LinkPreviewProps) {
                 </div>
                 <div className="flex items-center gap-2">
                   {product.price && (
-                    <span className="text-gray-700">${product.price}</span>
+                    <span className="text-gray-700">{foundPriceText(product.price, product.currency)}</span>
                   )}
                   <MatchConfidenceBadge score={product.confidence_score} size="sm" />
                 </div>

@@ -24,6 +24,8 @@ export interface Product {
   is_active: boolean;
   base_price: number;
   current_price: number;
+  /** Of its prices, ISO 4217; null while none of your stores has said it. */
+  currency?: string | null;
   cost?: number;
   min_price?: number;
   max_price?: number;
@@ -198,6 +200,8 @@ export interface ProductSummary {
   sku?: string | null;
   current_price: string;
   base_price: string;
+  /** Of its prices, ISO 4217; null while none of your stores has said it. */
+  currency?: string | null;
   price_change_percent: number;
   sentiment_score?: number | null;
   mention_count_24h: number;        // Default: 0

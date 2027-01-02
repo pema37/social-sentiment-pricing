@@ -10,6 +10,7 @@
 
 import { Package, Tag } from 'lucide-react';
 import { Card } from '@/components/ui/Card';
+import { formatCurrency } from '@/lib/utils';
 import type { Product } from '@/types';
 import Image from 'next/image';
 import DOMPurify from 'dompurify';
@@ -32,13 +33,8 @@ function toNumber(value: string | number | null | undefined): number | null {
   return isNaN(num) ? null : num;
 }
 
-function formatCurrency(value: string | number | null | undefined): string {
-  const num = toNumber(value);
-  if (num === null) return '—';
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency: 'USD',
-  }).format(num);
+function formatPrice(value: string | number | null | undefined, currency?: string | null): string {
+  return toNumber(value) === null ? '—' : formatCurrency(value, currency);
 }
 
 /**
@@ -50,14 +46,14 @@ function formatCurrency(value: string | number | null | undefined): string {
  */
 function formatPriceRange(
   minPrice: string | number | null | undefined,
-  maxPrice: string | number | null | undefined
+  maxPrice: string | number | null | undefined,
+  currency?: string | null
 ): { value: string; isSet: boolean } {
   const min = toNumber(minPrice);
   const max = toNumber(maxPrice);
   
-  const formatValue = (num: number) => 
-    new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(num);
-  
+  const formatValue = (num: number) => formatCurrency(num, currency);
+
   if (min === null && max === null) {
     return { value: 'No limits set', isSet: false };
   }
@@ -175,7 +171,7 @@ export function ProductInfoCard({ product }: ProductInfoCardProps) {
   const priceChangeText = formatPriceChange(priceChange);
   
   // NEW: Better price range formatting
-  const priceRange = formatPriceRange(product.min_price, product.max_price);
+  const priceRange = formatPriceRange(product.min_price, product.max_price, product.currency);
 
   return (
     <Card className="p-6">
@@ -229,14 +225,14 @@ export function ProductInfoCard({ product }: ProductInfoCardProps) {
       <div className="mt-6 grid grid-cols-2 md:grid-cols-3 gap-4">
         <PriceGridItem
           label="Current Price"
-          value={formatCurrency(product.current_price)}
+          value={formatPrice(product.current_price, product.currency)}
           subValue={priceChangeText}
           subValueColor={priceChangeColor}
           highlight
         />
         <PriceGridItem
           label="Base Price"
-          value={formatCurrency(product.base_price)}
+          value={formatPrice(product.base_price, product.currency)}
         />
         <PriceGridItem
           label="Price Range"

@@ -8,18 +8,29 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-// Format number as currency (e.g., 1234.56 → "$1,234.56")
-export function formatCurrency(amount: number | string, currency = 'USD'): string {
-  const numAmount = typeof amount === 'string' ? parseFloat(amount) : amount;
-  
-  if (isNaN(numAmount)) {
-    return '$0.00';
-  }
-  
-  return new Intl.NumberFormat('en-US', {
-    style: 'currency',
-    currency,
-  }).format(numAmount);
+/** How amounts in `currency` (ISO 4217) are written. In US dollars while nobody has said the currency. */
+function currencyFormat(currency?: string | null, options?: Intl.NumberFormatOptions): Intl.NumberFormat {
+  // Intl throws for a code that is not three letters.
+  const code = currency && /^[a-z]{3}$/i.test(currency) ? currency : 'USD';
+  return new Intl.NumberFormat('en-US', { style: 'currency', currency: code, ...options });
+}
+
+/**
+ * An amount in its currency: 1234.56 is "$1,234.56", in CAD "CA$1,234.56", in EUR "€1,234.56". One that is missing
+ * or not a number is 0.
+ */
+export function formatCurrency(
+  amount: number | string | null | undefined,
+  currency?: string | null,
+  options?: Intl.NumberFormatOptions
+): string {
+  const value = typeof amount === 'string' ? parseFloat(amount) : amount;
+  return currencyFormat(currency, options).format(value == null || Number.isNaN(value) ? 0 : value);
+}
+
+/** What stands before the amounts in `currency`: "$", "CA$", "€", "CHF". */
+export function currencySign(currency?: string | null): string {
+  return currencyFormat(currency).formatToParts(0).find(({ type }) => type === 'currency')?.value ?? '$';
 }
 
 // Format percentage with sign (e.g., 3.5 → "+3.5%", -2.1 → "-2.1%")

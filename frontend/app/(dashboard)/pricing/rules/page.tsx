@@ -20,6 +20,7 @@ import {
   useDeletePricingRule,
 } from '@/lib/hooks/use-pricing';
 import { useCompetitors } from '@/lib/hooks/use-competitors';
+import { useStoresCurrency } from '@/lib/hooks/use-integrations';
 import { useProducts } from '@/lib/hooks/use-products';  // FIX BUG-008
 import type { RuleType } from '@/types';
 
@@ -32,6 +33,7 @@ export default function PricingRulesPage() {
   const [filterType, setFilterType] = useState<RuleType | 'all'>('all');
   const [filterActive, setFilterActive] = useState<'all' | 'active' | 'inactive'>('all');
   const [actionLoadingId, setActionLoadingId] = useState<string | undefined>();
+  const currency = useStoresCurrency();
 
   // Fetch rules
   const {
@@ -261,6 +263,7 @@ export default function PricingRulesPage() {
           rules={rulesData?.items ?? []}
           productNames={productsData && productNames}        /* FIX BUG-008 */
           competitorNames={competitorsData && competitorNames}
+          currency={currency}
           filterType={filterType}
           filterActive={filterActive}
           onFilterTypeChange={handleFilterTypeChange}

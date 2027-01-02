@@ -24,6 +24,7 @@ import {
 import { useAlerts } from '@/lib/hooks/use-alerts';
 import { useRecommendations } from '@/lib/hooks/use-pricing';
 import { useLatestAudit } from '@/lib/hooks/use-retrospective-audit';
+import { formatCurrency } from '@/lib/utils';
 
 // =============================================================================
 // PRICING AUDIT TEASER CARD
@@ -50,8 +51,7 @@ function PricingAuditTeaser() {
   // Only show if there's a meaningful impact to report
   if (totalImpact < 1) return null;
 
-  const fmtCurrency = (n: number) =>
-    new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(n);
+  const fmtCurrency = (n: number) => formatCurrency(n, summary.currency, { maximumFractionDigits: 0 });
 
   return (
     <Link href="/analytics/audit">

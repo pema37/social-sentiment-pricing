@@ -6,6 +6,7 @@ import { X, AlertCircle, RefreshCw } from 'lucide-react';
 import { useProducts } from '@/lib/hooks/use-products';
 import { useCompetitors } from '@/lib/hooks/use-competitors';
 import { CURRENCY_CODES } from '@/lib/domain/currencies';
+import { formatCurrency } from '@/lib/utils';
 import type { CreateCompetitorProductRequest } from '@/types';
 
 interface LinkProductFormProps {
@@ -103,13 +104,6 @@ export function LinkProductForm({
   const products = productsData?.items ?? [];
   const competitors = competitorsData?.items ?? [];
 
-  // Helper to safely format price
-  const formatPrice = (price: string | number | null | undefined): string => {
-    if (price == null || price === '') return '0.00';
-    const num = typeof price === 'number' ? price : parseFloat(price);
-    return isNaN(num) ? '0.00' : num.toFixed(2);
-  };
-
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
       <div className="bg-white rounded-lg shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto">
@@ -169,7 +163,7 @@ export function LinkProductForm({
               </option>
               {products.map((product) => (
                 <option key={product.id} value={product.id}>
-                  {product.name} - ${formatPrice(product.current_price)}
+                  {product.name} - {formatCurrency(product.current_price, product.currency)}
                 </option>
               ))}
             </select>

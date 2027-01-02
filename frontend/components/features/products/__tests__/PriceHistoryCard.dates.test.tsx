@@ -58,7 +58,7 @@ describe('PriceHistoryCard change dates (BUG-505)', () => {
     ['a readable date', printedBefore(CREATED_AT), { created_at: CREATED_AT }],
   ])('prints %s as "%s"', (_label, expected, dates) => {
     mocks.entries = [apiEntry(dates)];
-    const view = render(<PriceHistoryCard productId="p-1" />);
+    const view = render(<PriceHistoryCard productId="p-1" currency={undefined} />);
 
     expect(screen.getByText('$29.99')).toBeTruthy();
     expect(screen.getByText(collapsed(expected)).textContent).toBe(expected);
@@ -67,7 +67,7 @@ describe('PriceHistoryCard change dates (BUG-505)', () => {
 
   it('still prints the time of a readable date', () => {
     mocks.entries = [apiEntry({ created_at: CREATED_AT })];
-    render(<PriceHistoryCard productId="p-1" />);
+    render(<PriceHistoryCard productId="p-1" currency={undefined} />);
 
     const shown = screen.getByText(collapsed(printedBefore(CREATED_AT))).textContent ?? '';
     expect(shown).toMatch(/\d{2}:\d{2}/);

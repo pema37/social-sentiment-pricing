@@ -14,6 +14,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { api } from '@/lib/api/client';
 import { readProductLines } from '@/lib/domain/product-lines';
+import { formatCurrency } from '@/lib/utils';
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -31,6 +32,8 @@ interface AuditTeaser {
   store_name: string | null;
   total_products_found: number;
   products_with_market_data: number;
+  /** Of every amount here, ISO 4217; null when the store does not say, and for a list. */
+  currency: string | null;
   estimated_monthly_impact: string;
   assumed_daily_units: number;
   products_overpriced: number;
@@ -61,9 +64,9 @@ function trackEvent(
     .catch(() => {}); // Fire and forget — never block UI
 }
 
-function fmtCurrency(val: string | number): string {
-  const num = typeof val === 'string' ? parseFloat(val) : val;
-  return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(num);
+/** An amount without decimals: what the audit says is an estimate. */
+function fmtAmount(val: string, currency: string | null): string {
+  return formatCurrency(val, currency, { maximumFractionDigits: 0 });
 }
 
 function fmtPct(val: string | number | null): string {
@@ -501,7 +504,7 @@ export default function FreeAuditPage() {
               Estimated Monthly Pricing Gap
             </p>
             <p className="text-5xl font-black text-red-700 mt-2">
-              {fmtCurrency(teaser.estimated_monthly_impact)}
+              {fmtAmount(teaser.estimated_monthly_impact, teaser.currency)}
               <span className="text-xl font-normal text-red-500">/mo</span>
             </p>
             <p className="text-sm text-gray-500 mt-2">
@@ -540,10 +543,10 @@ export default function FreeAuditPage() {
                         <p className="font-medium text-gray-900 text-sm">{p.name}</p>
                       </td>
                       <td className="px-6 py-3 text-right font-mono text-sm">
-                        {fmtCurrency(p.your_price)}
+                        {fmtAmount(p.your_price, teaser.currency)}
                       </td>
                       <td className="px-6 py-3 text-right font-mono text-sm text-gray-500">
-                        {p.market_avg_price ? fmtCurrency(p.market_avg_price) : '—'}
+                        {p.market_avg_price ? fmtAmount(p.market_avg_price, teaser.currency) : '—'}
                       </td>
                       <td className="px-6 py-3 text-right">
                         <span

@@ -25,6 +25,7 @@ function recommendationWith(createdAt: unknown, id = 'rec-1'): PriceRecommendati
     triggered_rule_id: null,
     current_price: '20.00',
     recommended_price: '22.00',
+    currency: null,
     change_percent: '10.00',
     confidence_score: '0.8',
     reasoning: 'Competitors raised their prices',

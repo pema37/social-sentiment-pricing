@@ -41,6 +41,8 @@ export interface SyncLink {
   status?: SyncLinkStatus;
   last_synced_at?: string | null;
   external_price?: number | null;
+  /** Of external_price, ISO 4217; null while the store has not said it. */
+  currency?: string | null;
 }
 
 /**

@@ -47,7 +47,7 @@ describe('price impacts', () => {
   it.each([
     ['data_source', { data_source: 'competitor_only' }],
     ['the rule type', { match_details: { rule_type: 'competitor_fallback' } }],
-  ])("are dollars for one made from a competitor's price alone (%s says so)", (_label, marker) => {
+  ])("are money for one made from a competitor's price alone (%s says so)", (_label, marker) => {
     expect(rows({ ...marker, price_impacts: { competitor: -0.75 } }, 'Price impact')).toEqual([
       ['Competitor', '-$0.75'],
     ]);
@@ -160,6 +160,41 @@ describe('what triggered it', () => {
         },
       })
     ).toContainEqual(['Prices in your stores', 'Shopify $10.00, WooCommerce $12.00 (20.0% apart)']);
+  });
+});
+
+describe('money', () => {
+  // BUG-687: in dollars whatever the store sells in. The factors name the currency since.
+  const IN_EUROS = {
+    currency: 'EUR',
+    match_details: {
+      rule_type: 'competitor_fallback',
+      competitor_price: 24.24,
+      cross_platform_mismatch: { platforms: { shopify: 10 }, diff_percent: 20 },
+    },
+    price_impacts: { competitor: -0.75 },
+    manual_review_required: {
+      source: 'price_volatility',
+      price: 0.2,
+      threshold: 0.15,
+      also: [{ source: 'total_change_exceeded', change_percent: -21.6, max_change_percent: 20, days: 30, reference_price: 50 }],
+    },
+  };
+
+  it('is in the currency that the factors name, which is no factor itself', () => {
+    expect(rows(IN_EUROS, 'What triggered it')).toEqual([
+      ['Rule type', 'Competitor price (no rule)'],
+      ['Competitor price', '€24.24'],
+      ['Prices in your stores', 'Shopify €10.00 (20.0% apart)'],
+    ]);
+    expect(rows(IN_EUROS, 'Price impact')).toEqual([['Competitor', '-€0.75']]);
+    expect(rows(IN_EUROS, 'Needs your review')).toContainEqual(['Total change in 30 days', '-21.6% from €50.00 (limit 20.0%)']);
+    expect(rows(IN_EUROS, 'Other')).toEqual([]);
+  });
+
+  it.each([['none', null], ['something else', 7]])('is in dollars when they name %s', (_what, currency) => {
+    expect(rows({ ...IN_EUROS, currency }, 'Price impact')).toEqual([['Competitor', '-$0.75']]);
+    expect(rows({ ...IN_EUROS, currency }, 'Other')).toEqual([]);
   });
 });
 

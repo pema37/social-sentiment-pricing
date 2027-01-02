@@ -12,6 +12,7 @@ import {
   ArrowRight,
   Clock,
 } from 'lucide-react';
+import { formatCurrency } from '@/lib/utils';
 import type { PricingOpportunity } from '@/types/trend-analysis';
 import { getConfidenceDisplayInfo, getOpportunityTypeLabel } from '@/types/trend-analysis';
 
@@ -85,11 +86,11 @@ export function OpportunityCard({ opportunity, onOpenProduct, onDismiss }: Oppor
           {/* Price Change */}
           <div className="flex items-center gap-2 mb-2">
             <span className="text-sm text-gray-500">
-              ${currentPrice.toFixed(2)}
+              {formatCurrency(currentPrice, opportunity.currency)}
             </span>
             <ArrowRight className="h-3 w-3 text-gray-400" />
             <span className="text-sm font-medium">
-              ${suggestedPrice.toFixed(2)}
+              {formatCurrency(suggestedPrice, opportunity.currency)}
             </span>
             <span
               className={`text-xs font-medium ${

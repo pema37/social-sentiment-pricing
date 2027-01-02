@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { ArrowLeft } from 'lucide-react';
 import { ProductForm } from '@/components/features/products';
+import { useStoresCurrency } from '@/lib/hooks/use-integrations';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Main Page
@@ -13,6 +14,7 @@ import { ProductForm } from '@/components/features/products';
 
 export default function NewProductPage() {
   const router = useRouter();
+  const currency = useStoresCurrency();
 
   // Scroll to top on page load
   useEffect(() => {
@@ -53,6 +55,7 @@ export default function NewProductPage() {
 
       {/* Form */}
       <ProductForm
+        currency={currency}
         onSuccess={handleSuccess}
         onCancel={handleCancel}
       />
