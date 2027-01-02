@@ -248,7 +248,7 @@ jobs:
           echo ""
 
           if [ "${{ needs.backend-tests.result }}" = "failure" ]; then
-            echo "❌ BACKEND TESTS FAILED — this blocks deployment"
+            echo "❌ BACKEND TESTS FAILED. The push is deployed anyway: Railway and Vercel do not wait for the tests"
             exit 1
           fi
 
