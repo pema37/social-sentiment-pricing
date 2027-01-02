@@ -449,3 +449,48 @@ async def test_a_rule_that_goes_meanwhile_leaves_the_outcome(app, database, othe
         query = select(RecommendationOutcome).where(RecommendationOutcome.recommendation_id == ids.recommendation)
         [outcome] = (await db.execute(query)).scalars().all()
     assert (outcome.product_id, outcome.rule_id) == (ids.product, None)
+
+
+# ---------------------------------------------------------------------------
+# What holds without a rule, and the answer to an approval that comes too late
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("how", DELETIONS)
+@pytest.mark.parametrize("other", [a_rejection, what_ran_out], ids=lambda other: other.__name__)
+@pytest.mark.parametrize("first, stop", [("deletion", r"FROM products .*FOR UPDATE"), ("other", KEPT)])
+async def test_an_outcome_without_a_rule_waits_for_its_product(app, database, how, other, first, stop):
+    """A recommendation made from a competitor's price names no rule, at which its outcome would wait already."""
+    sessions = async_sessionmaker(database.engine(), class_=AsyncSession, expire_on_commit=False)
+    ids = await a_product_with(sessions, "it", OTHERS[other][0])
+    async with sessions() as db:
+        (await db.get(PriceRecommendation, ids.recommendation)).triggered_rule_id = None
+        await db.commit()
+    stops = {"deletion": "never", "other": "never", first: stop}
+    deletion = Request(database, "_deletion", lambda db: DELETIONS[how](db, ids), stops["deletion"])
+    another = Request(database, "_other", lambda db: other(db, app, ids), stops["other"])
+
+    if first == "deletion":
+        deleted, given = await meet(database, deletion, another)
+    else:
+        given, deleted = await meet(database, another, deletion)
+
+    assert (deletion if first == "deletion" else another).stopped.is_set()
+    assert (deleted, given) == (True, None), (deletion.errors, another.errors)
+    assert deletion.errors == []
+    assert "40P01" not in another.errors
+    assert await left_of(sessions, ids.product) == [0, 0, 0, 0]
+
+
+@pytest.mark.parametrize("how", DELETIONS)
+async def test_an_approval_that_comes_too_late_finds_no_recommendation(app, database, how):
+    """It has read the recommendation, and its UPDATE waits for the deletion: the answer for one that is not there."""
+    sessions = async_sessionmaker(database.engine(), class_=AsyncSession, expire_on_commit=False)
+    ids = await a_product_with(sessions, "it", PENDING)
+    deletion = Request(database, "_deletion", lambda db: DELETIONS[how](db, ids), r"^DELETE FROM price_recommendations")
+    approval = Request(database, "_other", lambda db: an_approval(db, app, ids))
+
+    deleted, given = await meet(database, deletion, approval)
+
+    assert (deleted, deletion.errors, approval.errors) == (True, [], [])
+    assert await as_an_answer(app, given) == 404
