@@ -436,12 +436,15 @@ class SyncService:
             raise
 
     async def read_item_prices(
-        self, integration: Integration, external_product_id: str, external_variant_id: str | None
-    ) -> tuple[float | None, float | None] | None:
+        self, integration: Integration, external_product_id: str, external_variant_id: str | None, product_id: UUID
+    ) -> dict[str | None, tuple[float | None, float | None]] | None:
         """
-        The price and the compare-at price of one store item, for a link the merchant makes by hand
-        (BUG-674). None when they are not to be had now: the store is not active, or it cannot be asked,
-        or does not answer in time. The next sync reads them then.
+        The price and the compare-at price of one store item, under its variant's id, for a link to the
+        product that the merchant makes by hand (BUG-674). None when they are not to be had now: the store
+        is not active, or it cannot be asked, or does not answer in time. The next sync reads them then.
+
+        Those of the item's other variants instead, which are to be linked in its place, when Shopify has
+        none of the variants any more that the merchant unlinked from the product (made_again).
 
         Raises:
             StoreItemGoneError: the store does not have the item, or the item not this variant. Shopify
@@ -480,14 +483,18 @@ class SyncService:
             if priced is None and not (product.variants and product.variants_complete):
                 return None  # the answer may lack variants
         if priced is not None:
-            return priced.price, priced.compare_at_price
+            return {external_variant_id: (priced.price, priced.compare_at_price)}
 
         if on_shopify:
-            from .unlinked_items import forget_items, forget_store_product  # not at the top: see start_integration_sync
+            # Not at the top: see start_integration_sync
+            from .unlinked_items import forget_items, forget_store_product, made_again
 
             if product is None:
                 await forget_store_product(self.db, integration.id, external_product_id)
             else:
+                new = {variant.id: (variant.price, variant.compare_at_price) for variant in product.variants}
+                if await made_again(self.db, integration.id, item, product_id, new):
+                    return new
                 await forget_items(self.db, integration.id, lambda noted: noted[:2] == item)
             await self.db.commit()
         raise StoreItemGoneError(f"product {external_product_id} is not in the store of integration {integration.id}")

@@ -2793,6 +2793,9 @@ export interface paths {
          *     The link gets the item's price in the store at once (BUG-674): until it has one, no new price is
          *     pushed to a product with several links. When the store cannot be asked now, the next sync gives it.
          *     404 for an item the store does not have.
+         *
+         *     When the store has made all the sizes again that the merchant unlinked from the product, its new ones are
+         *     linked, as a sync would link them all (BUG-1173). The answer is the first of them.
          */
         post: operations["create_product_link_api_v1_integrations__integration_id__links_post"];
         delete?: never;

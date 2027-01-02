@@ -28,7 +28,7 @@ from schemas.integration import (
     ProductLinkResponse,
 )
 from services.integration.sync_service import StoreItemGoneError, SyncService
-from services.integration.unlinked_items import StoreItem, store_item, unlink
+from services.integration.unlinked_items import StoreItem, forget_items, store_item, unlink
 
 router = APIRouter()
 
@@ -104,12 +104,15 @@ async def create_product_link(
     The link gets the item's price in the store at once (BUG-674): until it has one, no new price is
     pushed to a product with several links. When the store cannot be asked now, the next sync gives it.
     404 for an item the store does not have.
+
+    When the store has made all the sizes again that the merchant unlinked from the product, its new ones are
+    linked, as a sync would link them all (BUG-1173). The answer is the first of them.
     """
     user_id = current_user.id
     item = store_item(data.external_product_id, data.external_variant_id or None)
     integration = await _store_to_link(db, user_id, integration_id, data.product_id, item)
     try:
-        prices = await SyncService(db).read_item_prices(integration, *item)
+        prices = await SyncService(db).read_item_prices(integration, *item, data.product_id)
     except StoreItemGoneError as gone:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -119,19 +122,25 @@ async def create_product_link(
     # Once more: while the store answered, a sync can have linked the item, or the product be deleted
     await _store_to_link(db, user_id, integration_id, data.product_id, item, lock=True)
 
-    price, compare_at_price = prices or (None, None)
-    link = ProductIntegrationLink(
-        product_id=data.product_id,
-        integration_id=integration_id,
-        external_product_id=item[0],
-        external_variant_id=item[1],
-        external_price=price,
-        external_compare_at_price=compare_at_price,
-        last_price_pull_at=datetime.now(UTC) if prices else None,
-    )
+    read_at = datetime.now(UTC) if prices else None
+    links = [
+        ProductIntegrationLink(
+            product_id=data.product_id,
+            integration_id=integration_id,
+            external_product_id=item[0],
+            external_variant_id=variant_id,
+            external_price=price,
+            external_compare_at_price=compare_at_price,
+            last_price_pull_at=read_at,
+        )
+        for variant_id, (price, compare_at_price) in (prices or {item[1]: (None, None)}).items()
+    ]
 
-    db.add(link)
+    db.add_all(links)
     try:
+        if prices and item[1] not in prices:  # the store has none of the sizes any more that the notes name
+            await db.flush()
+            await forget_items(db, integration_id, lambda noted: noted.external_product_id == item[0])
         await db.commit()  # and no refresh: a deletion of the product that waited for this takes the link with it
     except DBAPIError as exc:
         # A sync links the very item just now: the unique key refuses this link, or the two wait for each other
@@ -140,7 +149,7 @@ async def create_product_link(
             raise
         raise _already_linked() from exc
 
-    return ProductLinkResponse.model_validate(link)
+    return ProductLinkResponse.model_validate(links[0])
 
 
 @router.get("/{integration_id}/links", response_model=ProductLinkListResponse)

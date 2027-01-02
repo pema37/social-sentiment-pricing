@@ -637,6 +637,18 @@ class TestLinkedAgain:
         assert {size for _, size in await shopify.links()} == {"XS", "S", "M", "L"}
         assert len(await shopify.product_ids()) == 3  # a new one has them all
 
+    async def test_nor_on_the_products_page_then(self, shopify, api, two_products):
+        """The sizes were made again: no one can tell which of the new ones is the medium size's product's."""
+        shopify.answers(shopify.item(prices={"new-S": 20.0, "new-M": 21.0}))
+
+        response = await api.post(
+            f"/api/v1/integrations/{shopify.id}/links",
+            json={"product_id": str(two_products[0]), "external_product_id": SHIRT, "external_variant_id": "S"},
+        )
+
+        assert (response.status_code, response.json()["detail"]) == (404, NOT_IN_THE_STORE)
+        assert await shopify.links() == {}
+
     @pytest.mark.parametrize("first", ["S", "M"])
     async def test_unless_there_is_one_about_the_first_size(self, shopify, two_products, db, tables, first):
         """Its product gets them all, as before."""
@@ -825,6 +837,7 @@ class TestLinkedAgain:
         [shirt] = await shopify.product_ids()
         await shopify.unlink("S", "M", "L")
         item = shopify.item(prices={"new-S": 20.0, "new-M": 21.0}, sku=None)
+        shopify.answers(item)
 
         await shopify.chunk(item, relink=True)
         assert shopify.skipped == {"unlinked_by_merchant": 1}
@@ -842,7 +855,7 @@ class TestLinkedAgain:
 
         assert response.status_code == 200, response.text
         await shopify.chunk(item)
-        assert {size for _, size in await shopify.links()} == {noted["external_variant_id"], "new-S", "new-M"}
+        assert await shopify.links() == {(SHIRT, "new-S"): 20.0, (SHIRT, "new-M"): 21.0}
         assert await shopify.product_ids() == [shirt]
 
     async def test_and_unlinked_once_more(self, shopify):
@@ -1316,6 +1329,91 @@ class TestAnItemLinkedByHand:
         assert (response.status_code, response.json()["detail"]) == (404, NOT_IN_THE_STORE)
         assert await shopify.links() == {(SHIRT, "S"): 10.0}
         assert [variant for _, variant, _ in (await shopify.settings())["unlinked_items"]] == ["L"]
+
+    async def test_so_is_one_whose_item_has_another_size_to_link_again(self, shopify):
+        await shopify.unlink("S", "M", "L")
+        shopify.answers(shopify.item(prices={"new-S": 20.0, "L": 22.0}))
+
+        response = await shopify.link_again("M")
+
+        assert (response.status_code, response.json()["detail"]) == (404, NOT_IN_THE_STORE)
+        assert await shopify.links() == {}
+        assert [variant for _, variant, _ in (await shopify.settings())["unlinked_items"]] == ["S", "L"]
+
+    async def test_so_is_one_whose_item_has_a_size_that_is_linked(self, shopify):
+        """The next sync gives the new sizes to the product of that one."""
+        await shopify.unlink("M", "L")
+        item = shopify.item(prices={"new-M": 21.0})
+        shopify.answers(item)
+
+        response = await shopify.link_again("M")
+
+        assert (response.status_code, response.json()["detail"]) == (404, NOT_IN_THE_STORE)
+        assert await shopify.links() == {(SHIRT, "S"): 10.0}
+        await shopify.chunk(item)
+        assert (SHIRT, "new-M") in await shopify.links()
+
+    async def test_has_the_new_sizes_when_the_store_made_all_of_them_again(self, shopify, db, tables):
+        """
+        BUG-1173: each was refused and its note forgotten. When the last was gone, nothing said any more which
+        product the item belongs to, and the next sync made a second one.
+        """
+        [shirt] = await shopify.product_ids()
+        await shopify.unlink("S", "M", "L")
+        other = ["77", "one", str(uuid4())]
+        await shopify.settings({"unlinked_items": [*(await shopify.settings())["unlinked_items"], other]})
+        item = shopify.item(prices={"new-S": 20.0, "new-M": 21.0}, sku="TEE")
+        item.variants[1].compare_at_price = 25.0
+        shopify.answers(item)
+
+        response = await shopify.link_again("M")
+
+        assert response.status_code == 200, response.text
+        answer = response.json()
+        assert (answer["external_variant_id"], answer["external_price"]) == ("new-S", 20.0)
+        assert answer["last_price_pull_at"] is not None
+        assert await shopify.links() == {(SHIRT, "new-S"): 20.0, (SHIRT, "new-M"): 21.0}
+        assert await shopify.settings() == {"unlinked_items": [other]}
+        link = await db.get(tables.ProductIntegrationLink, await shopify.link_id("new-M"))
+        assert (link.product_id, link.external_compare_at_price) == (shirt, 25.0)
+        await db.commit()
+
+        await shopify.full_sync([item])
+        assert await shopify.product_ids() == [shirt]
+
+    async def test_but_not_for_a_size_the_merchant_did_not_unlink(self, shopify):
+        """The page offers no such one. Any other id is no word of theirs about the item."""
+        await shopify.unlink("S", "M", "L")
+        noted = await shopify.settings()
+        shopify.answers(shopify.item(prices={"new-S": 20.0}))
+
+        response = await shopify.link_again("XL")
+
+        assert (response.status_code, response.json()["detail"]) == (404, NOT_IN_THE_STORE)
+        assert (await shopify.links(), await shopify.settings()) == ({}, noted)
+
+    async def test_and_is_refused_when_a_sync_links_its_new_sizes_at_the_same_moment(
+        self, shopify, modules, tables, monkeypatch
+    ):
+        await shopify.unlink("S", "M", "L")
+        noted = await shopify.settings()
+        shopify.answers(shopify.item(prices={"new-S": 20.0, "new-M": 21.0}))
+        look = modules.links._store_to_link
+
+        async def linked_after_the_second_look(db, user_id, store_id, product_id, item, *, lock=False):
+            store = await look(db, user_id, store_id, product_id, item, lock=lock)
+            if lock:
+                ids = {"external_product_id": item[0], "external_variant_id": "new-M"}
+                db.add(tables.ProductIntegrationLink(product_id=product_id, integration_id=store_id, **ids))
+                await db.flush()
+            return store
+
+        monkeypatch.setattr(modules.links, "_store_to_link", linked_after_the_second_look)
+        response = await shopify.link_again("M")
+
+        refusal = "This external product variant is already linked"
+        assert (response.status_code, response.json()["detail"]) == (400, refusal)
+        assert await shopify.settings() == noted
 
     async def test_but_not_a_size_that_the_answer_may_lack(self, shopify):
         await shopify.unlink("M")

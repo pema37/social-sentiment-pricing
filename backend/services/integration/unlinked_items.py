@@ -17,7 +17,7 @@ the relink there (GET /diagnostic/integration-health, items_left_out). The relin
 deleted products away when it starts, so one made later is about a product deleted while it runs.
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from typing import Any, NamedTuple
 from uuid import UUID
 
@@ -170,6 +170,28 @@ async def product_unlinked_from(
     )
     stmt = select(Product).where(Product.id == product_id, Product.user_id == integration.user_id, ~linked.exists())
     return (await db.execute(stmt)).scalars().first()
+
+
+async def made_again(
+    db: AsyncSession, integration_id: UUID, item: StoreItem, product_id: UUID, variants: Collection[str]
+) -> bool:
+    """
+    Whether the store product of an `item` that the merchant unlinked from this product has none of the sizes
+    they unlinked any more, but other `variants`. To link the item again is to link those then (BUG-1173).
+
+    Not while anything of it is linked: a sync gives the new ones to that product. And not when a size was
+    unlinked from another product too: which of the two would get them?
+    """
+    noted = [noted for noted in await unlinked_store_items(db, integration_id) if noted.external_product_id == item[0]]
+    if item not in {entry[:2] for entry in noted} or {_as_uuid(entry.product_id) for entry in noted} != {product_id}:
+        return False
+    if any(entry.external_variant_id in variants for entry in noted):
+        return False
+    linked = select(ProductIntegrationLink.id).where(
+        ProductIntegrationLink.integration_id == integration_id,
+        ProductIntegrationLink.external_product_id == item[0],
+    )
+    return (await db.execute(linked.limit(1))).scalars().first() is None
 
 
 async def forget_deleted_products(db: AsyncSession, integration_id: UUID) -> None:
