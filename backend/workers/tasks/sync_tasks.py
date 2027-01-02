@@ -806,7 +806,7 @@ def sync_integration_products(
 
     confirm_missing (BUG-574): see ProductSyncHandler.sync_all_products.
     """
-    return run_async(
+    result = run_async(
         _orchestrate_sync(
             self,
             integration_id,
@@ -816,6 +816,10 @@ def sync_integration_products(
             confirm_missing=confirm_missing,
         )
     )
+    # A sync in chunks ends in sync_integration_products_complete
+    if result.get("success") and result.get("mode") == "single_pass":
+        _queue_the_costs(integration_id)
+    return result
 
 
 async def _orchestrate_sync(
@@ -1421,7 +1425,7 @@ def sync_integration_products_complete(
     orchestrator turned off on the merchant's word, and confirm_missing: how many more the merchant has
     said are gone. links_replacements: the chunks linked the new items in their place.
     """
-    return run_async(
+    summary = run_async(
         _mark_sync_complete(
             chunk_results,
             integration_id,
@@ -1434,6 +1438,9 @@ def sync_integration_products_complete(
             links_replacements=links_replacements,
         )
     )
+    if summary["success"]:
+        _queue_the_costs(integration_id)
+    return summary
 
 
 async def _mark_sync_complete(
@@ -1568,6 +1575,66 @@ async def _mark_sync_complete(
     }
     logger.info("sync complete (all chunks)", **summary)
     return summary
+
+
+# ==============================================================================
+# AFTER A SYNC: WHAT THE PRODUCTS COST
+# ==============================================================================
+
+
+def _queue_the_costs(integration_id: str) -> None:
+    """Queue fill_costs_from_store. The sync has ended well by now, so a queue that is down does not raise."""
+    try:
+        fill_costs_from_store.apply_async(args=[integration_id])
+    except Exception as exc:
+        logger.warning(
+            "the products' costs were not asked for: the job could not be queued",
+            integration_id=integration_id,
+            error_type=type(exc).__name__,
+        )
+
+
+@celery_app.task(
+    name="workers.tasks.sync_tasks.fill_costs_from_store",
+    ignore_result=True,
+    soft_time_limit=270,
+    time_limit=300,
+)
+def fill_costs_from_store(integration_id: str) -> None:
+    """After a sync: a product without a cost takes the one its store has noted (BUG-1171)."""
+    run_async(_fill_costs_from_store(integration_id))
+
+
+async def _fill_costs_from_store(integration_id: str) -> None:
+    """
+    What goes wrong here is no failure of the sync before it: the store's status and texts stay as they
+    are, one line says why it ended, and the job after the next sync asks again.
+    """
+    from models.integration import Integration, IntegrationStatus
+    from services.integration.shopify_orders import documented_error_codes
+    from services.integration.store_costs import fill_missing_costs
+    from services.integration.sync_service import SyncService
+
+    session_maker = get_task_session_maker()
+    async with session_maker() as db:
+        integration = await db.get(Integration, UUID(integration_id))
+        if integration is None or integration.status != IntegrationStatus.ACTIVE:
+            return
+        try:
+            token = await _access_token(db, integration)
+            service = SyncService.get_service(integration.platform)
+            filled = await fill_missing_costs(db, integration, token, service)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "the products' costs could not be read from the store",
+                integration_id=integration_id,
+                error_type=type(exc).__name__,
+                shopify_codes=documented_error_codes(exc) if hasattr(exc, "codes") else None,
+            )
+        else:
+            logger.info("the products' costs were read from the store", integration_id=integration_id, filled=filled)
 
 
 # ==============================================================================

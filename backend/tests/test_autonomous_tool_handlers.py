@@ -354,11 +354,10 @@ class TestAssessRisk:
 
 
 def _optimal_price_args(direction: str, max_safe_change_pct: float = 15.0) -> dict:
-    """calculate_optimal_price's arguments for a $100.00 product costing $45.00 with a 20% margin floor."""
+    """calculate_optimal_price's arguments for a $100.00 product with a minimum price of $54.00."""
     return {
         "current_price": 100.0,
-        "cost_basis": 45.0,
-        "margin_floor_pct": 20.0,
+        "minimum_price": 54.0,
         "assessment": {"recommended_direction": direction, "max_safe_change_pct": max_safe_change_pct},
         "signal": {},
     }

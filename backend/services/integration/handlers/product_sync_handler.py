@@ -228,7 +228,7 @@ SSP_OWNED_FIELDS = {
     "current_price",  # Owned by pricing engine (a product without a price takes its first, BUG-643)
     "min_price",  # Merchant guardrail
     "max_price",  # Merchant guardrail
-    "cost",  # Merchant input
+    "cost",  # Merchant input; an empty one is filled after the sync (store_costs.py, BUG-1171)
     "sentiment_multiplier",  # Merchant/system config
     "auto_pricing_enabled",  # Merchant preference
     "keywords",  # Merchant/system config

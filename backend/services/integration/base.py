@@ -6,6 +6,7 @@ Abstract base class for e-commerce platform integrations.
 
 import asyncio
 from abc import ABC, abstractmethod
+from collections.abc import Collection
 
 from .http_client import RetryableClient
 from .rate_limit import rate_limit_tracker
@@ -18,11 +19,13 @@ from .retry import DEFAULT_RETRY_CONFIG, RetryConfig
 from .schemas import (
     ConnectionStatus,
     ExternalProduct,
+    ItemCost,
     OAuthResult,
     PriceUpdateRequest,
     PriceUpdateResponse,
     PriceUpdateResult,  # noqa: F401
     ProductSyncResult,
+    StoreItem,
     WebhookRegistration,
 )
 
@@ -97,6 +100,15 @@ class EcommerceService(ABC):
         """
         The currency the store sells in, as the store gives it, for a platform that does not say
         it with its products (ExternalProduct.currency). None when it does, or the store did not.
+        """
+        return None
+
+    async def fetch_costs(
+        self, store_url: str, access_token: str, items: Collection[StoreItem]
+    ) -> dict[StoreItem, ItemCost] | None:
+        """
+        What these items cost the merchant, for those the store has a cost for (BUG-1171); None when it
+        keeps no costs at all. Raises what a request to the store raises (see store_costs.py).
         """
         return None
 

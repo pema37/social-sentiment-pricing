@@ -556,13 +556,12 @@ class TestAssessRisk:
 
 
 def _optimal_price_args(
-    current_price=100.0, direction="decrease", max_safe_change_pct=15.0, cost_basis=45.0, margin_floor_pct=20.0
+    current_price=100.0, direction="decrease", max_safe_change_pct=15.0, minimum_price=54.0
 ) -> dict:
-    """calculate_optimal_price's arguments (the minimum price is 54.00 with the default cost and margin)."""
+    """calculate_optimal_price's arguments."""
     return {
         "current_price": current_price,
-        "cost_basis": cost_basis,
-        "margin_floor_pct": margin_floor_pct,
+        "minimum_price": minimum_price,
         "assessment": {"recommended_direction": direction, "max_safe_change_pct": max_safe_change_pct},
         "signal": {},
     }
@@ -621,7 +620,7 @@ class TestCalculateOptimalPrice:
             pytest.param({"direction": "hold"}, id="hold"),
             pytest.param({"current_price": 54.0}, id="already-at-the-minimum-price"),
             pytest.param({"max_safe_change_pct": 0.0}, id="no-safe-change"),
-            pytest.param({"cost_basis": None}, id="no-cost-basis"),
+            pytest.param({"minimum_price": None}, id="no-minimum-price"),
             pytest.param({"current_price": None}, id="no-current-price"),
             pytest.param({"max_safe_change_pct": "a lot"}, id="no-max-safe-change"),
             pytest.param({"direction": "sideways"}, id="no-direction"),

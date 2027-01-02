@@ -98,7 +98,6 @@ Prices are in {currency}.
 - Current Price: {current_price}
 - Min Price: {min_price} (never suggest a price below it)
 - Max Price: {max_price} (never suggest a price above it)
-- Cost: {cost}
 
 ## Sentiment Data (scale: -1 to +1)
 - Newest day with mentions: {sentiment_score}
@@ -236,7 +235,6 @@ def build_opportunity_prompt(
     current_price: str,
     min_price: str,
     max_price: str,
-    cost: str,
     sentiment_score: float | str,
     sentiment_7d: float | str,
     sentiment_30d: float | str,
@@ -255,7 +253,6 @@ def build_opportunity_prompt(
         current_price=current_price,
         min_price=min_price,
         max_price=max_price,
-        cost=cost or "N/A",
         sentiment_score=sentiment_score,
         sentiment_7d=sentiment_7d,
         sentiment_30d=sentiment_30d,

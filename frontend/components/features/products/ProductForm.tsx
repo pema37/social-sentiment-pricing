@@ -317,7 +317,7 @@ export function ProductForm({ product, currency = product?.currency, onSuccess, 
               value={formState.cost}
               onChange={handleChange}
               error={errors.cost}
-              hint="Optional: what one costs you. It is never sent to your store. ActualPrice does not recommend lowering the price below this cost plus your minimum margin (see Pricing Settings)."
+              hint="Optional: what one costs you. Left empty, it is filled with the cost noted in your store after the next product sync. It is never sent to your store or to an AI. ActualPrice does not recommend lowering the price below this cost plus your minimum margin (see Pricing Settings)."
             />
             <PriceInput currency={currency} name="min_price" label="Min Price" value={formState.min_price} onChange={handleChange} error={errors.min_price} />
             <PriceInput currency={currency} name="max_price" label="Max Price" value={formState.max_price} onChange={handleChange} error={errors.max_price} />

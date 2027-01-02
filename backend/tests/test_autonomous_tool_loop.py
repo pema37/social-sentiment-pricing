@@ -61,11 +61,10 @@ CALCULATE_ARGS = {
     "signal": {"competitor_price": 80.0, "confidence": 0.9},
 }
 # calculate_optimal_price runs with the run's own numbers (those of _run_strategist(SIGNAL,
-# ASSESSMENT, 99.99, 45.0, 20.0, ...)) in place of the model's copies of them.
+# ASSESSMENT, 99.99, 45.0, 20.0, ...): a cost of 45.00 and 20%) in place of the model's copies of them.
 RUN_NUMBERS = {
     "current_price": 99.99,
-    "cost_basis": 45.0,
-    "margin_floor_pct": 20.0,
+    "minimum_price": 54.0,
     "assessment": {"recommended_direction": "decrease", "max_safe_change_pct": 15.0},
 }
 CALCULATE_ARGS_RUN = {**CALCULATE_ARGS, **RUN_NUMBERS}
@@ -486,8 +485,7 @@ class TestTheStrategistsCalculationFollowsItsConstraints:
     async def test_it_computes_with_the_runs_own_numbers_not_the_models(self, handlers, write_price):
         model_args = {
             "current_price": 500.0,
-            "cost_basis": 0.0,
-            "margin_floor_pct": 0.0,
+            "minimum_price": 0.0,
             "assessment": {"recommended_direction": "increase", "max_safe_change_pct": 90.0},
             "signal": {"competitor_price": 80.0},
         }

@@ -622,13 +622,12 @@ ANALYST_FUNCTION_DECLARATIONS = [
 STRATEGIST_FUNCTION_DECLARATIONS = [
     {
         "name": "calculate_optimal_price",
-        "description": "Compute the optimal price given market assessment, costs, and constraints",
+        "description": "Compute the optimal price given market assessment and constraints",
         "parameters": {
             "type": "object",
             "properties": {
                 "current_price": {"type": "number"},
-                "cost_basis": {"type": "number"},
-                "margin_floor_pct": {"type": "number"},
+                "minimum_price": {"type": "number"},
                 "assessment": _assessment_parameter("MarketAssessment from Analyst"),
                 "signal": _signal_parameter("MarketSignal from Scout"),
             },
@@ -837,8 +836,8 @@ async def _handle_calculate_optimal_price(args: dict) -> dict:
     Simulated, a fixed formula and not an optimization: the price 12% lower for a decrease or 5%
     higher for an increase (to the cent, away from the current price), moved into the range a
     write may use (_allowed_range: at most the assessment's max_safe_change_pct from
-    current_price, in its recommended direction, and not below cost_basis * (1 + margin_floor_pct
-    / 100)). No price when no change is allowed. No confidence: a write needs the Strategist's own
+    current_price, in its recommended direction, and not below minimum_price). No price when no
+    change is allowed. No confidence: a write needs the Strategist's own
     (this answered a fixed 0.87, and ignored the range and the minimum price, so the Strategist was
     pointed at prices its write check then refused). The orchestrator runs it with the run's own
     numbers (_run_strategist): its range is the one the prompt states.
@@ -847,7 +846,7 @@ async def _handle_calculate_optimal_price(args: dict) -> dict:
     assessment = args.get("assessment") if isinstance(args.get("assessment"), dict) else {}
     direction = assessment.get("recommended_direction")
     max_change = assessment.get("max_safe_change_pct")
-    floor = _minimum_price(args.get("cost_basis"), args.get("margin_floor_pct"))
+    floor = args.get("minimum_price")
     allowed = _allowed_range(current, direction, max_change, floor)
     result = {
         "optimal_price": None,
@@ -1310,9 +1309,10 @@ and recommended pricing direction. Use your tools to gather additional data.""",
         Thinking level: high (maximum reasoning depth).
 
         Its calculate_optimal_price runs in the same bounded tool loop as the Scout's and the
-        Analyst's functions, with this run's own price, cost, margin and assessment (the numbers
+        Analyst's functions, with this run's own price, minimum price and assessment (the numbers
         the prompt states and a write is checked against, whatever copies of them the model
-        passes); a call to write_price_to_chain ends the loop and is never run as a tool. Without
+        passes); a call to write_price_to_chain ends the loop and is never run as a tool. The model
+        is told the minimum price, not the cost and the margin it comes from (BUG-1171). Without
         that call nothing is written (BUG-143): the decision is escalated for review (held when the
         Analyst recommends holding), at the current price. A refused call writes nothing and is
         escalated too. The reasoning starts with fixed notices: that the decision rests on simulated
@@ -1326,7 +1326,7 @@ Your job: calculate the optimal price, assess confidence, and EXECUTE the decisi
 by writing it to the blockchain. You do not ask for permission. You act.
 
 Rules:
-- Never set price below cost_basis + margin_floor
+- Never set a price below the minimum price
 - Confidence must be > 0.7 to auto-execute; otherwise escalate
 - Always explain your reasoning chain
 - When you decide to execute, call write_price_to_chain"""
@@ -1355,8 +1355,6 @@ ANALYST ASSESSMENT:
 
 CONSTRAINTS:
 - Current price: ${current_price}
-- Cost basis: ${cost_basis}
-- Margin floor: {margin_floor_pct}%
 {_minimum_price_line(floor)}
 {_allowed_range_line(allowed, direction)}
 
@@ -1367,8 +1365,7 @@ write_price_to_chain. Explain your full reasoning."""
         # within the range above (it cut 12% whatever the range, and gave a fixed confidence).
         run_numbers = {
             "current_price": current_price,
-            "cost_basis": cost_basis,
-            "margin_floor_pct": margin_floor_pct,
+            "minimum_price": floor if _is_number(floor) else None,
             "assessment": {"recommended_direction": direction, "max_safe_change_pct": assessment.max_safe_change_pct},
         }
         response = await self._answer_with_tools(

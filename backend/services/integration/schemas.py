@@ -6,6 +6,7 @@ Data models and enums for e-commerce integrations.
 
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 
 # ==================== Enums ====================
@@ -78,6 +79,27 @@ class ExternalProduct:
     currency: str | None = None  # of the prices, as the store gave it; None when it did not
     # The store said that `variants` are all the product has (Shopify, BUG-656); False when that is not known
     variants_complete: bool = False
+
+
+# An item of a store, as a product's link names it: the product's id there, and the variant's (None: it has none)
+StoreItem = tuple[str, str | None]
+
+
+@dataclass(frozen=True)
+class ItemCost:
+    """What an item costs the merchant, as the store has it noted."""
+
+    amount: Decimal
+    currency: str | None = None  # None: the store did not say it, so it is the one it sells in
+
+    @classmethod
+    def noted(cls, amount: object, currency: str | None = None) -> "ItemCost | None":
+        """The amount as a store's answer has it; None for one that is not a number above 0."""
+        try:
+            value = Decimal(str(amount))
+        except InvalidOperation:
+            return None
+        return cls(value, currency) if value.is_finite() and value > 0 else None
 
 
 @dataclass

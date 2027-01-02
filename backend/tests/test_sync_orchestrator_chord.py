@@ -98,12 +98,15 @@ def unload_modules_imported_by_tests():
 
 
 @pytest.fixture
-def sync_tasks(mock_core_config):
+def sync_tasks(mock_core_config, monkeypatch):
     # workers.celery_app takes its broker URL from core.config's settings (BUG-008). When this
     # is the first import of it in the run, conftest's stand-in settings are the ones it reads:
     # give them a URL Celery can parse. Nothing connects to it.
     mock_core_config.settings.REDIS_URL = "redis://localhost:6379/15"
-    return importlib.import_module("workers.tasks.sync_tasks")
+    module = importlib.import_module("workers.tasks.sync_tasks")
+    # What a sync that ended well queues (its tests are in integration_security/test_costs_from_the_stores.py)
+    monkeypatch.setattr(module.fill_costs_from_store, "apply_async", lambda **_: None)
+    return module
 
 
 @pytest.fixture

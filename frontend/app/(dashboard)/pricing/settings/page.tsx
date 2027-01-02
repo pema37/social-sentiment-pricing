@@ -316,7 +316,8 @@ export default function PricingSettingsPage() {
             <p className="text-sm text-gray-500 mb-2">
               Recommendations and automatic changes do not lower a price below the product&apos;s cost plus this
               percentage of the cost: at 10%, a product that costs 20.00 is not lowered below 22.00. It counts for
-              products with a cost, which you can enter when you edit a product. 0 turns it off.
+              products with a cost: a product sync takes the one noted in your store, and you can enter it when you
+              edit a product. 0 turns it off.
             </p>
             <input
               id="min_margin_percent"

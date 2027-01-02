@@ -79,6 +79,8 @@ _HEALTH_CHECK = "a fixed text of token_manager or decrypt_token"
 ALLOWED = {
     ("_apply_stuck_recommendations", "e.message"): (2, "an ApprovalError's message is written for the merchant"),
     ("_evaluate", "last_failure = exc"): (1, "kept to be raised when no alert configuration could be evaluated"),
+    ("_fill_costs_from_store", "documented_error_codes(exc)"): (1, "only the codes that Shopify documents"),
+    ("_fill_costs_from_store", "hasattr(exc, 'codes')"): (1, "only whether it has any"),
     ("_gave_no_answer", "exc.response"): (1, "only its HTTP status is read"),
     ("_on_signal", "self.error = error"): (1, "kept to be raised where the task was interrupted"),
     ("as_it_was_raised", "raised if raised is not None and in_its_place else exception"): (1, "the exception itself"),

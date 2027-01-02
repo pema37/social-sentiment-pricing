@@ -571,6 +571,7 @@ TASK_ROUTES = {
     "workers.tasks.sync_tasks.sync_integration_products_complete": {"queue": "sync"},
     "workers.tasks.sync_tasks.sync_integration_products_error": {"queue": "sync"},
     "workers.tasks.sync_tasks.mark_sync_failed": {"queue": "sync"},
+    "workers.tasks.sync_tasks.fill_costs_from_store": {"queue": "sync"},
     # Sentiment / ingestion lane
     "ingestion.fetch_all_mentions": {"queue": "sentiment"},
     "ingestion.fetch_for_product": {"queue": "sentiment"},

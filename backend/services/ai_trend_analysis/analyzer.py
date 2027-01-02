@@ -31,6 +31,7 @@ from collections.abc import Callable
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.logging import get_logger
+from services.pricing.recommendation_helpers import margin_floor
 
 from .ai_clients import ai_clients
 from .calculators import TrendCalculators
@@ -252,14 +253,15 @@ class AITrendAnalyzer:
         min_margin_percent = await self.collector.get_min_margin_percent(user_id)
         currency = (await self.collector.get_currencies(products)).get(product_id)
         number = self.formatter.number
+        # What the product costs is not told to the model: only the price it must not go below (BUG-1171)
+        lowest = max(filter(None, (product.min_price, margin_floor(product, min_margin_percent))), default=None)
 
         # Build prompt
         prompt = build_opportunity_prompt(
             product_name=product.name,
             current_price=str(product.current_price),
-            min_price=str(product.min_price) if product.min_price else "not set",
+            min_price=str(lowest) if lowest else "not set",
             max_price=str(product.max_price) if product.max_price else "not set",
-            cost=str(product.cost) if getattr(product, "cost", None) else "unknown",
             sentiment_score=number(signals["current"], "+.2f"),
             sentiment_7d=number(signals["avg_7d"], "+.2f"),
             sentiment_30d=number(signals["avg_30d"], "+.2f"),

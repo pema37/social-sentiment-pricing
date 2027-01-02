@@ -12,6 +12,7 @@ Methods:
   - fetch_product_cursors: Lightweight cursor enumeration for parallel dispatch
     (the complete list, or ProductCursorEnumerationError)
   - fetch_single_product: Single product by numeric ID
+  - fetch_costs: What variants cost the merchant, by numeric ID
   - _products_page: Read a products answer (an unreadable one is an error, not an empty page)
   - _empty_first_page_error: productsCount check of an empty first page
   - _with_all_variants: Read a listed product on its own when it has more variants than a list gives
@@ -54,6 +55,7 @@ Place at: backend/services/integration/shopify_products.py
 
 import json
 import logging
+from collections.abc import Collection
 
 import httpx
 
@@ -63,7 +65,9 @@ from .http_client import RetryableClient
 from .schemas import (
     ExternalProduct,
     ExternalProductVariant,
+    ItemCost,
     ProductSyncResult,
+    StoreItem,
 )
 from .shopify_orders import documented_error_codes
 
@@ -85,6 +89,10 @@ ERROR_UNREADABLE_ANSWER = "Shopify's answer could not be read"
 # extensions.code of a throttled request (shopify_service.THROTTLED_ERROR_CODE; matched as text,
 # as the prefixes below: shopify_service imports this module).
 _THROTTLED_CODE = "THROTTLED"
+
+# How many variants fetch_costs asks for at once: as many ids as Shopify takes. The query costs 2 points, for one
+# variant as for 250 (Shopify's calculator, 2026-12-31).
+COSTS_PER_REQUEST = 250
 
 # How many variants the queries below ask for: the most Shopify gives with each product of a list, and
 # with a product asked for on its own, which is as many as a product can have (BUG-656).
@@ -234,6 +242,19 @@ class ShopifyProductsMixin:
         }
     """
     )
+
+    # What the merchant pays for one: "Cost per item" on the variant's page in Shopify's admin. The scopes of
+    # the app allow it (read_products or read_inventory).
+    _COSTS_QUERY = """
+        query VariantCosts($ids: [ID!]!) {
+            nodes(ids: $ids) {
+                ... on ProductVariant {
+                    id
+                    inventoryItem { unitCost { amount currencyCode } }
+                }
+            }
+        }
+    """
 
     # No query argument, like the products queries below: both select the same products,
     # so the count describes what an empty first page left out.
@@ -597,6 +618,31 @@ class ShopifyProductsMixin:
             if raise_on_failure:
                 raise ProductFetchError(exc) from exc
             return None
+
+    async def fetch_costs(
+        self, store_url: str, access_token: str, items: Collection[StoreItem]
+    ) -> dict[StoreItem, ItemCost]:
+        """The "Cost per item" of these variants (see EcommerceService). An item without a variant has none."""
+        shop_domain = self._get_shop_domain(store_url)
+        item_of = {self._gid("ProductVariant", item[1]): item for item in items if item[1]}
+        gids = list(item_of)
+        costs: dict[StoreItem, ItemCost] = {}
+        async with RetryableClient(store_url, "shopify", self.retry_config, 30.0) as rc:
+            for start in range(0, len(gids), COSTS_PER_REQUEST):
+                asked = {"ids": gids[start : start + COSTS_PER_REQUEST]}
+                nodes = (await self._graphql(rc, shop_domain, access_token, self._COSTS_QUERY, asked)).get("nodes")
+                for variant in nodes if isinstance(nodes, list) else []:
+                    item = item_of.get(variant.get("id")) if isinstance(variant, dict) else None  # null: it is gone
+                    if item and (cost := self._unit_cost(variant)):
+                        costs[item] = cost
+        return costs
+
+    @staticmethod
+    def _unit_cost(variant: dict) -> ItemCost | None:
+        """Its inventoryItem.unitCost, which is null until the merchant notes one."""
+        inventory_item = variant.get("inventoryItem")
+        cost = inventory_item.get("unitCost") if isinstance(inventory_item, dict) else None
+        return ItemCost.noted(cost.get("amount"), cost.get("currencyCode")) if isinstance(cost, dict) else None
 
     def _parse_graphql_product(self, node: dict) -> ExternalProduct:
         """

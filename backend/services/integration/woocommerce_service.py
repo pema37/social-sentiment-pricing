@@ -47,7 +47,7 @@ import base64
 import hashlib
 import hmac
 import logging
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
@@ -63,11 +63,13 @@ from .schemas import (
     ConnectionStatus,
     ExternalProduct,
     ExternalProductVariant,
+    ItemCost,
     OAuthResult,
     PriceUpdateRequest,
     PriceUpdateResponse,
     PriceUpdateResult,
     ProductSyncResult,
+    StoreItem,
     WebhookRegistration,
 )
 
@@ -362,6 +364,36 @@ class WooCommerceService(EcommerceService):
                 found += given
                 left -= {product.id for product in given}
         return ProductSyncResult(success=True, products=found)
+
+    async def fetch_costs(
+        self, store_url: str, access_token: str, items: Collection[StoreItem]
+    ) -> dict[StoreItem, ItemCost] | None:
+        """
+        WooCommerce's "Cost of goods" of these products (see EcommerceService). A merchant has to switch it
+        on; until then the answer lacks the field. A variation, linked by hand, has none here.
+        """
+        key, secret = self._parse_credentials(access_token)
+        products_url = f"{self.normalize_store_url(store_url)}/wp-json/{self.API_VERSION}/products"
+        item_of = {item[0]: item for item in items if not item[1] and item[0].isdecimal()}
+        ids = list(item_of)
+        costs: dict[StoreItem, ItemCost] = {}
+        async with RetryableClient(store_url, "woocommerce", self.retry_config, 30.0) as client:
+            for start in range(0, len(ids), self.PRODUCTS_PER_PAGE):
+                params = {
+                    "include": ",".join(ids[start : start + self.PRODUCTS_PER_PAGE]),
+                    "per_page": self.PRODUCTS_PER_PAGE,
+                    "_fields": "id,cost_of_goods_sold",
+                }
+                answer = (await client.get(products_url, auth=(key, secret), params=params)).json()
+                products = [entry for entry in answer if isinstance(entry, dict)] if isinstance(answer, list) else []
+                for product in products:
+                    item, noted = item_of.get(str(product.get("id"))), product.get("cost_of_goods_sold")
+                    cost = ItemCost.noted(noted.get("total_value")) if isinstance(noted, dict) else None
+                    if item and cost:
+                        costs[item] = cost
+                if products and not any("cost_of_goods_sold" in product for product in products):
+                    return None
+        return costs
 
     async def fetch_single_product(
         self, store_url: str, access_token: str, external_product_id: str, *, raise_on_failure: bool = False

@@ -131,6 +131,8 @@ def a_shop(request: httpx.Request) -> httpx.Response:
         data = {"orders": connection([order])}
     elif "order(id:" in query:
         data = {"order": {"lineItems": connection([line_item()])}}
+    elif "nodes(ids:" in query:
+        data = {"nodes": [None for _ in variables["ids"]]}
     else:
         raise AssertionError(f"a query this test does not know: {query}")
     return httpx.Response(200, json={"data": data})
@@ -171,6 +173,8 @@ async def every_request(svc, network) -> dict[str, tuple[str, dict | None]]:
     sales = await svc.fetch_product_sales_data(SHOP, TOKEN, "42", "2026-11-01T00:00:00Z", "2026-11-30T23:59:59Z")
     assert sales is not None and sales["units"] == 2
     take("fetch_product_sales_data")
+    assert await svc.fetch_costs(SHOP, TOKEN, [("42", str(number)) for number in range(250)]) == {}
+    take("fetch_costs")
     return sent
 
 
@@ -215,7 +219,7 @@ class TestEveryRequestIsWithinTheLimit:
     async def test_every_request_is_valid_and_costs_at_most_1000(self, svc, network):
         sent = await every_request(svc, network)
 
-        assert len(sent) == 17  # each named in test_what_each_request_costs
+        assert len(sent) == 18  # each named in test_what_each_request_costs
         costs = {}
         for name, (query, variables) in sent.items():
             check_request(query, variables)  # parses; variables declared, given, used
@@ -251,6 +255,7 @@ class TestEveryRequestIsWithinTheLimit:
             "fetch_single_product #1": 29,  # Shopify: 28
             "fetch_product_sales_data #1": 443,  # Shopify: 233 (the orders, with their first 100 line items)
             "fetch_product_sales_data #2": 48,  # Shopify: 25 (an order's further line items)
+            "fetch_costs #1": 3,  # Shopify: 2, for one variant as for 250 (2026-12-31)
         }
 
     async def test_shopify_s_own_figures_for_these_requests(self, svc, network):

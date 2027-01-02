@@ -51,7 +51,7 @@ Your job: calculate the optimal price, assess confidence, and EXECUTE the decisi
 by writing it to the blockchain. You do not ask for permission. You act.
 
 Rules:
-- Never set price below cost_basis + margin_floor
+- Never set a price below the minimum price
 - Confidence must be > 0.7 to auto-execute; otherwise escalate
 - Always explain your reasoning chain
 - When you decide to execute, call write_price_to_chain"""
@@ -95,7 +95,8 @@ Produce a MarketAssessment with sentiment score, elasticity, risk level,
 and recommended pricing direction. Use your tools to gather additional data."""
 
 # Changed on purpose: the last two CONSTRAINTS lines. "Minimum price": the floor a write is checked
-# against, rounded up to the cent. "Allowed new price": the range a write is checked against (the
+# against, rounded up to the cent; the cost and the margin it comes from are not told (BUG-1171, here
+# $45.00 and 20%). "Allowed new price": the range a write is checked against (the
 # Analyst's maximum safe change in its direction, rounded to the cent toward the current price, and
 # not below the minimum price); 99.99 lowered by 15% is 84.9915, so a write of 84.99 is refused.
 STRATEGIST_CONTENTS = f"""Make a pricing decision based on this intelligence:
@@ -108,8 +109,6 @@ ANALYST ASSESSMENT:
 
 CONSTRAINTS:
 - Current price: $99.99
-- Cost basis: $45.0
-- Margin floor: 20.0%
 - Minimum price: $54.00
 - Allowed new price: $85.00 to $99.99 (decrease only)
 
@@ -399,13 +398,12 @@ ANALYST_DECLARATIONS = [
 STRATEGIST_DECLARATIONS = [
     {
         "name": "calculate_optimal_price",
-        "description": "Compute the optimal price given market assessment, costs, and constraints",
+        "description": "Compute the optimal price given market assessment and constraints",
         "parameters": {
             "type": "object",
             "properties": {
                 "current_price": {"type": "number"},
-                "cost_basis": {"type": "number"},
-                "margin_floor_pct": {"type": "number"},
+                "minimum_price": {"type": "number"},
                 "assessment": {
                     "type": "object",
                     "description": "MarketAssessment from Analyst",

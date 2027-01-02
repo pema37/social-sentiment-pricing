@@ -4,7 +4,7 @@ Tests for services/ai_trend_analysis/prompts.py
 Covers:
 - Prompt template constants exist and contain key content
 - build_trend_analysis_prompt (all params + default days)
-- build_opportunity_prompt (all params + cost=None → "N/A")
+- build_opportunity_prompt (all params; no cost: BUG-1171)
 - build_risk_prompt (all params)
 - build_insight_prompt (all params)
 """
@@ -71,7 +71,7 @@ class TestPromptConstants:
         assert "{current_price}" in OPPORTUNITY_ANALYSIS_PROMPT
         assert "{min_price}" in OPPORTUNITY_ANALYSIS_PROMPT
         assert "{max_price}" in OPPORTUNITY_ANALYSIS_PROMPT
-        assert "{cost}" in OPPORTUNITY_ANALYSIS_PROMPT
+        assert "cost" not in OPPORTUNITY_ANALYSIS_PROMPT.lower()
         assert "{sentiment_score}" in OPPORTUNITY_ANALYSIS_PROMPT
         assert "{sentiment_7d}" in OPPORTUNITY_ANALYSIS_PROMPT
         assert "{sentiment_30d}" in OPPORTUNITY_ANALYSIS_PROMPT
@@ -215,7 +215,6 @@ class TestBuildOpportunityPrompt:
             "current_price": "79.99",
             "min_price": "49.99",
             "max_price": "129.99",
-            "cost": "35.00",
             "sentiment_score": 0.72,
             "sentiment_7d": 0.68,
             "sentiment_30d": 0.55,
@@ -246,18 +245,6 @@ class TestBuildOpportunityPrompt:
         assert "Current Price: 99.99" in result
         assert "Min Price: 59.99" in result
         assert "Max Price: 149.99" in result
-
-    def test_contains_cost(self):
-        result = self._call(cost="45.00")
-        assert "Cost: 45.00" in result
-
-    def test_cost_none_shows_na(self):
-        result = self._call(cost=None)
-        assert "N/A" in result
-
-    def test_cost_empty_string_shows_na(self):
-        result = self._call(cost="")
-        assert "N/A" in result
 
     def test_contains_sentiment_scores(self):
         result = self._call(

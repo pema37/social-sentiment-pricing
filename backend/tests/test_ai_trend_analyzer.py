@@ -94,7 +94,7 @@ def _make_product(name="Widget", base_price=29.99):
     p.current_price = base_price
     p.min_price = 19.99
     p.max_price = 49.99
-    p.cost = 15.00
+    p.cost = Decimal("15.00")
     return p
 
 

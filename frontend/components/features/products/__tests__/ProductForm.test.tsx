@@ -182,7 +182,7 @@ describe('ProductForm', () => {
   it('takes a cost, says what it is for, and does without one', async () => {
     showForm();
     expect(screen.getByLabelText<HTMLInputElement>('Cost').name).toBe('cost');
-    expect(screen.getByText(/never sent to your store.*your minimum margin/)).toBeTruthy();
+    expect(screen.getByText(/noted in your store.*never sent to your store or to an AI.*your minimum margin/)).toBeTruthy();
 
     type('name', 'Red Mug');
     type('base_price', '40');

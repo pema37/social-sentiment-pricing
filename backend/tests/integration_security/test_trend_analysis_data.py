@@ -471,11 +471,10 @@ async def test_an_opportunity_shows_the_model_the_products_own_numbers(shop, cli
 
     assert response.status_code == 200, response.text
     prompt = model.prompt
-    assert [line for line in prompt.splitlines() if line.startswith("- ")][:11] == [
+    assert [line for line in prompt.splitlines() if line.startswith("- ")][:10] == [
         "- Current Price: 44.00",
         "- Min Price: 30.00 (never suggest a price below it)",
         "- Max Price: 50.00 (never suggest a price above it)",
-        "- Cost: 12.00",
         "- Newest day with mentions: -0.30",
         "- 7-day average: -0.30",
         "- 30-day average: +0.21",
