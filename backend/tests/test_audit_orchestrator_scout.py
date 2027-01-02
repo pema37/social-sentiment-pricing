@@ -189,6 +189,7 @@ class TestThePricePoints:
         self, catalogue, searches
     ):
         catalogue.extend([product("Blue Widget", 50.0), product("Red Widget", 20.0, product_type="")])
+        catalogue[1].currency = "GBP"  # the search looks where it is paid (BUG-685)
 
         await run_scan()
 
@@ -197,6 +198,7 @@ class TestThePricePoints:
                 "product_name": "Blue Widget",
                 "keywords": ["Widgets"],
                 "our_price": Decimal("50.0"),
+                "our_currency": None,
                 "max_results": 10,  # one request still; the price points are cut to 3 afterwards
                 "exclude_domains": ["shop.example"],  # the scanned store's host, without www.
                 "providers": [SearchProvider.DUCKDUCKGO],  # never a provider that bills by the query
@@ -205,6 +207,7 @@ class TestThePricePoints:
                 "product_name": "Red Widget",
                 "keywords": None,
                 "our_price": Decimal("20.0"),
+                "our_currency": "GBP",
                 "max_results": 10,
                 "exclude_domains": ["shop.example"],
                 "providers": [SearchProvider.DUCKDUCKGO],

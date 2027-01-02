@@ -57,6 +57,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from core import safe_fetch
+from services.price_text import country_paying_in
 
 from ..schemas import (
     MatchedProduct,
@@ -80,6 +81,23 @@ _WEB_URL = re.compile(r"https?://[^\x00-\x20\x7f-\x9f\\/?#@]+(?:[/?#][^\x00-\x20
 _CHALLENGE_MARKUP = re.compile(
     r"""\b(?:class|id)\s*=\s*["'][^"'<>]*\b(?:anomaly-modal|challenge-form)""", re.IGNORECASE
 )
+
+
+# DuckDuckGo's regions (https://duckduckgo.com/params, 2026-12-31) by country: one for each country that has a currency
+# of its own, and Germany's for the euro
+_REGIONS = (
+    "ar-es au-en br-pt ca-en ch-de cl-es cn-zh co-es cz-cs de-de dk-da hk-tzh hu-hu id-id il-he in-en jp-jp kr-kr mx-es "
+    "my-ms no-no nz-en pe-es ph-en pl-pl ro-ro ru-ru se-sv sg-en th-th tr-tr tw-tzh ua-uk us-en vn-vi za-en"
+)
+_REGION_OF = {region[:2]: region for region in _REGIONS.split()} | {"gb": "uk-en"}
+_NO_REGION = "wt-wt"
+
+
+def _region(currency: str | None) -> str:
+    """The region to ask for a merchant with this currency: the United States when it is not known."""
+    if not currency:
+        return "us-en"
+    return _REGION_OF.get((country_paying_in(currency) or "").lower(), _NO_REGION)
 
 
 class DuckDuckGoProvider(BaseSearchProvider):
@@ -177,6 +195,7 @@ class DuckDuckGoProvider(BaseSearchProvider):
         self,
         query: str,
         max_results: int,
+        currency: str | None = None,
         **kwargs,
     ) -> ProviderResult:
         """
@@ -185,6 +204,7 @@ class DuckDuckGoProvider(BaseSearchProvider):
         Args:
             query: Search query
             max_results: Maximum results to return
+            currency: The merchant's; the results of a country that pays in it are asked for
 
         Returns:
             ProviderResult with products; a failed one, rate_limited, when DuckDuckGo
@@ -216,7 +236,7 @@ class DuckDuckGoProvider(BaseSearchProvider):
         data = {
             "q": shopping_query,
             "b": "",  # No pagination offset
-            "kl": "us-en",  # US English
+            "kl": _region(currency),
         }
 
         try:

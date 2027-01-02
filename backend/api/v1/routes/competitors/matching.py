@@ -258,10 +258,13 @@ async def search_competitors(
     logger.info(f"User {current_user.id} searching for: {request.product_name}")
 
     try:
+        our_currency = await _own_currency(db, current_user.id, request.product_id)
+        await db.commit()  # the connection goes back to the pool while the providers search (BUG-726)
         response = await competitor_matching_service.find_competitors(
             product_name=request.product_name,
             keywords=request.keywords,
             our_price=request.our_price,
+            our_currency=our_currency,
             max_results=request.max_results,
             exclude_domains=request.exclude_domains,
             preferred_merchants=request.preferred_merchants,
@@ -269,7 +272,6 @@ async def search_competitors(
             use_cache=request.use_cache,
             before_search=lambda: charge_competitor_search(current_user.id),
         )
-        our_currency = await _own_currency(db, current_user.id, request.product_id)
 
         return CompetitorSearchResponse.from_service_response(response, our_currency)
 
@@ -311,6 +313,7 @@ async def match_product(
     if product.user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not your product")
 
+    our_currency = (await product_currencies(db, {product.id})).get(product.id)
     await db.commit()  # the connection goes back to the pool while the providers search (BUG-726)
     logger.info(f"Finding competitors for product {product.id}: {product.name}")
 
@@ -330,6 +333,7 @@ async def match_product(
             product_name=product.name,
             keywords=keywords,
             our_price=product.current_price or product.base_price,
+            our_currency=our_currency,
             max_results=request.max_results,
             exclude_domains=request.exclude_domains,
             preferred_merchants=request.preferred_merchants,
@@ -346,7 +350,6 @@ async def match_product(
                 threshold=request.auto_link_threshold,
             )
 
-        our_currency = await _own_currency(db, current_user.id, product.id)
         return CompetitorSearchResponse.from_service_response(response, our_currency)
 
     except HTTPException:  # the search budget is spent
@@ -389,6 +392,7 @@ async def bulk_match_products(
     if not products:
         raise HTTPException(status_code=404, detail="No products found")
 
+    own_currencies = await product_currencies(db, {product.id for product in products})
     await db.commit()  # the connection goes back to the pool while the providers search (BUG-726)
     logger.info(f"Bulk matching {len(products)} products for user {current_user.id}")
 
@@ -405,6 +409,7 @@ async def bulk_match_products(
                 product_name=product.name,
                 keywords=keywords,
                 our_price=product.current_price or product.base_price,
+                our_currency=own_currencies.get(product.id),
                 max_results=request.max_results_per_product,
                 before_search=lambda: charge_competitor_search(current_user.id),
             )

@@ -95,6 +95,8 @@ PENDING_PRICES = "/api/v1/integrations/{integration_id}/push-prices"
 # application has it, what is sent.
 WAITS = [
     ("POST", "/api/v1/competitors/match/search", {"json": {"product_name": "Serum"}}),
+    # nor for the currency of the product, which says where to look (BUG-685)
+    ("POST", "/api/v1/competitors/match/search", {"json": {"product_name": "Serum", "product_id": str(PRODUCT)}}),
     ("POST", "/api/v1/competitors/match/product", {"json": {"product_id": str(PRODUCT)}}),
     ("POST", "/api/v1/competitors/match/bulk", {"json": {"product_ids": [str(PRODUCT), str(UNLINKED)]}}),
     ("POST", "/api/v1/competitors/products/{competitor_product_id}/scrape", {}),

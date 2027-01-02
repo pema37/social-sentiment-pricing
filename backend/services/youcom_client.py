@@ -23,6 +23,8 @@ from typing import Any
 
 import httpx
 
+from services.price_text import country_paying_in
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -40,6 +42,10 @@ DEFAULT_TIMEOUT = 15.0
 CACHE_TTL_SECONDS = 300  # 5 min cache for repeated queries
 MAX_RETRIES = 2
 RETRY_BACKOFF_BASE = 1.5
+# What "country" can be (https://you.com/docs/api-reference/search/v1-search, 2026-12-31)
+_COUNTRIES = (
+    "AR AT AU BE BR CA CH CL CN DE DK ES FI FR GB HK ID IN IT JP KR MX MY NL NO NZ PH PL PT RU SA SE TR TW US ZA"
+)
 
 
 class Freshness(StrEnum):
@@ -362,12 +368,15 @@ class YouComClient:
         product_name: str,
         category: str | None = None,
         brand: str | None = None,
+        currency: str | None = None,
     ) -> SearchResponse:
         """
         Specialized search for competitor pricing data.
 
-        Constructs optimized queries for e-commerce price intelligence.
+        Constructs optimized queries for e-commerce price intelligence. The results are those
+        for a country that pays in `currency`, else for the United States (BUG-685).
         """
+        country = country_paying_in(currency)
         query_parts = [product_name, "price"]
         if brand:
             query_parts.insert(0, brand)
@@ -380,7 +389,7 @@ class YouComClient:
             query=query,
             count=8,
             freshness=Freshness.MONTH,
-            country="US",
+            country=country if country in _COUNTRIES.split() else "US",
         )
 
     async def search_market_sentiment(

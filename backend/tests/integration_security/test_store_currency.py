@@ -601,7 +601,8 @@ async def test_a_search_for_a_product_answers_with_its_currency(merchant, matchi
     )
     service = importlib.import_module("services.competitor_matching.schemas")
     found = service.MatchSearchResponse(status=service.MatchStatus.SUCCESS, products=[search_result("€30.00")])
-    monkeypatch.setattr(matching.competitor_matching_service, "find_competitors", AsyncMock(return_value=found))
+    search = AsyncMock(return_value=found)
+    monkeypatch.setattr(matching.competitor_matching_service, "find_competitors", search)
 
     async def answer(product_id):
         request = matching.CompetitorSearchRequest(product_name="Mug", product_id=product_id)
@@ -612,6 +613,27 @@ async def test_a_search_for_a_product_answers_with_its_currency(merchant, matchi
     assert (said.our_currency, said.products[0].currency) == ("CAD", "EUR")
     # Another merchant's product says nothing, not even that it exists; nor does a search without one
     assert [(await answer(asked)).our_currency for asked in (foreign, uuid4(), None)] == [None, None, None]
+    # The providers look where that currency is paid (BUG-685)
+    assert [call.kwargs["our_currency"] for call in search.await_args_list] == ["CAD", None, None, None]
+
+
+async def test_the_searches_for_products_look_where_their_currency_is_paid(merchant, matching, monkeypatch):
+    """BUG-685: every search looked in the United States."""
+    in_cad, in_gbp = [await merchant.product(await merchant.store(code)) for code in ("CAD", "GBP")]
+    service = importlib.import_module("services.competitor_matching.schemas")
+    search = AsyncMock(return_value=service.MatchSearchResponse(status=service.MatchStatus.SUCCESS))
+    monkeypatch.setattr(matching.competitor_matching_service, "find_competitors", search)
+    user, tasks = SimpleNamespace(id=merchant.id), importlib.import_module("fastapi").BackgroundTasks()
+
+    async with merchant.sessions() as session:
+        one = await matching.match_product(matching.ProductMatchRequest(product_id=in_cad), tasks, user, session)
+    async with merchant.sessions() as session:
+        both = matching.BulkMatchRequest(product_ids=[in_cad, in_gbp])
+        await matching.bulk_match_products(both, tasks, user, session)
+
+    assert one.our_currency == "CAD"
+    first, *rest = [call.kwargs["our_currency"] for call in search.await_args_list]
+    assert (first, sorted(rest)) == ("CAD", ["CAD", "GBP"])
 
 
 async def test_a_search_changes_the_currency_only_when_it_names_one(merchant, tracked):

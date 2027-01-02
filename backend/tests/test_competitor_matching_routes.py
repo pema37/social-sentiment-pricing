@@ -226,7 +226,8 @@ class Catalog:
         return self.products.get(product_id)
 
     async def execute(self, _statement):
-        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: list(self.products.values())))
+        products = SimpleNamespace(all=lambda: list(self.products.values()))
+        return SimpleNamespace(scalars=lambda: products, tuples=list)  # no store that says its currency
 
     async def commit(self):
         pass

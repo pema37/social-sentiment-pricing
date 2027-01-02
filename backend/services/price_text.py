@@ -133,6 +133,26 @@ def currency_in_label(text: str) -> str | None:
     return next((money.currency for money in _moneys(text, _LABEL_NUMBERS, _rank)), None)
 
 
+def currency_where_paid(text: str, paid_in: str | None) -> str | None:
+    """
+    The currency of a price label in a country that pays in `paid_in`: the one the label names, else `paid_in` for a
+    number alone and for a sign that this currency writes too ("$49.99" in Canada). None when neither says it.
+    """
+    signs = re.findall(_SIGN, text)
+    here = all(paid_in in _SHARED_SIGNS.get(sign, ()) for sign in signs) if signs else not text.strip(" 0123456789.,")
+    return currency_in_label(text) or (paid_in if here else None)
+
+
+def country_paying_in(currency: str | None) -> str | None:
+    """
+    A country that pays in this currency: a currency's code begins with its country's (ISO 4217). The largest one of
+    the euro's; None for the other currencies of several countries ("XOF").
+    """
+    if currency == "EUR":
+        return "DE"
+    return currency[:2] if currency and not currency.startswith("X") else None
+
+
 def currency_code(value: object) -> str | None:
     """The ISO 4217 code in a value written for machines, or None when it is none."""
     code = value.strip().upper() if isinstance(value, str) else ""

@@ -98,7 +98,14 @@ from core import safe_fetch
 from models.competitor import Competitor
 from models.competitor_price_history import CompetitorPriceHistory
 from models.competitor_product import CompetitorProduct
-from services.price_text import can_be_compared, currency_code, currency_in_label, price_in_data, price_in_label
+from services.price_text import (
+    can_be_compared,
+    country_paying_in,
+    currency_code,
+    currency_in_label,
+    price_in_data,
+    price_in_label,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1579,16 +1586,6 @@ def _configured_headers(config: dict) -> dict[str, str]:
     return usable
 
 
-def _country_with(currency: str | None) -> str | None:
-    """
-    A country that pays in this currency: a currency's code begins with its country's (ISO 4217). The largest one of
-    the euro's; None for the other currencies of several countries ("XOF").
-    """
-    if currency == "EUR":
-        return "DE"
-    return currency[:2] if currency and not currency.startswith("X") else None
-
-
 _SCHEME = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*:")
 
 
@@ -1673,7 +1670,7 @@ class CompetitorScraperService:
                     _check_configured(config[key])
 
             # Fetch the page (ScrapeError when it cannot be had)
-            page = await self._fetch_page(url, config, _country_with(currency_code(our_currency)))
+            page = await self._fetch_page(url, config, country_paying_in(currency_code(our_currency)))
 
             # Decode and parse it and look for the price and the availability, off the event loop
             price, raw_text, is_available, currency = await self._read_page(page, config)

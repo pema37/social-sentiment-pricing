@@ -169,6 +169,7 @@ class BaseSearchProvider(ABC):
             result = await self._search(
                 query=query,
                 max_results=request.max_results,
+                currency=request.currency,
                 **kwargs,
             )
 

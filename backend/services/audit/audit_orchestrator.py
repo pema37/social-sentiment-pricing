@@ -467,6 +467,7 @@ async def _find_competitor_prices(
                     product_name=name,
                     keywords=[product_type] if product_type else None,
                     our_price=Decimal(str(product.price)),
+                    our_currency=product.currency or None,
                     max_results=SEARCH_RESULTS_REQUESTED,
                     exclude_domains=exclude_domains,
                     providers=providers,

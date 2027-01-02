@@ -129,6 +129,7 @@ class MatchSearchRequest:
     providers: list[SearchProvider] | None = None  # None = use all available
     use_cache: bool = True
     min_confidence: float = 0.3  # Filter out low-confidence matches
+    currency: str | None = None  # ISO 4217, of our price: the search looks in a country that pays in it
 
     def build_query(self) -> str:
         """Build optimized search query."""

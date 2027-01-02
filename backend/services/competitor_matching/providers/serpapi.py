@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 
 from core.config import settings
-from services.price_text import currency_in_label
+from services.price_text import country_paying_in, currency_where_paid
 
 from ..schemas import (
     MatchedProduct,
@@ -29,6 +29,12 @@ from ..schemas import (
 from .base import SEARCH_FAILED, BaseSearchProvider
 
 logger = logging.getLogger(__name__)
+
+# Where SerpAPI has Google Shopping (https://serpapi.com/google-shopping-countries, 2026-12-31)
+_COUNTRIES = (
+    "ae ai ar at au aw be bm br ca cc ch cl co cx cz de dk es fi fk fr gb gf gl gp gr gs hk hm hu id ie il in io it jp "
+    "kr ky mq ms mx my nc nf nl no nz pf ph pl pm pt re ro ru sa se sg sk tc tf th tk tr tw ua us vg vn wf yt za"
+)
 
 
 class SerpAPIProvider(BaseSearchProvider):
@@ -54,7 +60,8 @@ class SerpAPIProvider(BaseSearchProvider):
         Args:
             api_key: SerpAPI key (or set SERPAPI_KEY env var)
             timeout: Request timeout in seconds
-            country: Country code for results (us, uk, ca, etc.)
+            country: Country code for results (us, uk, ca, etc.) when the merchant's currency
+                is not known or names no country with Google Shopping
             language: Language code (en, fr, de, etc.)
         """
         self._explicit_api_key = api_key
@@ -101,6 +108,7 @@ class SerpAPIProvider(BaseSearchProvider):
         self,
         query: str,
         max_results: int,
+        currency: str | None = None,
         **kwargs,
     ) -> ProviderResult:
         """
@@ -109,17 +117,21 @@ class SerpAPIProvider(BaseSearchProvider):
         Args:
             query: Search query
             max_results: Maximum results to return
+            currency: The merchant's; the search is made in a country that pays in it
 
         Returns:
             ProviderResult with products
         """
+        country = (country_paying_in(currency) or "").lower()
+        if country not in _COUNTRIES.split():
+            country, currency = self.country, None
         params = {
             "engine": "google_shopping",
             "q": query,
             "api_key": self.api_key,
             "num": min(max_results * 2, 40),  # Get extra for filtering
             "hl": self.language,
-            "gl": self.country,
+            "gl": country,
         }
 
         # Optional: filter by price range
@@ -148,7 +160,7 @@ class SerpAPIProvider(BaseSearchProvider):
                 )
 
             # Parse shopping results
-            products = self._parse_results(data)
+            products = self._parse_results(data, currency)
 
             return ProviderResult(
                 provider=self.provider_name,
@@ -198,12 +210,13 @@ class SerpAPIProvider(BaseSearchProvider):
     # Private Methods
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _parse_results(self, data: dict[str, Any]) -> list[MatchedProduct]:
+    def _parse_results(self, data: dict[str, Any], paid_in: str | None = None) -> list[MatchedProduct]:
         """
         Parse SerpAPI shopping results into MatchedProduct objects.
 
         Args:
             data: Raw API response
+            paid_in: The merchant's currency, when a country that pays in it was searched
 
         Returns:
             List of MatchedProduct
@@ -213,25 +226,26 @@ class SerpAPIProvider(BaseSearchProvider):
         shopping_results = data.get("shopping_results", [])
 
         for item in shopping_results:
-            product = self._parse_item(item)
+            product = self._parse_item(item, paid_in)
             if product:
                 products.append(product)
 
         # Also check inline shopping results
         inline_results = data.get("inline_shopping_results", [])
         for item in inline_results:
-            product = self._parse_item(item)
+            product = self._parse_item(item, paid_in)
             if product:
                 products.append(product)
 
         return products
 
-    def _parse_item(self, item: dict[str, Any]) -> MatchedProduct | None:
+    def _parse_item(self, item: dict[str, Any], paid_in: str | None = None) -> MatchedProduct | None:
         """
         Parse a single shopping result item.
 
         Args:
             item: Single result from API
+            paid_in: The merchant's currency, when a country that pays in it was searched
 
         Returns:
             MatchedProduct or None
@@ -277,19 +291,19 @@ class SerpAPIProvider(BaseSearchProvider):
             image_url=item.get("thumbnail"),
             rating=rating,
             reviews_count=reviews,
-            currency=self._extract_currency(item),
+            currency=self._extract_currency(item, paid_in),
             in_stock=in_stock,
             raw_data=item,
         )
 
-    def _extract_currency(self, item: dict[str, Any]) -> str:
+    def _extract_currency(self, item: dict[str, Any], paid_in: str | None = None) -> str:
         """
-        The currency of the item's price: the one its text names, else US dollars in a search of
-        Google in the United States, for a bare "$" or a bare number, else "" (not known).
+        The currency of the item's price: the one its text names, else that of the country that was
+        searched (`paid_in`; without it US dollars in a search of the United States), for a bare
+        number or a sign it writes too, else "" (not known).
         """
-        price = str(item.get("price") or "")
-        in_dollars = self.country == "us" and ("$" in price or not price.strip(" 0123456789.,"))
-        return currency_in_label(price) or ("USD" if in_dollars else "")
+        paid_in = paid_in or ("USD" if self.country == "us" else None)
+        return currency_where_paid(str(item.get("price") or ""), paid_in) or ""
 
     # ─────────────────────────────────────────────────────────────────────────
     # Public Utility Methods

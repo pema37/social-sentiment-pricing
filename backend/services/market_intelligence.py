@@ -232,6 +232,7 @@ class ScoutAgent:
                 product_name=request.product_name,
                 category=request.category,
                 brand=request.brand,
+                currency=request.currency,
             )
         )
 

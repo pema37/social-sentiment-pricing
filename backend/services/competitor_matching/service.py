@@ -181,6 +181,7 @@ class CompetitorMatchingService:
         product_name: str,
         keywords: list[str] | None = None,
         our_price: Decimal | None = None,
+        our_currency: str | None = None,
         our_sku: str | None = None,
         max_results: int = 10,
         exclude_domains: list[str] | None = None,
@@ -199,6 +200,9 @@ class CompetitorMatchingService:
             product_name: Product name to search for
             keywords: Additional keywords (brand, model, etc.)
             our_price: Our product's price for relevance scoring
+            our_currency: The currency of that price, when it is known: the providers look in a
+                country that pays in it, else in the United States (BUG-685). Prices in another
+                currency are left out of the comparisons (BUG-625).
             our_sku: Our SKU (for logging/tracking)
             max_results: Maximum results to return
             exclude_domains: Domains to exclude (e.g., your own store): a result is
@@ -236,6 +240,7 @@ class CompetitorMatchingService:
             providers=providers,
             use_cache=use_cache,
             min_confidence=min_confidence or self.min_confidence,
+            currency=our_currency,
         )
 
         # Check cache first
@@ -606,6 +611,7 @@ class CompetitorMatchingService:
             ",".join(sorted(request.exclude_domains)),
             str(request.our_price) if request.our_price is not None else "",
             ",".join(sorted(str(p) for p in request.providers)) if request.providers else "*",
+            request.currency or "",
         ]
         key_string = "|".join(key_parts)
         return hashlib.md5(key_string.encode()).hexdigest()
