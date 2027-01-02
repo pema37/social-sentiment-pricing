@@ -338,6 +338,20 @@ def test_a_made_up_post_is_not_scored(job, own):
     assert job.waiting() == made_up
 
 
+def test_a_score_has_the_time_of_its_post(job):
+    """By the time of the scoring, all posts of a product's first fetch were today's (BUG-739)."""
+    job.add_posts("old", published_at=datetime(2026, 8, 1, 12, tzinfo=UTC))
+    job.add_posts("undated")
+
+    job.run()
+
+    score = job.tables.Sentiment
+    with Session(job.database) as session:
+        times = {text.partition(":")[0]: at for text, at in session.execute(select(score.raw_text, score.published_at))}
+    assert times["old"].replace(tzinfo=None) == datetime(2026, 8, 1, 12)
+    assert times["undated"] is None
+
+
 def test_the_real_posts_are_found_through_their_index(job):
     """PostgreSQL uses a partial index only for a query with the condition of the index."""
     [index] = job.tables.SocialMention.__table_args__

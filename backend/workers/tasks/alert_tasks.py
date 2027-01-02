@@ -59,8 +59,8 @@ from models.competitor_product import CompetitorProduct
 from models.price_history import ChangeReason, PriceHistory
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.product import Product
-from models.sentiment import Sentiment
-from models.social_mention import SocialMention
+from models.sentiment import Sentiment, written_at
+from models.social_mention import SocialMention, posted_at
 from models.user import User
 from services.notification import alert_rules
 from services.notification.alert_generator import MAX_EVENTS_PER_ALERT, AlertGenerator
@@ -446,8 +446,8 @@ async def _sentiment_shifts(
 ) -> list[AlertEvent]:
     """sentiment_drop / sentiment_spike: the mean score of the last 24 h against the 24 h before."""
     window = alert_rules.SENTIMENT_WINDOW
-    current = Sentiment.analyzed_at >= now - window
-    previous = and_(Sentiment.analyzed_at >= now - 2 * window, Sentiment.analyzed_at < now - window)
+    current = written_at >= now - window
+    previous = and_(written_at >= now - 2 * window, written_at < now - window)
     stmt = (
         select(
             Product.id,
@@ -461,8 +461,8 @@ async def _sentiment_shifts(
         .where(
             Product.user_id == user_id,
             Product.is_active.is_(True),
-            Sentiment.analyzed_at >= now - 2 * window,
-            Sentiment.analyzed_at <= now,
+            written_at >= now - 2 * window,
+            written_at <= now,
             or_(Sentiment.url.is_(None), not_(Sentiment.url.like(_MOCK_SENTIMENT_URL, escape="\\"))),
         )
         .group_by(Product.id, Product.name)
@@ -516,21 +516,20 @@ async def _volume_surges(
 ) -> list[AlertEvent]:
     """volume_surge: the mentions of the last 24 h against the 24 h before."""
     window = alert_rules.SENTIMENT_WINDOW
-    moment = func.coalesce(SocialMention.published_at, SocialMention.collected_at)
     stmt = (
         select(
             Product.id,
             Product.name,
-            func.count(case((moment < now - window, SocialMention.id))),
-            func.count(case((moment >= now - window, SocialMention.id))),
+            func.count(case((posted_at < now - window, SocialMention.id))),
+            func.count(case((posted_at >= now - window, SocialMention.id))),
         )
         .join(Product, Product.id == SocialMention.product_id)
         .where(
             SocialMention.user_id == user_id,
             Product.user_id == user_id,
             Product.is_active.is_(True),
-            moment >= now - 2 * window,
-            moment <= now,
+            posted_at >= now - 2 * window,
+            posted_at <= now,
             not_(SocialMention.source_id.like(_MOCK_MENTION_SOURCE_ID, escape="\\")),
         )
         .group_by(Product.id, Product.name)

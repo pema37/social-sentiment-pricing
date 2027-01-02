@@ -27,6 +27,7 @@ real; the analysis route's realtime event (sent through Redis) is replaced.
 import importlib
 import importlib.util
 import sys
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -186,6 +187,45 @@ async def rows_of(db, tables, merchant) -> SimpleNamespace:
         sentiments=[(row.id, row.source, row.raw_text, row.compound_score) for row in sentiments.all()],
         mentions=[(row.id, row.user_id, row.content) for row in mentions.all()],
     )
+
+
+async def test_the_lists_begin_with_the_newest_post(signed_in, merchants, db, tables):
+    """Not with the one that was found or scored last (BUG-739)."""
+    alice, now = merchants.alice, datetime.now(UTC)
+    for text, age in {"an hour old": 1 / 24, "a year old": 365, "a week old": 7}.items():
+        written = now - timedelta(days=age)
+        db.add(
+            tables.Sentiment(
+                product_id=alice.product,
+                source="reddit",
+                raw_text=text,
+                compound_score=0,
+                positive_score=0,
+                negative_score=0,
+                neutral_score=1,
+                published_at=written,
+            )
+        )
+        db.add(
+            tables.SocialMention(
+                user_id=alice.id,
+                product_id=alice.product,
+                source="reddit",
+                source_id=text,
+                content=text,
+                author="a fan",
+                published_at=written,
+            )
+        )
+        await db.commit()
+    client = signed_in(alice)
+
+    history = (await client.get(f"/api/v1/sentiment/product/{alice.product}")).json()
+    mentions = (await client.get(f"/api/v1/sentiment/mentions/{alice.product}")).json()
+
+    newest_first = [alice.text, "an hour old", "a week old", "a year old"]  # hers has no time but that of its scoring
+    assert [item["text"] for item in history["items"]] == newest_first
+    assert [item["content"] for item in mentions["items"]] == newest_first
 
 
 # ---------------------------------------------------------------------------

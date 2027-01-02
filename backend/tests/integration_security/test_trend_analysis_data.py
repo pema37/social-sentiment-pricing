@@ -115,7 +115,8 @@ class Rows:
             self.models.Product(user_id=self.user.id, name=name, current_price=Decimal(current), **fields)
         )
 
-    async def scored(self, product, days, score, text="A post"):
+    async def scored(self, product, days, score, text="A post", written=None):
+        """Scored `days` ago; the post itself is `written` days old, where that is known."""
         value = Decimal(str(score))
         await self._add(
             self.models.Sentiment(
@@ -127,10 +128,11 @@ class Rows:
                 negative_score=Decimal("0"),
                 neutral_score=Decimal("1"),
                 analyzed_at=self.ago(days),
+                published_at=None if written is None else self.ago(written),
             )
         )
 
-    async def post(self, product, days, source="reddit"):
+    async def post(self, product, days, source="reddit", written=None):
         await self._add(
             self.models.SocialMention(
                 user_id=self.user.id,
@@ -140,6 +142,7 @@ class Rows:
                 content="A post",
                 author="someone",
                 collected_at=self.ago(days),
+                published_at=None if written is None else self.ago(written),
             )
         )
 
@@ -237,6 +240,10 @@ async def shop(database, db, models, now):
     await rows.post(balm, 1, source="hackernews")
     for days in (8, 9):
         await rows.post(serum, days)
+    # Found and scored today, but written more than a year ago: they count on no page (BUG-739).
+    for _ in range(3):
+        await rows.scored(serum, 0, "-0.990", "An old post", written=400)
+        await rows.post(serum, 0, written=400)
 
     rival, outlet = await rows.competitor("Rival"), await rows.competitor("Outlet")
     cut = await rows.price(serum, rival, "39.90", "EUR", days=2)
@@ -266,6 +273,35 @@ async def shop(database, db, models, now):
 
     await db.commit()
     return SimpleNamespace(user=rows.user, serum=serum, balm=balm, rows=rows, foreign=foreign)
+
+
+async def test_the_dashboard_counts_a_post_on_the_day_it_was_written(shop, db, sqlite):
+    """Its cards and its chart read the scores too (services/analytics/analytics_service.py)."""
+
+    def the_day_of(_unit, value):
+        return f"{value[:10]} 00:00:00.000000"
+
+    def add_date_trunc(connection):
+        """PostgreSQL's function, which SQLite does not have."""
+        connection.connection.dbapi_connection.create_function("date_trunc", 2, the_day_of)
+
+    async with sqlite.engine.connect() as connection:
+        await connection.run_sync(add_date_trunc)
+    module = importlib.import_module("services.analytics.analytics_service")
+    analytics = module.AnalyticsService(db, shop.user.id)
+
+    overview = await analytics.get_dashboard_overview()
+    cards = await analytics.get_product_summaries()
+    chart = await analytics.get_sentiment_trend(days=30)
+
+    assert (overview.total_mentions_24h, overview.average_sentiment, overview.sentiment_trend) == (1, -0.3, "declining")
+    assert {card.name: (card.sentiment_score, card.mention_count_24h) for card in cards} == {
+        "Serum": (-0.3, 1),
+        "Balm": (0.9, 0),
+        "Untalked": (None, 0),
+    }
+    days = [(point.score, point.mention_count) for point in chart.timeline]
+    assert days == [(0.6, 1), (0.6, 1), (0.6, 1), (0.6, 1), (-0.5, 1), (0.4, 2), (-0.3, 1)]
 
 
 class Model:

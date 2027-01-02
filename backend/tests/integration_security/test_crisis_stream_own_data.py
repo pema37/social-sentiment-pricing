@@ -158,7 +158,7 @@ async def _product(db, tables, owner, name="Serum"):
     return product
 
 
-def _mention(tables, product, at, score, source="reddit", text="It is fine"):
+def _mention(tables, product, at, score, source="reddit", text="It is fine", written=None):
     score = Decimal(str(score))
     return tables.Sentiment(
         product_id=product.id,
@@ -169,6 +169,7 @@ def _mention(tables, product, at, score, source="reddit", text="It is fine"):
         negative_score=Decimal("0.000"),
         neutral_score=Decimal("1.000"),
         analyzed_at=at,
+        published_at=written,
     )
 
 
@@ -375,6 +376,8 @@ async def test_the_window_and_the_baseline_by_their_bounds(db, tables, merchant,
         [
             _mention(tables, serum, start, -0.2),  # the first instant of the window
             _mention(tables, serum, now, -0.4),  # its last instant
+            _mention(tables, serum, now, -1.0, written=now - timedelta(days=400)),  # an old post, scored now
+            _mention(tables, serum, now + timedelta(hours=1), -0.2, written=start),  # one of the window, scored late
             _mention(tables, serum, now + timedelta(seconds=1), -1.0),  # after now: left out
             _mention(tables, serum, start - timedelta(seconds=1), 0.6),  # the baseline's last instant
             _mention(tables, serum, start - timedelta(days=crisis_data.BASELINE_DAYS), 0.2),  # its first
@@ -386,7 +389,7 @@ async def test_the_window_and_the_baseline_by_their_bounds(db, tables, merchant,
     found = await crisis_data.CrisisDataService(db).crisis_data(serum.id, now=now)
 
     assert [(point.timestamp, point.score) for point in found.points] == [(start, -0.2), (now, -0.4)]
-    assert found.mentions == 2
+    assert found.mentions == 3
     assert found.baseline == pytest.approx(0.4)
 
 

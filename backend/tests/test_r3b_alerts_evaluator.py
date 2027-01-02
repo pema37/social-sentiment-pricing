@@ -972,7 +972,7 @@ class TestMoreEventsThanAnAlertHolds:
         assert alert.data["event_keys"] == [f"rec:{rec.id}" for rec in recommendations]
 
 
-def sentiment_rows(product, scores, start, *, url=None):
+def sentiment_rows(product, scores, start, *, url=None, written=None):
     return [
         Sentiment(
             product_id=product.id,
@@ -984,6 +984,7 @@ def sentiment_rows(product, scores, start, *, url=None):
             neutral_score=Decimal("0.8"),
             url=url,
             analyzed_at=start + timedelta(minutes=10 * i),
+            published_at=written,
         )
         for i, score in enumerate(scores)
     ]
@@ -1035,6 +1036,8 @@ class TestSentimentAlerts:
             *sentiment_rows(shop.product, [0.2] * 12, NOW - timedelta(hours=23)),
             # counted, these would turn the drop into a rise
             *sentiment_rows(shop.product, [1.0] * 30, NOW - timedelta(hours=20), url=mock_url),
+            # and so would old posts that were scored today (BUG-739)
+            *sentiment_rows(shop.product, [1.0] * 30, NOW - timedelta(hours=20), written=NOW - timedelta(days=60)),
         )
 
         await evaluator.run(NOW)

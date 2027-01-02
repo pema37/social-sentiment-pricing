@@ -3,7 +3,7 @@
 import uuid as uuid_lib
 from datetime import UTC, datetime
 
-from sqlalchemy import JSON, Column, DateTime, ForeignKey, Index, Text, text
+from sqlalchemy import JSON, Column, DateTime, ForeignKey, Index, Text, func, text
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlmodel import Field, SQLModel
 
@@ -64,3 +64,7 @@ class SocialMention(SQLModel, table=True):
         default_factory=lambda: datetime.now(UTC),
         sa_column=Column(DateTime(timezone=True), nullable=False),
     )
+
+
+# The time that a post counts for: when it was written, else when it was fetched (BUG-739).
+posted_at = func.coalesce(SocialMention.published_at, SocialMention.collected_at)

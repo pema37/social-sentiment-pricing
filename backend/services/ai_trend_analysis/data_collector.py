@@ -25,8 +25,8 @@ from models.competitor import Competitor
 from models.competitor_price_history import CompetitorPriceHistory
 from models.competitor_product import CompetitorProduct
 from models.product import Product
-from models.sentiment import Sentiment
-from models.social_mention import SocialMention
+from models.sentiment import Sentiment, written_at
+from models.social_mention import SocialMention, posted_at
 from services.integration.store_currency import product_currencies
 from services.price_text import can_be_compared
 from services.pricing.settings_service import SettingsService
@@ -109,26 +109,26 @@ class DataCollector:
     ) -> list[dict]:
         """The score of each mention of the last `days` days, the newest first."""
         query = (
-            select(Sentiment.product_id, Sentiment.compound_score, Sentiment.analyzed_at)
+            select(Sentiment.product_id, Sentiment.compound_score, written_at)
             .join(Product, Sentiment.product_id == Product.id)
             .where(Product.user_id == as_uuid(user_id))
-            .where(Sentiment.analyzed_at >= datetime.now(UTC) - timedelta(days=days))
-            .order_by(Sentiment.analyzed_at.desc())
+            .where(written_at >= datetime.now(UTC) - timedelta(days=days))
+            .order_by(written_at.desc())
         )
         return [
-            {"product_id": str(product_id), "score": float(score), "created_at": _utc(analyzed_at)}
-            for product_id, score, analyzed_at in await self._rows(self._of_products(query, product_ids))
+            {"product_id": str(product_id), "score": float(score), "created_at": _utc(moment)}
+            for product_id, score, moment in await self._rows(self._of_products(query, product_ids))
         ]
 
     async def get_product_scores(self, product_id: str, days: int) -> list[tuple[datetime, float]]:
         """(when, score) of one product's mentions of the last `days` days, the newest first."""
         query = (
-            select(Sentiment.analyzed_at, Sentiment.compound_score)
+            select(written_at, Sentiment.compound_score)
             .where(Sentiment.product_id == as_uuid(product_id))
-            .where(Sentiment.analyzed_at >= datetime.now(UTC) - timedelta(days=days))
-            .order_by(Sentiment.analyzed_at.desc())
+            .where(written_at >= datetime.now(UTC) - timedelta(days=days))
+            .order_by(written_at.desc())
         )
-        return [(_utc(analyzed_at), float(score)) for analyzed_at, score in await self._rows(query)]
+        return [(_utc(moment), float(score)) for moment, score in await self._rows(query)]
 
     async def get_sentiment_drops(self, user_id: str, days: int) -> list[dict]:
         """
@@ -138,17 +138,17 @@ class DataCollector:
         now = datetime.now(UTC)
         midpoint = now - timedelta(days=days / 2)
         query = (
-            select(Product.id, Product.name, Sentiment.compound_score, Sentiment.analyzed_at)
+            select(Product.id, Product.name, Sentiment.compound_score, written_at)
             .join(Product, Sentiment.product_id == Product.id)
             .where(Product.user_id == as_uuid(user_id))
-            .where(Sentiment.analyzed_at >= now - timedelta(days=days))
+            .where(written_at >= now - timedelta(days=days))
         )
         names: dict[UUID, str] = {}
         newer: dict[UUID, list[float]] = {}
         older: dict[UUID, list[float]] = {}
-        for product_id, name, score, analyzed_at in await self._rows(query):
+        for product_id, name, score, moment in await self._rows(query):
             names[product_id] = name
-            half = newer if _utc(analyzed_at) >= midpoint else older
+            half = newer if _utc(moment) >= midpoint else older
             half.setdefault(product_id, []).append(float(score))
 
         drops = []
@@ -171,15 +171,15 @@ class DataCollector:
     ) -> list[dict]:
         """Where and when each post of the last `days` days was collected, the newest first."""
         query = (
-            select(SocialMention.product_id, SocialMention.source, SocialMention.collected_at)
+            select(SocialMention.product_id, SocialMention.source, posted_at)
             .join(Product, SocialMention.product_id == Product.id)
             .where(Product.user_id == as_uuid(user_id))
-            .where(SocialMention.collected_at >= datetime.now(UTC) - timedelta(days=days))
-            .order_by(SocialMention.collected_at.desc())
+            .where(posted_at >= datetime.now(UTC) - timedelta(days=days))
+            .order_by(posted_at.desc())
         )
         return [
-            {"product_id": str(product_id), "platform": source, "created_at": _utc(collected_at)}
-            for product_id, source, collected_at in await self._rows(self._of_products(query, product_ids))
+            {"product_id": str(product_id), "platform": source, "created_at": _utc(moment)}
+            for product_id, source, moment in await self._rows(self._of_products(query, product_ids))
         ]
 
     async def get_product_mentions(self, product_id: str, days: int) -> list[dict]:
@@ -187,8 +187,8 @@ class DataCollector:
         query = (
             select(func.substr(Sentiment.raw_text, 1, _TEXT_LENGTH), Sentiment.compound_score)
             .where(Sentiment.product_id == as_uuid(product_id))
-            .where(Sentiment.analyzed_at >= datetime.now(UTC) - timedelta(days=days))
-            .order_by(Sentiment.analyzed_at.desc())
+            .where(written_at >= datetime.now(UTC) - timedelta(days=days))
+            .order_by(written_at.desc())
             .limit(MAX_ROWS)
         )
         return [{"content": text or "", "score": float(score)} for text, score in await self._rows(query)]
@@ -199,9 +199,9 @@ class DataCollector:
             select(Product.name, func.substr(Sentiment.raw_text, 1, _TEXT_LENGTH), Sentiment.compound_score)
             .join(Product, Sentiment.product_id == Product.id)
             .where(Product.user_id == as_uuid(user_id))
-            .where(Sentiment.analyzed_at >= datetime.now(UTC) - timedelta(days=days))
+            .where(written_at >= datetime.now(UTC) - timedelta(days=days))
             .where(Sentiment.compound_score <= NEGATIVE_SCORE)
-            .order_by(Sentiment.compound_score, Sentiment.analyzed_at.desc())
+            .order_by(Sentiment.compound_score, written_at.desc())
             .limit(MAX_ROWS)
         )
         return [

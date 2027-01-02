@@ -4,7 +4,7 @@ import uuid as uuid_lib
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from sqlalchemy import Column, DateTime, ForeignKey
+from sqlalchemy import Column, DateTime, ForeignKey, func
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlmodel import Field, SQLModel
 
@@ -44,3 +44,13 @@ class Sentiment(SQLModel, table=True):
         default_factory=lambda: datetime.now(UTC),
         sa_column=Column(DateTime(timezone=True), nullable=False),
     )
+    # When the post was written. NULL when that is not known, as for a text that somebody had analysed.
+    published_at: datetime | None = Field(
+        default=None,
+        sa_column=Column(DateTime(timezone=True), nullable=True),
+    )
+
+
+# The time that a score counts for (BUG-739). A new product's first fetch takes posts of any age, and all of them are
+# scored today: by analyzed_at they were today's mood.
+written_at = func.coalesce(Sentiment.published_at, Sentiment.analyzed_at)

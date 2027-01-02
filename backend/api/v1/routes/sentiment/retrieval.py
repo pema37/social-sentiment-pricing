@@ -12,8 +12,10 @@ from sqlmodel import select
 from core.deps import get_current_user
 from core.rate_limit import WRITE_RATE_LIMIT, limiter
 from db.session import get_session
-from models import Sentiment, SocialMention, User
+from models import User
 from models.product import Product
+from models.sentiment import Sentiment, written_at
+from models.social_mention import SocialMention, posted_at
 from schemas.common import PaginatedResponse, PaginationParams
 from schemas.sentiment import (
     SentimentResponse,
@@ -124,7 +126,7 @@ async def get_product_sentiments(
     count_result = await session.execute(count_query)
     total = count_result.scalar_one()
 
-    query = query.order_by(Sentiment.analyzed_at.desc())
+    query = query.order_by(written_at.desc())
     query = query.offset(pagination.offset).limit(pagination.page_size)
 
     result = await session.execute(query)
@@ -238,7 +240,7 @@ async def get_product_mentions(
     count_result = await session.execute(count_query)
     total = count_result.scalar_one()
 
-    query = query.order_by(SocialMention.collected_at.desc())
+    query = query.order_by(posted_at.desc())
     query = query.offset(pagination.offset).limit(pagination.page_size)
 
     result = await session.execute(query)

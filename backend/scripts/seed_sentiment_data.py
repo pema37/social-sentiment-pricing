@@ -523,6 +523,7 @@ def create_mention_and_sentiment(
         author=author,
         url=url,
         analyzed_at=mention.collected_at + timedelta(seconds=random.randint(1, 30)),
+        published_at=published_at,
     )
 
     return mention, sentiment

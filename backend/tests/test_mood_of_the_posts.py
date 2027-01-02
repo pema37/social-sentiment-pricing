@@ -2,9 +2,10 @@
 The mood and the votes of a product's posts, as the pricing rules read them (services/pricing/signal_processor.py),
 on a real database: SQLite in memory, and once a PostgreSQL that only these tests use.
 
-A score has only the time it was made, and its post can be months old by then: a new product's first fetch takes
-the newest posts there are. They all counted as today's mood (BUG-736). The mood of a viral post was the score of
+A post can be months old when it is scored: a new product's first fetch takes the newest posts there are. They all
+counted as today's mood (BUG-736), here and on the pages (BUG-739). The mood of a viral post was the score of
 whichever post of the product was scored last, and a post kept the few votes it had when it was stored (BUG-735).
+Also here: the migration that gives a score the time of its post.
 """
 
 # ruff: noqa: F811
@@ -30,10 +31,16 @@ from models.social_mention import SocialMention
 from models.user import User
 from services.pricing.confidence_calculator import ConfidenceCalculator
 from services.pricing.signal_processor import SignalProcessor
+from tests.test_a_post_is_stored_once import alembic, store
 from tests.test_r3b_newdb_init_db import database, server  # noqa: F401  fixtures
 from workers.tasks import ingestion_tasks
 
 PRODUCT, ANOTHER, MERCHANT = uuid4(), uuid4(), uuid4()
+MIGRATION, THE_ONE_BEFORE = "sentiments_published_001", "competitor_checks_001"
+COLUMN = """
+    SELECT data_type, is_nullable FROM information_schema.columns
+    WHERE table_name = 'sentiments' AND column_name = 'published_at'
+"""
 
 
 @compiles(PG_UUID, "sqlite")
@@ -61,8 +68,10 @@ def post(name: str, *, written: float, votes: int = 1, product: UUID = PRODUCT, 
     )
 
 
-def score(name: str | None, value: str, *, made: float = 0.1, product: UUID = PRODUCT) -> Sentiment:
-    """The score of the post of that name (None: of a text without one), made that many hours ago."""
+def score(
+    name: str | None, value: str, *, made: float = 0.1, written: float | None = None, product: UUID = PRODUCT
+) -> Sentiment:
+    """The score of the post of that name (None: of a text without one), made and written that many hours ago."""
     return Sentiment(
         product_id=product,
         source="reddit",
@@ -73,6 +82,7 @@ def score(name: str | None, value: str, *, made: float = 0.1, product: UUID = PR
         negative_score=0,
         neutral_score=0,
         analyzed_at=ago(made),
+        published_at=None if written is None else ago(written),
     )
 
 
@@ -102,7 +112,7 @@ async def viral(db) -> tuple:
 
 class TestTheMoodOfADay:
     async def test_an_old_post_scored_today_is_not_todays_mood(self, db):
-        db.add_all([post("old", written=60 * 24), score("old", "0.900")])
+        db.add(score("old", "0.900", written=60 * 24))
         await db.commit()
 
         assert await mood(db) == (None, None)
@@ -110,9 +120,8 @@ class TestTheMoodOfADay:
 
     async def test_a_post_counts_for_the_day_it_was_written(self, db):
         """All four are scored in one go, as the first fetch of a new product is."""
-        db.add_all([post("today", written=2), post("today too", written=5), post("yesterday", written=30)])
-        db.add_all([post("old", written=60 * 24), score("old", "0.900")])
-        db.add_all([score("today", "-0.500"), score("today too", "-0.800"), score("yesterday", "0.300")])
+        db.add_all([score("today", "-0.500", written=2), score("today too", "-0.800", written=5)])
+        db.add_all([score("yesterday", "0.300", written=30), score("old", "0.900", written=60 * 24)])
         await db.commit()
 
         assert await mood(db) == (Decimal("-0.650"), Decimal("-0.950"))
@@ -121,49 +130,47 @@ class TestTheMoodOfADay:
 
     async def test_a_post_scored_after_midnight_stays_with_its_day(self, db):
         """Written 26 hours ago, scored 20 hours ago."""
-        db.add_all([post("late", written=26), score("late", "0.400", made=20), post("now", written=1)])
-        db.add(score("now", "0.600"))
+        db.add_all([score("late", "0.400", written=26, made=20), score("now", "0.600", written=1)])
         await db.commit()
 
         assert await mood(db) == (Decimal("0.600"), Decimal("0.200"))
 
     async def test_a_text_without_a_post_counts_from_the_time_it_was_scored(self, db):
-        """One that the merchant had analysed (POST /api/v1/sentiment/analyze)."""
-        db.add_all([score(None, "0.200", made=3), score("not stored", "0.400", made=3), score(None, "0.100", made=40)])
+        """One that the merchant had analysed (POST /api/v1/sentiment/analyze), and a score from before the column."""
+        db.add_all([score(None, "0.200", made=3), score("before", "0.400", made=3), score(None, "0.100", made=40)])
         await db.commit()
 
         assert await mood(db) == (Decimal("0.300"), Decimal("0.200"))
 
     async def test_another_products_posts_and_scores_do_not_count(self, db):
         """Two products can have the same post, each with a copy and a score of its own."""
-        db.add_all([post("same", written=3, product=ANOTHER), score("same", "-0.900", product=ANOTHER)])
-        db.add_all([post("same", written=3), score("same", "0.500"), post("own", written=3), score("own", "-0.100")])
+        db.add(score("same", "-0.900", written=3, product=ANOTHER))
+        db.add_all([score("same", "0.500", written=3), score("own", "-0.100", written=3)])
         await db.commit()
 
-        assert await mood(db) == (Decimal("0.200"), None)  # 0.300 if "same" counted once for each copy
+        assert await mood(db) == (Decimal("0.200"), None)
 
 
 class TestHowFarTheScoresAreApart:
     async def test_the_scores_of_old_posts_do_not_count(self, db):
         """Half the deviation of six scores of 1 and -1 is 0.5: a change would wait for the merchant's review."""
         for number in range(6):
-            db.add_all([post(f"old {number}", written=60 * 24), score(f"old {number}", "1" if number % 2 else "-1")])
+            db.add(score(f"old {number}", "1" if number % 2 else "-1", written=60 * 24))
         await db.commit()
         assert await ConfidenceCalculator(db)._calculate_sentiment_volatility(PRODUCT) is None
 
         for number in range(6):
-            db.add_all([post(f"new {number}", written=48), score(f"new {number}", "0.5" if number % 2 else "0.3")])
+            db.add(score(f"new {number}", "0.5" if number % 2 else "0.3", written=48))
         await db.commit()
         assert await ConfidenceCalculator(db)._calculate_sentiment_volatility(PRODUCT) == Decimal("0.05")
 
     async def test_another_products_copy_of_a_post_does_not_count(self, db):
-        db.add_all([post("same", written=3, product=ANOTHER), score("same", "1", product=ANOTHER)])
-        db.add_all([post("same", written=3), score("same", "1")])
+        db.add_all([score("same", "1", written=3, product=ANOTHER), score("same", "1", written=3)])
         for number in range(4):
-            db.add_all([post(f"own {number}", written=3), score(f"own {number}", "0")])
+            db.add(score(f"own {number}", "0", written=3))
         await db.commit()
 
-        # Half the deviation of 1, 0, 0, 0, 0; with "same" once for each copy it would be 0.24.
+        # Half the deviation of 1, 0, 0, 0, 0; with both copies of "same" it would be 0.24.
         assert await ConfidenceCalculator(db)._calculate_sentiment_volatility(PRODUCT) == Decimal("0.20")
 
 
@@ -220,7 +227,8 @@ async def test_on_the_database_of_the_deployed_app(database):
             await db.flush()
         own = {"product": product.id, "user": merchant.id}
         db.add_all([post("hot", written=3, votes=2, **own), post("warm", written=26, votes=2, **own)])
-        db.add_all([score("hot", "-0.800", product=product.id), score("warm", "0.200", product=product.id)])
+        db.add(score("hot", "-0.800", written=3, product=product.id))
+        db.add(score("warm", "0.200", written=26, product=product.id))
         await db.commit()
 
     async def note(*items) -> bool:
@@ -241,3 +249,60 @@ async def test_on_the_database_of_the_deployed_app(database):
         assert await signals._get_sentiment_signals(product.id) == (Decimal("-0.800"), Decimal("-1.000"))
         assert (await signals._get_daily_sentiment(product.id))[-2:] == [Decimal("0.200"), Decimal("-0.800")]
     await engine.dispose()
+
+
+def before_the_migration(database, *rows) -> list[tuple]:
+    """A new database with these rows as the version before had them; the column as the model makes it."""
+    returned, output = database.run("init_db.py")
+    assert returned == 0, output
+    merchant = User(email="merchant@example.com", hashed_password="not-a-hash")
+    products = [Product(id=key, user_id=merchant.id, name="Blue Widget") for key in (PRODUCT, ANOTHER)]
+    for row in rows:
+        if isinstance(row, SocialMention):
+            row.user_id = merchant.id
+    store(database, merchant, *products, *rows)
+    of_the_model = database.sql(COLUMN)
+    database.sql(f"UPDATE alembic_version SET version_num = '{MIGRATION}'")  # whatever came after it
+    alembic(database, "downgrade", THE_ONE_BEFORE)
+    assert database.sql(COLUMN) == []
+    return of_the_model
+
+
+@pytest.mark.slow
+@pytest.mark.timeout(600)
+def test_the_scores_there_are_get_the_time_of_their_post(database):
+    made_up = "mock_blue widget_0"
+    of_the_model = before_the_migration(
+        database,
+        *(post("old", written=60 * 24), score("old", "0.900")),
+        *(post("another's", written=48, product=ANOTHER), score("another's", "0.800")),
+        *(post(made_up, written=48), score(made_up, "0.700")),
+        *(score("not stored", "0.600"), score(None, "0.500")),
+    )
+
+    alembic(database, "upgrade", MIGRATION)
+
+    assert database.sql(COLUMN) == of_the_model == [("timestamp with time zone", "YES")]
+    [(url, is_the_posts)] = database.sql("""
+        SELECT url, published_at = (SELECT published_at FROM social_mentions AS post WHERE post.url = score.url)
+        FROM sentiments AS score WHERE published_at IS NOT NULL
+    """)
+    assert (url, is_the_posts) == ("https://reddit.com/old", True)
+
+
+@pytest.mark.slow
+@pytest.mark.timeout(600)
+def test_a_busy_table_of_posts_does_not_stop_later_migrations(database):
+    """The application works without the time of an old score: it counts from the time it was made, as before."""
+    before_the_migration(database, post("old", written=60 * 24), score("old", "0.900"))
+    busy = database.connect()
+    busy.autocommit = False
+    busy.cursor().execute("LOCK TABLE social_mentions IN ACCESS EXCLUSIVE MODE")
+
+    returned, output = database.run("alembic", "upgrade", MIGRATION)
+    busy.close()
+
+    assert returned == 0, output
+    assert "ERROR [alembic.sentiments_published_001] The stored scores have no published_at" in output
+    assert database.sql("SELECT published_at FROM sentiments") == [(None,)]
+    assert database.holds()[2] == [(MIGRATION,)]

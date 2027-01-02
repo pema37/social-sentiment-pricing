@@ -160,6 +160,7 @@ class _PendingMention:
     content: str
     author: str | None
     url: str | None
+    published_at: datetime | None
 
 
 @dataclass(frozen=True)
@@ -941,6 +942,7 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
                 content=m.content,
                 author=m.author,
                 url=m.url,
+                published_at=m.published_at,
             )
             for m in mentions
         ]
@@ -1037,6 +1039,7 @@ async def _process_pending_mentions(task_self, batch_size: int, user_id: str | N
                     author=item.author,
                     url=item.url,
                     analyzed_at=datetime.now(UTC),
+                    published_at=item.published_at,
                 )
                 session.add(sentiment_record)
                 row = _ScoredRow(

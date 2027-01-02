@@ -11,6 +11,7 @@ export interface Mention {
   author_followers: number | null;
   engagement_count: number | null;
   url: string | null;
+  published_at?: string | null;
   collected_at: string;
 }
 
@@ -27,10 +28,13 @@ function formatRelativeTime(timestamp: string): string {
   if (diffMins < 60) return `${diffMins}m ago`;
   if (diffHours < 24) return `${diffHours}h ago`;
   if (diffDays < 7) return `${diffDays}d ago`;
-  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  const year = date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric';
+  return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year });
 }
 
 export const MentionCard = memo(function MentionCard({ mention, className }: { mention: Mention; className?: string }) {
+  // When it was written; a new product's first posts can be months older than the day they were found (BUG-739).
+  const written = mention.published_at ?? mention.collected_at;
   return (
     <article className={cn('p-4 border border-gray-100 rounded-lg hover:bg-gray-50 transition-colors', className)}>
       <div className="flex items-start justify-between gap-3 mb-2">
@@ -41,7 +45,7 @@ export const MentionCard = memo(function MentionCard({ mention, className }: { m
             <span className="text-xs text-gray-400">{((mention.author_followers ?? 0) / 1000).toFixed(1)}K followers</span>
           )}
         </div>
-        <time dateTime={mention.collected_at} className="text-xs text-gray-400 whitespace-nowrap">{formatRelativeTime(mention.collected_at)}</time>
+        <time dateTime={written} className="text-xs text-gray-400 whitespace-nowrap">{formatRelativeTime(written)}</time>
       </div>
       <p className="text-gray-700 text-sm leading-relaxed">{mention.content}</p>
       <div className="flex items-center gap-4 mt-3">

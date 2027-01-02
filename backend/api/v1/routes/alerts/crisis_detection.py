@@ -32,7 +32,7 @@ from core.deps import get_current_user
 from core.rate_limit import grant_ai_calls
 from db.session import get_session
 from models.product import Product
-from models.sentiment import Sentiment
+from models.sentiment import Sentiment, written_at
 from models.user import User
 from services.notification.alert_rules import SENTIMENT_MIN_SAMPLES
 from services.prompt_data import as_data
@@ -190,7 +190,7 @@ async def detect_sentiment_crises(
 
     # Batch fetch: all recent sentiments for user's products (1 query instead of N)
     recent_result = await session.execute(
-        select(Sentiment).where(Sentiment.product_id.in_(product_ids)).where(Sentiment.analyzed_at >= cutoff)
+        select(Sentiment).where(Sentiment.product_id.in_(product_ids)).where(written_at >= cutoff)
     )
     recent_by_product: dict[UUID, list] = defaultdict(list)
     for s in recent_result.scalars().all():
@@ -200,8 +200,8 @@ async def detect_sentiment_crises(
     previous_result = await session.execute(
         select(Sentiment)
         .where(Sentiment.product_id.in_(product_ids))
-        .where(Sentiment.analyzed_at >= previous_cutoff)
-        .where(Sentiment.analyzed_at < cutoff)
+        .where(written_at >= previous_cutoff)
+        .where(written_at < cutoff)
     )
     previous_by_product: dict[UUID, list] = defaultdict(list)
     for s in previous_result.scalars().all():

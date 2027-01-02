@@ -35,7 +35,7 @@ def model(production, monkeypatch):
 def scan(api, account, engine, tables):
     """scan({"Serum": (recent scores, scores before)}) -> the answer to a merchant with these products."""
 
-    async def run(products, **params):
+    async def run(products, written=None, **params):
         merchant = await account()
         now = datetime.now(UTC)
         hours = params.get("hours", 24)
@@ -45,7 +45,7 @@ def scan(api, account, engine, tables):
                 db.add(product)
                 await db.flush()
                 for scores, at in ((recent, now), (before, now - timedelta(hours=hours))):
-                    db.add_all(_mention(tables, product, score, at - timedelta(minutes=5)) for score in scores)
+                    db.add_all(_mention(tables, product, score, at - timedelta(minutes=5), written) for score in scores)
             await db.commit()
         response = await api.get(SCAN, headers=merchant.headers, params=params)
         assert response.status_code == 200, response.text
@@ -54,7 +54,7 @@ def scan(api, account, engine, tables):
     return run
 
 
-def _mention(tables, product, score, at):
+def _mention(tables, product, score, at, written):
     return tables.Sentiment(
         product_id=product.id,
         source="reddit",
@@ -64,6 +64,7 @@ def _mention(tables, product, score, at):
         negative_score=Decimal(0),
         neutral_score=Decimal(1),
         analyzed_at=at,
+        published_at=written,
     )
 
 
@@ -102,6 +103,14 @@ async def test_a_level_needs_as_many_mentions_as_the_scheduled_alert(scan, model
     assert alert["too_few_mentions"] is not judged
     assert (answer.crises_detected, model.await_count) == ((1, 1) if judged else (0, 0))
     assert alert["ai_summary"].startswith("Reports of breakage." if judged else "Too few mentions to judge Serum")
+
+
+async def test_posts_of_last_year_are_no_crisis_of_today(scan, model):
+    """The first fetch of a new product scores posts of any age at once (BUG-739)."""
+    answer = await scan({"Serum": ([-0.8] * 10, [0.4] * 10)}, written=datetime.now(UTC) - timedelta(days=400))
+
+    assert (answer.alerts, answer.crises_detected) == ([], 0)
+    model.assert_not_awaited()
 
 
 async def test_products_with_a_verdict_come_first_and_keep_the_model(scan, model):

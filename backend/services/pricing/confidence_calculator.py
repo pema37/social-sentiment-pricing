@@ -41,7 +41,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import and_, func, select
+from sqlmodel import select
 
 from .rule_evaluator import MarketSignals
 
@@ -586,17 +586,13 @@ class ConfidenceCalculator:
         It is the spread of the posts' scores, not a change over time. Fetches the scores only,
         not the posts' texts (every generation reads them).
         """
-        from models.sentiment import Sentiment
-        from models.social_mention import SocialMention
+        from models.sentiment import Sentiment, written_at
 
         cutoff = datetime.now(UTC) - timedelta(days=days)
-        # As SignalProcessor._average_score (BUG-736): the time of the post, not that of its scoring.
-        written_at = func.coalesce(SocialMention.published_at, Sentiment.analyzed_at)
 
         result = await self.db.execute(
             select(Sentiment.compound_score)
-            .outerjoin(SocialMention, and_(SocialMention.product_id == product_id, SocialMention.url == Sentiment.url))
-            .where(Sentiment.product_id == product_id, Sentiment.analyzed_at >= cutoff, written_at >= cutoff)
+            .where(Sentiment.product_id == product_id, written_at >= cutoff)
             .order_by(written_at.desc())
             .limit(100)
         )

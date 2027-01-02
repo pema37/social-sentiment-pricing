@@ -190,6 +190,18 @@ describe('MentionCard', () => {
     expect(shownTime(old)).toBe('Nov 20');
   });
 
+  it('shows when the post was written, not when it was found', () => {
+    const post = { ...mention('2026-12-11T17:59:30Z'), published_at: '2026-12-11T15:00:00Z' };
+    const { container } = render(<MentionCard mention={post} />);
+    const time = container.querySelector('time');
+    expect(time?.textContent).toBe('3h ago');
+    expect(time?.getAttribute('datetime')).toBe('2026-12-11T15:00:00Z');
+  });
+
+  it('names the year of a post of another year', () => {
+    expect(shownTime(new Date(2024, 10, 20, 12).toISOString())).toBe('Nov 20, 2024');
+  });
+
   it.each([
     ['null (it showed the 1970 epoch, "Dec 31")', null],
     ['"garbage" (it showed "Invalid Date")', 'garbage'],

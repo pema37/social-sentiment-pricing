@@ -6,8 +6,8 @@ sources picked at random and the text "Sample mention about <product>". The dash
 page showed that analysis as the merchant's product sentiment. For a product of the merchant,
 the points now come from the product's Sentiment rows:
 
-- the window is the last WINDOW_HOURS hours, by analyzed_at (when the mention was fetched and
-  scored; Sentiment keeps no posting time), as on the alerts crisis scan;
+- the window is the last WINDOW_HOURS hours, by the time the mention was written (until 2026-12-31
+  by that of its scoring: BUG-739), as on the alerts crisis scan;
 - one point per hour that has mentions: the mean compound score, the number of mentions, the
   most common source, and the text of the hour's most negative mention as its sample;
 - the baseline (the "normal level" the detector compares with) is the mean compound score of
@@ -27,7 +27,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.product import Product
-from models.sentiment import Sentiment
+from models.sentiment import Sentiment, written_at
 from services.ai_trend_analysis.crisis_detector import SentimentDataPoint
 
 WINDOW_HOURS = 24
@@ -75,16 +75,16 @@ def _source(value: object) -> str:
 
 def hourly_points(rows: Iterable[tuple[datetime, Decimal | float, str | None, str | None]]) -> list[SentimentDataPoint]:
     """
-    One point per hour (UTC) of (analyzed_at, compound_score, source, text) rows, oldest first.
+    One point per hour (UTC) of (time, compound_score, source, text) rows, oldest first.
 
     A row without a time or a score is left out. Ties between sources go to the first name in
     alphabetical order, so the same rows always give the same point.
     """
     hours: dict[datetime, list[tuple[float, str, str | None]]] = {}
-    for analyzed_at, score, source, text in rows:
-        if not isinstance(analyzed_at, datetime) or score is None:
+    for moment, score, source, text in rows:
+        if not isinstance(moment, datetime) or score is None:
             continue
-        hour = _as_utc(analyzed_at).replace(minute=0, second=0, microsecond=0)
+        hour = _as_utc(moment).replace(minute=0, second=0, microsecond=0)
         hours.setdefault(hour, []).append((float(score), _source(source), text))
 
     points = []
@@ -124,15 +124,15 @@ class CrisisDataService:
 
         window = await self.session.execute(
             select(
-                Sentiment.analyzed_at,
+                written_at,
                 Sentiment.compound_score,
                 Sentiment.source,
                 func.substr(Sentiment.raw_text, 1, _SAMPLE_READ_LENGTH),
             )
             .where(Sentiment.product_id == product_id)
-            .where(Sentiment.analyzed_at >= window_start)
-            .where(Sentiment.analyzed_at <= now)
-            .order_by(Sentiment.analyzed_at.desc())
+            .where(written_at >= window_start)
+            .where(written_at <= now)
+            .order_by(written_at.desc())
             .limit(MAX_WINDOW_ROWS)
         )
         points = hourly_points(tuple(row) for row in window.all())
@@ -140,8 +140,8 @@ class CrisisDataService:
         before = await self.session.execute(
             select(func.avg(Sentiment.compound_score))
             .where(Sentiment.product_id == product_id)
-            .where(Sentiment.analyzed_at >= baseline_start)
-            .where(Sentiment.analyzed_at < window_start)
+            .where(written_at >= baseline_start)
+            .where(written_at < window_start)
         )
         average = before.scalar_one_or_none()
 

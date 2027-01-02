@@ -16,8 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from models.alert import Alert, AlertStatus
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.product import Product
-from models.sentiment import Sentiment
-from models.social_mention import SocialMention
+from models.sentiment import Sentiment, written_at
+from models.social_mention import SocialMention, posted_at
 from schemas.trend_analysis import RiskLevel, TrendDirection
 
 # A mean score above it, or below its negative, makes a product a trending one.
@@ -75,19 +75,19 @@ class QuickStats:
             select(Product.name, func.avg(Sentiment.compound_score), func.count())
             .join(Product, Sentiment.product_id == Product.id)
             .where(Product.user_id == user_id)
-            .where(Sentiment.analyzed_at >= start, Sentiment.analyzed_at < end)
+            .where(written_at >= start, written_at < end)
             .group_by(Product.id, Product.name)
         )
         return [(name, float(score), count) for name, score, count in result.all()]
 
     async def _mentions(self, user_id: UUID, start: datetime, end: datetime) -> int:
-        """How many posts about the merchant's products were collected from `start` until `end`."""
+        """How many posts about the merchant's products were written from `start` until `end`."""
         result = await self.db.execute(
             select(func.count())
             .select_from(SocialMention)
             .join(Product, SocialMention.product_id == Product.id)
             .where(Product.user_id == user_id)
-            .where(SocialMention.collected_at >= start, SocialMention.collected_at < end)
+            .where(posted_at >= start, posted_at < end)
         )
         return result.scalar_one()
 

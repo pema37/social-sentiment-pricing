@@ -8,13 +8,13 @@ from decimal import Decimal
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import and_, func, select
+from sqlmodel import func, select
 
 from models.competitor import Competitor
 from models.competitor_product import CompetitorProduct
 from models.integration import Integration, ProductIntegrationLink
 from models.product import Product
-from models.sentiment import Sentiment
+from models.sentiment import Sentiment, written_at
 from models.social_mention import SocialMention
 from services.integration.store_currency import comparable_prices, product_currencies
 
@@ -80,21 +80,11 @@ class SignalProcessor:
         """
         The average score of the product's posts written from `start` to `end`, None without one.
 
-        A score has only the time it was made (Sentiment.analyzed_at), which can be months after the post was
-        written: a new product's first fetch takes the newest posts there are, however old. They counted as
-        today's mood (BUG-736). So the time is that of the stored post with the score's link. A score without
-        such a post (a text the merchant had analysed) counts from the time it was made.
+        By the time of the scoring, all posts of a new product's first fetch, which can be months old, were
+        today's mood (BUG-736).
         """
-        written_at = func.coalesce(SocialMention.published_at, Sentiment.analyzed_at)
-        stmt = (
-            select(func.avg(Sentiment.compound_score))
-            .outerjoin(SocialMention, and_(SocialMention.product_id == product_id, SocialMention.url == Sentiment.url))
-            .where(
-                Sentiment.product_id == product_id,
-                Sentiment.analyzed_at >= start,  # no post is scored before it is written
-                written_at >= start,
-                written_at < end,
-            )
+        stmt = select(func.avg(Sentiment.compound_score)).where(
+            Sentiment.product_id == product_id, written_at >= start, written_at < end
         )
         average = (await self.db.execute(stmt)).scalar()
         return None if average is None else Decimal(str(average)).quantize(Decimal("0.001"))

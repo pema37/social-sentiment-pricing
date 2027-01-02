@@ -16,7 +16,7 @@ from models.alert import Alert, AlertStatus
 from models.competitor import Competitor
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.product import Product
-from models.sentiment import Sentiment
+from models.sentiment import Sentiment, written_at
 from schemas.analytics import (
     AlertAnalytics,
     DashboardOverview,
@@ -102,7 +102,7 @@ class AnalyticsService:
         result = await self.session.execute(
             select(func.count(Sentiment.id))
             .join(Product, Sentiment.product_id == Product.id)
-            .where(and_(Product.user_id == self.user_id, Sentiment.analyzed_at >= now - timedelta(hours=24)))
+            .where(and_(Product.user_id == self.user_id, written_at >= now - timedelta(hours=24)))
         )
         mentions_24h = result.scalar_one()
 
@@ -136,7 +136,7 @@ class AnalyticsService:
         latest_sentiment_sq = (
             select(
                 Sentiment.product_id,
-                func.max(Sentiment.analyzed_at).label("max_at"),
+                func.max(written_at).label("max_at"),
             )
             .where(Sentiment.product_id.in_(product_ids))
             .group_by(Sentiment.product_id)
@@ -147,7 +147,7 @@ class AnalyticsService:
                 latest_sentiment_sq,
                 and_(
                     Sentiment.product_id == latest_sentiment_sq.c.product_id,
-                    Sentiment.analyzed_at == latest_sentiment_sq.c.max_at,
+                    written_at == latest_sentiment_sq.c.max_at,
                 ),
             )
         )
@@ -159,7 +159,7 @@ class AnalyticsService:
             .where(
                 and_(
                     Sentiment.product_id.in_(product_ids),
-                    Sentiment.analyzed_at >= now - timedelta(hours=24),
+                    written_at >= now - timedelta(hours=24),
                 )
             )
             .group_by(Sentiment.product_id)
@@ -171,7 +171,7 @@ class AnalyticsService:
             select(PriceRecommendation.product_id, func.count(PriceRecommendation.id))
             .where(
                 and_(
-                    PriceRecommendation.product_id.in_([str(pid) for pid in product_ids]),
+                    PriceRecommendation.product_id.in_(product_ids),
                     PriceRecommendation.status == RecommendationStatus.PENDING,
                 )
             )
@@ -307,12 +307,12 @@ class AnalyticsService:
         # Build base query - join through Product to filter by user
         query = (
             select(
-                func.date_trunc(bucket, Sentiment.analyzed_at).label("bucket_time"),
+                func.date_trunc(bucket, written_at).label("bucket_time"),
                 func.avg(Sentiment.compound_score).label("avg_score"),
                 func.count(Sentiment.id).label("mention_count"),
             )
             .join(Product, Sentiment.product_id == Product.id)
-            .where(and_(Product.user_id == self.user_id, Sentiment.analyzed_at >= start))
+            .where(and_(Product.user_id == self.user_id, written_at >= start))
         )
 
         # Filter by product if specified
@@ -379,7 +379,7 @@ class AnalyticsService:
         result = await self.session.execute(
             select(func.avg(Sentiment.compound_score))
             .join(Product, Sentiment.product_id == Product.id)
-            .where(and_(Product.user_id == self.user_id, Sentiment.analyzed_at >= start, Sentiment.analyzed_at < end))
+            .where(and_(Product.user_id == self.user_id, written_at >= start, written_at < end))
         )
         avg_result = result.scalar_one()
 
