@@ -180,8 +180,8 @@ def redirect(location: str) -> httpx.Response:
 
 class Rows:
     """
-    Stands in for the request's AsyncSession: the route's five SELECTs get the product link, the competitor
-    and the newest entry of the price history, and once the page is read the link and that entry again (the
+    Stands in for the request's AsyncSession: the route's six SELECTs get the product link, the competitor, the
+    newest entry of the price history and our product's price, and once the page is read the link and that entry again (the
     currency of the merchant's store is not asked for: see `scrape`). Of its two commits the first gives the connection back before the page is read (BUG-726), the second saves
     what came of it.
     """
@@ -193,7 +193,7 @@ class Rows:
 
     async def execute(self, statement):
         row = self._rows.pop(0)
-        return SimpleNamespace(scalars=lambda: SimpleNamespace(first=lambda: row))
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(first=lambda: row), scalar=lambda: row)
 
     def add(self, obj) -> None:
         self.added.append(obj)
@@ -234,7 +234,7 @@ async def scrape(route, stored, monkeypatch):
 
     async def call(url: str):
         stored.link.competitor_product_url = url
-        rows = Rows(stored.link, stored.competitor, None, stored.link, None)
+        rows = Rows(stored.link, stored.competitor, None, Decimal("40.00"), stored.link, None)
         app = FastAPI()
         app.state.limiter = route.rate_limit.limiter
         app.add_exception_handler(RateLimitExceeded, route.rate_limit.rate_limit_exceeded_handler)

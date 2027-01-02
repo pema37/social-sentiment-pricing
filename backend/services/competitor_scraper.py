@@ -72,6 +72,11 @@ FIX (2026-12-21, BUG-624, BUG-626): the price read was often not the page's. "29
 as 2999 and "1 299,00 kr" as 1 (now services/price_text.py reads every price). A WooCommerce
 product on sale got its crossed-out price: the page writes that one first, and its JSON-LD, a
 "@graph", was not read. A data-price in cents, as many Shopify themes have it, was read as dollars.
+
+FIX (2026-12-31, BUG-1172): the first price read from a page was stored whatever it was. The check against
+our own price was there, but no caller said that price, and it had no lower bound: "from 0.99 a month" on the
+page of a product at 40.00 became its competitor's price, and recommendations went by it. And "$5.99 shipping",
+taken for the price by a search, kept the page's own price of 39.00 away.
 """
 
 import asyncio
@@ -1629,8 +1634,11 @@ class CompetitorScraperService:
     MAX_PRICE_INCREASE_RATIO = Decimal("5.0")
     # Minimum ratio from last known price (0.1x = 90% decrease)
     MIN_PRICE_DECREASE_RATIO = Decimal("0.1")
-    # Maximum ratio vs our product's price (competitor 20x our price is suspicious)
+    # Maximum ratio between a page's first price and our product's price: 20 times ours is suspicious, and so is
+    # a 20th of it
     MAX_COMPETITOR_VS_OUR_PRICE_RATIO = Decimal("20.0")
+    # Up to this ratio, either way, a price is near ours (as in the audits: PLAUSIBLE_PRICE_FACTOR)
+    NEAR_OUR_PRICE_RATIO = Decimal("3.0")
     # ========== END NEW ==========
 
     def __init__(self, timeout: float = 30.0, max_retries: int = 3):
@@ -1651,7 +1659,7 @@ class CompetitorScraperService:
         Args:
             competitor_product: The competitor product mapping
             competitor: The competitor entity (contains scraping config)
-            our_product_price: Our product's current price (for validation)
+            our_product_price: Our product's current price, the measure for a price that no other is known to
             last_entry: The newest entry of the listing's price history (for validation)
             our_currency: The currency our product is sold in: a shop that sells in several countries is
                 asked for the price in one of its countries
@@ -1684,20 +1692,29 @@ class CompetitorScraperService:
             # The last price is no measure for one in another currency (BUG-625). Beside the price that is
             # stored, the one the page showed last will do: either can be a mistake that the other sets
             # right, the stored one typed in, the page's misread (BUG-836).
-            last_prices = []
+            last_prices, shown = [], None
             if can_be_compared(currency, competitor_product.currency):
                 last_prices.append(competitor_product.current_price)
             if last_entry is not None and self._can_follow(last_entry, competitor_product, currency):
-                last_prices.append(last_entry.new_price)
+                shown = last_entry.new_price
+                last_prices.append(shown)
+            last_prices = [known for known in last_prices if known]
+            # Our own price is the measure for a first one. A price near ours also gets past a stored one that
+            # no page has shown: a search can have found that in a text about the shipping (BUG-1172).
+            ours = our_product_price if can_be_compared(currency, our_currency) else None
+            if not last_prices or (
+                self._is_near(price, ours) and shown is None and competitor_product.last_price_update is None
+            ):
+                last_prices.append(None)
             validations = [
                 self._validate_price(
                     price=price,
                     last_price=last_price,
-                    our_product_price=our_product_price,
+                    our_product_price=None if last_price else ours,
                     url=url,
                     currency=currency,
                 )
-                for last_price in last_prices or [None]
+                for last_price in last_prices
             ]
             validation_result = next((result for result in validations if result["valid"]), validations[0])
 
@@ -1729,6 +1746,12 @@ class CompetitorScraperService:
             # which can quote the page, and its frames hold the configured headers.
             logger.error("Scraping error for %r: %s", str(url)[:200], type(e).__name__)
             return ScrapeResult(success=False, error=UNEXPECTED)
+
+    def _is_near(self, price: Decimal, ours: Decimal | None) -> bool:
+        """Whether the price is at most NEAR_OUR_PRICE_RATIO times our own, and not below ours divided by it."""
+        if not ours or ours < 0:
+            return False
+        return ours / self.NEAR_OUR_PRICE_RATIO <= price <= ours * self.NEAR_OUR_PRICE_RATIO
 
     # ========== NEW: Price validation method ==========
     def _validate_price(
@@ -1793,15 +1816,16 @@ class CompetitorScraperService:
 
         # Check 3: Compare to our product's price (if available)
         if our_product_price and our_product_price > Decimal("0"):
-            ratio = price / our_product_price
+            highest = our_product_price * self.MAX_COMPETITOR_VS_OUR_PRICE_RATIO
+            lowest = our_product_price / self.MAX_COMPETITOR_VS_OUR_PRICE_RATIO
 
-            # Competitor being 20x our price is almost certainly a scraping error
-            if ratio > self.MAX_COMPETITOR_VS_OUR_PRICE_RATIO:
+            # Competitor being 20x our price, or a 20th of it, is almost certainly a scraping error
+            if not lowest <= price <= highest:
                 return {
                     "valid": False,
                     "reason": (
-                        f"{scraped} is {ratio:.1f}x our price {amount_text(our_product_price, currency)}. "
-                        f"This is likely a scraping error."
+                        f"{scraped} is too far from your price of {amount_text(our_product_price, currency)}, so the "
+                        "page was probably misread. If it is right, type it in"
                     ),
                 }
 

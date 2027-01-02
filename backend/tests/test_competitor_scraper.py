@@ -463,7 +463,12 @@ class TestValidatePrice:
             our_product_price=Decimal("20"),
         )
         assert result["valid"] is False
-        assert "scraping error" in result["reason"]
+        assert "Price $500.00 is too far from your price of $20.00" in result["reason"]
+
+    @pytest.mark.parametrize(("price", "valid"), [("1.99", False), ("2.00", True), ("800.00", True), ("800.01", False)])
+    def test_a_20th_of_our_price_is_as_far_as_20_times_it(self, price, valid):
+        result = self.svc._validate_price(price=Decimal(price), last_price=None, our_product_price=Decimal("40.00"))
+        assert result["valid"] is valid
 
     def test_competitor_vs_our_price_within_ratio(self):
         # 5x our price — within 20x limit
@@ -1030,6 +1035,28 @@ class TestScrapePrice:
         result = await self.svc.scrape_price(cp, comp)
         assert result.success is False
         assert "anomaly" in result.error.lower()
+
+    @pytest.mark.parametrize(
+        ("known", "our_currency", "refused"),
+        [
+            (None, "USD", True),
+            (None, None, True),  # a store that has not said its currency
+            (Decimal("0"), "USD", True),  # no price either
+            (None, "EUR", False),  # 0.99 dollars say nothing about 40.00 euros
+            (Decimal("1.05"), "USD", False),  # typed in, or read before: the measure is that one
+        ],
+    )
+    async def test_a_first_price_is_measured_against_ours(self, known, our_currency, refused):
+        self.svc._fetch_page = AsyncMock(return_value=fetched('<span class="price">$0.99</span>'))
+        result = await self.svc.scrape_price(
+            make_competitor_product(current_price=known),
+            make_competitor({"currency": "USD"}),
+            our_product_price=Decimal("40.00"),
+            our_currency=our_currency,
+        )
+        assert result.success is not refused
+        if refused:
+            assert result.error.startswith("Price anomaly: Price $0.99 is too far from your price of $40.00")
 
     @pytest.mark.asyncio
     async def test_timeout_returns_error(self, dns, net):

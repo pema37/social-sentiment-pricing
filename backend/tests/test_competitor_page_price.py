@@ -307,19 +307,50 @@ async def test_a_price_entered_with_another_currency_is_not_what_the_page_showed
 
 
 async def test_a_misread_price_that_the_merchant_corrected_begins_no_change(listing):
-    """A change of 12,930 % did not fit its column either: the page could not be read any more."""
-    await listing.read("0.99")
-    await listing.enter(current_price="129.00")
+    """A change of 10,900 % did not fit its column either: the page could not be read any more."""
+    await listing.read("2.00")
+    await listing.enter(current_price="220.00")
 
-    await listing.read("129.00")
-    await listing.read("119.00")
+    await listing.read("220.00")
+    await listing.read("200.00")
 
     assert await listing.history() == [
-        (None, "0.99", "initial"),
-        (None, "129.00", "initial"),
-        ("129.00", "119.00", "decrease"),
+        (None, "2.00", "initial"),
+        (None, "220.00", "initial"),
+        ("220.00", "200.00", "decrease"),
     ]
-    assert await listing.events() == [(129.0, 119.0)]
+    assert await listing.events() == [(220.0, 200.0)]
+
+
+@pytest.mark.parametrize(("price", "named"), [("0.99", "$0.99"), ("2095.00", "$2,095.00")])
+async def test_a_first_price_far_from_the_products_own_is_refused_until_it_is_typed_in(listing, price, named):
+    """The product costs 40.00 here. "From 0.99 a month" was its competitor's price (BUG-1172)."""
+    assert f"Price {named} is too far from your price of $40.00" in await listing.refuses(price)
+    assert (await listing.stored()).current_price is None and await listing.history() == []
+
+    await listing.enter(current_price=price)
+    await listing.read(price)
+
+    assert await listing.history() == [(None, price, "initial")]
+
+
+async def test_a_price_no_page_has_shown_gives_way_to_a_pages_near_ours(listing):
+    """A search took "$5.99 shipping" for the price: the page's own was 6.5 times that, and refused every day."""
+    await listing.enter(current_price="5.99")
+    assert "50.1x the last price $5.99" in await listing.refuses("300.00")
+
+    await listing.read("39.00")
+
+    assert await listing.history() == [(None, "39.00", "initial")]
+    assert (await listing.stored()).current_price == Decimal("39.00")
+
+
+async def test_a_price_the_page_has_shown_is_the_measure_even_for_one_near_ours(listing):
+    await listing.read("5.00")
+    assert "9.0x the last price $5.00" in await listing.refuses("45.00")
+
+    await listing.enter(current_price="5.50")  # typed in: the page has shown 5.00 all the same
+    assert "x the last price" in await listing.refuses("45.00")
 
 
 @pytest.mark.parametrize("typed", ["2.00", "3000.00"])
