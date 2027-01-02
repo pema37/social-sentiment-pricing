@@ -75,8 +75,9 @@ describe('EthWalletCard where nothing can be paid with MNEE (BUG-1142)', () => {
     mocks.apiGet.mockResolvedValue({ eth_wallet_address: WALLET, bsv_wallet_address: null });
     mocks.apiPut.mockResolvedValue({ eth_wallet_address: null, bsv_wallet_address: null });
     const { container, rerender } = render(<EthWalletCard canPay />);
-    expect(await screen.findByRole('button', { name: 'Connect Wallet' })).toBeTruthy();
-    expect(container.textContent).toContain('Connect a wallet to see your balance and make payments.');
+    // The card of a saved wallet: until it is read, there is a "Connect Wallet" too.
+    expect(await screen.findByText(/Connect a wallet to see your balance and make payments\./)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Connect Wallet' })).toBeTruthy();
 
     rerender(<EthWalletCard canPay={false} />);
     expect(screen.getByText('Wallet Address')).toBeTruthy();
