@@ -28,6 +28,7 @@ import importlib
 import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -218,7 +219,10 @@ class TestItemsLeftOutOfSyncs:
     says how much it is and offers the relink: no page shows a deleted product any more.
     """
 
-    async def test_are_counted_for_each_active_store(self, api, merchant, db, tables):
+    async def test_are_counted_for_each_active_store(self, api, merchant, db, tables, diagnostic_routes, monkeypatch):
+        # The stores are asked for the prices of what is linked
+        answer = AsyncMock(return_value=None)
+        monkeypatch.setattr(diagnostic_routes.ShopifyService, "fetch_single_product", answer)
         other = await merchant.store()  # nothing left out of this one
         store, inactive = await merchant.store(), await merchant.store("ERROR")
         [widget] = await merchant.products(1)

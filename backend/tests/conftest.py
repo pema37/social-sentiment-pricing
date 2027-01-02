@@ -4,9 +4,15 @@ Global test configuration — shared fixtures for sys.modules isolation.
 Only core.logging and core.config are handled here (autouse).
 Other modules (db.session, google.genai, etc.) stay in individual
 test files until their batch migration.
+
+And no test asks another machine than this one (autouse, asked_the_network).
 """
 
+import contextlib
+import errno
+import ipaddress
 import os
+import socket
 import sys
 import types
 from unittest.mock import MagicMock, NonCallableMock
@@ -33,6 +39,68 @@ TEST_ENCRYPTION_KEY = Fernet.generate_key().decode()
 # app took an earlier file's copy of a task, which the patches of the file being run do not reach:
 # 15 tests failed when one process ran all files, as in CI (2026-12-24). A task stays in its own app.
 celery_app_base.connect_on_app_finalize = lambda callback: callback
+
+# ─────────────────────────────────────────────────────────────────
+# NO TEST ASKS THE NETWORK
+# ─────────────────────────────────────────────────────────────────
+#
+# The code under test takes a refused connection for a shop that does not answer just now, and goes on. So a
+# test without a stand-in for the shop passed, in CI after it had asked a real address, and one of them hid a
+# fault (BUG-1173). Here only this machine can be asked. Anything else is refused, and the test that the
+# question came from fails at its end.
+
+_asked_the_network: list[str] = []
+_real_getaddrinfo = socket.getaddrinfo
+
+
+def _text(host: object) -> str:
+    return host.decode("ascii", "replace") if isinstance(host, bytes) else str(host or "localhost")
+
+
+def _address(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """None for a name that another machine would have to look up."""
+    host = "127.0.0.1" if host.rstrip(".").lower() == "localhost" else host.split("%")[0]
+    with contextlib.suppress(ValueError):
+        return ipaddress.ip_address(host)
+    with contextlib.suppress(OSError):
+        return ipaddress.IPv4Address(socket.inet_aton(host))  # 127.1 is an address too
+    return None
+
+
+def _getaddrinfo(host, *args, **kwargs):
+    if _address(_text(host)) is None:
+        _asked_the_network.append(_text(host))
+        raise socket.gaierror(socket.EAI_NONAME, "no test asks another machine")
+    return _real_getaddrinfo(host, *args, **kwargs)
+
+
+def _only_to_this_machine(method: str):
+    real = getattr(socket.socket, method)
+
+    def call(self, *args):
+        to = args[-1]  # the address is the last argument of all three; no tuple: a socket file
+        host = _text(to[0]) if isinstance(to, tuple) else "localhost"
+        address = _address(host)
+        if address is None or not (address.is_loopback or address.is_unspecified):
+            _asked_the_network.append(host)
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "no test asks another machine")
+        return real(self, *args)
+
+    return call
+
+
+socket.getaddrinfo = _getaddrinfo
+for _method in ("connect", "connect_ex", "sendto"):
+    setattr(socket.socket, _method, _only_to_this_machine(_method))
+
+
+@pytest.fixture(autouse=True)
+def asked_the_network():
+    """The machines the test has asked for. One that means to ask takes them out of the list."""
+    yield _asked_the_network
+    asked, _asked_the_network[:] = sorted(set(_asked_the_network)), []
+    assert asked == [], "the code under test asked the network; give the test a stand-in for what it asks"
+
 
 # ─────────────────────────────────────────────────────────────────
 # AUTOUSE FIXTURES — core.logging + core.config only
