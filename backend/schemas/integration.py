@@ -15,7 +15,7 @@ from enum import StrEnum
 from typing import Any, Self
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 from schemas.common import StoredNumbers
 from schemas.product import MAX_PRICE
@@ -23,6 +23,7 @@ from schemas.product import MAX_PRICE
 # The one rule for what a Shopify shop is. A pure module (no I/O, no settings); it lives
 # with the Shopify client because that is where the rule protects the requests.
 from services.integration.shopify_auth import InvalidShopDomainError, normalize_shop_domain
+from services.integration.store_currency import store_currency
 
 # ==================== Enums ====================
 
@@ -189,6 +190,11 @@ class IntegrationResponse(BaseModel):
     settings: dict[str, Any]
     created_at: datetime
     updated_at: datetime
+
+    @computed_field(description="Of the store's prices, ISO 4217; null until a sync has asked the store")
+    @property
+    def currency(self) -> str | None:
+        return store_currency(self.settings)
 
 
 class IntegrationListResponse(BaseModel):

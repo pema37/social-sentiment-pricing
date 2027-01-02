@@ -42,22 +42,22 @@ class TestFormatProducts:
         return SimpleNamespace(id="prod-1", name=name, category=category, current_price=price, base_price="1.00")
 
     def test_empty_list(self):
-        assert DataFormatter.format_products([]) == "No products"
+        assert DataFormatter.format_products([], {}) == "No products"
 
     def test_a_line_has_the_id_the_model_must_answer(self):
-        assert DataFormatter.format_products([self.product()]) == "- Widget (product_id: prod-1): 29.99"
+        assert DataFormatter.format_products([self.product()], {}) == "- Widget (product_id: prod-1): 29.99"
 
     def test_a_category_is_named(self):
-        result = DataFormatter.format_products([self.product(category="Toys")])
-        assert result == "- Widget (product_id: prod-1): 29.99, category: Toys"
-        assert "category" not in DataFormatter.format_products([self.product(category="")])
+        result = DataFormatter.format_products([self.product(category="Toys")], {"prod-1": "CAD"})
+        assert result == "- Widget (product_id: prod-1): 29.99 CAD, category: Toys"
+        assert "category" not in DataFormatter.format_products([self.product(category="")], {})
 
     def test_a_name_stays_on_its_line(self):
-        assert DataFormatter.format_products([self.product(name="A\n## B")]).startswith("- A ## B (")
+        assert DataFormatter.format_products([self.product(name="A\n## B")], {}).startswith("- A ## B (")
 
     @pytest.mark.parametrize(("count", "last"), [(20, "- P19 (product_id: prod-1): 29.99"), (30, "(and 10 more)")])
     def test_lists_twenty_and_counts_the_rest(self, count, last):
-        lines = DataFormatter.format_products([self.product(name=f"P{n}") for n in range(count)]).split("\n")
+        lines = DataFormatter.format_products([self.product(name=f"P{n}") for n in range(count)], {}).split("\n")
         assert (len(lines), lines[-1]) == (min(count, 21), last)
 
 

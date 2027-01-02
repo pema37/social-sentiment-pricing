@@ -407,6 +407,25 @@ class TestGeneratePricingExplanation:
         assert result["ai_generated"] is True
 
     @pytest.mark.asyncio
+    async def test_the_prices_name_another_currency(self):
+        svc = _make_service(gemini_client=MagicMock())
+        svc._generate = AsyncMock(side_effect=Exception("AI down"))
+
+        result = await svc.generate_pricing_explanation(
+            product_name="Widget",
+            current_price=20,
+            suggested_price=18.5,
+            competitor_prices=[18, 19],
+            currency="GBP",
+        )
+
+        asked = str(svc._generate.await_args)
+        for amount in ("20.00 GBP", "18.50 GBP", "decrease by 1.50 GBP", "Competitor Average: 18.50 GBP"):
+            assert amount in asked
+        assert "18.50 GBP" in result["explanation"]
+        assert "$" not in asked + result["explanation"]
+
+    @pytest.mark.asyncio
     async def test_ai_failure_returns_fallback(self):
         svc = _make_service(gemini_client=MagicMock())
         svc._generate = AsyncMock(side_effect=Exception("AI down"))

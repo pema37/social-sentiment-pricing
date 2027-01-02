@@ -167,11 +167,17 @@ async def test_an_answer_without_the_new_price_is_no_success(shopify, answer):
     assert response.error == "Price verification failed: Could not read the store's price after the update"
 
 
-@pytest.mark.parametrize("after", [product_answer(("2", "40.00")), GONE], ids=["another price", "product gone"])
-async def test_a_check_that_reads_something_else_still_fails(shopify, after):
+@pytest.mark.parametrize(
+    ("after", "said"),
+    [
+        pytest.param(product_answer(("2", "40.00")), "Expected 39.20, but Shopify shows 40.00", id="another price"),
+        pytest.param(GONE, "Could not fetch product after update", id="product gone"),
+    ],
+)
+async def test_a_check_that_reads_something_else_still_fails(shopify, after, said):
     response = await update(shopify, product_answer(("2", "40.00")), updated_answer("39.20"), after)
 
-    assert response.result.value == "failed"
+    assert (response.result.value, response.error) == ("failed", f"Price verification failed: {said}")
 
 
 @pytest.mark.parametrize("others", [("1", "39.20"), ("1", "55.00")], ids=["same price", "another price"])

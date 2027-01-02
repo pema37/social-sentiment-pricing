@@ -110,10 +110,10 @@ async def generate_prospect_pdf(payload: ProspectPDFRequest, request: Request):
     # Rebuild the full audit
     service = ProspectAuditService()
 
-    products = payload.products or []
+    products, currency = payload.products or [], None
 
     if payload.store_url:
-        _store_name, products = await service._fetch_shopify_products(payload.store_url)
+        _store_name, products, currency = await service._fetch_shopify_products(payload.store_url)
 
     if not products:
         raise HTTPException(status_code=422, detail="Could not fetch products from the provided store URL.")
@@ -148,6 +148,7 @@ async def generate_prospect_pdf(payload: ProspectPDFRequest, request: Request):
                 product_name=r.name,
                 sku=r.sku,
                 category=None,
+                currency=currency,
                 current_price=r.your_price,
                 current_competitor_avg=r.market_avg_price,
                 current_gap_percent=r.gap_percent,
@@ -178,6 +179,7 @@ async def generate_prospect_pdf(payload: ProspectPDFRequest, request: Request):
             analysis_period_start=now,
             analysis_period_end=now,
             assumed_daily_units=DEFAULT_DAILY_UNITS,
+            currency=currency,
             total_estimated_impact=total_impact.quantize(Decimal("0.01")),
             total_lost_revenue=sum((s.estimated_lost_revenue for s in sku_results), Decimal("0")).quantize(
                 Decimal("0.01")

@@ -333,6 +333,12 @@ async def test_a_wrong_price_that_was_typed_in_gives_way_to_the_pages(listing, t
     assert (await listing.stored()).current_price == Decimal("30.00")
 
 
+async def test_the_refusal_names_the_currency(listing):
+    """BUG-687: a merchant reads it, and euros had a "$"."""
+    await listing.read("30.00", currency="EUR")
+    assert "Price 3,000.00 EUR is 100.0x the last price 30.00 EUR." in await listing.refuses("3000.00", currency="EUR")
+
+
 async def test_a_price_far_from_all_that_is_known_is_refused(listing):
     await listing.read("30.00", currency="USD")
     assert "100.0x the last price $30.00" in await listing.refuses("3000.00", currency="USD")

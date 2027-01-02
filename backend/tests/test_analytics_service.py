@@ -417,6 +417,13 @@ class TestGetDashboardOverview:
 # ──────────────────────────────────────────────
 # get_product_summaries
 # ──────────────────────────────────────────────
+@pytest.fixture
+def stores_in_cad(monkeypatch):
+    currencies = AsyncMock(side_effect=lambda _db, product_ids: dict.fromkeys(product_ids, "CAD"))
+    monkeypatch.setattr("services.analytics.analytics_service.product_currencies", currencies)
+
+
+@pytest.mark.usefixtures("stores_in_cad")
 class TestGetProductSummaries:
     # session.execute is awaited once for the products and then once per batch
     # query: latest sentiment score, mentions in the last 24h, pending
@@ -444,6 +451,7 @@ class TestGetProductSummaries:
         assert len(result) == 1
         assert result[0].id == str(product.id)
         assert result[0].name == "Test Product"
+        assert result[0].currency == "CAD"
         assert result[0].sentiment_score == 0.85
         assert result[0].mention_count_24h == 5
         assert result[0].has_pending_recommendation is True

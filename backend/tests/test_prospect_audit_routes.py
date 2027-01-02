@@ -61,6 +61,7 @@ SAFE_DISPOSITION = re.compile(r'^attachment; filename="pricing-audit-[a-z0-9]+(-
 EMPTY_TEASER = {
     "total_products_found": 0,
     "products_with_market_data": 0,
+    "currency": None,
     "estimated_monthly_impact": "0",
     "products_overpriced": 0,
     "products_underpriced": 0,
@@ -117,6 +118,7 @@ class RemoteStore:
 
     def __init__(self):
         self.body: str | bytes = '{"products": []}'
+        self.pages: dict[str, str] = {}  # of other paths
         self.delay = 0.0  # seconds before the answer
         self.urls: list[str] = []
         self.addresses: list[str] = []
@@ -131,7 +133,7 @@ class RemoteStore:
         self.addresses.append(request.url.host)
         if self.delay:
             await asyncio.sleep(self.delay)
-        return httpx.Response(200, content=self.body)
+        return httpx.Response(200, content=self.pages.get(request.url.path, self.body))
 
     def getaddrinfo(self, host, *args, **kwargs):
         self.lookups.append(host)
@@ -272,6 +274,21 @@ class TestAuditPdf:
 
         assert response.status_code == 200, response.text
         assert "Lost Revenue: $90,000" in drawn_text(response.content)  # 3 x 1,000 x 30 days
+
+    def test_the_amounts_of_a_store_are_in_its_currency(self, client, remote_store):
+        """BUG-687: pounds were shown with a "$"."""
+        rows = [{"title": "Gold ring", "handle": "gold-ring", "variants": [{"price": "1000.00"}]}]
+        rows += [{"title": f"Ring {name}", "variants": [{"price": "10.00"}]} for name in "abcdefghi"]
+        remote_store.serve(*rows)
+        variant = {"price": "1000.00", "price_currency": "GBP"}
+        remote_store.pages["/products/gold-ring.json"] = json.dumps({"product": {"variants": [variant]}})
+
+        teaser, pdf = audit_both(client, SHOP)
+
+        assert teaser.json()["currency"] == "GBP"
+        shown = drawn_text(pdf.content)
+        assert "Lost Revenue: 90,000 GBP" in shown
+        assert not any("$" in line for line in shown)
 
     @pytest.mark.parametrize(
         "company_name",

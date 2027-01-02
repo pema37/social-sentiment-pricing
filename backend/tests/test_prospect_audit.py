@@ -364,10 +364,52 @@ def fake_dns():
 
 
 async def fetch(store_url: str):
-    return await ProspectAuditService()._fetch_shopify_products(store_url)
+    return (await ProspectAuditService()._fetch_shopify_products(store_url))[:2]
 
 
 # ── Shopify URL Tests ─────────────────────────────────────────
+
+
+class TestTheStoresCurrency:
+    """Its catalogue names none, so every amount of the audit was shown in dollars (BUG-687)."""
+
+    CATALOGUE = {"products": [{"title": "Mug", "handle": "mug", "variants": [{"price": "12.00"}]}]}
+    ASKED = ["https://shop.example/products.json?limit=250", "https://shop.example/products/mug.json"]
+
+    @staticmethod
+    async def teaser():
+        return await ProspectAuditService().generate_teaser(ProspectAuditRequest(store_url="shop.example"))
+
+    @pytest.mark.parametrize(
+        ("variant", "currency"),
+        [
+            ({"price": "12.00", "price_currency": "GBP"}, "GBP"),
+            ({"price": "15.00", "price_currency": "EUR"}, None),  # what the store shows another country
+            ({"price": "12.00"}, None),
+        ],
+    )
+    async def test_it_is_the_one_its_first_product_names(self, fake_dns, variant, currency):
+        with internet(in_turn(ok(self.CATALOGUE), ok({"product": {"variants": [variant]}}))) as net:
+            teaser = await self.teaser()
+
+        assert (teaser.currency, teaser.total_products_found) == (currency, 1)
+        assert net.urls == self.ASKED
+
+    async def test_a_store_that_does_not_answer_costs_only_the_currency(self, fake_dns, monkeypatch):
+        monkeypatch.setattr(prospect_service, "CURRENCY_DEADLINE_SECONDS", 0.1)
+
+        async def answer(request):
+            if request.url.path != "/products.json":
+                await asyncio.sleep(REMOTE_DELAY)
+            return ok(self.CATALOGUE)
+
+        started = time.monotonic()
+        with internet(answer) as net:
+            teaser = await self.teaser()
+
+        assert (teaser.currency, teaser.total_products_found) == (None, 1)
+        assert net.urls == self.ASKED
+        assert time.monotonic() - started < REMOTE_DELAY - 1  # not waited for
 
 
 class TestShopifyScraper:

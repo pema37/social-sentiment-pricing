@@ -41,6 +41,7 @@ class ProductSummary(BaseModel):
     sku: str | None = None
     current_price: Decimal
     base_price: Decimal
+    currency: str | None = None  # of both prices, ISO 4217; None while no store has said it
     price_change_percent: float
     sentiment_score: float | None = None
     mention_count_24h: int = 0

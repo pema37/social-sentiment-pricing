@@ -18,6 +18,7 @@ from typing import Any
 from core.ai_payer import one_more_ai_call
 from core.ai_spend import ai_spend_left, count_ai_spend
 from core.config import settings
+from services.price_text import amount_text
 
 logger = logging.getLogger(__name__)
 
@@ -575,10 +576,11 @@ Focus on benefits over features, emotional connection, natural keyword integrati
         sentiment_score: float | None = None,
         competitor_prices: list[float] | None = None,
         factors: list[str] | None = None,
+        currency: str | None = None,
     ) -> dict:
-        """Generate human-readable explanation for a price recommendation."""
+        """Generate human-readable explanation for a price recommendation. currency: of all the prices, ISO 4217."""
         if not self.is_available():
-            return self._fallback_pricing_explanation(product_name, current_price, suggested_price, factors)
+            return self._fallback_pricing_explanation(product_name, current_price, suggested_price, factors, currency)
 
         price_change = suggested_price - current_price
         direction = "increase" if price_change > 0 else "decrease" if price_change < 0 else "maintain"
@@ -597,9 +599,9 @@ Be specific, data-driven, and actionable."""
         user_message = f"""Explain this price recommendation:
 
 Product: {product_name}
-Current Price: ${current_price:.2f}
-Suggested Price: ${suggested_price:.2f}
-Change: {direction} by ${abs(price_change):.2f}"""
+Current Price: {amount_text(current_price, currency)}
+Suggested Price: {amount_text(suggested_price, currency)}
+Change: {direction} by {amount_text(abs(price_change), currency)}"""
 
         if sentiment_score is not None:
             sentiment_label = (
@@ -608,7 +610,7 @@ Change: {direction} by ${abs(price_change):.2f}"""
             user_message += f"\nSocial Sentiment: {sentiment_label} ({sentiment_score:.2f})"
         if competitor_prices:
             avg_competitor = sum(competitor_prices) / len(competitor_prices)
-            user_message += f"\nCompetitor Average: ${avg_competitor:.2f}"
+            user_message += f"\nCompetitor Average: {amount_text(avg_competitor, currency)}"
         if factors:
             user_message += f"\nFactors considered: {', '.join(factors)}"
 
@@ -627,15 +629,20 @@ Change: {direction} by ${abs(price_change):.2f}"""
             }
         except Exception as e:
             logger.warning("AI pricing explanation failed: %s", _error_summary(e))
-            return self._fallback_pricing_explanation(product_name, current_price, suggested_price, factors)
+            return self._fallback_pricing_explanation(product_name, current_price, suggested_price, factors, currency)
 
     def _fallback_pricing_explanation(
-        self, product_name: str, current_price: float, suggested_price: float, factors: list[str] | None
+        self,
+        product_name: str,
+        current_price: float,
+        suggested_price: float,
+        factors: list[str] | None,
+        currency: str | None = None,
     ) -> dict:
         """Fallback when AI is unavailable."""
         price_change = suggested_price - current_price
         return {
-            "explanation": f"Based on current market conditions, we recommend {'raising' if price_change > 0 else 'lowering'} the price to ${suggested_price:.2f}.",
+            "explanation": f"Based on current market conditions, we recommend {'raising' if price_change > 0 else 'lowering'} the price to {amount_text(suggested_price, currency)}.",
             "key_factors": factors or ["Market analysis", "Sentiment data"],
             "confidence_reason": "Based on available data",
             "ai_generated": False,

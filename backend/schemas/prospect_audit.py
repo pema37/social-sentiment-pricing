@@ -91,6 +91,9 @@ class ProspectAuditTeaser(BaseModel):
     products_with_market_data: int
 
     # Headline numbers (the hook)
+    currency: str | None = Field(
+        default=None, description="Of every amount here, ISO 4217; null when the store does not say, and for a list"
+    )
     estimated_monthly_impact: Decimal = Field(description="Projected monthly loss from pricing gaps")
     assumed_daily_units: int = Field(description="Sales a day of every product that the estimate assumes")
     products_overpriced: int

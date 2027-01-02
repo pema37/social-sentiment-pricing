@@ -143,7 +143,7 @@ async def test_a_price_the_store_did_not_keep_is_a_failure_whatever_its_answer_s
     response = await woo.update(variation_id)
 
     assert response.result.value == "failed"
-    assert response.error == "Price verification failed: Expected $25.0, but WooCommerce shows $19.99"
+    assert response.error == "Price verification failed: Expected 25.00, but WooCommerce shows 19.99"
 
 
 @pytest.mark.parametrize("unreadable", UNREADABLE)

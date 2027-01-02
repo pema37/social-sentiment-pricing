@@ -45,6 +45,7 @@ def _make_analyzer():
     analyzer.collector.get_recent_competitor_activities = AsyncMock(return_value=[])
     analyzer.collector.get_current_alerts = AsyncMock(return_value=[])
     analyzer.collector.get_min_margin_percent = AsyncMock(return_value=Decimal("10.0"))
+    analyzer.collector.get_currencies = AsyncMock(return_value={})
 
     # Mock formatter (all static/sync)
     analyzer.formatter = MagicMock()
@@ -211,7 +212,7 @@ class TestAnalyze:
             mock_ai.call = AsyncMock(return_value=({}, "gemini"))
             await analyzer.analyze(user_id="user-1")
 
-        analyzer.formatter.format_products.assert_called_once_with([talked_about, quiet])
+        analyzer.formatter.format_products.assert_called_once_with([talked_about, quiet], {})
 
     @pytest.mark.asyncio
     async def test_calls_ai_with_correct_model(self):
@@ -407,7 +408,7 @@ class TestDetectRisks:
             mock_ai.call = AsyncMock(return_value=({}, "openai"))
             await analyzer.detect_risks(user_id="user-1")
 
-        analyzer.formatter.format_products.assert_called_once_with(products)
+        analyzer.formatter.format_products.assert_called_once_with(products, {})
         analyzer.formatter.format_negative_mentions.assert_called_once_with(neg_mentions)
 
     @pytest.mark.asyncio

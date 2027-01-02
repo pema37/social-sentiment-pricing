@@ -14,7 +14,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -43,6 +43,7 @@ async def sqlite(sqlite):
         "pricing_rule.PricingRule",
         "pricing_settings.PricingSettings",
         "price_recommendation.PriceRecommendation",
+        "recommendation_outcome.RecommendationOutcome",
     )
     more = [getattr(importlib.import_module(f"models.{name.split('.')[0]}"), name.split(".")[1]) for name in names]
 
@@ -686,3 +687,188 @@ async def test_the_hourly_check_sees_no_difference_between_two_currencies(mercha
     await tasks._check_competitor_prices()
 
     assert [call.args[0] for call in queued.call_args_list] == [str(in_dollars)]
+
+
+# ---------------------------------------------------------------------------
+# The merchant's own prices name their currency (BUG-687, 2026-12-31)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def client_of(make_app, merchant):
+    def client(name, **replaced):
+        routes = _routes(name)
+        for attribute, value in replaced.items():
+            setattr(routes, attribute, value)
+        return make_app(routes, session=merchant.sessions, user=SimpleNamespace(id=merchant.id))
+
+    return client
+
+
+@pytest_asyncio.fixture
+async def in_cad_and_gbp(merchant):
+    """A product in Canadian dollars and one in pounds."""
+    shops = (("CAD", f"https://{SHOP}"), ("GBP", "https://second.myshopify.com"))
+    return [await merchant.product(await merchant.store(code, url=url)) for code, url in shops]
+
+
+async def test_a_products_answer_names_the_currency_of_its_prices(client_of, merchant, in_cad_and_gbp):
+    in_cad, in_gbp = in_cad_and_gbp
+    without_a_link = await merchant.product()
+    client, url = client_of("products"), "/api/v1/integrations/products"
+
+    listed = (await client.get(url)).json()["items"]
+    one = (await client.get(f"{url}/{in_gbp}")).json()
+    edited = (await client.patch(f"{url}/{in_cad}", json={"name": "Cup"})).json()
+
+    assert {item["id"]: item["currency"] for item in listed} == {
+        str(in_cad): "CAD",
+        str(in_gbp): "GBP",
+        str(without_a_link): None,
+    }
+    assert (one["currency"], edited["currency"], edited["name"]) == ("GBP", "CAD", "Cup")
+
+
+async def test_the_model_explains_a_price_in_the_products_currency(client_of, in_cad_and_gbp, monkeypatch):
+    explain = AsyncMock(return_value={"explanation": "Two shops sell it for less.", "ai_generated": True})
+    generator = importlib.import_module("services.ai_generator").ai_generator
+    monkeypatch.setattr(generator, "is_available", lambda: True)
+    monkeypatch.setattr(generator, "generate_pricing_explanation", explain)
+    client = client_of("products", grant_ai_calls=lambda _user_id: 1)
+
+    answer = await client.get(f"/api/v1/integrations/products/{in_cad_and_gbp[0]}/price-suggestion?use_ai=true")
+
+    assert answer.json()["reasoning"] == "Two shops sell it for less."
+    assert explain.await_args.kwargs["currency"] == "CAD"
+
+
+@pytest.mark.parametrize("by_rule", [True, False])
+async def test_a_recommendation_names_the_currency_of_its_prices(merchant, competitor_price, by_rule):
+    product = await merchant.product(await merchant.store("CAD"))
+    await competitor_price(product, "8.00", "CAD")
+    if by_rule:
+        rules = importlib.import_module("models.pricing_rule")
+        await merchant._add(
+            rules.PricingRule(
+                user_id=merchant.id,
+                name="Undercut",
+                applies_to_all_products=True,
+                rule_type=rules.RuleType.COMPETITOR_RELATIVE,
+                action=rules.RuleAction.UNDERCUT_COMPETITOR,
+                action_value=Decimal("5"),
+                max_change_percent=Decimal("50"),
+            )
+        )
+    recommendations = importlib.import_module("services.pricing.recommendation_service").RecommendationService
+    answer = importlib.import_module("schemas.pricing").PriceRecommendationResponse
+
+    async with merchant.sessions() as session:
+        service = recommendations(session)
+        service.price_sync.sync_product_price = AsyncMock(return_value=False)
+        service._try_ie_recommendation = AsyncMock(return_value=None)
+        row = await session.get(merchant.tables.Product, product)
+        made = await service.generate_recommendation(row, merchant.id, apply_automatically=False)
+        named = answer.model_validate(made)
+        made.factors = {name: value for name, value in made.factors.items() if name != "currency"}
+        from_before = answer.model_validate(made)
+
+    assert (made.triggered_rule_id is not None) is by_rule
+    assert (named.currency, from_before.currency) == ("CAD", None)
+    assert "10.00 CAD" in made.reasoning and "8.00 CAD" in made.reasoning
+    assert "$" not in made.reasoning
+
+
+async def test_an_outcome_names_the_currency_of_its_prices(client_of, merchant, in_cad_and_gbp):
+    recommendation = importlib.import_module("models.price_recommendation").PriceRecommendation
+    outcome = importlib.import_module("models.recommendation_outcome").RecommendationOutcome
+    ids = []
+    for product in in_cad_and_gbp:
+        made = await merchant._add(
+            recommendation(
+                user_id=merchant.id,
+                product_id=product,
+                current_price=Decimal("10"),
+                recommended_price=Decimal("9"),
+                change_percent=Decimal("-10"),
+                confidence_score=Decimal("0.7"),
+                reasoning="Two shops sell it for less.",
+                valid_until=datetime.now(UTC) + timedelta(days=1),
+            )
+        )
+        ids.append(
+            await merchant._add(
+                outcome(
+                    user_id=merchant.id,
+                    recommendation_id=made,
+                    product_id=product,
+                    price_before=Decimal("10"),
+                    price_after=Decimal("9"),
+                    price_change_percent=Decimal("-10"),
+                    original_confidence=Decimal("0.7"),
+                    price_applied_at=datetime.now(UTC),
+                )
+            )
+        )
+    client = client_of("pricing/outcomes")
+
+    listed = (await client.get("/api/v1/integrations/")).json()["items"]
+    one = (await client.get(f"/api/v1/integrations/{ids[1]}")).json()
+
+    assert {item["id"]: item["currency"] for item in listed} == {str(ids[0]): "CAD", str(ids[1]): "GBP"}
+    assert (one["id"], one["currency"]) == (str(ids[1]), "GBP")
+
+
+async def test_an_audit_adds_up_the_products_of_one_currency(merchant, in_cad_and_gbp, competitor_price):
+    module = importlib.import_module("services.retrospective_audit_service")
+    request = importlib.import_module("schemas.retrospective_audit").AuditRequest
+    in_cad, in_gbp = in_cad_and_gbp
+    await competitor_price(in_cad, "8.00", "CAD")
+    await competitor_price(in_gbp, "8.00", "GBP")
+
+    class TextId(str):
+        """The user's id as the audit's routes give it: SQLite takes no plain text for it."""
+
+        hex = property(lambda text: UUID(text).hex)
+
+    async with merchant.sessions() as session:
+        service = module.RetrospectiveAuditService(session, TextId(merchant.id))
+        audits = [await service.generate_audit(request(product_ids=ids)) for ids in ([in_gbp], [in_cad, in_gbp])]
+
+    for audit, currency, left_out in zip(audits, ("GBP", "CAD"), (0, 1), strict=True):
+        its_own = next(sku for sku in audit.sku_results if sku.currency == currency)
+        summary = audit.summary
+        assert (summary.currency, summary.products_in_other_currencies) == (currency, left_out)
+        assert summary.total_products_analyzed == 1
+        assert summary.total_estimated_impact == its_own.total_estimated_impact > 0
+    assert {sku.product_id: sku.currency for sku in audits[1].sku_results} == {in_cad: "CAD", in_gbp: "GBP"}
+
+
+async def test_a_store_names_the_currency_it_sells_in(client_of, merchant):
+    ids = [await merchant.store("CAD"), await merchant.store(url="https://new.myshopify.com")]
+    client = client_of("integrations/crud")
+
+    listed = (await client.get("/api/v1/integrations/")).json()["integrations"]
+    one = (await client.get(f"/api/v1/integrations/{ids[0]}")).json()
+
+    assert {store["id"]: store["currency"] for store in listed} == {str(ids[0]): "CAD", str(ids[1]): None}
+    assert one["currency"] == "CAD"
+
+
+async def test_the_stores_of_a_product_name_their_currency(client_of, in_cad_and_gbp):
+    client, url = client_of("product_sync"), "/api/v1/integrations/products"
+
+    linked = [(await client.get(f"{url}/{product}/sync-status")).json()["links"] for product in in_cad_and_gbp]
+
+    assert [[link["currency"] for link in links] for links in linked] == [["CAD"], ["GBP"]]
+
+
+async def test_the_diagnosis_of_the_stores_names_the_currencies(client_of, merchant, in_cad_and_gbp):
+    client = client_of("diagnostic", _get_live_external_price_for_link=AsyncMock(return_value=None))
+
+    answer = (await client.get("/api/v1/integrations/diagnostic/integration-health")).json()
+
+    said = {
+        product_id: (product["currency"], [link["currency"] for link in product["platforms_linked"]])
+        for product_id, product in answer["products"].items()
+    }
+    assert said == {str(in_cad_and_gbp[0]): ("CAD", ["CAD"]), str(in_cad_and_gbp[1]): ("GBP", ["GBP"])}

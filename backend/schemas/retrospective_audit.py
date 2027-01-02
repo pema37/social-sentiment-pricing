@@ -63,6 +63,8 @@ class SKUAuditResult(BaseModel):
     sku: str | None = None
     category: str | None = None
 
+    currency: str | None = Field(default=None, description="Of its amounts, ISO 4217; null when not known")
+
     # Current snapshot
     current_price: Decimal
     current_competitor_avg: Decimal | None = None
@@ -111,6 +113,11 @@ class AuditSummary(BaseModel):
 
     # Every amount below rests on it: whoever shows one says so (BUG-738).
     assumed_daily_units: int = Field(description="Sales a day assumed for every product; not its real sales")
+
+    currency: str | None = Field(default=None, description="Of every amount below, ISO 4217; null when not known")
+    products_in_other_currencies: int = Field(
+        default=0, description="Products of sku_results that count in none of the figures here"
+    )
 
     # The headline number: "You left $X on the table"
     total_estimated_impact: Decimal

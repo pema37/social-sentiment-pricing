@@ -424,3 +424,20 @@ class TestHostileTexts:
         limit = price_text.MAX_NUMBERS
         assert price_in_label("1.2.3 " * (limit - 1) + "$5.00") == Decimal("5.00")
         assert price_in_label("1.2.3 " * limit + "$5.00") is None
+
+
+@pytest.mark.parametrize(
+    ("amount", "currency", "text"),
+    [
+        (Decimal("1234.5"), "CAD", "1,234.50 CAD"),
+        (Decimal("1234.5"), "USD", "$1,234.50"),
+        (19.999, "eur", "20.00 EUR"),
+        *[(Decimal("20"), unknown, "$20.00") for unknown in (None, "", "€")],  # as before BUG-687
+    ],
+)
+def test_an_amount_for_people_names_its_currency(amount, currency, text):
+    assert price_text.amount_text(amount, currency) == text
+
+
+def test_an_amount_for_people_without_its_decimals():
+    assert price_text.amount_text(Decimal("12400.40"), "JPY", decimals=0) == "12,400 JPY"

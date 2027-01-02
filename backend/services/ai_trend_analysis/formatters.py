@@ -40,14 +40,14 @@ class DataFormatter:
     # ==========================================
 
     @staticmethod
-    def format_products(products: list[Product]) -> str:
-        """Format products for AI prompt."""
+    def format_products(products: list[Product], currencies: dict[str, str]) -> str:
+        """Format products for AI prompt; `currencies` by their ids, as far as they are known."""
         if not products:
             return "No products"
 
         lines = []
         for p in products:
-            line = f"- {_line(p.name)} (product_id: {p.id}): {p.current_price}"
+            line = f"- {_line(p.name)} (product_id: {p.id}): {p.current_price} {currencies.get(str(p.id), '')}".rstrip()
             if p.category:
                 line += f", category: {_line(p.category)}"
             lines.append(line)

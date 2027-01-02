@@ -159,6 +159,18 @@ class TestGenerateAuditPdf:
         assert footer_pages(shown) == [(1, 1)]  # the {nb} placeholder was replaced by the real total
         assert not any("{nb}" in line for line in shown)
 
+    def test_the_amounts_name_another_currency(self):
+        skus = [_sku("Blue Widget"), _sku("Red Widget")]
+        skus[0].currency, skus[1].currency = "EUR", "GBP"
+        audit = _audit(skus)
+        audit.summary.currency, audit.summary.products_in_other_currencies = "EUR", 1
+
+        shown = drawn_text(generate_audit_pdf(audit))
+
+        assert any(line.endswith(" EUR") for line in shown) and any(line.endswith(" GBP") for line in shown)
+        assert "Products sold in another currency, not counted: 1" in shown
+        assert not any("$" in line for line in shown)
+
     def test_missing_average_gap_is_drawn_as_a_hyphen(self):
         """
         The prospect route always passes avg_overpriced_gap_percent=None, which the

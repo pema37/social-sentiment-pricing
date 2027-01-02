@@ -42,6 +42,8 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+from services.price_text import amount_text
+
 if TYPE_CHECKING:
     from uuid import UUID
 
@@ -335,10 +337,7 @@ def _name(text: object, fallback: str) -> str:
 
 
 def _price(value: float | None, currency: str | None) -> str:
-    if value is None:
-        return "?"
-    code = one_line(currency).upper()[:3]
-    return f"${value:,.2f}" if code in ("", "USD") else f"{value:,.2f} {code}"
+    return "?" if value is None else amount_text(value, currency)
 
 
 def _percent(value: float | None, decimals: int = 1) -> str:
@@ -357,13 +356,13 @@ def event_line(event: AlertEvent) -> str:
     if event.alert_type == PRICE_RECOMMENDATION:
         confidence = f", {event.confidence:.0%} confidence" if event.confidence is not None else ""
         return (
-            f"{product}: {_price(event.old_value, None)} to {_price(event.new_value, None)} "
+            f"{product}: {_price(event.old_value, event.currency)} to {_price(event.new_value, event.currency)} "
             f"({_percent(event.change_percent)}){confidence}"
         )
     if event.alert_type == PRICE_APPLIED:
         how = {True: ", applied automatically", False: ", approved"}.get(event.automatic, "")
         return (
-            f"{product}: {_price(event.old_value, None)} to {_price(event.new_value, None)} "
+            f"{product}: {_price(event.old_value, event.currency)} to {_price(event.new_value, event.currency)} "
             f"({_percent(event.change_percent)}){how}"
         )
     if event.alert_type in (SENTIMENT_DROP, SENTIMENT_SPIKE):

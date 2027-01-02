@@ -619,7 +619,7 @@ class WooCommerceService(EcommerceService):
                 return {
                     "success": False,
                     "actual_price": actual_price,
-                    "error": f"Expected ${expected_price}, but WooCommerce shows ${actual_price}",
+                    "error": f"Expected {expected_price:.2f}, but WooCommerce shows {actual_price:.2f}",
                 }
 
         except SoftTimeLimitExceeded:

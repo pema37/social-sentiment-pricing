@@ -159,6 +159,12 @@ def currency_code(value: object) -> str | None:
     return code if re.fullmatch("[A-Z]{3}", code) else None
 
 
+def amount_text(amount: Decimal | float, currency: str | None, decimals: int = 2) -> str:
+    """An amount for people: "1,234.50 CAD", and "$1,234.50" for US dollars and while the currency is not known."""
+    number, code = f"{amount:,.{decimals}f}", currency_code(currency) or "USD"
+    return f"${number}" if code == "USD" else f"{number} {code}"
+
+
 def can_be_compared(currency: str | None, other: str | None) -> bool:
     """Whether two prices in these currencies can be compared: not when both are known and differ."""
     one, two = currency_code(currency), currency_code(other)

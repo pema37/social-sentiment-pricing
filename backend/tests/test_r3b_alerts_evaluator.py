@@ -833,6 +833,7 @@ class TestRecommendationsAndAppliedPrices:
             change_percent=Decimal("10.00"),
             confidence_score=Decimal("0.85"),
             reasoning="Competitors raised their prices.",
+            factors={"currency": "CAD"},
             status=RecommendationStatus.PENDING,
             valid_until=NOW + timedelta(days=1),
             created_at=NOW - timedelta(minutes=10),
@@ -857,13 +858,19 @@ class TestRecommendationsAndAppliedPrices:
         assert alert.data["event_keys"] == [f"rec:{pending.id}"]
         assert alert.recommendation_id == pending.id
         assert alert.title == "New price recommendation for Widget"
+        assert "20.00 CAD" in alert.message and "22.00 CAD" in alert.message
         assert alert.severity == AlertSeverity.HIGH
 
     async def test_a_price_applied_by_a_recommendation(self, db, evaluator):
         shop = await merchant(db)
+        recommendation = pending_recommendation(
+            shop, NOW - timedelta(hours=1), status=RecommendationStatus.APPLIED, factors={"currency": "CAD"}
+        )
+        await add(db, recommendation)
         applied = PriceHistory(
             user_id=shop.user.id,
             product_id=shop.product.id,
+            recommendation_id=recommendation.id,
             old_price=Decimal("20.00"),
             new_price=Decimal("18.00"),
             change_percent=Decimal("-10.00"),
@@ -886,6 +893,7 @@ class TestRecommendationsAndAppliedPrices:
         [alert] = await alerts_of(db, shop.user)
         assert alert.data["event_keys"] == [f"applied:{applied.id}"]
         assert alert.title == "Price decreased for Widget"
+        assert "20.00 CAD" in alert.message and "18.00 CAD" in alert.message
 
 
 class TestMoreEventsThanAnAlertHolds:

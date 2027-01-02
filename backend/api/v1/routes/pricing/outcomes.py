@@ -11,6 +11,7 @@ Wires services to HTTP surface:
   - OutcomeBenchmarkService    → category benchmarks, data gap failure rates
 """
 
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -32,11 +33,20 @@ from schemas.pricing import (
     OutcomeResponse,
     RulePerformanceResponse,
 )
+from services.integration.store_currency import product_currencies
 from services.pricing.outcome_benchmarks import OutcomeBenchmarkService
 from services.pricing.outcome_calibration import OutcomeCalibrationService
 from services.pricing.outcome_service import ANSWERED, OutcomeService
 
 router = APIRouter()
+
+
+async def _with_their_currency(db: AsyncSession, outcomes: Sequence[RecommendationOutcome]) -> list[OutcomeResponse]:
+    own = await product_currencies(db, {outcome.product_id for outcome in outcomes})
+    return [
+        OutcomeResponse.model_validate(outcome).model_copy(update={"currency": own.get(outcome.product_id)})
+        for outcome in outcomes
+    ]
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -111,7 +121,7 @@ async def list_outcomes(
     query = query.offset(pagination.offset).limit(pagination.page_size)
 
     result = await db.execute(query)
-    items = list(result.scalars().all())
+    items = await _with_their_currency(db, result.scalars().all())
     total_pages = (total + pagination.page_size - 1) // pagination.page_size
 
     return PaginatedResponse(
@@ -306,4 +316,4 @@ async def get_outcome_detail(
     )
     if outcome is None:
         raise HTTPException(status_code=404, detail="Outcome not found")
-    return outcome
+    return (await _with_their_currency(db, [outcome]))[0]

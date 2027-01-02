@@ -99,6 +99,7 @@ from models.competitor import Competitor
 from models.competitor_price_history import CompetitorPriceHistory
 from models.competitor_product import CompetitorProduct
 from services.price_text import (
+    amount_text,
     can_be_compared,
     country_paying_in,
     currency_code,
@@ -1689,7 +1690,13 @@ class CompetitorScraperService:
             if last_entry is not None and self._can_follow(last_entry, competitor_product, currency):
                 last_prices.append(last_entry.new_price)
             validations = [
-                self._validate_price(price=price, last_price=last_price, our_product_price=our_product_price, url=url)
+                self._validate_price(
+                    price=price,
+                    last_price=last_price,
+                    our_product_price=our_product_price,
+                    url=url,
+                    currency=currency,
+                )
                 for last_price in last_prices or [None]
             ]
             validation_result = next((result for result in validations if result["valid"]), validations[0])
@@ -1725,7 +1732,12 @@ class CompetitorScraperService:
 
     # ========== NEW: Price validation method ==========
     def _validate_price(
-        self, price: Decimal, last_price: Decimal | None, our_product_price: Decimal | None = None, url: str = ""
+        self,
+        price: Decimal,
+        last_price: Decimal | None,
+        our_product_price: Decimal | None = None,
+        url: str = "",
+        currency: str | None = None,
     ) -> dict:
         """
         Validate scraped price for anomalies.
@@ -1744,13 +1756,16 @@ class CompetitorScraperService:
             last_price: Last known competitor price (may be None for first scrape)
             our_product_price: Our product's current price (may be None)
             url: URL being scraped (for logging only)
+            currency: Of the prices, for the reason (a merchant reads it)
 
         Returns:
             dict with 'valid' (bool) and 'reason' (str if invalid)
         """
+        scraped = f"Price {amount_text(price, currency)}"
+
         # Check 1: Price must be positive
         if price <= Decimal("0"):
-            return {"valid": False, "reason": f"Price ${price} is zero or negative"}
+            return {"valid": False, "reason": f"{scraped} is zero or negative"}
 
         # Check 2: Compare to last known price (if available)
         if last_price and last_price > Decimal("0"):
@@ -1761,7 +1776,7 @@ class CompetitorScraperService:
                 return {
                     "valid": False,
                     "reason": (
-                        f"Price ${price} is {ratio:.1f}x the last price ${last_price}. "
+                        f"{scraped} is {ratio:.1f}x the last price {amount_text(last_price, currency)}. "
                         f"Max allowed increase is {self.MAX_PRICE_INCREASE_RATIO}x"
                     ),
                 }
@@ -1771,7 +1786,7 @@ class CompetitorScraperService:
                 return {
                     "valid": False,
                     "reason": (
-                        f"Price ${price} is only {ratio:.1%} of last price ${last_price}. "
+                        f"{scraped} is only {ratio:.1%} of last price {amount_text(last_price, currency)}. "
                         f"Min allowed is {self.MIN_PRICE_DECREASE_RATIO:.0%}"
                     ),
                 }
@@ -1785,14 +1800,15 @@ class CompetitorScraperService:
                 return {
                     "valid": False,
                     "reason": (
-                        f"Price ${price} is {ratio:.1f}x our price ${our_product_price}. "
+                        f"{scraped} is {ratio:.1f}x our price {amount_text(our_product_price, currency)}. "
                         f"This is likely a scraping error."
                     ),
                 }
 
         # Check 4: the price columns hold at most 99,999,999.99
         if price > LARGEST_PRICE:
-            return {"valid": False, "reason": f"Price ${price} is above the largest price stored (${LARGEST_PRICE})"}
+            largest = amount_text(LARGEST_PRICE, currency)
+            return {"valid": False, "reason": f"{scraped} is above the largest price stored ({largest})"}
 
         # All checks passed
         return {"valid": True, "reason": None}

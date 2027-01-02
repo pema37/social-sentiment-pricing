@@ -551,6 +551,7 @@ class RecommendationService:
             "match_details": match_details,
             "price_impacts": price_impacts,
             "confidence_breakdown": confidence_breakdown,
+            "currency": signals.currency,  # of the prices in this recommendation (BUG-687)
         }
 
         # ── Phase 5: Store IE metadata in factors ──

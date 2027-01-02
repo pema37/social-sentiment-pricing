@@ -108,6 +108,7 @@ class TestGatherSignals:
         db = make_mock_db()
         sp = SignalProcessor(db)
 
+        sp._get_currency = AsyncMock(return_value="CAD")
         sp._get_sentiment_signals = AsyncMock(return_value=(Decimal("0.7"), Decimal("0.1")))
         sp._get_volume_signals = AsyncMock(return_value=(50, 30))
         sp._get_viral_signals = AsyncMock(return_value=(False, 0, 0, None))
@@ -126,12 +127,14 @@ class TestGatherSignals:
 
         result = await sp.gather_signals(make_product())
         assert isinstance(result, MarketSignals)
+        assert result.currency == "CAD"
 
     @pytest.mark.asyncio
     async def test_populates_sentiment_fields(self):
         db = make_mock_db()
         sp = SignalProcessor(db)
 
+        sp._get_currency = AsyncMock(return_value="CAD")
         sp._get_sentiment_signals = AsyncMock(return_value=(Decimal("0.75"), Decimal("0.05")))
         sp._get_volume_signals = AsyncMock(return_value=(0, 0))
         sp._get_viral_signals = AsyncMock(return_value=(False, 0, 0, None))
@@ -157,6 +160,7 @@ class TestGatherSignals:
         db = make_mock_db()
         sp = SignalProcessor(db)
 
+        sp._get_currency = AsyncMock(return_value="CAD")
         sp._get_sentiment_signals = AsyncMock(return_value=(None, None))
         sp._get_volume_signals = AsyncMock(return_value=(150, 50))
         sp._get_viral_signals = AsyncMock(return_value=(False, 0, 0, None))
@@ -182,6 +186,7 @@ class TestGatherSignals:
         db = make_mock_db()
         sp = SignalProcessor(db)
 
+        sp._get_currency = AsyncMock(return_value="CAD")
         sp._get_sentiment_signals = AsyncMock(return_value=(None, None))
         sp._get_volume_signals = AsyncMock(return_value=(0, 0))
         sp._get_viral_signals = AsyncMock(return_value=(True, 50000, 5000, Decimal("0.8")))
@@ -210,6 +215,7 @@ class TestGatherSignals:
         sp = SignalProcessor(db)
 
         prices = {COMP_ID_A: Decimal("95"), COMP_ID_B: Decimal("110")}
+        sp._get_currency = AsyncMock(return_value="CAD")
         sp._get_sentiment_signals = AsyncMock(return_value=(None, None))
         sp._get_volume_signals = AsyncMock(return_value=(0, 0))
         sp._get_viral_signals = AsyncMock(return_value=(False, 0, 0, None))
@@ -234,6 +240,7 @@ class TestGatherSignals:
         db = make_mock_db()
         sp = SignalProcessor(db)
 
+        sp._get_currency = AsyncMock(return_value="CAD")
         sp._get_sentiment_signals = AsyncMock(return_value=(None, None))
         sp._get_volume_signals = AsyncMock(return_value=(0, 0))
         sp._get_viral_signals = AsyncMock(return_value=(False, 0, 0, None))
@@ -262,6 +269,7 @@ class TestGatherSignals:
         sp = SignalProcessor(db)
 
         platform_prices = {"shopify": Decimal("29.99"), "woocommerce": Decimal("19.99")}
+        sp._get_currency = AsyncMock(return_value="CAD")
         sp._get_sentiment_signals = AsyncMock(return_value=(None, None))
         sp._get_volume_signals = AsyncMock(return_value=(0, 0))
         sp._get_viral_signals = AsyncMock(return_value=(False, 0, 0, None))

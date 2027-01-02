@@ -216,6 +216,7 @@ def audits(routes, monkeypatch):
     audit = SimpleNamespace(
         summary=SimpleNamespace(
             total_products_analyzed=3,
+            currency=None,
             total_estimated_impact=Decimal("12400.40"),
             lookback_days=90,
             assumed_daily_units=4,
@@ -516,3 +517,12 @@ def test_pdf_route_renders_the_pdf_on_a_worker_thread(client, audits):
     assert rendering.audit is audits.audit
     assert rendering.on_event_loop is False
     assert rendering.thread != audits.generated[0].thread
+
+
+def test_the_mail_names_the_currency_of_the_amount(client, audits, sent):
+    audits.audit.summary.currency = "CAD"
+
+    client.post(EMAIL_URL, json={"to_email": PROSPECT})
+
+    assert "12,400 CAD" in dict(_strings(sent[0]))[("subject",)]
+    assert not any("$" in body for body in _bodies(sent[0]))

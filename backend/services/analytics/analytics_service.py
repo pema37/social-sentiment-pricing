@@ -25,6 +25,7 @@ from schemas.analytics import (
     SentimentAnalytics,
     SentimentDataPoint,
 )
+from services.integration.store_currency import product_currencies
 
 
 class AnalyticsService:
@@ -179,6 +180,8 @@ class AnalyticsService:
         # product_id is a UUID column; key by str so the str(p.id) lookup below matches
         pending_map: dict = {str(row[0]): row[1] for row in pending_result.all()}
 
+        currencies = await product_currencies(self.session, product_ids)
+
         summaries = []
         for p in products:
             # Price change from base
@@ -198,6 +201,7 @@ class AnalyticsService:
                     sku=p.sku,
                     current_price=p.current_price,
                     base_price=p.base_price,
+                    currency=currencies.get(p.id),
                     price_change_percent=round(change_pct, 2),
                     sentiment_score=float(sentiment_score) if sentiment_score is not None else None,
                     mention_count_24h=mention_count,

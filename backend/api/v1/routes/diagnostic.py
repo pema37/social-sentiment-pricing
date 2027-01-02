@@ -24,6 +24,7 @@ from models.product import Product
 from models.user import User
 from services.integration.exceptions import CredentialsInvalidError
 from services.integration.shopify_service import ShopifyService
+from services.integration.store_currency import StoreOfOwner, currency_of_product, store_currency
 from services.integration.stored_credentials import credential_reader, record_reconnect_required
 from services.integration.token_manager import get_access_token
 from services.integration.unlinked_items import items_left_out, store_item
@@ -211,6 +212,7 @@ async def check_integration_health(
                         "external_price": live_external_price
                         if live_external_price is not None
                         else (float(link.external_price) if link.external_price is not None else None),
+                        "currency": store_currency(integration.settings),
                         "last_price_push_at": link.last_price_push_at.isoformat() if link.last_price_push_at else None,
                         "would_push": link.sync_enabled
                         and integration.status == IntegrationStatus.ACTIVE
@@ -222,6 +224,7 @@ async def check_integration_health(
             "product_name": product.name,
             "sku": getattr(product, "sku", None),
             "current_price": float(product.current_price) if product.current_price else None,
+            "currency": _currency_of_product(integrations, product_links),
             "platforms_linked": platforms_linked,
             "total_platforms": len(platforms_linked),
             "active_push_targets": sum(1 for p in platforms_linked if p["would_push"]),
@@ -571,6 +574,17 @@ async def _check_saved_credentials(db: AsyncSession, integration: Integration) -
         # A token that cannot be refreshed just now, for example: not a reason to reconnect.
         logger.warning("Diagnostic: no access token now for integration %s (%s)", integration.id, type(exc).__name__)
     return False
+
+
+def _currency_of_product(stores: list[Integration], links: list[ProductIntegrationLink]) -> str | None:
+    """The currency of a product's price, from its owner's stores and its links to them."""
+    linked = {link.integration_id for link in links}
+    return currency_of_product(
+        [
+            StoreOfOwner(store_currency(s.settings), s.status != IntegrationStatus.DISCONNECTED, s.id in linked)
+            for s in stores
+        ]
+    )
 
 
 async def _get_live_external_price_for_link(

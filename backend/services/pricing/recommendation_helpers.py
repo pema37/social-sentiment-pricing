@@ -9,6 +9,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal
 
 from models.pricing_rule import PricingRule, RuleAction
 from models.product import Product
+from services.price_text import amount_text
 
 from .rule_evaluator import MarketSignals, undercut_percent
 
@@ -256,20 +257,22 @@ class ReasoningGenerator:
 
         base = (
             f"Recommending {abs_change}% price {direction} for {product.name} "
-            f"(${product.current_price} → ${new_price}). "
+            f"({amount_text(product.current_price, signals.currency)} → {amount_text(new_price, signals.currency)}). "
         )
 
         rule_type = match_details.get("rule_type", "")
-        detail = ReasoningGenerator._get_rule_type_detail(rule_type, match_details, rule)
+        detail = ReasoningGenerator._get_rule_type_detail(rule_type, match_details, rule, signals.currency)
 
         return base + detail
 
     @staticmethod
-    def _get_rule_type_detail(rule_type: str, match_details: dict, rule: PricingRule) -> str:
+    def _get_rule_type_detail(
+        rule_type: str, match_details: dict, rule: PricingRule, currency: str | None = None
+    ) -> str:
         """Get rule-specific explanation detail."""
         generators = {
             "sentiment_threshold": ReasoningGenerator._sentiment_detail,
-            "competitor_relative": lambda details: ReasoningGenerator._competitor_detail(details, rule),
+            "competitor_relative": lambda details: ReasoningGenerator._competitor_detail(details, rule, currency),
             "time_based": ReasoningGenerator._time_based_detail,
             "volume_surge": ReasoningGenerator._volume_detail,
             "viral_detection": ReasoningGenerator._viral_detail,
@@ -289,12 +292,12 @@ class ReasoningGenerator:
         return f"Sentiment score ({sentiment:.2f}) is {direction} threshold ({threshold})."
 
     @staticmethod
-    def _competitor_detail(details: dict, rule: PricingRule) -> str:
-        comp_price = details.get("competitor_price", 0)
+    def _competitor_detail(details: dict, rule: PricingRule, currency: str | None = None) -> str:
+        comp_price = amount_text(details.get("competitor_price", 0), currency)
         if rule.action == RuleAction.UNDERCUT_COMPETITOR:
             percent = float(undercut_percent(rule))
-            return f"The rule goes {percent:g}% below the competitor's price (${comp_price:.2f})."
-        return f"Adjusting relative to competitor price (${comp_price:.2f})."
+            return f"The rule goes {percent:g}% below the competitor's price ({comp_price})."
+        return f"Adjusting relative to competitor price ({comp_price})."
 
     @staticmethod
     def _time_based_detail(details: dict) -> str:

@@ -16,6 +16,7 @@ This is the top-of-funnel lead magnet.
 
 import re
 from decimal import ROUND_HALF_UP, Decimal
+from typing import NamedTuple
 from urllib.parse import urlparse
 
 from core import safe_fetch
@@ -26,6 +27,7 @@ from schemas.prospect_audit import (
     ProspectProductResult,
     ProspectProductRow,
 )
+from services.audit.store_scanner import CURRENCY_DEADLINE_SECONDS, shopify_catalogue, shopify_currency
 
 logger = get_logger(__name__)
 
@@ -93,6 +95,14 @@ def lost_revenue_a_month(result: ProspectProductResult) -> Decimal:
     return lost_daily * result.your_price * Decimal("30")
 
 
+class Catalogue(NamedTuple):
+    """What a store's public catalogue gave."""
+
+    store_name: str | None
+    products: list[ProspectProductRow]
+    currency: str | None = None  # of the prices, ISO 4217; None when the store did not say
+
+
 class ProspectAuditService:
     """
     Generates a lightweight pricing audit for unauthenticated prospects.
@@ -105,10 +115,10 @@ class ProspectAuditService:
         Generate teaser audit from either Shopify URL or pasted products.
         """
         products: list[ProspectProductRow] = []
-        store_name: str | None = None
+        store_name = currency = None
 
         if request.store_url:
-            store_name, products = await self._fetch_shopify_products(request.store_url)
+            store_name, products, currency = await self._fetch_shopify_products(request.store_url)
         elif request.products:
             products = request.products
 
@@ -153,6 +163,7 @@ class ProspectAuditService:
             store_name=store_name,
             total_products_found=len(products),
             products_with_market_data=len(results_with_data),
+            currency=currency,
             estimated_monthly_impact=monthly_impact.quantize(Decimal("0.01")),
             assumed_daily_units=DEFAULT_DAILY_UNITS,
             products_overpriced=len(overpriced),
@@ -174,7 +185,7 @@ class ProspectAuditService:
     # SHOPIFY SCRAPER
     # ══════════════════════════════════════════════════════════
 
-    async def _get_public_json(self, url: str) -> dict:
+    async def _get_public_json(self, url: str, deadline: float | None = None) -> dict:
         """
         GET a JSON object from a public internet host, through core.safe_fetch.
 
@@ -193,7 +204,7 @@ class ProspectAuditService:
             user_agent=STORE_USER_AGENT,
             max_bytes=MAX_STORE_RESPONSE_BYTES,
             max_wire_bytes=MAX_STORE_WIRE_BYTES,
-            deadline=STORE_FETCH_DEADLINE_SECONDS,
+            deadline=STORE_FETCH_DEADLINE_SECONDS if deadline is None else deadline,
             max_redirects=MAX_STORE_REDIRECTS,
             slots=_fetch_slots,
             lookups=_lookups,
@@ -202,15 +213,13 @@ class ProspectAuditService:
             raise safe_fetch.ResponseRefusedError("the response is not a JSON object")
         return data
 
-    async def _fetch_shopify_products(self, store_url: str) -> tuple[str | None, list[ProspectProductRow]]:
+    async def _fetch_shopify_products(self, store_url: str) -> Catalogue:
         """
         Fetch products from a Shopify store's public /products.json endpoint.
 
         Fetches from public /products.json (no auth) — distinct from the authenticated
         Admin GraphQL API (2025-10) used for installed merchants via ShopifyService.
         Prospect stores have not installed the app, so no OAuth token exists for them.
-
-        Returns (store_name, products).
         """
         # Normalize URL: a bare host name gets https://, anything else must already be http(s).
         # (Prefixing unconditionally turned "ftp://example.com" into a request to a host
@@ -228,13 +237,14 @@ class ProspectAuditService:
             parsed, hostname = None, ""
         if parsed is None or parsed.scheme not in ("http", "https") or not hostname:
             logger.warning(f"Prospect audit store URL rejected: unsupported URL {store_url[:100]!r}")
-            return None, []
+            return Catalogue(None, [])
 
         # Extract store name from hostname
         store_name = hostname.replace(".myshopify.com", "").replace("www.", "")
         store_name = store_name.split(".")[0].title()
 
-        products_url = f"{parsed.scheme}://{hostname}/products.json?limit={SHOPIFY_PRODUCTS_LIMIT}"
+        origin = f"{parsed.scheme}://{hostname}"
+        products_url = f"{origin}/products.json?limit={SHOPIFY_PRODUCTS_LIMIT}"
 
         # The host name is logged quoted (!r): the caller typed it, and it may hold control characters.
         try:
@@ -242,13 +252,13 @@ class ProspectAuditService:
 
         except (safe_fetch.UnsafeUrlError, safe_fetch.ResponseRefusedError) as e:
             logger.warning(f"Prospect audit store URL rejected for {hostname!r}: {str(e)!r}")
-            return store_name, []
+            return Catalogue(store_name, [])
         except safe_fetch.HTTPStatusError as e:
             logger.warning(f"Shopify products.json returned {e.status_code} for {hostname!r}")
-            return store_name, []
+            return Catalogue(store_name, [])
         except Exception as e:  # a timeout, a connection that failed, anything unexpected
             logger.warning(f"Failed to fetch products from {hostname!r}: {_what_failed(e)}")
-            return store_name, []
+            return Catalogue(store_name, [])
 
         shopify_products = data.get("products")
         if not isinstance(shopify_products, list):
@@ -279,7 +289,10 @@ class ProspectAuditService:
                 continue  # not a Shopify product object
 
         logger.info(f"Fetched {len(rows)} products from {hostname!r}")
-        return store_name, rows
+        currency = await shopify_currency(
+            shopify_catalogue(data, origin) or [], lambda url: self._get_public_json(url, CURRENCY_DEADLINE_SECONDS)
+        )
+        return Catalogue(store_name, rows, currency or None)
 
     # ══════════════════════════════════════════════════════════
     # ANALYSIS ENGINE

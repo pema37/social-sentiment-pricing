@@ -140,6 +140,8 @@ class ProductRead(BaseModel):
     updated_at: datetime
     # FIX BUG-005: Platform connection info
     platforms_linked: list[PlatformLink] = []
+    # Of all these prices, ISO 4217: the store's. None while no store has said it, and in the answer to a creation.
+    currency: str | None = None
 
 
 # ============== Price Suggestion Schema ==============

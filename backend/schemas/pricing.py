@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, computed_field, field_validator
 
 from core.text_limits import at_most_bytes, no_longer_than
 from models.price_recommendation import RecommendationStatus
@@ -16,6 +16,7 @@ from models.pricing_rule import RuleAction, RuleType
 from models.recommendation_outcome import OutcomeLabel
 from schemas.common import StoredNumbers, at_most
 from schemas.product import MAX_PRICE
+from services.price_text import currency_code
 
 # ═══════════════════════════════════════════════════════════════
 # PRICING RULE SCHEMAS
@@ -269,6 +270,13 @@ class PriceRecommendationResponse(BaseModel):
 
     created_at: datetime
 
+    @computed_field(
+        description="Of both prices, ISO 4217; null when no store had said it, and in a recommendation from before 2027"
+    )
+    @property
+    def currency(self) -> str | None:
+        return currency_code(self.factors.get("currency"))
+
 
 class RecommendationApprove(BaseModel):
     """Approve a pending recommendation."""
@@ -457,6 +465,8 @@ class OutcomeResponse(BaseModel):
     price_before: Decimal
     price_after: Decimal
     price_change_percent: Decimal
+    # Of the prices and the revenue, ISO 4217; None while no store has said it. The list and the details have it.
+    currency: str | None = None
 
     sales_count_before: int
     units_sold_before: int

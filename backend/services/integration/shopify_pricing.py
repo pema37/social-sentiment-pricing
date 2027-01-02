@@ -390,7 +390,7 @@ class ShopifyPricingMixin:
             return {
                 "success": False,
                 "actual_price": actual_decimal,
-                "error": f"Expected ${expected_decimal}, but Shopify shows ${actual_decimal} (diff ${diff})",
+                "error": f"Expected {expected_decimal:.2f}, but Shopify shows {actual_decimal:.2f}",
             }
         except Exception as e:
             # A warning with the exception's type only (push-a, BUG-497): no exc_info, which

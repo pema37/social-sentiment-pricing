@@ -340,6 +340,7 @@ async def _price_recommendations(
             PriceRecommendation.recommended_price,
             PriceRecommendation.confidence_score,
             PriceRecommendation.created_at,
+            PriceRecommendation.factors["currency"].as_string(),
             Product.name,
         )
         .join(Product, Product.id == PriceRecommendation.product_id)
@@ -356,7 +357,7 @@ async def _price_recommendations(
         stmt = stmt.where(PriceRecommendation.product_id.in_(product_ids))
 
     def to_event(row: Any) -> AlertEvent | None:
-        row_id, product_id, current, recommended, confidence, created_at, product_name = row
+        row_id, product_id, current, recommended, confidence, created_at, currency, product_name = row
         if not alert_rules.price_change_qualifies(current, recommended, thresholds):
             return None
         return AlertEvent(
@@ -369,6 +370,7 @@ async def _price_recommendations(
             old_value=alert_rules.to_float(current),
             new_value=alert_rules.to_float(recommended),
             change_percent=alert_rules.change_percent(current, recommended),
+            currency=currency,
             confidence=alert_rules.to_float(confidence),
         )
 
@@ -395,6 +397,7 @@ async def _prices_applied(
             PriceHistory.recommendation_id,
             PriceRecommendation.id,
             PriceRecommendation.reviewed_by,
+            PriceRecommendation.factors["currency"].as_string(),
             Product.name,
         )
         .join(Product, Product.id == PriceHistory.product_id)
@@ -411,7 +414,7 @@ async def _prices_applied(
         stmt = stmt.where(PriceHistory.product_id.in_(product_ids))
 
     def to_event(row: Any) -> AlertEvent | None:
-        row_id, product_id, old, new, created_at, recommendation_id, found, reviewed_by, product_name = row
+        row_id, product_id, old, new, created_at, recommendation_id, found, reviewed_by, currency, product_name = row
         if not alert_rules.price_change_qualifies(old, new, thresholds):
             return None
         return AlertEvent(
@@ -424,6 +427,7 @@ async def _prices_applied(
             old_value=alert_rules.to_float(old),
             new_value=alert_rules.to_float(new),
             change_percent=alert_rules.change_percent(old, new),
+            currency=currency,
             # applied with no merchant review: automatically (approval_service)
             automatic=(reviewed_by is None) if found is not None else None,
         )

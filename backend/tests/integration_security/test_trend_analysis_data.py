@@ -493,6 +493,37 @@ async def test_an_opportunity_shows_the_model_the_products_own_numbers(shop, cli
     )
 
 
+async def test_the_model_and_the_merchant_are_told_the_currency(shop, client_of, model, db, tables):
+    """BUG-687: the merchant's prices are in the currency of the store, which nobody named."""
+    db.add(
+        tables.Integration(
+            user_id=shop.user.id,
+            platform=tables.EcommercePlatform.SHOPIFY,
+            store_url="https://my-store.myshopify.com",
+            status=tables.IntegrationStatus.ACTIVE,
+            access_token_encrypted=b"not read here",
+            settings={"store_currency": "CAD"},
+        )
+    )
+    await db.commit()
+    client = client_of(shop.user)
+
+    model.answer = {"recommendation": "increase", "suggested_price": "46", "confidence_score": 70}
+    one = await client.post(f"{URL}/opportunity/{shop.serum.id}")
+    model.answer = {
+        "opportunities": [
+            {"opportunity_type": "price_increase", "suggested_price": 46, "product_id": str(shop.serum.id)}
+        ]
+    }
+    all_of_them = await client.post(f"{URL}/analyze", json={"days": 30})
+
+    of_one, of_all = model.prompts
+    assert "Prices are in CAD." in of_one
+    assert f"- Serum (product_id: {shop.serum.id}): 44.00 CAD, category: Skin" in section(of_all, "Product Data")
+    assert one.json()["currency"] == "CAD"
+    assert [opportunity["currency"] for opportunity in all_of_them.json()["opportunities"]] == ["CAD"]
+
+
 async def test_a_post_cannot_end_the_block_it_stands_in(shop, client_of, model):
     await client_of(shop.user).post(f"{URL}/opportunity/{shop.serum.id}")
 

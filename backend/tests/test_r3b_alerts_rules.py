@@ -251,6 +251,15 @@ class TestTexts:
 
         assert "10.00 EUR to 11.00 EUR" in alert_rules.digest_message(alert_rules.COMPETITOR_PRICE_CHANGE, [event])
 
+    @pytest.mark.parametrize("alert_type", [alert_rules.PRICE_RECOMMENDATION, alert_rules.PRICE_APPLIED])
+    def test_the_merchants_own_prices_name_their_currency(self, alert_type):
+        event = competitor_event(1000.0, 1100.0, alert_type=alert_type, currency="CAD")
+
+        message = alert_rules.digest_message(alert_type, [event])
+
+        assert "1,000.00 CAD" in message and "1,100.00 CAD" in message
+        assert "$" not in message
+
     def test_the_data_of_a_digest(self):
         events = [competitor_event(10.0, 11.0) for _ in range(25)]
 

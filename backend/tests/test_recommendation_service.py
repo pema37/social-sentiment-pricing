@@ -34,6 +34,8 @@ if "db.session" not in sys.modules:
 
 import pytest
 
+from services.pricing.rule_evaluator import MarketSignals
+
 # ============================================================
 # Helpers
 # ============================================================
@@ -444,7 +446,7 @@ class TestGenerateRecommendation:
     async def test_finds_matching_rule(self):
         svc, _db = self._build_service()
         product = make_mock_product()
-        signals = {"sentiment": 0.5}
+        signals = MarketSignals(sentiment_score=Decimal("0.5"))
         svc._has_pending_recommendation = AsyncMock(return_value=False)
         svc.signal_processor.gather_signals = AsyncMock(return_value=signals)
 
@@ -455,7 +457,7 @@ class TestGenerateRecommendation:
     async def test_falls_back_to_competitor_when_no_rule(self):
         svc, _db = self._build_service()
         product = make_mock_product()
-        signals = {"sentiment": 0.5}
+        signals = MarketSignals(sentiment_score=Decimal("0.5"))
         svc._has_pending_recommendation = AsyncMock(return_value=False)
         svc.signal_processor.gather_signals = AsyncMock(return_value=signals)
         svc.rule_evaluator.find_matching_rule = AsyncMock(return_value=None)
@@ -481,7 +483,7 @@ class TestGenerateRecommendation:
         product = make_mock_product()
         rule = make_mock_rule()
         match_details = {"trigger": "sentiment_threshold"}
-        signals = {"sentiment": 0.5}
+        signals = MarketSignals(sentiment_score=Decimal("0.5"))
         svc._has_pending_recommendation = AsyncMock(return_value=False)
         svc.signal_processor.gather_signals = AsyncMock(return_value=signals)
         svc.rule_evaluator.find_matching_rule = AsyncMock(return_value=(rule, match_details))
@@ -609,7 +611,7 @@ class TestCreateRuleBasedRecommendation:
 
         MockCalc.calculate_new_price.return_value = Decimal("100.00")  # same as current
 
-        result = await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        result = await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
         assert result is None
 
     @pytest.mark.asyncio
@@ -624,7 +626,7 @@ class TestCreateRuleBasedRecommendation:
 
         MockCalc.calculate_new_price.return_value = None
 
-        result = await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        result = await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
         assert result is None
 
     @pytest.mark.asyncio
@@ -643,7 +645,7 @@ class TestCreateRuleBasedRecommendation:
         MockBound.calculate_change_percent.return_value = Decimal("8.0")
         MockReason.generate.return_value = "Test reasoning"
 
-        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
         MockBound.apply_boundaries.assert_called_once_with(Decimal("110.00"), product, rule, MARGIN)
 
     @pytest.mark.asyncio
@@ -656,7 +658,7 @@ class TestCreateRuleBasedRecommendation:
         svc = self._configure_service(svc, confidence=0.85)
         product = make_mock_product()
         rule = make_mock_rule()
-        signals = {"sentiment": 0.5}
+        signals = MarketSignals(sentiment_score=Decimal("0.5"))
 
         MockCalc.calculate_new_price.return_value = Decimal("110.00")
         MockBound.apply_boundaries.return_value = Decimal("110.00")
@@ -683,7 +685,7 @@ class TestCreateRuleBasedRecommendation:
         svc = self._configure_service(svc)
         product = make_mock_product()
         rule = make_mock_rule()
-        signals = {"sentiment": 0.5}
+        signals = MarketSignals(sentiment_score=Decimal("0.5"))
 
         MockCalc.calculate_new_price.return_value = Decimal("110.00")
         MockBound.apply_boundaries.return_value = Decimal("110.00")
@@ -711,7 +713,7 @@ class TestCreateRuleBasedRecommendation:
         MockBound.calculate_change_percent.return_value = Decimal("10.0")
         MockReason.generate.return_value = "Price increase due to positive sentiment"
 
-        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
         MockReason.generate.assert_called_once()
 
     @pytest.mark.asyncio
@@ -730,7 +732,7 @@ class TestCreateRuleBasedRecommendation:
         MockBound.calculate_change_percent.return_value = Decimal("10.0")
         MockReason.generate.return_value = "Test"
 
-        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
         db.commit.assert_awaited()
 
     @pytest.mark.asyncio
@@ -749,7 +751,7 @@ class TestCreateRuleBasedRecommendation:
         MockBound.calculate_change_percent.return_value = Decimal("10.0")
         MockReason.generate.return_value = "Test"
 
-        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
         assert rule.last_triggered_at is not None
 
     @pytest.mark.asyncio
@@ -768,7 +770,7 @@ class TestCreateRuleBasedRecommendation:
         MockBound.calculate_change_percent.return_value = Decimal("10.0")
         MockReason.generate.return_value = "Test"
 
-        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
         svc.settings_service.get_or_create.assert_awaited_once_with(USER_ID)
 
     @pytest.mark.asyncio
@@ -787,7 +789,7 @@ class TestCreateRuleBasedRecommendation:
         MockBound.calculate_change_percent.return_value = Decimal("10.0")
         MockReason.generate.return_value = "Test"
 
-        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
         svc.settings_service.check_requires_approval.assert_called_once()
 
 
@@ -862,7 +864,7 @@ class TestAutoApply:
 
         svc._try_auto_apply = AsyncMock()
 
-        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
         svc._try_auto_apply.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -889,7 +891,7 @@ class TestAutoApply:
 
         svc._try_auto_apply = AsyncMock()
 
-        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
         svc._try_auto_apply.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -916,7 +918,7 @@ class TestAutoApply:
 
         svc._try_auto_apply = AsyncMock()
 
-        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
         svc._try_auto_apply.assert_not_awaited()
 
 
@@ -1142,7 +1144,7 @@ class TestIntelligenceEnvironment:
         svc = self._configure_service(svc, ie_result=None, confidence=0.8)
         product = make_mock_product()
         rule = make_mock_rule()
-        signals = {"sentiment": 0.5}
+        signals = MarketSignals(sentiment_score=Decimal("0.5"))
 
         MockCalc.calculate_new_price.return_value = Decimal("110.00")
         MockBound.apply_boundaries.return_value = Decimal("108.00")
@@ -1179,7 +1181,7 @@ class TestIntelligenceEnvironment:
         MockBound.calculate_change_percent.side_effect = lambda current, new: (new - current) / current * 100
         MockReason.generate.return_value = "Test"
 
-        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
 
         # The IE price goes through the same boundary enforcement as the rule price
         assert MockBound.apply_boundaries.call_args_list == [
@@ -1210,7 +1212,7 @@ class TestIntelligenceEnvironment:
         MockBound.calculate_change_percent.return_value = Decimal("20.0")
         MockReason.generate.return_value = "Test"
 
-        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
 
         factors = MockRec.call_args.kwargs["factors"]
         assert factors["ie_status"] == "success"
@@ -1251,7 +1253,7 @@ class TestIntelligenceEnvironment:
         MockCalc.calculate_new_price.return_value = Decimal("110.00")
         MockReason.generate.return_value = "Test"
 
-        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {})
+        await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals())
 
         kwargs = MockRec.call_args.kwargs
         assert kwargs["recommended_price"] == expected_price
@@ -1281,7 +1283,7 @@ class TestIntelligenceEnvironment:
         MockCalc.calculate_new_price.return_value = current * Decimal("1.10")
         MockReason.generate.return_value = "Test"
 
-        assert await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, {}) is None
+        assert await svc._create_rule_based_recommendation(product, USER_ID, rule, {}, MarketSignals()) is None
         MockRec.assert_not_called()
 
     # ── _try_ie_recommendation: orchestrator call + graceful degradation ──

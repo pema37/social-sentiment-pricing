@@ -877,6 +877,20 @@ async def test_testing_a_rule_that_matches_shows_its_price(api, session_factory)
     assert body["reason"] == "Rule would change price from $40.00 to $42.00 (+5.00%)"
 
 
+async def test_a_rule_that_is_tried_out_names_the_currency(api, session_factory):
+    """BUG-687: Canadian dollars were shown with a "$" too."""
+    api.user_id = await a_merchant(session_factory)
+    product_id = await a_product(session_factory, api.user_id)
+    await a_store_link(session_factory, api.user_id, product_id, settings={"store_currency": "CAD"})
+    rule_id = await a_rule(session_factory, api.user_id, product_id=product_id, **ABOVE_HALF)
+
+    tested = await run_rule_test(api, rule_id, sentiment_score=0.8)
+    simulated = await simulate(api, product_id, sentiment_score=0.8)
+
+    assert tested["reason"] == "Rule would change price from 40.00 CAD to 42.00 CAD (+5.00%)"
+    assert [rule["reason"] for rule in simulated["triggered_rules"]] == ["Would change price to 42.00 CAD (+5.00%)"]
+
+
 async def test_testing_a_rule_that_does_not_match_says_so(api, session_factory):
     api.user_id = await a_merchant(session_factory)
     product_id = await a_product(session_factory, api.user_id)

@@ -152,6 +152,7 @@ def _make_signals(
         "Store B": Decimal("29.99"),
         "Store C": Decimal("35.00"),
     }
+    signals.currency = "USD"
     signals.sentiment_score = sentiment_score
     signals.mention_count_24h = mention_count_24h
     signals.viral_detected = viral_detected

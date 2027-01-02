@@ -117,6 +117,9 @@ class MarketSignals:
     # Cross-platform price signals (platform_name -> price)
     platform_prices: dict[str, Decimal] = field(default_factory=dict)
 
+    # Of the product's price and of competitor_prices, ISO 4217; None while no store has said it
+    currency: str | None = None
+
 
 class RuleEvaluator:
     """Evaluates pricing rules against market signals."""

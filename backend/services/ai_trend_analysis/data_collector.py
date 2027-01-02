@@ -88,6 +88,11 @@ class DataCollector:
         result = await self.db.execute(self._of_products(query, product_ids))
         return list(result.scalars().all())
 
+    async def get_currencies(self, products: list[Product]) -> dict[str, str]:
+        """The currency of each product's prices by its id, without those whose stores have not said it."""
+        own = await product_currencies(self.db, {product.id for product in products})
+        return {str(product_id): currency for product_id, currency in own.items()}
+
     async def get_min_margin_percent(self, user_id: str) -> Decimal:
         """The merchant's minimum margin, below which no price is suggested (BUG-520)."""
         return await SettingsService(self.db).min_margin_percent(as_uuid(user_id))

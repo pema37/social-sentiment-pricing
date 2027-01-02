@@ -425,6 +425,19 @@ class TestReasoningGenerate:
         assert "$100" in result
         assert "$110" in result
 
+    def test_the_prices_name_another_currency(self):
+        result = ReasoningGenerator.generate(
+            make_product(name="Widget", current_price=Decimal("100")),
+            make_rule(action=INCREASE_PERCENT),
+            {"rule_type": "competitor_relative", "competitor_price": 1120},
+            Decimal("110"),
+            Decimal("10.00"),
+            make_signals(currency="GBP"),
+        )
+
+        assert "(100.00 GBP → 110.00 GBP)" in result
+        assert "competitor price (1,120.00 GBP)" in result
+
     def test_decrease_wording(self):
         product = make_product(name="Gadget", current_price=Decimal("100"))
         rule = make_rule()

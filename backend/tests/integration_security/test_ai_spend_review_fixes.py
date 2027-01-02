@@ -241,6 +241,9 @@ def _collector_class(products: list, lookups: list) -> type:
         async def get_min_margin_percent(self, user_id):
             return Decimal("10.0")
 
+        async def get_currencies(self, products):
+            return {}
+
         async def get_sentiment_history(self, user_id, days, product_ids=None):
             return []
 

@@ -200,6 +200,15 @@ interface BaseEntity {
 }
 ```
 
+### Currency of the merchant's prices
+An answer with prices of the merchant's own products names their currency in `currency` (ISO 4217):
+`ProductRead`, `ProductSummary`, `PriceRecommendationResponse`, `OutcomeResponse`, `IntegrationResponse`,
+`SyncLinkResponse`, `PricingOpportunityResponse`, `SKUAuditResult`, `AuditSummary`. A product has the currency of the
+stores it is linked to, or of all the merchant's stores when it is linked to none. It is `null` while no store has
+said its own, and when the stores sell in different ones; the pages show `$` then. `AuditSummary` adds up the
+products of its own currency only and counts the others in `products_in_other_currencies`.
+`ProspectAuditTeaser`, the free audit, names the currency of the store it read.
+
 ### User
 ```typescript
 interface User extends BaseEntity {
@@ -220,6 +229,7 @@ interface Product extends BaseEntity {
   category?: string;
   base_price: number;
   current_price: number;
+  currency: string | null;    // Of its prices, read from its stores
   cost?: number;
   margin_floor?: number;
   keywords?: string[];
@@ -284,6 +294,7 @@ interface PriceRecommendation extends BaseEntity {
   rule_id?: string;
   current_price: number;
   recommended_price: number;
+  currency: string | null;    // Of both prices; null in one from before 2027
   change_percent: number;
   confidence_score: number;
   reasoning: string;
@@ -325,6 +336,7 @@ interface Integration extends BaseEntity {
   store_url: string;
   store_name?: string;
   status: IntegrationStatus;
+  currency: string | null;    // What the store sells in; null until a sync has asked it
   sync_status: SyncStatus;
   last_sync_at?: string;
   products_synced: number;

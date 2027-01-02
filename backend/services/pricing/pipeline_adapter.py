@@ -93,7 +93,7 @@ class PipelineAdapter:
                 CompetitorPrice(
                     competitor_name=str(comp_id),
                     price=price,
-                    currency="USD",
+                    currency=signals.currency or "",
                     scraped_at=now,
                 )
             )

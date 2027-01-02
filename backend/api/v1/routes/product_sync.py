@@ -30,6 +30,7 @@ from models.user import User
 from schemas.integration import IntegrationStatus as ConnectionStatus  # the one the API document has already
 from services.integration.exceptions import ItemNotLinkedError
 from services.integration.product_sync_service import STORE_NOT_CONNECTED, ProductSyncService
+from services.integration.store_currency import store_currency
 from services.integration.sync_service import (
     SYNC_ALREADY_RUNNING_MESSAGE,
     SYNC_NOT_QUEUED_MESSAGE,
@@ -119,6 +120,7 @@ class SyncLinkResponse(BaseModel):
     )
     last_synced_at: str | None = None
     external_price: float | None = None
+    currency: str | None = Field(None, description="Of external_price, ISO 4217; null while the store has not said it")
 
 
 class AvailableIntegrationResponse(BaseModel):
@@ -355,6 +357,7 @@ async def get_product_sync_status(
                 # last_synced_at: reading it raised AttributeError, a 500 for every linked product.
                 last_synced_at=link.last_price_pull_at.isoformat() if link.last_price_pull_at else None,
                 external_price=float(link.external_price) if link.external_price else None,
+                currency=store_currency(integration.settings),
             )
         )
 

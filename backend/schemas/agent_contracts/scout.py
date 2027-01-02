@@ -20,7 +20,7 @@ class CompetitorPrice(BaseModel):
 
     competitor_name: str
     price: Decimal
-    currency: str = "USD"
+    currency: str = "USD"  # ISO 4217; "" when it is not known
     url: str | None = None
     scraped_at: datetime
     is_on_sale: bool = False

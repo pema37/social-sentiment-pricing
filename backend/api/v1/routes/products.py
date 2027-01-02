@@ -53,7 +53,7 @@ from core.rate_limit import (
 )
 from core.request_body import MIB, body_limit
 from db.session import get_session
-from models.integration import Integration, ProductIntegrationLink
+from models.integration import Integration, IntegrationStatus, ProductIntegrationLink
 from models.price_history import PriceHistory
 from models.product import Product
 from models.user import User
@@ -61,6 +61,12 @@ from schemas.common import PaginatedResponse
 from schemas.product import PlatformLink, PriceSuggestion, ProductCreate, ProductRead, ProductUpdate
 
 # Import services
+from services.integration.store_currency import (
+    StoreOfOwner,
+    currency_of_product,
+    product_currencies,
+    store_currency,
+)
 from services.products import ProductImportService, ProductService
 from services.products.import_service import ImportProductRow
 from services.products.product_service import (
@@ -101,16 +107,11 @@ def get_import_service(
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-async def _enrich_with_platform_links(
-    products: list,
-    user_id: UUID,
-    session: AsyncSession,
-) -> dict[UUID, list[PlatformLink]]:
+async def _what_the_stores_say(products: list, user_id: UUID, session: AsyncSession) -> dict[UUID, dict]:
     """
-    Batch-fetch platform links for a list of products.
+    The fields of ProductRead that come from the merchant's stores: platforms_linked and currency.
 
-    Single query for all products — avoids N+1.
-    Returns: { product_id: [PlatformLink, ...] }
+    Two queries for all products — avoids N+1.
     """
     if not products:
         return {}
@@ -136,6 +137,7 @@ async def _enrich_with_platform_links(
 
     # Build mapping
     platform_map: dict[UUID, list[PlatformLink]] = {pid: [] for pid in product_ids}
+    linked_stores: dict[UUID, set[UUID]] = {pid: set() for pid in product_ids}
     for link in links:
         integration = integrations.get(link.integration_id)
         if not integration:
@@ -144,6 +146,7 @@ async def _enrich_with_platform_links(
             integration.platform.value if hasattr(integration.platform, "value") else str(integration.platform)
         )
         store_status = integration.status.value if hasattr(integration.status, "value") else str(integration.status)
+        linked_stores[link.product_id].add(integration.id)
         platform_map[link.product_id].append(
             PlatformLink(
                 platform=platform_name,
@@ -154,7 +157,19 @@ async def _enrich_with_platform_links(
             )
         )
 
-    return platform_map
+    def currency(product_id: UUID) -> str | None:
+        return currency_of_product(
+            [
+                StoreOfOwner(
+                    store_currency(store.settings),
+                    store.status != IntegrationStatus.DISCONNECTED,
+                    store.id in linked_stores[product_id],
+                )
+                for store in integrations.values()
+            ]
+        )
+
+    return {pid: {"platforms_linked": platform_map[pid], "currency": currency(pid)} for pid in product_ids}
 
 
 async def _with_store_links(product: Product, user_id: UUID, session: AsyncSession) -> ProductRead:
@@ -164,10 +179,8 @@ async def _with_store_links(product: Product, user_id: UUID, session: AsyncSessi
     BUG-527: the stored product has no platforms_linked, so ProductRead's default went out ([]),
     and the product page offered to apply a price that PATCH refuses for a store-linked product.
     """
-    platform_map = await _enrich_with_platform_links([product], user_id, session)
-    answer = ProductRead.model_validate(product)
-    answer.platforms_linked = platform_map.get(product.id, [])
-    return answer
+    from_stores = await _what_the_stores_say([product], user_id, session)
+    return ProductRead.model_validate(product).model_copy(update=from_stores.get(product.id))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -233,14 +246,13 @@ async def list_products(
     # ─────────────────────────────────────────────────────────────────────
     # FIX BUG-005: Enrich products with platform links (single batch query)
     # ─────────────────────────────────────────────────────────────────────
-    platform_map = await _enrich_with_platform_links(products, current_user.id, service.session)
+    from_stores = await _what_the_stores_say(products, current_user.id, service.session)
 
     # Convert ORM objects to response dicts with platform data
-    items = []
-    for product in products:
-        product_dict = ProductRead.model_validate(product).model_dump()
-        product_dict["platforms_linked"] = [pl.model_dump() for pl in platform_map.get(product.id, [])]
-        items.append(product_dict)
+    items = [
+        ProductRead.model_validate(product).model_copy(update=from_stores.get(product.id)).model_dump()
+        for product in products
+    ]
 
     return PaginatedResponse(
         items=items,
@@ -459,6 +471,7 @@ async def get_price_suggestion(
         if ai_generator.is_available() and grant_ai_calls(current_user.id) == 1:
             try:
                 product = await service.get_by_id(product_id, current_user.id)
+                currency = (await product_currencies(session, [product_id])).get(product_id)
                 await session.commit()  # the connection goes back to the pool while the model works (BUG-722)
                 # competitor_analysis is None for a product without a priced competitor.
                 competitors = (suggestion.get("competitor_analysis") or {}).get("competitors", [])
@@ -472,6 +485,7 @@ async def get_price_suggestion(
                         f"Sentiment: {suggestion['factors'].get('trend', 'stable')}",
                         f"Mentions: {suggestion['factors'].get('mention_volume', 0)}",
                     ],
+                    currency=currency,
                 )
                 explanation = ai_explanation["explanation"]
                 # A model's answer can lack the explanation it was asked for.

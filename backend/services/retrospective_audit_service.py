@@ -23,7 +23,7 @@ an amount names the assumed sales, BUG-738):
 """
 
 import uuid as uuid_lib
-from collections import deque
+from collections import Counter, deque
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -43,7 +43,7 @@ from schemas.retrospective_audit import (
     RetrospectiveAuditResponse,
     SKUAuditResult,
 )
-from services.integration.store_currency import can_be_compared, comparable_prices
+from services.integration.store_currency import can_be_compared, comparable_prices, product_currencies
 
 # ── Constants ─────────────────────────────────────────────────
 ALIGNMENT_THRESHOLD = Decimal("0.02")  # ±2% = aligned
@@ -95,14 +95,23 @@ class RetrospectiveAuditService:
             if result is not None:
                 sku_results.append(result)
 
-        # 3. Build summary from SKU results
+        # 3. Build summary from SKU results: of those in the currency most of them sell in, as amounts in two
+        # currencies are no sum
+        own = await product_currencies(self.session, {sku.product_id for sku in sku_results})
+        for sku in sku_results:
+            sku.currency = own.get(sku.product_id)
+        sold_in = Counter(own.values())
+        currency = min(sold_in, key=lambda code: (-sold_in[code], code), default=None)
+        counted = [sku for sku in sku_results if can_be_compared(sku.currency, currency)]
         summary = self._build_summary(
-            sku_results=sku_results,
+            sku_results=counted,
             lookback_days=request.lookback_days,
             period_start=period_start,
             period_end=now,
             assumed_daily_units=daily_units,
         )
+        summary.currency = currency
+        summary.products_in_other_currencies = len(sku_results) - len(counted)
 
         audit_id = uuid_lib.uuid4()
 

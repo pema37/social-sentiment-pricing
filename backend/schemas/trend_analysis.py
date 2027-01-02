@@ -128,6 +128,7 @@ class PricingOpportunityResponse(BaseModel):
     product_name: str
     current_price: str
     suggested_price: str
+    currency: str | None = None  # of both prices, ISO 4217; None while no store has said it
     expected_impact: str
     confidence: ConfidenceLevel
     confidence_score: float = Field(ge=0, le=100)

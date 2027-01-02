@@ -16,10 +16,10 @@ default: a store in Canada lost every "$49.99" from its comparisons, as US dolla
 """
 
 from collections.abc import Collection, Iterable
-from typing import Any, Protocol, TypeVar
+from typing import Any, NamedTuple, Protocol, TypeVar
 from uuid import UUID
 
-from sqlalchemy import update
+from sqlalchemy import and_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -39,6 +39,14 @@ class CompetitorPrice(Protocol):
 
 
 PriceT = TypeVar("PriceT", bound=CompetitorPrice)
+
+
+class StoreOfOwner(NamedTuple):
+    """One of the stores of a product's owner."""
+
+    currency: str | None
+    connected: bool  # not disconnected: a paused one counts, and one in ERROR
+    linked: bool  # to the product
 
 
 def store_currency(settings: Any) -> str | None:
@@ -87,53 +95,51 @@ async def _forget_assumed_dollars(db: AsyncSession, user_id: UUID) -> None:
     )
 
 
+def currency_of_product(stores: Collection[StoreOfOwner]) -> str | None:
+    """
+    The currency of a product's prices, from all the stores of its owner; None when they leave it open.
+
+    A product has the currency of the stores it is linked to that are not disconnected; when all of
+    its stores were disconnected, that of those, where its price comes from. Without a link it has the
+    currency of all its owner's stores that are not disconnected. Stores that sell in different
+    currencies leave it open.
+    """
+    linked = [store for store in stores if store.linked]
+    counted = [store for store in linked or stores if store.connected] or linked
+    said = {store.currency for store in counted if store.currency}
+    return said.pop() if len(said) == 1 else None
+
+
 async def product_currencies(db: AsyncSession, product_ids: Collection[UUID]) -> dict[UUID, str]:
     """
     The currency of the merchant's own price, per product; a product it is not known for is not in it.
 
-    A product has the currency of the stores it is linked to that are not disconnected (a paused one
-    counts, and one in ERROR); when all of its stores were disconnected, that of those, where its
-    price comes from. Without a link it has the currency of all its owner's stores that are not
-    disconnected. Stores that sell in different currencies leave it open.
+    currency_of_product() has the rule.
     """
     if not product_ids:
         return {}
-    rows = await db.execute(select(Product.id, Product.user_id).where(Product.id.in_(product_ids)))
-    owners = {product_id: user_id for product_id, user_id in rows.tuples()}
-    stores = await db.execute(
-        select(Integration.id, Integration.user_id, Integration.status, Integration.settings).where(
-            Integration.user_id.in_(set(owners.values()))
+    rows = await db.execute(
+        select(
+            Product.id,
+            Integration.settings[STORE_CURRENCY_SETTING].as_string(),
+            Integration.status,
+            ProductIntegrationLink.id,
         )
-    )
-    of_store: dict[UUID, str | None] = {}
-    connected: set[UUID] = set()
-    of_owner: dict[UUID, set[str | None]] = {}
-    for integration_id, user_id, status, settings in stores.tuples():
-        of_store[integration_id] = code = store_currency(settings)
-        if status != IntegrationStatus.DISCONNECTED:
-            connected.add(integration_id)
-            of_owner.setdefault(user_id, set()).add(code)
-    if not any(of_store.values()):
-        return {}
-
-    links = await db.execute(
-        select(ProductIntegrationLink.product_id, ProductIntegrationLink.integration_id).where(
-            ProductIntegrationLink.product_id.in_(owners), ProductIntegrationLink.integration_id.in_(of_store)
+        .join(Integration, Integration.user_id == Product.user_id)
+        .outerjoin(
+            ProductIntegrationLink,
+            and_(
+                ProductIntegrationLink.product_id == Product.id, ProductIntegrationLink.integration_id == Integration.id
+            ),
         )
+        .where(Product.id.in_(product_ids))
     )
-    linked: dict[UUID, set[UUID]] = {}
-    for product_id, integration_id in links.tuples():
-        linked.setdefault(product_id, set()).add(integration_id)
-
-    known = {}
-    for product_id, owner in owners.items():
-        if own_stores := linked.get(product_id):
-            codes = {of_store[store] for store in own_stores & connected or own_stores}
-        else:
-            codes = of_owner.get(owner, set())
-        if len(said := codes - {None}) == 1:
-            known[product_id] = said.pop()
-    return known
+    stores_of: dict[UUID, set[StoreOfOwner]] = {}
+    for product_id, code, status, link_id in rows.tuples():
+        store = StoreOfOwner(currency_code(code), status != IntegrationStatus.DISCONNECTED, link_id is not None)
+        stores_of.setdefault(product_id, set()).add(store)
+    currencies = {product_id: currency_of_product(stores) for product_id, stores in stores_of.items()}
+    return {product_id: code for product_id, code in currencies.items() if code}
 
 
 async def comparable_prices(db: AsyncSession, prices: Iterable[PriceT]) -> list[PriceT]:

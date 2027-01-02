@@ -154,6 +154,7 @@ class AITrendAnalyzer:
             )
 
         min_margin_percent = await self.collector.get_min_margin_percent(user_id)
+        currencies = await self.collector.get_currencies(products)
 
         # 2. Calculate metrics
         avg_sentiment = self.calculator.calculate_avg_sentiment(sentiment_data)
@@ -165,7 +166,7 @@ class AITrendAnalyzer:
         mentioned = Counter(s["product_id"] for s in sentiment_data)
         prompt = build_trend_analysis_prompt(
             product_data=self.formatter.format_products(
-                sorted(products, key=lambda product: -mentioned[str(product.id)])
+                sorted(products, key=lambda product: -mentioned[str(product.id)]), currencies
             ),
             sentiment_history=self.formatter.format_sentiment_history(sentiment_data),
             mentions_summary=self.formatter.format_mentions_summary(mentions_data),
@@ -206,6 +207,8 @@ class AITrendAnalyzer:
             mentions_count=len(mentions_data),
             min_margin_percent=min_margin_percent,
         )
+        for opportunity in result.opportunities:
+            opportunity.currency = currencies.get(opportunity.product_id)
 
         logger.info(
             f"AI trend analysis complete: {len(result.predictions)} predictions, "
@@ -247,6 +250,7 @@ class AITrendAnalyzer:
         mentions = await self.collector.get_product_mentions(product_id, days=30)
         competitors = await self.collector.get_competitor_data(user_id, [product_id])
         min_margin_percent = await self.collector.get_min_margin_percent(user_id)
+        currency = (await self.collector.get_currencies(products)).get(product_id)
         number = self.formatter.number
 
         # Build prompt
@@ -265,6 +269,7 @@ class AITrendAnalyzer:
             volume_change=number(signals["volume_change"], "+.0f", "%"),
             competitor_prices=self.formatter.format_competitor_data(competitors),
             recent_mentions=self.formatter.format_recent_mentions(mentions),
+            currency=currency,
         )
 
         # Call AI
@@ -274,7 +279,9 @@ class AITrendAnalyzer:
             raise AnalysisUnavailableError("the opportunity analysis got no answer from the model", ai_response)
 
         # Parse response
-        return self.parser.parse_opportunity_response(product, ai_response, min_margin_percent)
+        opportunity = self.parser.parse_opportunity_response(product, ai_response, min_margin_percent)
+        opportunity.currency = currency
+        return opportunity
 
     async def detect_risks(
         self,
@@ -308,7 +315,7 @@ class AITrendAnalyzer:
 
         # Build prompt
         prompt = build_risk_prompt(
-            products=self.formatter.format_products(products),
+            products=self.formatter.format_products(products, await self.collector.get_currencies(products)),
             negative_mentions=self.formatter.format_negative_mentions(negative_mentions),
             sentiment_drops=self.formatter.format_sentiment_drops(sentiment_drops),
             competitor_activities=self.formatter.format_competitor_activities(competitor_activities),

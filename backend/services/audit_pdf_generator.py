@@ -18,13 +18,9 @@ from schemas.retrospective_audit import (
     RetrospectiveAuditResponse,
     SKUAuditResult,
 )
+from services.price_text import amount_text
 
 # ── Helpers ───────────────────────────────────────────────────
-
-
-def _fmt_currency(value: Decimal | str) -> str:
-    num = float(value) if isinstance(value, (Decimal, str)) else value
-    return f"${num:,.0f}"
 
 
 def _fmt_pct(value: Decimal | str | None) -> str:
@@ -277,6 +273,9 @@ def generate_audit_pdf(audit: RetrospectiveAuditResponse) -> bytes:
 
     summary = audit.summary
 
+    def money(amount: Decimal, currency: str | None = summary.currency) -> str:
+        return amount_text(amount, currency, decimals=0)
+
     # ── Title ─────────────────────────────────────────────
     pdf.set_font("Helvetica", "B", 22)
     pdf.set_text_color(17, 24, 39)
@@ -299,19 +298,21 @@ def generate_audit_pdf(audit: RetrospectiveAuditResponse) -> bytes:
     # Big red number
     pdf.set_font("Helvetica", "B", 36)
     pdf.set_text_color(220, 38, 38)
-    pdf.cell(0, 18, _fmt_currency(summary.total_estimated_impact), ln=True)
+    pdf.cell(0, 18, money(summary.total_estimated_impact), ln=True)
     pdf.set_font("Helvetica", "", 11)
     pdf.set_text_color(107, 114, 128)
     assumed = f"assuming {summary.assumed_daily_units} sales a day of each product"
     pdf.cell(0, 6, f"Estimated pricing gap over {summary.lookback_days} days, {assumed}", ln=True)
+    if others := summary.products_in_other_currencies:
+        pdf.cell(0, 6, f"Products sold in another currency, not counted: {others}", ln=True)
     pdf.ln(6)
 
     # Breakdown row
     pdf.set_font("Helvetica", "B", 11)
     pdf.set_text_color(220, 38, 38)
-    pdf.cell(63, 6, f"Lost Revenue: {_fmt_currency(summary.total_lost_revenue)}")
+    pdf.cell(63, 6, f"Lost Revenue: {money(summary.total_lost_revenue)}")
     pdf.set_text_color(234, 88, 12)
-    pdf.cell(63, 6, f"Missed Margin: {_fmt_currency(summary.total_missed_margin)}")
+    pdf.cell(63, 6, f"Missed Margin: {money(summary.total_missed_margin)}")
     pdf.set_text_color(107, 114, 128)
     pdf.set_font("Helvetica", "", 10)
     pdf.cell(63, 6, f"Avg overpriced: {_fmt_pct(summary.avg_overpriced_gap_percent)}", ln=True)
@@ -325,8 +326,8 @@ def generate_audit_pdf(audit: RetrospectiveAuditResponse) -> bytes:
     pdf.set_xy(15, y_box)
     pdf.set_font("Helvetica", "B", 11)
     pdf.set_text_color(153, 27, 27)
-    pdf.cell(90, 5, f"Monthly projection: {_fmt_currency(summary.monthly_projected_loss)}/mo")
-    pdf.cell(90, 5, f"Annual projection: {_fmt_currency(summary.annual_projected_loss)}/yr", ln=True)
+    pdf.cell(90, 5, f"Monthly projection: {money(summary.monthly_projected_loss)}/mo")
+    pdf.cell(90, 5, f"Annual projection: {money(summary.annual_projected_loss)}/yr", ln=True)
     pdf.set_xy(15, y_box + 8)
     pdf.set_font("Helvetica", "", 9)
     pdf.set_text_color(107, 114, 128)
@@ -369,11 +370,11 @@ def generate_audit_pdf(audit: RetrospectiveAuditResponse) -> bytes:
             fill = False
 
         pdf.cell(col_widths[0], 6, name, border=1, fill=fill)
-        pdf.cell(col_widths[1], 6, _fmt_currency(sku.current_price), border=1, align="R", fill=fill)
+        pdf.cell(col_widths[1], 6, money(sku.current_price, sku.currency), border=1, align="R", fill=fill)
         pdf.cell(
             col_widths[2],
             6,
-            _fmt_currency(sku.current_competitor_avg) if sku.current_competitor_avg else "-",
+            money(sku.current_competitor_avg, sku.currency) if sku.current_competitor_avg else "-",
             border=1,
             align="R",
             fill=fill,
@@ -384,7 +385,7 @@ def generate_audit_pdf(audit: RetrospectiveAuditResponse) -> bytes:
 
         # Impact in red if significant
         pdf.set_text_color(220, 38, 38) if impact > 100 else pdf.set_text_color(31, 41, 55)
-        pdf.cell(col_widths[6], 6, _fmt_currency(sku.total_estimated_impact), border=1, align="R", fill=fill)
+        pdf.cell(col_widths[6], 6, money(sku.total_estimated_impact, sku.currency), border=1, align="R", fill=fill)
         pdf.set_text_color(31, 41, 55)
         pdf.ln()
 

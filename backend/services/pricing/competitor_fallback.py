@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.pricing_settings import PricingSettings
 from models.product import Product
+from services.price_text import amount_text
 
 from .confidence_calculator import LIVE_MODE, ConfidenceCalculator, ConfidenceResult
 from .pipeline_adapter import PipelineAdapter
@@ -91,7 +92,7 @@ class CompetitorFallbackService:
             return None
 
         # Calculate recommendation
-        new_price, reasoning = self._calculate_competitor_based_price(product, competitor_price)
+        new_price, reasoning = self._calculate_competitor_based_price(product, competitor_price, signals.currency)
 
         if new_price is None:
             return None
@@ -158,7 +159,7 @@ class CompetitorFallbackService:
         return True
 
     def _calculate_competitor_based_price(
-        self, product: Product, competitor_price: Decimal
+        self, product: Product, competitor_price: Decimal, currency: str | None = None
     ) -> tuple[Decimal | None, str]:
         """
         Calculate new price based on competitive position.
@@ -168,13 +169,14 @@ class CompetitorFallbackService:
         """
         current = product.current_price
         diff_pct = ((current - competitor_price) / competitor_price) * Decimal("100")
+        ours, theirs = amount_text(current, currency), amount_text(competitor_price, currency)
 
         if diff_pct > ABOVE_COMPETITOR_THRESHOLD:
             # We're significantly above competitor - suggest matching
             new_price = competitor_price * COMPETITOR_MATCH_FACTOR
             reasoning = (
-                f"Your price (${current:.2f}) is {diff_pct:.1f}% above competitor "
-                f"(${competitor_price:.2f}). Recommending price match at 98% of competitor."
+                f"Your price ({ours}) is {diff_pct:.1f}% above competitor "
+                f"({theirs}). Recommending price match at 98% of competitor."
             )
             logger.info(f"Product {product.id}: {diff_pct:.1f}% above competitor, suggesting decrease")
             return new_price, reasoning
@@ -183,8 +185,8 @@ class CompetitorFallbackService:
             # We're significantly below competitor - opportunity for increase
             new_price = current * INCREASE_FACTOR
             reasoning = (
-                f"Your price (${current:.2f}) is {abs(diff_pct):.1f}% below competitor "
-                f"(${competitor_price:.2f}). Room for a 5% price increase."
+                f"Your price ({ours}) is {abs(diff_pct):.1f}% below competitor "
+                f"({theirs}). Room for a 5% price increase."
             )
             logger.info(f"Product {product.id}: {abs(diff_pct):.1f}% below competitor, suggesting increase")
             return new_price, reasoning
@@ -224,6 +226,7 @@ class CompetitorFallbackService:
         valid_until = datetime.now(UTC) + timedelta(hours=settings.recommendation_valid_hours)
 
         factors = self._build_factors(product.current_price, new_price, competitor_id, competitor_price)
+        factors["currency"] = signals.currency  # of the prices in this recommendation (BUG-687)
 
         # Confidence (BUG-325), from one evaluation on the session: in shadow mode the fixed
         # COMPETITOR_CONFIDENCE and the breakdown of before; in live mode the session-backed one

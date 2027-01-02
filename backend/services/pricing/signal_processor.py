@@ -16,7 +16,7 @@ from models.integration import Integration, ProductIntegrationLink
 from models.product import Product
 from models.sentiment import Sentiment
 from models.social_mention import SocialMention
-from services.integration.store_currency import comparable_prices
+from services.integration.store_currency import comparable_prices, product_currencies
 
 from .rule_evaluator import MarketSignals
 
@@ -62,6 +62,7 @@ class SignalProcessor:
             is_trending=trend_data["is_trending"],
             # Cross-platform prices
             platform_prices=platform_prices,
+            currency=await self._get_currency(product.id),
         )
 
     async def _get_sentiment_signals(self, product_id: UUID) -> tuple[Decimal | None, Decimal | None]:
@@ -199,6 +200,9 @@ class SignalProcessor:
             return None
         weighted = sum(score * weights[url] for url, score in scores)
         return (weighted / sum(weights[url] for url, _score in scores)).quantize(Decimal("0.001"))
+
+    async def _get_currency(self, product_id: UUID) -> str | None:
+        return (await product_currencies(self.db, [product_id])).get(product_id)
 
     async def _get_competitor_prices(self, product_id: UUID) -> dict[UUID, Decimal]:
         """

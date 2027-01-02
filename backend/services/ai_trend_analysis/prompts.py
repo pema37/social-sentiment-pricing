@@ -94,7 +94,7 @@ Focus on identifying:
 OPPORTUNITY_ANALYSIS_PROMPT = """Based on the following product and market data, identify specific pricing opportunities.
 
 ## Product: {product_name}
-Prices are in the currency of the store.
+Prices are in {currency}.
 - Current Price: {current_price}
 - Min Price: {min_price} (never suggest a price below it)
 - Max Price: {max_price} (never suggest a price above it)
@@ -246,10 +246,12 @@ def build_opportunity_prompt(
     volume_change: float | str,
     competitor_prices: str,
     recent_mentions: str,
+    currency: str | None = None,
 ) -> str:
     """Build the opportunity analysis prompt."""
     return OPPORTUNITY_ANALYSIS_PROMPT.format(
         product_name=product_name,
+        currency=currency or "the currency of the store",
         current_price=current_price,
         min_price=min_price,
         max_price=max_price,

@@ -43,6 +43,7 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel
 
+from models.integration import Integration, ProductIntegrationLink
 from models.price_recommendation import PriceRecommendation, RecommendationStatus
 from models.pricing_rule import PricingRule, RuleAction, RuleType
 from models.product import Product
@@ -59,7 +60,8 @@ OUTCOMES_FILE = Path(__file__).resolve().parents[1] / "api" / "v1" / "routes" / 
 # imports only; main.py mounts its router at /api/v1/outcomes.
 OUTCOMES_MODULE = "r2b_push_outcome_response_outcomes"
 
-TABLES = [model.__table__ for model in (User, Product, PricingRule, PriceRecommendation, RecommendationOutcome)]
+MODELS = (User, Product, Integration, ProductIntegrationLink, PricingRule, PriceRecommendation, RecommendationOutcome)
+TABLES = [model.__table__ for model in MODELS]
 
 # Every column of the stored outcome: what the frontend's RecommendationOutcome type reads. Not
 # price_applied_in, which only its measurement reads (BUG-1003).
@@ -521,6 +523,7 @@ def test_an_outcome_without_the_new_fields_still_validates_with_the_models_defau
         "avg_daily_sales_after": Decimal("0"),
         "merchant_decision": "accepted",
         "measurement_status": "awaiting_decision",
+        "currency": None,
         **{
             name: None
             for name in COLUMNS - set(values)

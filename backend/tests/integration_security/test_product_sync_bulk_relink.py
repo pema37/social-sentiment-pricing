@@ -1502,6 +1502,7 @@ def listed_link(link, integration, store_url: str, platform: str, *, status: str
         "status": status,
         "last_synced_at": LONG_AGO.isoformat(),
         "external_price": 19.99,
+        "currency": None,  # the store has not said it
     }
 
 

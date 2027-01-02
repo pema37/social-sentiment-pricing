@@ -101,6 +101,7 @@ class PricingOpportunity:
     reasoning: str
     valid_until: datetime
     triggers: list[str] = field(default_factory=list)
+    currency: str | None = None  # of both prices, ISO 4217; None while no store has said it
 
 
 @dataclass
@@ -200,6 +201,7 @@ class TrendAnalysisResult:
                     "product_name": o.product_name,
                     "current_price": str(o.current_price),
                     "suggested_price": str(o.suggested_price),
+                    "currency": o.currency,
                     "expected_impact": o.expected_impact,
                     "confidence": o.confidence.value,
                     "confidence_score": o.confidence_score,

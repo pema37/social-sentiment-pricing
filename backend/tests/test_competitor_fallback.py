@@ -326,6 +326,13 @@ class TestCalculateCompetitorBasedPrice:
         assert new_price == Decimal("80") * INCREASE_FACTOR  # 84.00
         assert "below competitor" in reasoning
 
+    @pytest.mark.parametrize("current", ["80", "120"])
+    def test_the_prices_name_another_currency(self, current):
+        product = make_product(current_price=Decimal(current))
+        _, reasoning = self.svc._calculate_competitor_based_price(product, Decimal("100"), "EUR")
+        assert reasoning.startswith(f"Your price ({current}.00 EUR) is ")
+        assert "competitor (100.00 EUR)." in reasoning
+
     def test_competitive_returns_none(self):
         """Current=100, competitor=100 → 0% diff → competitive."""
         product = make_product(current_price=Decimal("100"))

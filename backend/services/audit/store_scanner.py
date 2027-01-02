@@ -39,10 +39,14 @@ import logging
 import math
 import re
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlparse, urlsplit
 
 from core import safe_fetch, url_validation
 from services.price_text import currency_code
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -310,7 +314,7 @@ def _products(rows: list, read_row, base_url: str) -> list[ScannedProduct]:
     return products
 
 
-def _shopify_catalogue(data: object, base_url: str) -> list[ScannedProduct] | None:
+def shopify_catalogue(data: object, base_url: str) -> list[ScannedProduct] | None:
     """None when `data` is not a Shopify /products.json answer (a JSON object with "products"), else its products."""
     if not isinstance(data, dict) or "products" not in data:
         return None
@@ -327,7 +331,7 @@ def _woocommerce_catalogue(data: object, base_url: str) -> list[ScannedProduct] 
 
 # Shopify first (more common), then WooCommerce.
 _PLATFORMS = (
-    ("shopify", f"/products.json?limit={MAX_PRODUCTS}", _shopify_catalogue),
+    ("shopify", f"/products.json?limit={MAX_PRODUCTS}", shopify_catalogue),
     ("woocommerce", f"/wp-json/wc/store/products?per_page={MAX_PRODUCTS}", _woocommerce_catalogue),
 )
 
@@ -354,21 +358,20 @@ async def _get_json(url: str, deadline_at: float) -> object:
     )
 
 
-async def _shopify_currency(products: list[ScannedProduct], deadline_at: float) -> str:
+async def shopify_currency(products: list[ScannedProduct], get_json: Callable[[str], Awaitable[Any]]) -> str:
     """
     The currency of a Shopify catalogue's prices, which it does not name: the one that the first product's own JSON
     gives beside the same price. (A store can have other prices for each country; both answers are for this server's.)
-    "" when it cannot be had.
+    "" when it cannot be had. `get_json` fetches a URL, in CURRENCY_DEADLINE_SECONDS.
     """
     product = next((product for product in products if product.url), None)
     if product is None:
         return ""
-    deadline_at = min(deadline_at, asyncio.get_running_loop().time() + CURRENCY_DEADLINE_SECONDS)
     try:
-        variant = (await _get_json(f"{product.url}.json", deadline_at))["product"]["variants"][0]
+        variant = (await get_json(f"{product.url}.json"))["product"]["variants"][0]
         return currency_code(variant["price_currency"]) or "" if _amount(variant["price"]) == product.price else ""
     except (safe_fetch.SafeFetchError, LookupError, TypeError) as error:  # no answer, or none of this shape
-        logger.info("Price check: a Shopify store did not say its currency: %s", _what_failed(error))
+        logger.info("A Shopify store did not say its currency: %s", _what_failed(error))
         return ""
 
 
@@ -423,7 +426,8 @@ async def scan_store(raw_url: str) -> ScanResult:
                 result.products = products
                 break
         if result.platform == "shopify":
-            currency = await _shopify_currency(result.products, deadline_at)
+            deadline_at = min(deadline_at, asyncio.get_running_loop().time() + CURRENCY_DEADLINE_SECONDS)
+            currency = await shopify_currency(result.products, lambda url: _get_json(url, deadline_at))
             for product in result.products:
                 product.currency = currency
     except Exception as error:  # nothing the store sends should get here: a fixed message all the same

@@ -95,6 +95,7 @@ def mock_signals_full():
     }
 
     # Flat sentiment attributes
+    signals.currency = "CAD"
     signals.sentiment_score = 0.35
     signals.mention_count_24h = 127
     signals.viral_detected = False
@@ -110,6 +111,7 @@ def mock_signals_empty():
     """Signals with no data — FLAT attributes."""
     signals = MagicMock()
     signals.competitor_prices = {}  # Empty dict, not list
+    signals.currency = None
     signals.sentiment_score = None
     signals.mention_count_24h = 0
     signals.viral_detected = False
@@ -245,6 +247,14 @@ class TestBuildScoutOutput:
 
         assert scout.competitor_count == 1
         assert scout.competitive_position_index is not None
+
+    @pytest.mark.parametrize(("currency", "written"), [("CAD", "CAD"), (None, "")])
+    def test_the_competitors_prices_are_in_the_currency_they_were_compared_in(
+        self, mock_product, mock_signals_full, currency, written
+    ):
+        mock_signals_full.currency = currency
+        scout = PipelineAdapter.build_scout_output(mock_product, mock_signals_full)
+        assert {price.currency for price in scout.competitors} == {written}
 
     def test_data_completeness_with_full(self, mock_product, mock_signals_full):
         scout = PipelineAdapter.build_scout_output(mock_product, mock_signals_full)

@@ -27,6 +27,7 @@ from models.user import User
 from schemas.retrospective_audit import AuditRequest
 from services.audit_pdf_generator import generate_audit_pdf
 from services.notification.audit_email_service import AuditEmailService
+from services.price_text import amount_text
 from services.retrospective_audit_service import RetrospectiveAuditService
 
 logger = get_logger(__name__)
@@ -120,8 +121,7 @@ async def email_audit_pdf(
     pdf_bytes = await run_in_threadpool(generate_audit_pdf, audit)
 
     # Format headline number
-    impact = float(audit.summary.total_estimated_impact)
-    headline = f"${impact:,.0f}"
+    headline = amount_text(audit.summary.total_estimated_impact, audit.summary.currency, decimals=0)
 
     # Send email. The sender's name signs the message off (the From header's display name is
     # always "ActualPrice"), and it is whatever the user typed into their profile: one line, no

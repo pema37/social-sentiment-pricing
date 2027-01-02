@@ -158,6 +158,7 @@ async def analyze_product_opportunity(
             product_name=result.product_name,
             current_price=str(result.current_price),
             suggested_price=str(result.suggested_price),
+            currency=result.currency,
             expected_impact=result.expected_impact,
             confidence=result.confidence,
             confidence_score=result.confidence_score,

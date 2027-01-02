@@ -33,6 +33,8 @@ from schemas.pricing import (
     SimulationRequest,
     SimulationResponse,
 )
+from services.integration.store_currency import product_currencies
+from services.price_text import amount_text
 from services.pricing.recommendation_helpers import (
     BoundaryEnforcer,
     PriceCalculator,
@@ -128,6 +130,15 @@ def _build_signals_from_mock(mock) -> MarketSignals:
     )
 
 
+async def _signals(db: AsyncSession, product: Product, mock) -> MarketSignals:
+    """The signals the rules are tried on: those of the request, else the product's own."""
+    if not mock:
+        return await SignalProcessor(db).gather_signals(product)
+    signals = _build_signals_from_mock(mock)
+    signals.currency = (await product_currencies(db, [product.id])).get(product.id)
+    return signals
+
+
 def _signals_to_dict(signals: MarketSignals) -> dict:
     """Convert MarketSignals to dict for response."""
     return {
@@ -173,12 +184,7 @@ async def test_rule(
     if not product or product.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Product not found")
 
-    # Build signals
-    if data and data.mock_signals:
-        signals = _build_signals_from_mock(data.mock_signals)
-    else:
-        signal_processor = SignalProcessor(db)
-        signals = await signal_processor.gather_signals(product)
+    signals = await _signals(db, product, data and data.mock_signals)
 
     # Evaluate rule
     rule_evaluator = RuleEvaluator(db)
@@ -194,9 +200,8 @@ async def test_rule(
         if calculated_price is None:
             reason = _no_new_price(product, rule, min_margin)
         else:
-            reason = (
-                f"Rule would change price from ${product.current_price} to ${calculated_price} ({change_percent:+.2f}%)"
-            )
+            now, then = (amount_text(price, signals.currency) for price in (product.current_price, calculated_price))
+            reason = f"Rule would change price from {now} to {then} ({change_percent:+.2f}%)"
     else:
         reason = "Rule conditions not met"
 
@@ -234,12 +239,7 @@ async def simulate_pricing(
     if not product or product.user_id != current_user.id:
         raise HTTPException(status_code=404, detail="Product not found")
 
-    # Build signals
-    if data.mock_signals:
-        signals = _build_signals_from_mock(data.mock_signals)
-    else:
-        signal_processor = SignalProcessor(db)
-        signals = await signal_processor.gather_signals(product)
+    signals = await _signals(db, product, data.mock_signals)
 
     # Get all active rules
     rule_evaluator = RuleEvaluator(db)
@@ -258,7 +258,8 @@ async def simulate_pricing(
         if match_details:
             calculated_price, change_percent = _recommended_price(product, rule, signals, match_details, min_margin)
             if calculated_price is not None:
-                reason = f"Would change price to ${calculated_price} ({change_percent:+.2f}%)"
+                then = amount_text(calculated_price, signals.currency)
+                reason = f"Would change price to {then} ({change_percent:+.2f}%)"
             elif gives_no_price(product, rule, signals, match_details):
                 reason = _PASSED_OVER
             else:
