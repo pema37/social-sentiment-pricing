@@ -181,6 +181,11 @@ def shopify_product(i: int, **overrides) -> dict:
     return product
 
 
+def product_without_a_page() -> dict:
+    """One whose store is not asked for its currency (see TestTheCurrencyOfAShopifyStore)."""
+    return shopify_product(1, handle=None)
+
+
 def woo_product(i: int, **overrides) -> dict:
     """A product as the WooCommerce Store API writes it (prices in minor units, as text)."""
     product = {
@@ -229,7 +234,7 @@ class TestLegitimateStores:
     )
     async def test_the_catalogue_of_the_typed_host_is_read(self, internet, typed, requested):
         """Only the scheme and the host are kept: no caller-chosen port, user, path or query reaches a request."""
-        internet.page(requested, json_page({"products": [shopify_product(1)]}))
+        internet.page(requested, json_page({"products": [product_without_a_page()]}))
 
         result = await scanner.scan_store(typed)
 
@@ -276,7 +281,7 @@ class TestLegitimateStores:
     async def test_an_internationalised_store_domain_is_read(self, internet):
         """The name is converted once, as httpx converts it, and that spelling is looked up and requested."""
         internet.resolve("xn--mnchen-shop-thb.de", [PUBLIC])
-        internet.page(f"https://xn--mnchen-shop-thb.de{SHOPIFY}", json_page({"products": [shopify_product(1)]}))
+        internet.page(f"https://xn--mnchen-shop-thb.de{SHOPIFY}", json_page({"products": [product_without_a_page()]}))
 
         result = await scanner.scan_store("münchen-shop.de")
 
@@ -294,7 +299,7 @@ class TestLegitimateStores:
     )
     async def test_a_store_that_redirects_to_its_primary_domain_or_to_https_is_read(self, internet, location):
         internet.page(f"http://shop.example{SHOPIFY}", redirect_to(location))
-        internet.page(location, json_page({"products": [shopify_product(1)]}))
+        internet.page(location, json_page({"products": [product_without_a_page()]}))
 
         result = await scanner.scan_store("http://shop.example")
 
@@ -313,7 +318,7 @@ class TestLegitimateStores:
         ]
         for here, there in itertools.pairwise(hops):
             internet.page(here, redirect_to(there))
-        internet.page(hops[-1], json_page({"products": [shopify_product(1)]}))
+        internet.page(hops[-1], json_page({"products": [product_without_a_page()]}))
 
         result = await scanner.scan_store("http://my-store.myshopify.com")
 
@@ -330,7 +335,7 @@ class TestLegitimateStores:
     async def test_a_store_typed_as_a_public_ipv6_address_is_read_at_that_address(self, internet):
         """An IP literal is checked as it is (no lookup), and stays in brackets in the URL that is requested."""
         typed = "https://[2606:4700:4700::1111]/"
-        internet.page(f"https://[2606:4700:4700::1111]{SHOPIFY}", json_page({"products": [shopify_product(1)]}))
+        internet.page(f"https://[2606:4700:4700::1111]{SHOPIFY}", json_page({"products": [product_without_a_page()]}))
 
         result = await scanner.scan_store(typed)
 
@@ -341,7 +346,7 @@ class TestLegitimateStores:
         assert internet.lookups == []
 
     async def test_the_catalogue_is_asked_for_as_json_by_the_scanner(self, internet):
-        internet.page(f"{SHOP}{SHOPIFY}", json_page({"products": [shopify_product(1)]}))
+        internet.page(f"{SHOP}{SHOPIFY}", json_page({"products": [product_without_a_page()]}))
 
         await scanner.scan_store(SHOP)
 
@@ -405,6 +410,86 @@ class TestLegitimateStores:
 # ── Where requests may go ─────────────────────────────────────────────
 
 
+class TestTheCurrencyOfAShopifyStore:
+    """Its catalogue names none, so pounds were compared with a competitor's dollars (BUG-686)."""
+
+    PAGE = f"{SHOP}/products/product-1.json"
+
+    @staticmethod
+    def own_json(**variant) -> dict:
+        """What Shopify's public /products/product-1.json holds of the product, in short."""
+        return {"product": {"title": "Product 1", "variants": [{"price": "11.99", **variant}]}}
+
+    @pytest.fixture
+    def store(self, internet):
+        rows = [product_without_a_page(), shopify_product(1), shopify_product(2)]
+        internet.page(f"{SHOP}{SHOPIFY}", json_page({"products": rows}))
+        return internet
+
+    async def test_it_is_the_one_its_first_product_with_a_page_names(self, store):
+        store.page(self.PAGE, json_page(self.own_json(price_currency="GBP")))
+
+        result = await scanner.scan_store(SHOP)
+
+        assert [product.currency for product in result.products] == ["GBP"] * 3
+        assert store.urls == [f"{SHOP}{SHOPIFY}", self.PAGE]
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            json_page({}, status_code=404),
+            redirect_to("http://127.0.0.1/products/product-1.json"),
+            raw_page("<html>no JSON</html>"),
+            json_page([]),
+            json_page({"product": None}),
+            json_page({"product": {"variants": []}}),
+            json_page({"product": {"variants": "11.99"}}),
+            json_page(own_json()),
+            json_page(own_json(price_currency=None)),
+            json_page(own_json(price_currency="pounds")),
+            json_page(own_json(price="13.50", price_currency="EUR")),  # what the store shows another country
+        ],
+    )
+    async def test_an_answer_that_does_not_name_it_costs_only_the_currency(self, store, answer):
+        store.page(self.PAGE, answer)
+
+        result = await scanner.scan_store(SHOP)
+
+        assert (result.platform, result.error) == ("shopify", "")
+        assert [product.currency for product in result.products] == [""] * 3
+        assert store.addresses == [PUBLIC] * 2
+
+    async def test_the_question_is_checked_like_every_request(self, store):
+        store.resolve("shop.example", [PUBLIC], ["127.0.0.1"])
+
+        result = await scanner.scan_store(SHOP)
+
+        assert [product.currency for product in result.products] == [""] * 3
+        assert store.addresses == [PUBLIC]
+
+    async def test_the_question_has_a_deadline_of_its_own(self, store, monkeypatch):
+        monkeypatch.setattr(scanner, "CURRENCY_DEADLINE_SECONDS", 0.1)
+
+        async def never_mind(request):
+            await asyncio.sleep(10)
+
+        store.page(self.PAGE, never_mind)
+
+        started = time.monotonic()
+        result = await scanner.scan_store(SHOP)
+
+        assert (result.error, len(result.products)) == ("", 3)
+        assert time.monotonic() - started < 8  # not waited for
+
+    async def test_a_woocommerce_store_is_not_asked(self, internet):
+        internet.page(f"{SHOP}{WOO}", json_page([woo_product(1)]))
+
+        result = await scanner.scan_store(SHOP)
+
+        assert result.platform == "woocommerce"
+        assert internet.urls == [f"{SHOP}{SHOPIFY}", f"{SHOP}{WOO}"]
+
+
 class TestWhereRequestsGo:
     @pytest.mark.parametrize(
         "typed",
@@ -454,7 +539,7 @@ class TestWhereRequestsGo:
     async def test_a_name_whose_next_answer_is_internal_is_contacted_where_it_was_checked(self, internet):
         """One lookup per request, and the request goes to its answer: there is no second answer to change."""
         internet.resolve("rebind.example", [PUBLIC], ["127.0.0.1"])
-        internet.page(f"https://rebind.example{SHOPIFY}", json_page({"products": [shopify_product(1)]}))
+        internet.page(f"https://rebind.example{SHOPIFY}", json_page({"products": [product_without_a_page()]}))
 
         result = await scanner.scan_store("rebind.example")
 
@@ -688,7 +773,7 @@ class TestBounds:
             peak = max(peak, in_flight)
             await release.wait()
             in_flight -= 1
-            return httpx.Response(200, json={"products": [shopify_product(1)]})
+            return httpx.Response(200, json={"products": [product_without_a_page()]})
 
         internet.page(f"{SHOP}{SHOPIFY}", held_catalogue)
         scans = [asyncio.create_task(scanner.scan_store(SHOP)) for _ in range(5)]
@@ -777,7 +862,7 @@ class TestBounds:
 
     def test_the_documented_limits(self):
         """The values the module declares: the tests above prove each bound, some with it patched, but none pins it."""
-        assert scanner.SCAN_DEADLINE_SECONDS == 30
+        assert (scanner.SCAN_DEADLINE_SECONDS, scanner.CURRENCY_DEADLINE_SECONDS) == (30, 5)
         assert scanner.MAX_STORE_RESPONSE_BYTES == 10 * 1024 * 1024
         assert scanner.MAX_STORE_JSON_VALUES == 500_000
         assert scanner._lookups.threads == scanner.STORE_LOOKUP_THREADS == 4  # the scanner's own lookup threads

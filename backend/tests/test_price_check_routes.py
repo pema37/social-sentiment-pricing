@@ -426,7 +426,8 @@ class TestTheScanReachesNoInternalAddress:
         events = stream(api, "rebind.example")
 
         assert errors(events) == []
-        assert internet.lookups == ["rebind.example"]
+        # The second is for the question about the currency, which is not sent to the address it gives.
+        assert internet.lookups == ["rebind.example"] * 2
         assert internet.addresses == [PUBLIC]
         assert [request.headers["host"] for request in internet.requests] == ["rebind.example"]
         assert events[-1]["agent"] == "complete"
@@ -471,7 +472,7 @@ class TestALegitimateScan:
         assert report["store_url"] == "Shop.Example/collections/all"
         assert report["products_scanned"] == 3
         assert report["email"] == EMAIL
-        assert internet.urls == [f"{SHOP}{SHOPIFY}"]
+        assert internet.urls == [f"{SHOP}{SHOPIFY}", f"{SHOP}/products/p-0.json"]
         assert leads.inserts[0]["category"] == "Widgets"
         assert [update["products_scanned"] for update in leads.updates] == [3]
         assert json.loads(leads.updates[0]["report_data"]) == report
@@ -554,7 +555,8 @@ class TestALegitimateScan:
         [update] = leads.updates
         assert update["competitors_found"] == 2
         assert json.loads(update["report_data"]) == report
-        assert internet.urls == [f"{SHOP}{SHOPIFY}"]  # the store's catalogue, and nothing else
+        # The store's catalogue, its currency, and nothing else
+        assert internet.urls == [f"{SHOP}{SHOPIFY}", f"{SHOP}/products/p-0.json"]
 
 
 # ── The rate limit ────────────────────────────────────────────────────

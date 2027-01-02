@@ -20,7 +20,7 @@ and exception text and the store's HTTP status went back into the stream. Now:
     audit does: port, user, path, query and fragment are dropped;
   * one request per platform, Shopify first, then WooCommerce: the catalogue answer that
     identifies the platform is the one that is read, and MAX_PRODUCTS caps the rows read,
-    not only the limit asked for;
+    not only the limit asked for; one more to a Shopify store, for its currency (BUG-686);
   * one deadline for the whole scan (SCAN_DEADLINE_SECONDS); at most
     MAX_CONCURRENT_STORE_FETCHES fetches at once in the process, and a scan keeps no
     answer while it waits for its next fetch, so memory does not grow with the scans in
@@ -55,6 +55,7 @@ USER_AGENT = "ActualPrice-Scanner/1.0 (+https://getactualprice.com)"
 # included. (httpx's own timeout, 15 s, is per socket operation: a store sending a byte
 # now and then held a scan open indefinitely.)
 SCAN_DEADLINE_SECONDS = 30.0
+CURRENCY_DEADLINE_SECONDS = 5.0  # of these, what the question for a Shopify store's currency may take
 MAX_STORE_REDIRECTS = 3  # e.g. http -> https -> www, or myshopify.com -> the store's own domain
 # Decoded bytes of one catalogue answer. Public Shopify stores answered 0.6 to 1.7 MB for
 # 250 products (measured for the prospect audit, which has the same cap); 30 products are a
@@ -123,7 +124,7 @@ class ScannedProduct:
     vendor: str = ""
     image_url: str = ""
     url: str = ""
-    currency: str = ""  # ISO 4217; "" when the store does not say (Shopify's /products.json)
+    currency: str = ""  # ISO 4217; "" when the store does not say
 
 
 @dataclass
@@ -353,6 +354,24 @@ async def _get_json(url: str, deadline_at: float) -> object:
     )
 
 
+async def _shopify_currency(products: list[ScannedProduct], deadline_at: float) -> str:
+    """
+    The currency of a Shopify catalogue's prices, which it does not name: the one that the first product's own JSON
+    gives beside the same price. (A store can have other prices for each country; both answers are for this server's.)
+    "" when it cannot be had.
+    """
+    product = next((product for product in products if product.url), None)
+    if product is None:
+        return ""
+    deadline_at = min(deadline_at, asyncio.get_running_loop().time() + CURRENCY_DEADLINE_SECONDS)
+    try:
+        variant = (await _get_json(f"{product.url}.json", deadline_at))["product"]["variants"][0]
+        return currency_code(variant["price_currency"]) or "" if _amount(variant["price"]) == product.price else ""
+    except (safe_fetch.SafeFetchError, LookupError, TypeError) as error:  # no answer, or none of this shape
+        logger.info("Price check: a Shopify store did not say its currency: %s", _what_failed(error))
+        return ""
+
+
 # ── Public API ────────────────────────────────────────────────────────
 
 
@@ -403,6 +422,10 @@ async def scan_store(raw_url: str) -> ScanResult:
                 result.platform = platform
                 result.products = products
                 break
+        if result.platform == "shopify":
+            currency = await _shopify_currency(result.products, deadline_at)
+            for product in result.products:
+                product.currency = currency
     except Exception as error:  # nothing the store sends should get here: a fixed message all the same
         logger.error("Unexpected error scanning %r: %s", host, _what_failed(error))
         result.error = SCAN_FAILED
