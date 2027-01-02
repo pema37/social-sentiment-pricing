@@ -324,6 +324,23 @@ async def test_the_pause_between_two_pages(job, listings, pages, monkeypatch, ru
     assert all(pause >= wanted for pause, wanted in zip(pauses(pages.asked), least, strict=True))
 
 
+@pytest.mark.parametrize("answer", ["HTTP 429", "HTTP 503", "The shop showed a robot check instead of the page"])
+async def test_a_shop_that_wants_no_more_requests_is_left_alone_until_the_next_run(job, listings, pages, answer):
+    for address in (*(f"{SHOP}/{page}" for page in range(3)), *(f"https://other.example/{page}" for page in range(3))):
+        await listings.link(address)
+    pages.shows[f"{SHOP}/0"] = pages.shows[f"{SHOP}/1"] = pages.shows[f"{SHOP}/2"] = answer
+
+    def asked():
+        return [address for address, _, _ in pages.asked if address.startswith(SHOP)]
+
+    assert await job._read_prices() == {"failed": 1, "new price": 3}
+    assert len(asked()) == 1
+
+    await job._read_prices()
+
+    assert len(set(asked())) == 2  # its next page
+
+
 @pytest.mark.parametrize(("begin_until", "pause", "read"), [(60, 3600, 1), (-1, 0, 0)])
 async def test_what_a_run_has_no_time_for_is_the_next_ones(job, listings, pages, monkeypatch, begin_until, pause, read):
     for page in range(5):

@@ -9,7 +9,8 @@ however old it was, and the alert on competitor prices came only after such a cl
   competitors.read_prices   every ten minutes (celery_app.py): the pages nobody has looked at for a day
 
 A run begins pages for less than three minutes and leaves the rest to the next one. It asks a shop for one page at a
-time, with a pause between two, and for none that its robots.txt forbids (services/robots_txt.py). What a page shows
+time, with a pause between two, and for none that its robots.txt forbids (services/robots_txt.py). A shop that answers
+"too many requests" or "unavailable", or with a robot check, is asked for no more pages in that run. What a page shows
 is stored as after a merchant's click (services/competitor_prices.py). The listing notes when it was looked at last,
 and why its page could not be read.
 """
@@ -31,7 +32,7 @@ from models.competitor_product import CompetitorProduct
 from models.product import Product
 from models.user import User
 from services import competitor_prices, robots_txt
-from services.competitor_scraper import page_url
+from services.competitor_scraper import ROBOT_CHECK, http_status_error, page_url
 from workers.celery_app import celery_app
 from workers.event_loop import run_async
 from workers.task_database import get_task_session_maker
@@ -51,6 +52,8 @@ MOST_LISTINGS = 20_000
 MOST_ERRORS = 5  # a run with this many has met a fault of ours, the database's for example
 
 FORBIDDEN = "The shop asks robots not to read this page (robots.txt)"
+# Answers of a shop that wants to be asked for no more pages now: its others wait for the next run
+NO_MORE_NOW = frozenset({ROBOT_CHECK, http_status_error(429), http_status_error(503)})
 
 
 @dataclass
@@ -62,6 +65,7 @@ class _Shop:
     rules: robots_txt.Rules | None = None  # None until they are read, and when they cannot be
     rules_asked_for: bool = False
     failed_in_a_row: int = 0
+    wants_no_more: bool = False  # in this run: see NO_MORE_NOW
 
     async def allows(self, address: str) -> bool:
         if not self.rules_asked_for:
@@ -185,6 +189,7 @@ async def _look_at_next_page(sessions: async_sessionmaker[AsyncSession], shop: _
         page = await competitor_prices.read_page(db, listing, competitor)
         if not page.success:
             shop.failed_in_a_row += 1
+            shop.wants_no_more = page.error in NO_MORE_NOW
             noted = await _note_failed_look(db, listing, competitor, looked_at, page.error)
             return ("failed" if noted else "changed meanwhile"), True
         shop.failed_in_a_row = 0
@@ -220,7 +225,7 @@ async def _read_prices() -> dict[str, int]:
                 logger.error("A look at a page of %r failed: %s", shop.host, type(error).__name__)
                 how = "error"
             ended[how] += 1
-            if shop.pages:
+            if shop.pages and not shop.wants_no_more:
                 heapq.heappush(turns, (loop.time() + (shop.pause() if asked else 0.0), number))
 
     async with asyncio.TaskGroup() as readers:
