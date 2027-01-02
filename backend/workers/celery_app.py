@@ -617,7 +617,6 @@ celery_app = Celery(
         "workers.tasks.outcome_measurement_tasks",
         "workers.tasks.benchmark_refresh_tasks",
         "workers.tasks.intelligence_tasks",
-        "workers.tasks.audit_tasks",
         "workers.tasks.notification_tasks",
         "workers.tasks.alert_tasks",
         "workers.tasks.payment_tasks",
@@ -828,12 +827,6 @@ celery_app.conf.beat_schedule = {
         "task": "workers.tasks.benchmark_refresh_tasks.refresh_benchmark_views",
         "schedule": crontab(hour=4, minute=30),
         "options": {"queue": "celery", "expires": 82800},
-    },
-    # === Retrospective Audit ===
-    "generate-weekly-audits": {
-        "task": "workers.tasks.audit_tasks.generate_weekly_audits",
-        "schedule": crontab(hour=5, minute=0, day_of_week="sunday"),
-        "options": {"queue": "celery", "expires": 518400},
     },
     # === Alerts ===
     # Turns the merchants' active alert configurations into alerts (BUG-390, 2026-12-16).

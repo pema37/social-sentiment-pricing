@@ -164,7 +164,6 @@ def imports_the_shared_run_async(tree: ast.Module) -> bool:
 class TestTheTaskModules:
     def test_all_of_them_are_checked(self):
         assert {
-            "audit_tasks",
             "benchmark_refresh_tasks",
             "ingestion_tasks",
             "intelligence_tasks",

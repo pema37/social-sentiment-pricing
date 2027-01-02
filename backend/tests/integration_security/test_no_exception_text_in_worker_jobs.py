@@ -493,19 +493,6 @@ class TestTheOtherJobs:
         assert said == [f"Failed to refresh {view}: {kind}" for view in jobs.MATERIALIZED_VIEWS]
         assert await jobs._get_view_stats() == dict.fromkeys(jobs.MATERIALIZED_VIEWS, f"error: {kind}")
 
-    async def test_an_audit_that_is_not_made(self, job_module, merchants, lines, monkeypatch):
-        jobs = job_module("audit_tasks")
-        monkeypatch.setattr(jobs.RetrospectiveAuditService, "generate_audit", AsyncMock(side_effect=library_error()))
-        said = lines(jobs)
-
-        assert (await jobs._generate_weekly_audits())["errors"] == 2
-        assert await jobs._generate_audit_for_user("u-1") == {"success": False, "error": "OperationalError"}
-
-        assert {*said} == {
-            f"Error generating audit for user {user}: OperationalError"
-            for user in (merchants.open.id, merchants.closed.id, "u-1")
-        }
-
     def test_an_alert_that_is_not_queued(self, job_module, monkeypatch):
         jobs = job_module("notification_tasks")
         monkeypatch.setattr(jobs.dispatch_alert_task, "delay", MagicMock(side_effect=library_error()))

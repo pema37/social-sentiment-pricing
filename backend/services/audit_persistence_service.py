@@ -2,7 +2,7 @@
 Audit Persistence Service
 
 Saves and retrieves RetrospectiveAudit records from the database.
-Used by the Celery weekly task (save) and the API endpoints (load cached).
+Used by the API endpoints: the latest one is made and saved when the merchant asks for it.
 """
 
 import uuid as uuid_lib

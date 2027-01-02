@@ -2,8 +2,8 @@
 Retrospective Audit Model — Persists generated audits for retrieval.
 
 Stores the audit summary and full SKU results as JSON so we don't
-regenerate on every page load. The Celery weekly task populates this,
-and the API can retrieve cached results.
+regenerate on every page load: the API saves each audit it makes and
+serves the latest one for a day.
 """
 
 import uuid as uuid_lib
