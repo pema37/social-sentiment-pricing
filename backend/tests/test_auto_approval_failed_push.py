@@ -532,6 +532,36 @@ async def test_an_apply_that_raises_leaves_no_price_change_behind(app, session_f
     assert [product_id for product_id, _data in price_updates(sent)] == [str(store.linked_product_id)]
 
 
+async def test_a_product_without_a_store_is_tried_again_once_it_has_one(app, session_factory, pushes, sent):
+    """BUG-1118: the hourly job tried it every hour, each time for a fifth of its minute."""
+    store = await seed(session_factory)
+
+    async def hourly_job():
+        async with session_factory() as db:
+            service = app.ApprovalService(db)
+            applied = await service.process_auto_approvals(store.user_id)
+            return [rec.id for rec in applied], service.last_auto_approval_failures
+
+    assert await hourly_job() == ([store.linked_rec_id], [failure_of(store)])
+    pushes.attempted.clear()
+
+    assert await hourly_job() == ([], [])
+    assert pushes.attempted == []
+    await assert_stored(session_factory, store)  # the merchant still reads why
+
+    async with session_factory() as db:
+        link = (await db.execute(select(ProductIntegrationLink))).scalar_one()
+        new = {
+            "external_product_id": "gid://shopify/Product/2",
+            "external_variant_id": "gid://shopify/ProductVariant/2",
+        }
+        db.add(ProductIntegrationLink(product_id=store.unlinked_product_id, integration_id=link.integration_id, **new))
+        await db.commit()
+
+    assert await hourly_job() == ([store.unlinked_rec_id], [])
+    assert pushes.attempted == [store.unlinked_product_id]
+
+
 # ---------------------------------------------------------------------------
 # The auto-apply right after a recommendation is generated
 # ---------------------------------------------------------------------------

@@ -291,6 +291,22 @@ async def record_stores_to_reconnect(db: AsyncSession, push: dict) -> None:
             await db.rollback()
 
 
+def _links_that_take_prices(product_id: UUID):
+    """The product's enabled links to stores that are active or in error."""
+    return (
+        select(ProductIntegrationLink)
+        .join(Integration, ProductIntegrationLink.integration_id == Integration.id)
+        .where(ProductIntegrationLink.product_id == product_id)
+        .where(ProductIntegrationLink.sync_enabled)
+        .where(Integration.status.in_((IntegrationStatus.ACTIVE, IntegrationStatus.ERROR)))
+    )
+
+
+async def has_store(db: AsyncSession, product_id: UUID) -> bool:
+    """Whether the product has a link that push_price() would send its price to."""
+    return (await db.execute(_links_that_take_prices(product_id).limit(1))).first() is not None
+
+
 class EcommercePushService:
     """Handles pushing price updates to e-commerce platforms."""
 
@@ -355,11 +371,7 @@ class EcommercePushService:
             # so the pushes, and the platform names of the result, come in the same order whatever
             # order the rows are stored in.
             stmt = (
-                select(ProductIntegrationLink)
-                .join(Integration, ProductIntegrationLink.integration_id == Integration.id)
-                .where(ProductIntegrationLink.product_id == product_id)
-                .where(ProductIntegrationLink.sync_enabled)
-                .where(Integration.status.in_((IntegrationStatus.ACTIVE, IntegrationStatus.ERROR)))
+                _links_that_take_prices(product_id)
                 .order_by(ProductIntegrationLink.created_at.asc(), ProductIntegrationLink.id.asc())
                 # The caller may have loaded one before it waited for another push of this product.
                 .execution_options(populate_existing=True)

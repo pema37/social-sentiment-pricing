@@ -852,9 +852,18 @@ class ApprovalService:
         passing the automatic checks. auto_approve_and_apply() checks again, under the
         merchant's lock (_lock_automatic_applies); checking first takes the lock only for a
         recommendation that may be applied.
+
+        BUG-1118 (2027-01-01): nor one whose product still has no store to take the price, which an
+        earlier round has noted on it. Each took 12 of the hourly job's 60 seconds, every hour.
         """
+        from services.pricing.approval_messages import approval_error_message
+        from services.pricing.ecommerce_push_service import has_store
+
         recommendation = await self.db.get(PriceRecommendation, recommendation_id)
         if recommendation is None or recommendation.status != RecommendationStatus.PENDING:
+            return False
+        not_linked = f"Auto-approval failed: {approval_error_message('NO_ACTIVE_INTEGRATION_LINK')}"
+        if recommendation.rejection_reason == not_linked and not await has_store(self.db, recommendation.product_id):
             return False
         product = await self._load_product(recommendation.product_id)
         refusal = await self._automatic_apply_refusal(recommendation, product)
