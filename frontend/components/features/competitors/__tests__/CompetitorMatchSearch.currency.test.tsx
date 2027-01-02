@@ -4,7 +4,7 @@
 // Canadian dollars were "40.0% lower". The search names the merchant's product now, and the answer
 // says that product's currency (BUG-625).
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
