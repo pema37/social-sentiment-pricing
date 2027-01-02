@@ -77,6 +77,9 @@ FIX (2026-12-31, BUG-1172): the first price read from a page was stored whatever
 our own price was there, but no caller said that price, and it had no lower bound: "from 0.99 a month" on the
 page of a product at 40.00 became its competitor's price, and recommendations went by it. And "$5.99 shipping",
 taken for the price by a search, kept the page's own price of 39.00 away.
+
+FIX (2027-01-01, BUG-1117): on a page of Amazon's for a product that it did not sell, the first price of the page was
+taken, another product's: a camera got 1.39 instead of none. Only the product's own price counts there now.
 """
 
 import asyncio
@@ -277,6 +280,8 @@ PAGE_TOO_LARGE = "Failed to read page: it holds more markup than a product page"
 PAGE_UNREADABLE = "Failed to read page: it is not readable HTML"
 SELECTOR_UNUSABLE = "Failed to read page: a configured CSS selector could not be applied"
 NO_PRICE = "Could not extract price from page"
+NOT_ON_SALE = "The page names no price: the product is not on sale there now, or not in the country our server is in"
+ROBOT_CHECK = "The shop showed a robot check instead of the page"
 UNEXPECTED = "Scraping failed: unexpected error"
 
 
@@ -1436,6 +1441,68 @@ def _price_texts(element: Tag) -> Iterator[str]:
     yield element.get_text(strip=True)
 
 
+# ── Amazon ───────────────────────────────────────────────────────────────────
+
+# The marketplaces, and what each sells in. To a visitor from another country Amazon shows that one's currency, by its
+# code ("EUR94.91" on amazon.com).
+_AMAZON_CURRENCIES = {
+    **{"com": "USD", "ca": "CAD", "com.mx": "MXN", "com.br": "BRL", "com.au": "AUD", "sg": "SGD", "co.jp": "JPY"},
+    **{"co.uk": "GBP", "de": "EUR", "fr": "EUR", "it": "EUR", "es": "EUR", "nl": "EUR", "com.be": "EUR", "ie": "EUR"},
+    **{"se": "SEK", "pl": "PLN", "com.tr": "TRY", "in": "INR", "ae": "AED", "sa": "SAR", "eg": "EGP", "co.za": "ZAR"},
+}
+# A product page of Amazon's shows the prices of many products ("1 offer from ...", "Customers also viewed"), and the
+# product's own in these elements, by their ids, the best first. They hold none when Amazon does not sell the product,
+# or not to the country that asks. The first price of the page was taken then, from a hidden text that can lack the
+# decimal point: a camera got the "EUR1,39034" of another one, read as 1.39 (BUG-1117).
+_AMAZON_OWN_PRICE = (
+    "corePriceDisplay_desktop_feature_div",
+    "corePrice_desktop",
+    "corePrice_feature_div",
+    "apex_desktop",
+)
+_AMAZON_PRICE_TO_PAY = frozenset({"apex-pricetopay-value", "priceToPay", "apexPriceToPay"})  # classes
+_AMAZON_NOT_ON_SALE = "outOfStock"  # the id of what stands in their place
+_AMAZON_ROBOT_CHECK = re.compile("/errors/validateCaptcha")  # where the form of that page goes
+
+
+def _amazon_currency(address: str) -> str | None:
+    """What the Amazon marketplace at this address sells in; None for an address that is not one's."""
+    try:
+        host = urlsplit(address).hostname or ""
+    except ValueError:
+        return None
+    before, amazon, country = host.rpartition("amazon.")
+    return _AMAZON_CURRENCIES.get(country) if amazon and (not before or before.endswith(".")) else None
+
+
+def _amazon_price_text(price: Tag) -> str:
+    """
+    An .a-price of Amazon's as "EUR 1390.34": the whole part and the cents that it shows. Its hidden text (.a-offscreen)
+    can be empty or lack the decimal point, and is taken only when there is no whole part.
+    """
+    symbol, whole, cents = (
+        found.get_text(strip=True) if (found := price.find(class_=f"a-price-{part}")) else ""
+        for part in ("symbol", "whole", "fraction")
+    )
+    whole, cents = re.sub(r"\D+", "", whole), re.sub(r"\D+", "", cents)
+    if whole:
+        return f"{symbol} {whole}.{cents}" if cents else f"{symbol} {whole}"
+    hidden = price.find(class_="a-offscreen")
+    return hidden.get_text(strip=True) if hidden else ""
+
+
+def _amazon_price_texts(soup: BeautifulSoup) -> Iterator[str]:
+    """What the product of an Amazon page costs, as each element that holds its own price says it."""
+    own: dict[str, Tag] = {}
+    for element in soup.find_all(id=list(_AMAZON_OWN_PRICE)):
+        own.setdefault(element["id"], element)
+    for name in _AMAZON_OWN_PRICE:
+        prices = own[name].find_all(class_="a-price", limit=20) if name in own else []
+        prices = [price for price in prices if price.get("data-a-strike") != "true"]  # a list price, crossed out
+        to_pay = [price for price in prices if _AMAZON_PRICE_TO_PAY.intersection(price["class"])]
+        yield from map(_amazon_price_text, (to_pay or prices)[:1])  # of a range the lower end
+
+
 # ── JSON-LD ──────────────────────────────────────────────────────────────────
 
 
@@ -1931,7 +1998,12 @@ class CompetitorScraperService:
             raise ScrapeError(PAGE_UNREADABLE) from None
         try:
             price, raw_text = self._extract_price_now(soup, config, address)
-            currency = self._currency_of(soup, price, raw_text) if price else None
+            if price is None and _amazon_currency(address):
+                if soup.find(id=_AMAZON_NOT_ON_SALE):
+                    raise ScrapeError(NOT_ON_SALE)
+                if soup.find("form", action=_AMAZON_ROBOT_CHECK):
+                    raise ScrapeError(ROBOT_CHECK)
+            currency = self._currency_of(soup, price, raw_text, address) if price else None
             return PageReading(price, raw_text, self._check_availability(soup, config, address), currency)
         finally:
             take_apart(soup)  # here, not in a collection on whatever thread (see take_apart)
@@ -1971,6 +2043,14 @@ class CompetitorScraperService:
         if price:
             return price, raw
 
+        # Amazon: of the many prices on its page only the product's own, or none
+        if _amazon_currency(address):
+            for raw_text in _amazon_price_texts(soup):
+                price = self._parse_price(raw_text)
+                if price:
+                    return price, raw_text
+            return None, raw_text
+
         # Method 4: Common selectors fallback (what each matches, found in one pass)
         common = _CommonMatches(soup)
         for selector in COMMON_PRICE_SELECTORS:
@@ -1999,7 +2079,7 @@ class CompetitorScraperService:
                 return price, text
         return None, text
 
-    def _currency_of(self, soup: BeautifulSoup, price: Decimal, raw_text: str) -> str | None:
+    def _currency_of(self, soup: BeautifulSoup, price: Decimal, raw_text: str, address: str = "") -> str | None:
         """
         The currency of the price read from `raw_text` (BUG-625): the one written beside it, else
         the one the page declares, for an offer at that price before any other. None when the page
@@ -2019,7 +2099,8 @@ class CompetitorScraperService:
             declared.discard(None)
             if declared:
                 return declared.pop() if len(declared) == 1 else None
-        return None
+        # A sign on Amazon is the marketplace's own ("$", "kr"); any other currency has its code there
+        return None if re.search("[A-Z]{3}", _price_text(raw_text)) else _amazon_currency(address)
 
     def _extract_from_json_ld(self, soup: BeautifulSoup, address: str = "") -> tuple[Decimal | None, str | None]:
         """Extract price from JSON-LD structured data."""
@@ -2120,6 +2201,10 @@ class CompetitorScraperService:
         stated = self._stated_availability(soup, address)
         if stated is not None:
             return stated
+
+        # Amazon says it in one place; "not available" stands on its pages for other reasons too
+        if _amazon_currency(address):
+            return soup.find(id=_AMAZON_NOT_ON_SALE) is None
 
         # Common out of stock indicators
         out_of_stock_indicators = [
