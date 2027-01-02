@@ -1,14 +1,18 @@
 """
 Tests for services.integration.repositories.product_repo
 
+The repository is the real one and works on real Product rows. Only the session is a mock.
+
 PATCHED (2026-02-22): Updated assertions to match repo changes:
   - create(): now uses flush() instead of commit()/refresh()
   - update(): no longer commits (caller batches)
   - update(): added base_price parameter test
+
+PATCHED (2027-01-02): until then this file put stand-ins for select and Product in place and imported the
+repository under them. Once an earlier test file had loaded the real repository, as in CI, where one process
+loads them all, find_by_id was compared with the stand-in and failed.
 """
 
-import sys
-import types
 from datetime import datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
@@ -16,62 +20,8 @@ from uuid import uuid4
 
 import pytest
 
-# ---------------------------------------------------------------------------
-# Stub heavy external deps before importing the module under test
-# ---------------------------------------------------------------------------
-_stubs: dict[str, types.ModuleType] = {}
-
-for _mod_name in (
-    "sqlalchemy",
-    "sqlalchemy.ext",
-    "sqlalchemy.ext.asyncio",
-    "sqlmodel",
-    "models",
-    "models.product",
-):
-    if _mod_name not in sys.modules:
-        _stubs[_mod_name] = types.ModuleType(_mod_name)
-        sys.modules[_mod_name] = _stubs[_mod_name]
-
-# Provide select & AsyncSession
-_sqlmodel = sys.modules["sqlmodel"]
-_sqlmodel.select = MagicMock()
-
-_async_mod = sys.modules["sqlalchemy.ext.asyncio"]
-_async_mod.AsyncSession = MagicMock()
-
-
-# Provide Product model
-class _FakeProduct:
-    # Class-level attrs for SQLAlchemy-style column comparisons
-    # (e.g. Product.user_id == some_value in .where() clauses)
-    user_id = MagicMock()
-    sku = MagicMock()
-
-    def __init__(self, **kw):
-        for k, v in kw.items():
-            setattr(self, k, v)
-
-
-sys.modules["models.product"].Product = _FakeProduct
-
-# --- import under test ---
+from models.product import Product
 from services.integration.repositories.product_repo import ProductRepository, utc_now
-
-# Restore
-for _name, _mod in _stubs.items():
-    if _name in sys.modules and sys.modules[_name] is _mod:
-        del sys.modules[_name]
-
-# Forget the repository module just imported (2026-12-11): it is bound to the stand-ins above
-# (select, Product). Left cached, it was what a later test file got when it imported the
-# repository for real (tests/test_product_sync_real_session.py: ArgumentError, "Executable SQL
-# or text() construct expected"). ProductRepository above keeps its own module.
-_repo_module = sys.modules.pop("services.integration.repositories.product_repo", None)
-_repo_package = sys.modules.get("services.integration.repositories")
-if _repo_module is not None and getattr(_repo_package, "product_repo", None) is _repo_module:
-    delattr(_repo_package, "product_repo")
-
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Helpers
@@ -80,6 +30,7 @@ if _repo_module is not None and getattr(_repo_package, "product_repo", None) is 
 
 def _make_db():
     db = AsyncMock()
+    db.add = MagicMock()  # AsyncSession.add() is synchronous
     return db
 
 
@@ -109,12 +60,12 @@ class TestFindById:
     @pytest.mark.asyncio
     async def test_returns_product(self):
         repo, db = _make_repo()
-        product = _FakeProduct(id=uuid4(), name="Widget")
+        product = Product(id=uuid4(), name="Widget")
         db.get = AsyncMock(return_value=product)
 
         result = await repo.find_by_id(product.id)
         assert result is product
-        db.get.assert_awaited_once_with(_FakeProduct, product.id)
+        db.get.assert_awaited_once_with(Product, product.id)
 
     @pytest.mark.asyncio
     async def test_returns_none_when_not_found(self):
@@ -129,15 +80,20 @@ class TestFindBySku:
     @pytest.mark.asyncio
     async def test_returns_product(self):
         repo, db = _make_repo()
-        product = _FakeProduct(id=uuid4(), sku="ABC-123")
+        product = Product(id=uuid4(), sku="ABC-123")
         scalars_mock = MagicMock()
         scalars_mock.first.return_value = product
         result_mock = MagicMock()
         result_mock.scalars.return_value = scalars_mock
         db.execute = AsyncMock(return_value=result_mock)
+        merchant = uuid4()
 
-        result = await repo.find_by_sku(uuid4(), "ABC-123")
+        result = await repo.find_by_sku(merchant, "ABC-123")
         assert result is product
+        # of this merchant's products only
+        asked = db.execute.await_args.args[0].compile()
+        assert "products.user_id = :user_id_1 AND products.sku = :sku_1" in str(asked)
+        assert asked.params == {"user_id_1": merchant, "sku_1": "ABC-123"}
 
     @pytest.mark.asyncio
     async def test_returns_none_when_not_found(self):
@@ -171,6 +127,10 @@ class TestCreate:
 
         # create() uses flush() (not commit) so caller can batch
         db.add.assert_called_once()
+        product = db.add.call_args.args[0]
+        assert isinstance(product, Product)
+        assert (product.user_id, product.name, product.sku, product.category) == (uid, "Widget", "W-001", "Gadgets")
+        assert (product.base_price, product.current_price, product.cost) == (10.0, 12.0, None)
         db.flush.assert_awaited_once()
         # commit and refresh are NOT called — caller commits
         db.commit.assert_not_awaited()
@@ -195,7 +155,7 @@ class TestUpdate:
     @pytest.mark.asyncio
     async def test_updates_name(self):
         repo, db = _make_repo()
-        product = _FakeProduct(id=uuid4(), name="Old", sku="S", current_price=10.0, updated_at=None)
+        product = Product(id=uuid4(), name="Old", sku="S", current_price=10.0, updated_at=None)
 
         await repo.update(product, name="New")
         assert product.name == "New"
@@ -207,7 +167,7 @@ class TestUpdate:
     @pytest.mark.asyncio
     async def test_updates_sku(self):
         repo, _db = _make_repo()
-        product = _FakeProduct(id=uuid4(), name="W", sku="OLD", current_price=10.0, updated_at=None)
+        product = Product(id=uuid4(), name="W", sku="OLD", current_price=10.0, updated_at=None)
 
         await repo.update(product, sku="NEW")
         assert product.sku == "NEW"
@@ -215,8 +175,7 @@ class TestUpdate:
     @pytest.mark.asyncio
     async def test_updates_current_price(self):
         repo, db = _make_repo()
-        db.add = MagicMock()
-        product = _FakeProduct(id=uuid4(), user_id=uuid4(), name="W", sku="S", current_price=10.0, updated_at=None)
+        product = Product(id=uuid4(), user_id=uuid4(), name="W", sku="S", current_price=10.0, updated_at=None)
 
         await repo.update(product, current_price=20.0)
         assert product.current_price == 20.0
@@ -235,7 +194,7 @@ class TestUpdate:
     async def test_updates_base_price(self):
         """base_price is platform-owned — synced from Shopify."""
         repo, db = _make_repo()
-        product = _FakeProduct(
+        product = Product(
             id=uuid4(),
             name="W",
             sku="S",
@@ -251,7 +210,7 @@ class TestUpdate:
     @pytest.mark.asyncio
     async def test_sets_updated_at(self):
         repo, _db = _make_repo()
-        product = _FakeProduct(id=uuid4(), name="W", sku="S", current_price=10.0, updated_at=None)
+        product = Product(id=uuid4(), name="W", sku="S", current_price=10.0, updated_at=None)
 
         await repo.update(product, name="X")
         assert product.updated_at is not None
@@ -260,7 +219,7 @@ class TestUpdate:
     @pytest.mark.asyncio
     async def test_skips_none_fields(self):
         repo, _db = _make_repo()
-        product = _FakeProduct(id=uuid4(), name="W", sku="S", current_price=10.0, updated_at=None)
+        product = Product(id=uuid4(), name="W", sku="S", current_price=10.0, updated_at=None)
 
         await repo.update(product)
         assert product.name == "W"
