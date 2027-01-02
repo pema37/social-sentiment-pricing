@@ -847,7 +847,7 @@ class TestRowsSavedBeforeTheCheck:
         tasks = importlib.import_module("workers.tasks.sync_verification_tasks")
         monkeypatch.setattr(tasks, "get_task_session_maker", lambda: session_factory)
         bad_first = await rows("http://internal.example:8080")
-        good = await rows(STORE)
+        good = await rows(STORE, settings={"store_currency": "USD"})  # else the check asks for it too
         bad_last = await rows("http://169.254.169.254/latest/meta-data?x=")
         woo.network.answer("GET", f"{PRODUCTS_URL}?per_page=1", httpx.Response(200, json=[]))
 

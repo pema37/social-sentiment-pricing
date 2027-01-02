@@ -1025,6 +1025,16 @@ class ShopifyService(
         except (httpx.RequestError, ValueError):
             return ConnectionStatus.UNHEALTHY
 
+    async def shop_currency(self, store_url: str, access_token: str) -> object:
+        """
+        The code of the currency the store sells in, for a store no product sync has read since 2026-12-23
+        (a sync gets it with the products). Raises what _graphql raises.
+        """
+        shop_domain = self._get_shop_domain(store_url)
+        async with RetryableClient(store_url, "shopify", RetryConfig(max_retries=1), 10.0) as rc:
+            shop = (await self._graphql(rc, shop_domain, access_token, "{ shop { currencyCode } }")).get("shop")
+        return shop.get("currencyCode") if isinstance(shop, dict) else None
+
     # ================================================================
     # Internal helpers
     # ================================================================

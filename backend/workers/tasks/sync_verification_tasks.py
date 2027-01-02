@@ -31,6 +31,7 @@ import asyncio
 import contextlib
 import random
 from collections import Counter, defaultdict
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from time import monotonic
@@ -39,7 +40,7 @@ from uuid import UUID
 import redis
 from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import and_, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlmodel import select
 
 from core.config import settings
@@ -57,6 +58,7 @@ from services.integration.connection_health import record_connection_status, rec
 from services.integration.exceptions import CredentialsInvalidError
 from services.integration.schemas import ConnectionStatus, ExternalProduct
 from services.integration.shopify_service import ShopifyService
+from services.integration.store_currency import currency_code, note_store_currency, store_currency
 from services.integration.stored_credentials import (
     asks_for_a_reconnect,
     credential_reader,
@@ -705,6 +707,32 @@ async def _recover_stuck_syncs() -> dict:
 # ==============================================================================
 
 
+async def _note_missing_currency(
+    session_maker: async_sessionmaker[AsyncSession],
+    integration: Integration,
+    ask: Callable[[str, str], Awaitable[object]],
+    access_token: str,
+) -> None:
+    """
+    Note the currency of a store that has none noted: what it answers to `ask` (BUG-1174, 2027-01-02).
+
+    Until then only a product sync noted it, and prices in euros were compared with those of a store that nobody
+    had synced since 2026-12-23. In a session of its own: an error here leaves what the caller has loaded as it is.
+    """
+    if store_currency(integration.settings):
+        return
+    try:
+        code = currency_code(await ask(integration.store_url, access_token))
+        if code:
+            async with session_maker() as db:
+                await note_store_currency(db, integration.id, code)
+                await db.commit()
+    except SoftTimeLimitExceeded:
+        raise  # the task's time is up
+    except Exception as exc:  # asked again with the next poll
+        logger.info("Health poll: integration %s did not say its currency (%s)", integration.id, type(exc).__name__)
+
+
 async def _check_all_integration_health() -> dict:
     """
     Poll health of every ACTIVE and ERROR integration and persist results to DB.
@@ -713,7 +741,8 @@ async def _check_all_integration_health() -> dict:
     - ACTIVE  → detect newly revoked tokens before a price push fails
     - ERROR   → auto-recover if the merchant reconnected via a different path
 
-    Each integration gets one GraphQL `{ shop { name } }` call.
+    Each integration gets one GraphQL `{ shop { name } }` call, and a healthy one that has no
+    currency noted one more, for that (BUG-1174).
     On failure the integration status is set to ERROR with a descriptive
     error_message. On success it is set back to ACTIVE and error_message
     is cleared, unless it is a failed sync's (BUG-952).
@@ -945,6 +974,10 @@ async def _check_all_integration_health() -> dict:
                     "connection_status": connection_status.value,
                 }
             )
+            if new_status == IntegrationStatus.ACTIVE:
+                shopify = integration.platform == EcommercePlatform.SHOPIFY
+                ask = shopify_service.shop_currency if shopify else woo_service.fetch_currency
+                await _note_missing_currency(session_maker, integration, ask, access_token)
 
     logger.info(
         f"Health poll complete: {results['checked']} checked, "

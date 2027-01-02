@@ -3,11 +3,13 @@ The currency a store sells in, and which competitor prices are compared with its
 (BUG-625, 2026-12-23).
 
 A sync notes the currency in the store's settings: Shopify says it with the products, WooCommerce is
-asked for it. The services and the database (SQLite) are real; the stores are stand-ins.
+asked for it. The half-hourly check asks a store that has none noted (BUG-1174). The services and the
+database (SQLite) are real; the stores are stand-ins.
 """
 
 import importlib
 import importlib.util
+import json
 import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -29,6 +31,7 @@ SHOP = "my-store.myshopify.com"
 GRAPHQL_URL = f"https://{SHOP}/admin/api/2025-10/graphql.json"
 WOO = "https://woo.example.com"
 WOO_CURRENCY_URL = f"{WOO}/wp-json/wc/v3/data/currencies/current"
+WOO_HEALTH_URL = f"{WOO}/wp-json/wc/v3/products?per_page=1"
 UNLINKED = [["1", "2", "3"]]  # another entry of the settings, which has to stay
 
 
@@ -88,7 +91,9 @@ class Merchant:
             await session.commit()
         return row.id
 
-    async def store(self, currency=None, *, platform="shopify", status="ACTIVE", url=f"https://{SHOP}", owner=None):
+    async def store(
+        self, currency=None, *, platform="shopify", status="ACTIVE", url=f"https://{SHOP}", owner=None, synced=False
+    ):
         settings = {"unlinked_items": UNLINKED}
         if currency:
             settings["store_currency"] = currency
@@ -100,6 +105,7 @@ class Merchant:
                 status=self.tables.IntegrationStatus[status],
                 access_token_encrypted=self.modules.encrypt("ck_key:cs_secret"),
                 settings=settings,
+                last_sync_at=datetime.now(UTC) if synced else None,
             )
         )
 
@@ -202,11 +208,7 @@ async def test_a_page_of_a_sync_notes_the_currency_once(merchant, sqlite):
 async def test_the_dollars_that_were_only_assumed_are_not_known_again(
     merchant, competitor_price, sqlite, synced_before, noted, code, expected
 ):
-    store = await merchant.store(noted)
-    if synced_before:
-        async with merchant.sessions() as session:
-            (await session.get(merchant.tables.Integration, store)).last_sync_at = datetime.now(UTC)
-            await session.commit()
+    store = await merchant.store(noted, synced=synced_before)
     own, foreign = await merchant.product(), await merchant.product(owner=uuid4())
     for product, price, currency in ((own, 1, "USD"), (own, 2, ""), (own, 3, "EUR"), (foreign, 4, "USD")):
         await competitor_price(product, price, currency)
@@ -293,6 +295,95 @@ async def test_shopify_says_it_with_the_products(network, modules):
 
     assert said == ["CAD", None, None]
     assert b"shop { currencyCode }" in network.requests[0].content
+
+
+class TestTheHalfHourlyCheck:
+    """It asks a healthy store that has no currency noted, as one that was last synced before 2026-12-23."""
+
+    @pytest.fixture
+    def check(self, session_factory, monkeypatch):
+        jobs = importlib.import_module("workers.tasks.sync_verification_tasks")
+        monkeypatch.setattr(jobs, "get_task_session_maker", lambda: session_factory)
+        return jobs._check_all_integration_health
+
+    @pytest.fixture
+    def asked(self, network):
+        """asked(shop): what the Shopify store was asked; it answers with `shop`."""
+        questions = []
+
+        def answer_with(shop, name=None):
+            def answer(request):
+                questions.append(json.loads(request.content)["query"])
+                about_the_currency = "currencyCode" in questions[-1]
+                return httpx.Response(200, json={"data": {"shop": shop if about_the_currency else name}})
+
+            network.answer("POST", GRAPHQL_URL, answer)
+            return questions
+
+        return answer_with
+
+    async def test_notes_it_once(self, merchant, competitor_price, check, asked):
+        """The dollars that were only assumed go with it, as with a sync."""
+        store = await merchant.store(synced=True)
+        for price, currency in ((1, "USD"), (2, "EUR")):
+            await competitor_price(await merchant.product(store), price, currency)
+        questions = asked({"currencyCode": "CAD"})
+
+        await check()
+        await check()
+
+        assert questions == ["{ shop { name } }", "{ shop { currencyCode } }", "{ shop { name } }"]
+        assert await merchant.settings_of(store) == {"unlinked_items": UNLINKED, "store_currency": "CAD"}
+        row = importlib.import_module("models.competitor_product").CompetitorProduct
+        async with merchant.sessions() as session:
+            rows = (await session.execute(select(row.currency).order_by(row.current_price))).scalars().all()
+        assert rows == ["", "EUR"]
+
+    async def test_asks_a_woocommerce_store_too(self, merchant, network, check):
+        store = await merchant.store(platform="woocommerce", url=WOO, synced=True)
+        network.resolve("woo.example.com")
+        network.answer("GET", WOO_HEALTH_URL, httpx.Response(200, json=[]))
+        network.answer("GET", WOO_CURRENCY_URL, httpx.Response(200, json={"code": "GBP"}))
+
+        await check()
+
+        assert (await merchant.settings_of(store))["store_currency"] == "GBP"
+
+    @pytest.mark.parametrize("shop", [None, {}, {"currencyCode": None}, {"currencyCode": "dollars"}, "a shop"])
+    async def test_a_store_that_does_not_say_it_is_healthy_all_the_same(self, merchant, check, asked, shop):
+        store = await merchant.store(synced=True)
+        questions = asked(shop)
+
+        report = await check()
+        await check()
+
+        assert (report["healthy"], report["errors"], len(report["details"])) == (1, 0, 1)
+        assert await merchant.settings_of(store) == {"unlinked_items": UNLINKED}
+        assert len(questions) == 4  # asked again the next time
+
+    async def test_a_refusal_costs_no_other_store_its_check(self, merchant, network, check, asked):
+        """Keys whose user cannot manage the shop may not read its currency; the next store is asked all the same."""
+        silent = await merchant.store(platform="woocommerce", url=WOO, synced=True)
+        store = await merchant.store(synced=True)
+        network.resolve("woo.example.com")
+        network.answer("GET", WOO_HEALTH_URL, httpx.Response(200, json=[]))
+        network.answer("GET", WOO_CURRENCY_URL, httpx.Response(403, json={"code": "woocommerce_rest_cannot_view"}))
+        asked({"currencyCode": "CAD"})
+
+        report = await check()
+
+        assert (report["healthy"], report["errors"]) == (2, 0)
+        assert await merchant.settings_of(silent) == {"unlinked_items": UNLINKED}
+        assert (await merchant.settings_of(store))["store_currency"] == "CAD"
+
+    async def test_a_store_that_is_not_healthy_is_not_asked(self, merchant, network, check):
+        store = await merchant.store(synced=True)
+        network.answer("POST", GRAPHQL_URL, httpx.Response(401, json={"errors": "[API] Invalid API key"}))
+
+        await check()
+
+        assert len(network.requests) == 1
+        assert await merchant.settings_of(store) == {"unlinked_items": UNLINKED}
 
 
 # ---------------------------------------------------------------------------

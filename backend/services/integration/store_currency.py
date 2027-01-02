@@ -5,7 +5,9 @@ The currency a store sells in, and which competitor prices can be compared with 
 Every competitor price was compared with the merchant's own as a bare number: 40 euros beside 44
 dollars read "10% below you", in the recommendations too. A competitor price has had its currency all
 along (CompetitorProduct.currency); the merchant's prices had none. A product sync notes it in the
-store's settings: Shopify says it with the products, WooCommerce is asked for it.
+store's settings: Shopify says it with the products, WooCommerce is asked for it. The half-hourly check
+of the stores asks those that have none noted (BUG-1174, 2027-01-02): a merchant of before may never
+start another sync.
 
 A price in another currency is left out of the comparisons, not converted: the app has no exchange
 rates, and a shop's price in another country is not its price in this one at the day's rate. When one

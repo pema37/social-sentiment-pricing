@@ -611,6 +611,7 @@ class TestRowsStoredBeforeTheRule:
                 status=tables.IntegrationStatus.ACTIVE,
                 access_token_encrypted=encrypt(TOKEN),
                 last_sync_at=synced,
+                settings={"store_currency": "USD"},  # else the check asks for it too
             )
 
         bad_first, good, bad_last = integration("attacker.example"), integration(SHOP), integration("10.0.0.5:8443")

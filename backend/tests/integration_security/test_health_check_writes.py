@@ -121,6 +121,7 @@ def add_store(db, tables):
                 "error_message": error_message,
                 "access_token_encrypted": encrypt(TOKEN),
                 "last_sync_at": datetime.now(UTC) - timedelta(days=1),  # past the check's grace period
+                "settings": {"store_currency": "USD"},  # else the scheduled check asks for it
                 **fields,
             }
         )
