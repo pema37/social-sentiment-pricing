@@ -2,7 +2,7 @@
 BUG-325 / audit-r2-4 (fixed 2026-12-16): a recommendation flagged for manual review is never
 applied without the merchant.
 
-Since 2026-12-16 a recommendation generated in a highly volatile market is stored with
+Since 2026-12-16 a recommendation for a product whose price is highly volatile is stored with
 requires_approval = True and factors["manual_review_required"] = {"source": ..., ...}
 (tests/test_r3b_confidence_generation.py). requires_approval alone holds nothing back after
 generation: the hourly batch (ApprovalService.process_auto_approvals) and every other automatic
@@ -563,5 +563,5 @@ async def test_both_checks_measure_volatility_with_one_threshold(app):
     assert confidence.ConfidenceCalculator.HIGH_VOLATILITY_THRESHOLD == Decimal("0.15")
     at_threshold = confidence.Volatility(price=Decimal("0.15"))
     below = confidence.Volatility(price=Decimal("0.14"))
-    assert at_threshold.manual_review() == {"source": "market_volatility", "combined": 0.15, "threshold": 0.15}
+    assert at_threshold.manual_review() == {"source": "price_volatility", "price": 0.15, "threshold": 0.15}
     assert below.manual_review() is None

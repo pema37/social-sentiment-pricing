@@ -24,8 +24,9 @@ FIX (2026-12-16) BUG-325 / audit-r2-4, review E1 and E-M1:
   the products the app knows least about to the top).
 
   The volatility reading (Volatility.manual_review) is active in both modes: a highly volatile
-  market sends the change to the merchant (CLAUDE.md: "High-volatility signals: flag for manual
-  review - do not auto-apply").
+  price sends the change to the merchant (CLAUDE.md: "High-volatility signals: flag for manual
+  review - do not auto-apply"). Posts that disagree do not (BUG-905, 2027-01-02): only the price
+  counts, as in the check at apply time (the owner's decision, BUG-510).
 
   The reads raise their errors, never catch them: callers run them in a SAVEPOINT and catch the
   error outside it. An error caught inside `async with session.begin_nested():` ends the block
@@ -60,7 +61,7 @@ LIVE_MODE = "live"
 NEUTRAL = Decimal("0.5")
 
 # Volatility (a coefficient of variation, or half a standard deviation of sentiment):
-# up to 5 % is stable, 15 % or more is volatile, and needs the merchant's review.
+# up to 5 % is stable, 15 % or more is volatile. A price that volatile needs the merchant's review.
 LOW_VOLATILITY_THRESHOLD = Decimal("0.05")
 HIGH_VOLATILITY_THRESHOLD = Decimal("0.15")
 
@@ -122,33 +123,19 @@ class Volatility:
         return self.price * PRICE_VOLATILITY_WEIGHT + self.sentiment * SENTIMENT_VOLATILITY_WEIGHT
 
     @property
-    def combined_is_high(self) -> bool:
-        combined = self.combined
-        return combined is not None and combined >= HIGH_VOLATILITY_THRESHOLD
-
-    @property
     def price_is_high(self) -> bool:
         """The price alone at the threshold or over: what ApprovalService checks again at apply time."""
         return self.price is not None and self.price >= HIGH_VOLATILITY_THRESHOLD
 
-    @property
-    def is_high(self) -> bool:
-        return self.combined_is_high or self.price_is_high
-
     def manual_review(self) -> dict | None:
         """
-        The factors["manual_review_required"] marker of a highly volatile market, or None.
-        The combined volatility at the threshold or over: {"source": "market_volatility",
-        "combined": ..., "threshold": 0.15}. Else the price alone at the threshold or over (calm
-        sentiment can dilute the combined figure; the automatic apply refuses a volatile price
-        whatever the sentiment): {"source": "price_volatility", "price": ..., "threshold": 0.15}.
+        The factors["manual_review_required"] marker of a highly volatile price, or None. The sentiment side sets none:
+        it says how much the posts disagree, not that the market moves. Until 2027-01-02 it did, and recommendations
+        from before can carry {"source": "market_volatility", "combined": ..., "threshold": 0.15}.
         """
-        threshold = float(HIGH_VOLATILITY_THRESHOLD)
-        if self.combined_is_high:
-            return {"source": "market_volatility", "combined": float(self.combined), "threshold": threshold}
-        if self.price_is_high:
-            return {"source": "price_volatility", "price": float(self.price), "threshold": threshold}
-        return None
+        if not self.price_is_high:
+            return None
+        return {"source": "price_volatility", "price": float(self.price), "threshold": float(HIGH_VOLATILITY_THRESHOLD)}
 
 
 @dataclass(frozen=True)
@@ -200,10 +187,10 @@ class ConfidenceResult:
 
     @property
     def high_volatility(self) -> bool:
-        return self.volatility.is_high
+        return self.volatility.price_is_high
 
     def manual_review(self) -> dict | None:
-        """factors["manual_review_required"] for a highly volatile market (both modes), or None."""
+        """factors["manual_review_required"] for a highly volatile price (both modes), or None."""
         return self.volatility.manual_review()
 
     def breakdown(self) -> dict:

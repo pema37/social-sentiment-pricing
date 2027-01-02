@@ -17,7 +17,7 @@ without a rule: the product's price history recorded under the merchant and its 
 a SAVEPOINT; rule confidence and historical accuracy are neutral). Shadow mode: the confidence in
 force is the fixed COMPETITOR_CONFIDENCE, with the breakdown and the evidence chain of before,
 and the session-backed one is stored beside it in factors["confidence_shadow"]. Live mode: the
-session-backed one is the confidence, with its breakdown. In both modes a highly volatile market
+session-backed one is the confidence, with its breakdown. In both modes a highly volatile price
 sends the change to the merchant, as on the rule path: requires_approval and
 factors["manual_review_required"].
 FIX (2026-12-23, cross): an automatic apply that the daily limit holds back is no failed one in
@@ -295,7 +295,7 @@ class CompetitorFallbackService:
 
         requires_approval = self.settings_service.check_requires_approval(product, change_percent, confidence, settings)
 
-        # A highly volatile market goes to the merchant, whatever the confidence and the mode
+        # A highly volatile price goes to the merchant, whatever the confidence and the mode
         # (CLAUDE.md guardrail, BUG-325). Added after the evidence chain: the evidence is as before.
         manual_review = evaluation.manual_review()
         if manual_review is not None:

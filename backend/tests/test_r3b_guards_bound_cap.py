@@ -11,7 +11,7 @@ that allowed it, it was applied automatically.
 Now RecommendationService stores such a recommendation with requires_approval = True and the
 reason in factors["manual_review_required"], in the shape of the volatility flag ({"source": ...}):
 {"source": "max_change_exceeded", "bound": "min_price" | "max_price", "change_percent": ...,
-"max_change_percent": ...}. A reason already there (a volatile market) is kept, and this one added
+"max_change_percent": ...}. A reason already there (a volatile price) is kept, and this one added
 to its "also" list. Every automatic apply refuses a flagged recommendation
 (ApprovalService._automatic_apply_refusal, BUG-325). A change past the cap by the rounding of the
 price to the cent alone is not a bound's (9.99 with a 10 % cap: 10.99, +10.01 %).
@@ -438,7 +438,7 @@ async def test_the_volatility_flag_is_kept_and_the_bound_added_to_it(app, sessio
 
     (stored,) = await shop.recommendations()
     flag = stored.factors["manual_review_required"]
-    assert {key: flag[key] for key in ("source", "threshold")} == {"source": "market_volatility", "threshold": 0.15}
+    assert {key: flag[key] for key in ("source", "threshold")} == {"source": "price_volatility", "threshold": 0.15}
     assert flag["also"][0] == past_the_cap("min_price", 50.0)
     assert stored.requires_approval is True
     assert auto_applies == []

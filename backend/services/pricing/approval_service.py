@@ -974,12 +974,12 @@ class ApprovalService:
             auto-apply" (CLAUDE.md);
           * (2026-12-16, BUG-325) the recommendation is not flagged for manual review: its
             factors carry no "manual_review_required" (_flagged_for_manual_review), which
-            generation writes for a highly volatile market (with requires_approval, which no
+            generation writes for a highly volatile price (with requires_approval, which no
             automatic path reads: they decide from the settings as stored now). Refused with
             MANUAL_REVIEW_REFUSAL whatever the flag says. The two volatility checks agree: the
-            flag is written at the calculator's threshold on the combined volatility or on the
-            price alone, and the check here measures the price again, at the same threshold, on
-            the same rows (the history recorded under the product's owner);
+            flag is written at the calculator's threshold on the price, and the check here measures
+            the price again, at the same threshold, on the same rows (the history recorded under the
+            product's owner);
           * (2026-12-16, review C1/C-M1/E2) the merchant's global cooldown
             (PricingSettings.global_cooldown_hours) does not hold the product's price
             (_cooldown_refusal): within it, the price was not changed through ActualPrice (a

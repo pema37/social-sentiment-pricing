@@ -379,25 +379,26 @@ async def test_a_volatile_price_history_is_a_high_volatility_reading(app, databa
     assert result.volatility.combined == Decimal("0.16")
     assert result.history.market_stability == Decimal("0.3")
     assert result.high_volatility is True
-    assert result.manual_review() == {"source": "market_volatility", "combined": 0.16, "threshold": 0.15}
+    assert result.manual_review() == {"source": "price_volatility", "price": 0.16, "threshold": 0.15}
     # Active in shadow mode too, where the confidence in force does not move.
     assert (result.mode, result.overall) == ("shadow", Decimal("0.45"))
     assert result.history.overall == Decimal("0.41")
 
 
 @pytest.mark.parametrize(
-    ("prices", "posts", "volatility", "stability", "high"),
+    ("prices", "posts", "volatility", "stability"),
     [
-        pytest.param((), SWINGING_POSTS, (None, "0.36"), "0.3", True, id="sentiment alone, swinging"),
-        pytest.param((), CALM_POSTS, (None, "0.02"), "1.0", False, id="sentiment alone, calm"),
+        pytest.param((), SWINGING_POSTS, (None, "0.36"), "0.3", id="sentiment alone, swinging"),
+        pytest.param((), CALM_POSTS, (None, "0.02"), "1.0", id="sentiment alone, calm"),
         # 1.0 - 0.7 x (0.08 - 0.05) / 0.10. Assumed stable, the missing side made this 0.87.
-        pytest.param(MOVING_PRICES, (), ("0.08", None), "0.79", False, id="prices alone, moving"),
-        pytest.param(STEADY_PRICES, (), ("0.01", None), "1.0", False, id="prices alone, steady"),
+        pytest.param(MOVING_PRICES, (), ("0.08", None), "0.79", id="prices alone, moving"),
+        pytest.param(STEADY_PRICES, (), ("0.01", None), "1.0", id="prices alone, steady"),
         # Two price changes and four posts measure nothing.
-        pytest.param(SWINGING_PRICES[:2], SWINGING_POSTS[:4], (None, None), "0.5", False, id="too few samples"),
+        pytest.param(SWINGING_PRICES[:2], SWINGING_POSTS[:4], (None, None), "0.5", id="too few samples"),
     ],
 )
-async def test_one_side_alone_counts_at_full_weight(app, database, prices, posts, volatility, stability, high):
+async def test_one_side_alone_counts_at_full_weight(app, database, prices, posts, volatility, stability):
+    """In the market's stability. None of these asks for a review: posts that swing do not (BUG-905)."""
     await database.price_changes(*prices)
     await database.sentiments(*posts)
 
@@ -407,13 +408,8 @@ async def test_one_side_alone_counts_at_full_weight(app, database, prices, posts
     assert result.volatility == app.confidence.Volatility(price=price, sentiment=sentiment)
     assert result.volatility.combined == (price if sentiment is None else sentiment)
     assert result.history.market_stability == Decimal(stability)
-    assert result.high_volatility is high
-    if high:
-        assert result.manual_review() == {
-            "source": "market_volatility",
-            "combined": float(result.volatility.combined),
-            "threshold": 0.15,
-        }
+    assert result.high_volatility is False
+    assert result.manual_review() is None
 
 
 async def test_a_volatile_price_is_flagged_even_when_calm_sentiment_dilutes_the_combined_figure(app, database):

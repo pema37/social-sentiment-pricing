@@ -390,7 +390,7 @@ async def test_the_reason_is_added_to_that_of_a_volatile_price(app, sessions, st
     created = await generate(app, shop)
 
     flag = created.factors["manual_review_required"]
-    assert flag["source"] in ("market_volatility", "price_volatility")
+    assert flag["source"] == "price_volatility"
     assert [reason["source"] for reason in flag["also"]] == ["total_change_exceeded"]
     assert created.requires_approval is True
     assert store == []

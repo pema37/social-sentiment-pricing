@@ -557,20 +557,20 @@ class TestVolatility:
         assert Volatility(sentiment=Decimal("0.36")).combined == Decimal("0.36")
         assert Volatility().combined is None
 
-    def test_combined_at_the_threshold_is_market_volatility(self):
-        reading = Volatility(price=Decimal("0.15"), sentiment=Decimal("0.15"))
-        assert reading.is_high is True
-        assert reading.manual_review() == {"source": "market_volatility", "combined": 0.15, "threshold": 0.15}
+    @pytest.mark.parametrize("sentiment", [None, Decimal("0.02"), Decimal("0.50")])
+    def test_a_price_at_the_threshold_needs_review_whatever_the_posts_say(self, sentiment):
+        reading = Volatility(price=Decimal("0.15"), sentiment=sentiment)
+        assert reading.price_is_high is True
+        assert reading.manual_review() == {"source": "price_volatility", "price": 0.15, "threshold": 0.15}
 
-    def test_a_volatile_price_diluted_by_calm_sentiment_is_price_volatility(self):
-        reading = Volatility(price=Decimal("0.16"), sentiment=Decimal("0.02"))
-        assert (reading.combined_is_high, reading.price_is_high, reading.is_high) == (False, True, True)
-        assert reading.manual_review() == {"source": "price_volatility", "price": 0.16, "threshold": 0.15}
-
-    def test_below_the_threshold_is_no_marker(self):
-        reading = Volatility(price=Decimal("0.14"), sentiment=Decimal("0.14"))
-        assert reading.is_high is False
+    @pytest.mark.parametrize("price", [None, Decimal("0.00"), Decimal("0.14")])
+    def test_posts_that_disagree_need_none(self, price):
+        """BUG-905: with a calm price, or too few price changes to say."""
+        reading = Volatility(price=price, sentiment=Decimal("0.50"))
+        assert reading.price_is_high is False
         assert reading.manual_review() is None
+
+    def test_no_sample_is_no_marker(self):
         assert Volatility().manual_review() is None
 
 

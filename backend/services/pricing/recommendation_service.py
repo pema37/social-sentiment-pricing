@@ -26,7 +26,7 @@ market stability were always 0.5), and computes every component once
 (ConfidenceCalculator.evaluate, see _evaluate_confidence). Shadow mode
 (confidence_calculator.CONFIDENCE_HISTORY_MODE): the confidence stored and decided on is the
 one of before, and the session-backed one is stored beside it in factors["confidence_shadow"].
-In both modes a highly volatile market sends the change to the merchant: requires_approval,
+In both modes a highly volatile price sends the change to the merchant: requires_approval,
 factors["manual_review_required"], and no automatic apply (ApprovalService refuses it later too).
 FIX (2026-12-16) BUG-319 / review E4: the Intelligence Environment runs only for the merchants in
 services/scoring/ie_flags.IE_ENABLED_MERCHANTS, which is empty: for everyone else
@@ -631,7 +631,7 @@ class RecommendationService:
         # Check approval requirement
         requires_approval = self.settings_service.check_requires_approval(product, change_percent, confidence, settings)
 
-        # A highly volatile market goes to the merchant, whatever the confidence and the mode
+        # A highly volatile price goes to the merchant, whatever the confidence and the mode
         # (CLAUDE.md guardrail). Added after the evidence chain was built: the evidence is as before.
         manual_review = confidence_result.manual_review()
         if manual_review is not None:

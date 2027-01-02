@@ -158,7 +158,7 @@ function reviewRow(reason: Fields, currency: Currency): FactorRow {
     value === null || limit === null ? 'for manual review' : `${value} (${limitName} ${limit})`;
 
   switch (reason.source) {
-    case 'market_volatility':
+    case 'market_volatility': // from before 2027-01-02: posts that disagreed held a change back too
       return {
         label: 'Volatile market',
         value: against(fraction(reason.combined), 'review from', fraction(reason.threshold)),

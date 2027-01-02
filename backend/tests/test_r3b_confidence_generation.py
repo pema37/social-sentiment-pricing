@@ -13,10 +13,11 @@ history (tests/test_r3b_confidence_history.py). What that changes for a recommen
     on the rule path and on the competitor fallback.
   * Live mode: the session-backed result is the confidence, the competitor fallback's included
     (a recommendation without a rule: rule confidence and historical accuracy are neutral).
-  * In both modes a highly volatile market sends the change to the merchant (CLAUDE.md: "High
+  * In both modes a highly volatile price sends the change to the merchant (CLAUDE.md: "High
     volatility signals: flag for manual review, do not auto-apply"): requires_approval is True
     and factors["manual_review_required"] says why, on the rule path and on the competitor
-    fallback's. No automatic apply is attempted.
+    fallback's. No automatic apply is attempted. Until 2027-01-02 posts that disagreed did, too
+    (BUG-905).
   * A failed read costs the history only: the recommendation is created with neutral components,
     and the request's transaction stays usable.
 
@@ -928,43 +929,32 @@ async def test_in_live_mode_the_session_backed_confidence_decides(app, database,
 
 
 # ---------------------------------------------------------------------------
-# High volatility: manual review, in both modes
+# High volatility: manual review, in both modes (the price's; what the posts say is not asked, BUG-905)
 # ---------------------------------------------------------------------------
 
-MARKET = {"source": "market_volatility", "threshold": 0.15}
+VOLATILE_PRICE = {"source": "price_volatility", "price": 0.16, "threshold": 0.15}
 
-VOLATILE = [
-    # (price changes, posts, the marker)
-    pytest.param(SWINGING_PRICES, (), {**MARKET, "combined": 0.16}, id="the price swings"),
-    pytest.param((), SWINGING_POSTS, {**MARKET, "combined": 0.36}, id="the sentiment swings"),
-    pytest.param(SWINGING_PRICES, SWINGING_POSTS, {**MARKET, "combined": 0.24}, id="both swing"),
-    pytest.param(
-        SWINGING_PRICES,
-        CALM_POSTS,
-        {"source": "price_volatility", "price": 0.16, "threshold": 0.15},
-        id="the price swings, the sentiment is calm",
-    ),
-]
+WHATEVER_THE_POSTS = pytest.mark.parametrize(
+    "posts", [(), SWINGING_POSTS, CALM_POSTS], ids=["no posts", "they disagree", "they agree"]
+)
 
 
 @pytest.mark.parametrize("mode", ["shadow", "live"])
-@pytest.mark.parametrize(("prices", "posts", "marker"), VOLATILE)
-async def test_a_volatile_market_sends_the_change_to_the_merchant(
-    app, database, auto_applies, monkeypatch, mode, prices, posts, marker
-):
+@WHATEVER_THE_POSTS
+async def test_a_volatile_price_sends_the_change_to_the_merchant(app, database, auto_applies, monkeypatch, mode, posts):
     """Rich data on a time rule: 0.70 before, at the merchant's threshold, so the change was
     applied at once. With a volatile history it is the merchant's to review, whatever the mode."""
     monkeypatch.setattr(app.confidence, "CONFIDENCE_HISTORY_MODE", mode, raising=False)
     await database.rule(RuleType.TIME_BASED)
     await database.settings(auto_approve_min_confidence=Decimal("0.50"))
-    await database.price_changes(*prices)
+    await database.price_changes(*SWINGING_PRICES)
     await database.sentiments(*posts)
 
     recommendation = await generate_for_rule(app, database, signals_of(app, **RICH))
 
     (stored,) = await database.recommendations()
     assert stored.requires_approval is True
-    assert stored.factors["manual_review_required"] == marker
+    assert stored.factors["manual_review_required"] == VOLATILE_PRICE
     assert stored.status == RecommendationStatus.PENDING
     assert auto_applies == []
     # The confidence itself is over the threshold in either mode: the flag is what holds it.
@@ -1009,7 +999,7 @@ async def test_the_flag_holds_when_the_intelligence_environment_supplies_the_con
     (stored,) = await database.recommendations()
     assert (stored.recommended_price, stored.confidence_score) == (Decimal("49.50"), Decimal("0.91"))
     assert stored.requires_approval is True
-    assert stored.factors["manual_review_required"] == {**MARKET, "combined": 0.16}
+    assert stored.factors["manual_review_required"] == VOLATILE_PRICE
     assert auto_applies == []
     assert recommendation.id == stored.id
 
@@ -1019,9 +1009,11 @@ async def test_the_flag_holds_when_the_intelligence_environment_supplies_the_con
 # ---------------------------------------------------------------------------
 
 
-async def test_generate_recommendation_flags_a_product_whose_sentiment_swings(app, database, auto_applies):
+async def test_generate_recommendation_applies_the_change_of_a_product_whose_posts_disagree(
+    app, database, auto_applies
+):
     """Signals gathered from the rows, the rule matched on them, the calculator given the session:
-    six posts of the last day average 0.667 (over the rule's 0.60) and swing by 0.36."""
+    six posts of the last day average 0.667 (over the rule's 0.60) and are 0.36 apart (BUG-905)."""
     await database.rule(
         RuleType.SENTIMENT_THRESHOLD,
         sentiment_threshold=Decimal("0.60"),
@@ -1044,9 +1036,10 @@ async def test_generate_recommendation_flags_a_product_whose_sentiment_swings(ap
     assert (stored.triggered_rule_id, stored.recommended_price) == (database.rule_id, Decimal("51.50"))
     # 0.42 as before: over the merchant's 0.40, and a 3 % increase is within their 5 %.
     assert stored.confidence_score == Decimal("0.42")
-    assert stored.requires_approval is True
-    assert stored.factors["manual_review_required"] == {**MARKET, "combined": 0.18}
-    assert auto_applies == []
+    assert stored.requires_approval is False
+    assert "manual_review_required" not in stored.factors
+    assert stored.factors["confidence_shadow"]["components"]["market_stability"]["sentiment_volatility"] == 0.18
+    assert auto_applies == [recommendation.id]
     assert database.pg.refused == []
 
 
@@ -1237,10 +1230,10 @@ async def test_in_live_mode_the_fallback_is_given_the_session_backed_confidence(
     )
 
 
-@pytest.mark.parametrize(("prices", "posts", "marker"), VOLATILE)
-async def test_the_fallback_sends_a_volatile_market_to_the_merchant(app, database, auto_applies, prices, posts, marker):
+@WHATEVER_THE_POSTS
+async def test_the_fallback_sends_a_volatile_price_to_the_merchant(app, database, auto_applies, posts):
     await database.settings(auto_approve_min_confidence=Decimal("0.60"))
-    await database.price_changes(*prices)
+    await database.price_changes(*SWINGING_PRICES)
     await database.sentiments(*posts)
 
     recommendation = await generate_fallback(app, database)
@@ -1248,10 +1241,22 @@ async def test_the_fallback_sends_a_volatile_market_to_the_merchant(app, databas
     (stored,) = await database.recommendations()
     assert (stored.recommended_price, stored.confidence_score) == (Decimal("52.50"), Decimal("0.65"))
     assert stored.requires_approval is True
-    assert stored.factors["manual_review_required"] == marker
+    assert stored.factors["manual_review_required"] == VOLATILE_PRICE
     assert auto_applies == []
     assert recommendation.requires_approval is True
     assert database.pg.savepoint_statements() == savepoints("RELEASE", "RELEASE")
+
+
+async def test_the_fallback_is_applied_when_only_the_posts_disagree(app, database, auto_applies):
+    await database.settings(auto_approve_min_confidence=Decimal("0.60"))
+    await database.price_changes(*STEADY_PRICES)
+    await database.sentiments(*SWINGING_POSTS)
+
+    recommendation = await generate_fallback(app, database)
+
+    assert (recommendation.confidence_score, recommendation.requires_approval) == (Decimal("0.65"), False)
+    assert "manual_review_required" not in recommendation.factors
+    assert auto_applies == [recommendation.id]
 
 
 async def test_generate_recommendation_flags_the_fallback_of_a_volatile_product(app, database, auto_applies):
@@ -1271,7 +1276,7 @@ async def test_generate_recommendation_flags_the_fallback_of_a_volatile_product(
     assert (stored.triggered_rule_id, stored.recommended_price) == (None, Decimal("52.50"))
     assert stored.factors["data_source"] == "competitor_only"
     assert stored.requires_approval is True
-    assert stored.factors["manual_review_required"] == {**MARKET, "combined": 0.16}
+    assert stored.factors["manual_review_required"] == VOLATILE_PRICE
     assert auto_applies == []
 
 
