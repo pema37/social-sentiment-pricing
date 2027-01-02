@@ -343,7 +343,7 @@ async def test_the_log_has_ids_and_fixed_reasons_only(sessions, shop, store, lin
     assert (result["measured"], result["failed"], result["skipped"]) == (1, 4, 2)
     assert (await stored(sessions, measured)).revenue_7d_after == Decimal("1100.00")  # it is on the outcome
     text = "\n".join(line for _, line in lines)
-    for left_out in ("myshopify", "woo.example.com", "jane@example.com", "1100.00", "1000.00", "22 units", "$"):
+    for left_out in ("myshopify", "woo.example.com", "jane@example.com", "1100.00", "1000.00", "2200 units", "$"):
         assert left_out not in text, left_out
     for outcome_id in (nothing, raised, old, woo, paused, refused):
         assert str(outcome_id) in text

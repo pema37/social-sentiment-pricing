@@ -127,6 +127,11 @@ describe('OutcomeDashboard', () => {
     expect(t).toContain('Revenue Impact');
   });
 
+  it('says when a result is positive or negative', () => {
+    render(<OutcomeDashboard />, { wrapper: Wrapper });
+    expect(screen.getByText(/positive or negative when sales changed by more than chance explains/)).toBeTruthy();
+  });
+
   it('renders outcome cards', () => {
     render(<OutcomeDashboard />, { wrapper: Wrapper });
     const t = document.body.textContent ?? '';

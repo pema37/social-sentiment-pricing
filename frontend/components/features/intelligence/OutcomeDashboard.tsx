@@ -523,7 +523,8 @@ export function OutcomeDashboard({ days = 30 }: OutcomeDashboardProps) {
         )}
       </div>
       <p className="text-sm text-gray-500 mb-4">
-        Recommendation → price change → revenue impact
+        Recommendation → price change → revenue impact. A result is positive or negative when sales changed by more
+        than chance explains. With few sales, most stay inconclusive.
       </p>
 
       {/* Accuracy summary strip */}

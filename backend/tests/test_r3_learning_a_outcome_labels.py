@@ -262,8 +262,8 @@ async def stored(sessions, outcome_id) -> RecommendationOutcome:
 async def test_a_measured_7_day_window_is_labelled_against_the_week_before(sessions, shop, store):
     """Revenue +10% and units +10% on the week before: score 0.10, POSITIVE."""
     outcome_id = await store("grew", applied_days_ago=8)
-    shop.sales[("grew", "before")] = Sales("1000.00", 20)
-    shop.sales[("grew", "7d")] = Sales("1100.00", 22)
+    shop.sales[("grew", "before")] = Sales("100000.00", 2000)
+    shop.sales[("grew", "7d")] = Sales("110000.00", 2200)
 
     result = await tasks._measure_outcomes("7d")
 
@@ -274,8 +274,12 @@ async def test_a_measured_7_day_window_is_labelled_against_the_week_before(sessi
     assert row.outcome_score == Decimal("0.10")
     assert row.revenue_lift_7d == 10.0
     # The baseline: the 7 days before the price change.
-    assert (row.revenue_before, row.units_sold_before, row.measurement_window_hours) == (Decimal("1000.00"), 20, 168)
-    assert row.avg_daily_sales_before == Decimal("2.86")
+    assert (row.revenue_before, row.units_sold_before, row.measurement_window_hours) == (
+        Decimal("100000.00"),
+        2000,
+        168,
+    )
+    assert row.avg_daily_sales_before == Decimal("285.71")
     [(start, end)] = shop.asked("grew", "before")
     assert end < shop.applied_at["grew"] <= end + timedelta(seconds=1)
     assert start == shop.applied_at["grew"] - timedelta(days=7)
@@ -285,17 +289,17 @@ async def test_a_measured_7_day_window_is_labelled_against_the_week_before(sessi
 @pytest.mark.parametrize(
     ("after", "label", "score", "lift"),
     [
-        (Sales("900.00", 16), OutcomeLabel.NEGATIVE, Decimal("-0.13"), -10.0),  # -0.1 x 0.7 - 0.2 x 0.3
-        (Sales("1010.00", 20), OutcomeLabel.NEUTRAL, Decimal("0.01"), 1.0),  # +0.01 x 0.7
-        (Sales("1050.00", 15), OutcomeLabel.NEGATIVE, Decimal("-0.04"), 5.0),  # revenue up, units down more
-        (Sales("1100.00", 20), OutcomeLabel.POSITIVE, Decimal("0.07"), 10.0),  # units flat: 0.7 x lift/100
+        (Sales("9000000.00", 160_000), OutcomeLabel.NEGATIVE, Decimal("-0.13"), -10.0),  # -0.1 x 0.7 - 0.2 x 0.3
+        (Sales("10100000.00", 200_000), OutcomeLabel.NEUTRAL, Decimal("0.01"), 1.0),  # +0.01 x 0.7
+        (Sales("10500000.00", 150_000), OutcomeLabel.NEGATIVE, Decimal("-0.04"), 5.0),  # revenue up, units down more
+        (Sales("11000000.00", 200_000), OutcomeLabel.POSITIVE, Decimal("0.07"), 10.0),  # units flat: 0.7 x lift/100
     ],
 )
 async def test_the_label_is_record_outcomes_rule_on_the_same_comparison_as_the_lift(
     sessions, shop, store, after, label, score, lift
 ):
     outcome_id = await store("p", applied_days_ago=8)
-    shop.sales[("p", "before")] = Sales("1000.00", 20)
+    shop.sales[("p", "before")] = Sales("10000000.00", 200_000)
     shop.sales[("p", "7d")] = after
 
     await tasks._measure_outcomes("7d")
@@ -304,8 +308,22 @@ async def test_the_label_is_record_outcomes_rule_on_the_same_comparison_as_the_l
     assert (row.outcome_label, row.outcome_score, row.revenue_lift_7d) == (label, score, lift)
     # The same numbers through record_outcome's rule, on periods of the same length.
     assert OutcomeService(db=None)._calculate_outcome(
-        Decimal("1000.00"), Decimal(after.revenue), 20, after.units, Decimal("10.00")
+        Decimal("10000000.00"), Decimal(after.revenue), 200_000, after.units, Decimal("10.00")
     ) == (score, label)
+
+
+@pytest.mark.asyncio
+async def test_a_small_shops_ups_and_downs_are_no_verdict(sessions, shop, store):
+    """4 sales fewer than 20 the week before were NEGATIVE (BUG-741). Chance explains them; the lift is still shown."""
+    outcome_id = await store("small", applied_days_ago=8)
+    shop.sales[("small", "before")] = Sales("1000.00", 20)
+    shop.sales[("small", "7d")] = Sales("900.00", 16)
+
+    await tasks._measure_outcomes("7d")
+
+    row = await stored(sessions, outcome_id)
+    assert (row.outcome_label, row.outcome_score) == (OutcomeLabel.INCONCLUSIVE, Decimal("0"))
+    assert row.revenue_lift_7d == -10.0
 
 
 @pytest.mark.asyncio
@@ -437,10 +455,10 @@ async def test_a_7_day_window_beyond_the_stores_60_days_of_orders_is_not_measure
         "late",
         applied_days_ago=applied_days_ago,
         measurement_window_hours=48,
-        revenue_before=Decimal("300.00"),
-        units_sold_before=6,
+        revenue_before=Decimal("60000.00"),
+        units_sold_before=1200,
     )
-    shop.sales[("late", "7d")] = Sales("1155.00", 21)
+    shop.sales[("late", "7d")] = Sales("231000.00", 4200)
 
     await tasks._measure_outcomes("7d")
 
@@ -469,7 +487,7 @@ async def test_a_baseline_week_without_sales_does_not_label(sessions, shop, stor
 
 @pytest.mark.asyncio
 async def test_a_48_hour_baseline_of_the_manual_path_is_scaled_to_the_window(sessions, shop, store):
-    """record_outcome's rows: 300.00 and 6 units over 48 hours is 1050.00 and 21 units a week.
+    """record_outcome's rows: 60,000.00 and 1,200 units over 48 hours is 210,000.00 and 4,200 units a week.
     This one's own label is INCONCLUSIVE, so the 7-day window labels it (a conclusive one is kept:
     test_a_conclusive_label_record_outcome_wrote_is_kept)."""
     outcome_id = await store(
@@ -477,16 +495,36 @@ async def test_a_48_hour_baseline_of_the_manual_path_is_scaled_to_the_window(ses
         applied_days_ago=8,
         measurement_status="single_measured",
         measurement_window_hours=48,
-        revenue_before=Decimal("300.00"),
-        units_sold_before=6,
+        revenue_before=Decimal("60000.00"),
+        units_sold_before=1200,
     )
-    shop.sales[("manual", "7d")] = Sales("1155.00", 21)
+    shop.sales[("manual", "7d")] = Sales("231000.00", 4200)
 
     await tasks._measure_outcomes("7d")
 
     row = await stored(sessions, outcome_id)
     assert (row.outcome_label, row.outcome_score, row.revenue_lift_7d) == (OutcomeLabel.POSITIVE, Decimal("0.07"), 10.0)
     assert shop.asked("manual", "before") == []
+
+
+@pytest.mark.asyncio
+async def test_two_days_before_say_less_than_a_week(sessions, shop, store):
+    """The same lift on half the sales. A week before would be enough for a verdict; two days vary by more."""
+    outcome_id = await store(
+        "two-days",
+        applied_days_ago=8,
+        measurement_status="single_measured",
+        measurement_window_hours=48,
+        revenue_before=Decimal("30000.00"),
+        units_sold_before=600,
+    )
+    shop.sales[("two-days", "7d")] = Sales("115500.00", 2100)
+
+    await tasks._measure_outcomes("7d")
+
+    row = await stored(sessions, outcome_id)
+    assert (row.outcome_label, row.outcome_score) == (OutcomeLabel.INCONCLUSIVE, Decimal("0"))
+    assert row.revenue_lift_7d == 10.0
 
 
 @pytest.mark.asyncio
@@ -517,8 +555,8 @@ async def test_an_outcome_that_raises_is_rolled_back_and_left_for_the_next_run(s
     measured = await store("steady", applied_days_ago=8)
     shop.sales[("flaky", "before")] = Sales("1000.00", 20)
     shop.sales[("flaky", "7d")] = RuntimeError("store timed out")
-    shop.sales[("steady", "before")] = Sales("1000.00", 20)
-    shop.sales[("steady", "7d")] = Sales("1100.00", 22)
+    shop.sales[("steady", "before")] = Sales("100000.00", 2000)
+    shop.sales[("steady", "7d")] = Sales("110000.00", 2200)
 
     result = await tasks._measure_outcomes("7d")
 

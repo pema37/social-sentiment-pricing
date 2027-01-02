@@ -58,8 +58,8 @@ CANNOT_ANSWER = SalesDataUnavailableError(SalesDataUnavailableError.SHOPIFY_ERRO
 
 def sells(shop, product: str) -> None:
     """`product` sold for 1000.00 in the week before its price change and 1100.00 in the week after."""
-    shop.sales[(product, "before")] = Sales("1000.00", 20)
-    shop.sales[(product, "7d")] = Sales("1100.00", 22)
+    shop.sales[(product, "before")] = Sales("1000.00", 2000)
+    shop.sales[(product, "7d")] = Sales("1100.00", 2200)
 
 
 @pytest.fixture

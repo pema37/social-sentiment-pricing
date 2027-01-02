@@ -62,7 +62,9 @@ class OutcomeService:
     # Thresholds for outcome classification
     POSITIVE_THRESHOLD = Decimal("0.02")  # 2% improvement
     NEGATIVE_THRESHOLD = Decimal("-0.02")  # 2% decline
-    MIN_DATA_THRESHOLD = 3  # Minimum sales to be conclusive
+    # How far sales must move, in standard deviations, to say more than chance does (BUG-741). A price change that
+    # changes nothing then gets a verdict 1 time in 10. From 3 sales on, whatever the change, it got one 9 times in 10.
+    BEYOND_CHANCE = Decimal("1.64")
 
     def __init__(self, db: AsyncSession):
         self.db = db
@@ -245,12 +247,15 @@ class OutcomeService:
         units_before: int,
         units_after: int,
         price_change_percent: Decimal,
+        scale: Decimal = Decimal("1"),
     ) -> tuple[Decimal, OutcomeLabel]:
-        """Calculate outcome score (-1 to 1) and label."""
+        """
+        Calculate outcome score (-1 to 1) and label.
 
-        if units_before < self.MIN_DATA_THRESHOLD and units_after < self.MIN_DATA_THRESHOLD:
-            return Decimal("0"), OutcomeLabel.INCONCLUSIVE
-
+        Inconclusive, with score 0, while chance explains the change: sales go up and down from week to week by about
+        the square root of their number, whatever the price does. `scale` is what the sales before were multiplied by
+        to stand for a period as long as the one after.
+        """
         if revenue_before > 0:
             revenue_ratio = (revenue_after - revenue_before) / revenue_before
         else:
@@ -262,6 +267,13 @@ class OutcomeService:
             units_ratio = Decimal("1") if units_after > 0 else Decimal("0")
 
         score = revenue_ratio * Decimal("0.7") + units_ratio * Decimal("0.3")
+
+        before, after = Decimal(units_before), Decimal(units_after)
+        became = before * (1 + score) if before else after  # what the score says those sales have become
+        by_chance = (before * scale + (became**2 / after if after else 0)).sqrt()
+        if abs(became - before) <= self.BEYOND_CHANCE * by_chance:
+            return Decimal("0"), OutcomeLabel.INCONCLUSIVE
+
         score = max(Decimal("-1"), min(Decimal("1"), score))
         score = score.quantize(Decimal("0.01"))
 
@@ -309,6 +321,7 @@ class OutcomeService:
         0), or with a baseline that sold nothing (revenue_before 0, where _calculate_lift gives
         no lift either), the outcome stays INCONCLUSIVE with score 0: against nothing, every
         sale would read as growth (the rule scores 3 units sold after 0 before 1.00, POSITIVE).
+        So does one whose sales changed by no more than chance explains (_calculate_outcome).
         Which window labels an outcome is the caller's choice: the measurement task labels from
         the 7-day window only. Not committed: the caller commits it with the window.
         """
@@ -322,6 +335,7 @@ class OutcomeService:
                 Decimal(outcome.units_sold_before) * scale,
                 int(units),
                 outcome.price_change_percent,
+                scale,
             )
         outcome.outcome_score = score
         outcome.outcome_label = label

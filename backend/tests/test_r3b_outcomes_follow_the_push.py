@@ -179,10 +179,10 @@ async def test_a_store_that_never_took_the_price_does_not_replace_one_unlinked_s
 
 def two_stores_sell(shop) -> None:
     """The week before and after: the first store falls by a tenth, the second, five times its size, rises by a fifth."""
-    shop.sales[("first", "before")] = Sales("1000.00", 20)
-    shop.sales[("first", "7d")] = Sales("900.00", 18)
-    shop.sales[("second", "before")] = Sales("5000.00", 100)
-    shop.sales[("second", "7d")] = Sales("6000.00", 120)
+    shop.sales[("first", "before")] = Sales("1000.00", 2000)
+    shop.sales[("first", "7d")] = Sales("900.00", 1800)
+    shop.sales[("second", "before")] = Sales("5000.00", 10000)
+    shop.sales[("second", "7d")] = Sales("6000.00", 12000)
 
 
 async def test_a_price_pushed_to_two_shopify_stores_is_measured_in_both(sessions, shop, store, asked, links):
@@ -199,8 +199,8 @@ async def test_a_price_pushed_to_two_shopify_stores_is_measured_in_both(sessions
 
     assert sorted(asked) == [(FIRST_STORE, "first")] * 2 + [(SECOND_STORE, "second")] * 2
     row = await stored(sessions, outcome_id)
-    assert (row.revenue_before, row.units_sold_before, row.measurement_window_hours) == (Decimal("6000.00"), 120, 168)
-    assert (row.revenue_7d_after, row.units_7d_after, row.revenue_lift_7d) == (Decimal("6900.00"), 138, 15.0)
+    assert (row.revenue_before, row.units_sold_before, row.measurement_window_hours) == (Decimal("6000.00"), 12000, 168)
+    assert (row.revenue_7d_after, row.units_7d_after, row.revenue_lift_7d) == (Decimal("6900.00"), 13800, 15.0)
     assert (row.outcome_label, row.outcome_score) == (OutcomeLabel.POSITIVE, Decimal("0.15"))
 
 

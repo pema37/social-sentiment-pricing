@@ -5,6 +5,7 @@ Tests for OutcomeService — records and analyzes recommendation outcomes.
 Total: ~24 tests
 """
 
+import math
 import sys
 from datetime import datetime
 from decimal import Decimal
@@ -128,7 +129,7 @@ class TestOutcomeServiceInit:
     def test_thresholds(self):
         assert OutcomeService.POSITIVE_THRESHOLD == Decimal("0.02")
         assert OutcomeService.NEGATIVE_THRESHOLD == Decimal("-0.02")
-        assert OutcomeService.MIN_DATA_THRESHOLD == 3
+        assert OutcomeService.BEYOND_CHANCE == Decimal("1.64")
 
 
 # ============================================================
@@ -142,10 +143,10 @@ class TestCalculateOutcome:
 
     def test_positive_outcome(self):
         score, label = self.svc._calculate_outcome(
-            Decimal("1000"),
-            Decimal("1200"),
-            50,
-            55,
+            Decimal("10000"),
+            Decimal("12000"),
+            500,
+            550,
             Decimal("5"),
         )
         assert score > Decimal("0")
@@ -153,10 +154,10 @@ class TestCalculateOutcome:
 
     def test_negative_outcome(self):
         score, label = self.svc._calculate_outcome(
-            Decimal("1000"),
-            Decimal("800"),
-            50,
-            40,
+            Decimal("10000"),
+            Decimal("8000"),
+            500,
+            400,
             Decimal("5"),
         )
         assert score < Decimal("0")
@@ -164,13 +165,58 @@ class TestCalculateOutcome:
 
     def test_neutral_outcome(self):
         _score, label = self.svc._calculate_outcome(
-            Decimal("1000"),
-            Decimal("1005"),
-            50,
-            50,
+            Decimal("20000000"),
+            Decimal("20100000"),
+            1_000_000,
+            1_000_000,
             Decimal("5"),
         )
         assert label == OutcomeLabel.NEUTRAL
+
+    @pytest.mark.parametrize(
+        ("before", "after", "price_factor", "label"),
+        [
+            (3, 5, "1", OutcomeLabel.INCONCLUSIVE),
+            (10, 6, "1.1", OutcomeLabel.INCONCLUSIVE),
+            (20, 24, "0.9", OutcomeLabel.INCONCLUSIVE),
+            (30, 21, "1", OutcomeLabel.INCONCLUSIVE),
+            (100, 100, "1.1", OutcomeLabel.INCONCLUSIVE),  # 10% more revenue, but 100 sales vary by more
+            (3, 0, "1", OutcomeLabel.NEGATIVE),
+            (10, 20, "1", OutcomeLabel.POSITIVE),
+            (30, 16, "1", OutcomeLabel.NEGATIVE),
+            (400, 360, "1.5", OutcomeLabel.POSITIVE),  # fewer sales, but far more revenue
+        ],
+    )
+    def test_a_verdict_needs_more_than_chance_explains(self, before, after, price_factor, label):
+        revenue = Decimal(after) * 20 * Decimal(price_factor)
+
+        score, found = self.svc._calculate_outcome(Decimal(before) * 20, revenue, before, after, Decimal("5"))
+
+        assert found == label
+        assert (score == 0) == (label == OutcomeLabel.INCONCLUSIVE)
+
+    @pytest.mark.parametrize("a_week", [5, 10, 30])
+    def test_a_price_change_that_changes_nothing_seldom_gets_a_verdict(self, a_week):
+        """Every pair of weeks, by how likely it is when `a_week` are sold on average in both. It was 9 of 10 (BUG-741)."""
+        weeks = range(4 * a_week + 10)
+        likely = [math.exp(n * math.log(a_week) - a_week - math.lgamma(n + 1)) for n in weeks]
+
+        verdicts = sum(
+            likely[before] * likely[after]
+            for before in weeks
+            for after in weeks
+            if self.svc._calculate_outcome(Decimal(before), Decimal(after), before, after, Decimal("0"))[1]
+            != OutcomeLabel.INCONCLUSIVE
+        )
+
+        assert 0.02 < verdicts < 0.13
+
+    def test_a_short_time_before_says_less(self):
+        """Two days' sales that stand for a week vary by more than a week's."""
+        weeks = (Decimal("2100"), Decimal("1970"), 2100, 1970, Decimal("5"))
+
+        assert self.svc._calculate_outcome(*weeks)[1] == OutcomeLabel.NEGATIVE
+        assert self.svc._calculate_outcome(*weeks, Decimal("3.5"))[1] == OutcomeLabel.INCONCLUSIVE
 
     def test_inconclusive_low_data(self):
         score, label = self.svc._calculate_outcome(
@@ -215,10 +261,10 @@ class TestCalculateOutcome:
 
     def test_revenue_weighted_more_than_units(self):
         score, _ = self.svc._calculate_outcome(
-            Decimal("1000"),
-            Decimal("1200"),
-            100,
-            90,
+            Decimal("10000"),
+            Decimal("12000"),
+            1000,
+            900,
             Decimal("10"),
         )
         assert score > Decimal("0")
